@@ -28,10 +28,12 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -39,7 +41,7 @@ from typing import Any, Iterable, Sequence
 # Ports used by one run are port_base + {0, 1, 100, 101, 110, 180} (docs/icd.md section 2),
 # so slots 200 apart never overlap.
 PORT_SLOT_STRIDE = 200
-EXIT_OK, EXIT_FAILED, EXIT_USAGE = 0, 1, 2
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
 
 # hs-fsw prints this at exit (fsw/src/app.cpp). The runner fails a run whose
 # output does not match, so a format change cannot silently drop the numbers.
@@ -132,17 +134,25 @@ def evaluate(
     summary: dict[str, Any] | None,
     fsw: dict[str, Any] | None,
     criteria: Criteria,
+    sim_log_tail: str = "",
+    fsw_log_tail: str = "",
 ) -> dict[str, Any]:
-    """Score one run. Pure function of the collected outputs (unit tested)."""
+    """Score one run. Pure function of the collected outputs (unit tested).
+
+    sim_rc is None when hs-sim hit the wall-clock limit; fsw_rc is None when hs-fsw
+    had not exited by then. The log tails (last output line) go into the failure
+    text of a process that exited non-zero, so the report says why (for example
+    a port already in use).
+    """
     failures: list[str] = []
     if sim_rc is None:
         failures.append("hs-sim timed out")
     elif sim_rc != 0:
-        failures.append(f"hs-sim exit {sim_rc}")
+        failures.append(f"hs-sim exit {sim_rc}" + (f" ({sim_log_tail})" if sim_log_tail else ""))
     if fsw_rc is None:
-        failures.append("hs-fsw timed out")
+        failures.append("hs-fsw still running after hs-sim ended")
     elif fsw_rc != 0:
-        failures.append(f"hs-fsw exit {fsw_rc}")
+        failures.append(f"hs-fsw exit {fsw_rc}" + (f" ({fsw_log_tail})" if fsw_log_tail else ""))
     if summary is None:
         failures.append("no summary.json")
     if fsw is None:
@@ -258,6 +268,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"pacing afap, {report['config']['jobs']} parallel run(s), "
         f"campaign wall time {report['wall_time_s']:.1f} s.",
         "",
+        *(
+            ["**Interrupted** (SIGINT or SIGTERM): runs marked `interrupted` or `not run` were not scored.", ""]
+            if report.get("interrupted")
+            else []
+        ),
         "| Seed | Result | Hover err settled max / RMS | Touchdown vertical / lateral | "
         "Off pad | Propellant | fsw p50 / p99 / p99.9 / max | Overruns |",
         "|---|---|---|---|---|---|---|---|",
@@ -317,18 +332,100 @@ def _pair(m: dict[str, Any], a: str, b: str, fmt: str, unit: str) -> str:
     return f"{fmt.format(va)} / {fmt.format(vb)} {unit}"
 
 
-def _stop(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
+def _last_line(path: Path) -> str:
+    """Last non-empty line of a log file, shortened for the report."""
+    try:
+        lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ""
+    return lines[-1][:200] if lines else ""
+
+
+class ProcessGroups:
+    """Child processes of a campaign, each the leader of its own process group.
+
+    Every hs-fsw and hs-sim starts in a new session, so stopping it signals the
+    whole group: a wrapper (shell script, taskset, valgrind, a redundant-fsw
+    launcher) cannot leave the real process behind. Because the children are not
+    in the terminal's process group, a Ctrl-C reaches only the runner, which then
+    stops them through this registry.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._live: set[subprocess.Popen[bytes]] = set()
+        self.stopping = threading.Event()
+
+    def start(self, cmd: Sequence[str], log: Any) -> subprocess.Popen[bytes]:
+        with self._lock:
+            if self.stopping.is_set():
+                raise Interrupted()
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            self._live.add(proc)
+            return proc
+
+    def stop(self, proc: subprocess.Popen[bytes], grace_s: float = 3.0) -> None:
+        """SIGINT to the group, SIGKILL after grace_s; also reaps leftover group members."""
+        if proc.poll() is None:
+            _signal_group(proc, signal.SIGINT)
+            try:
+                proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                _signal_group(proc, signal.SIGKILL)
+                proc.wait()
+        # The leader may be gone while children it spawned still run.
+        _signal_group(proc, signal.SIGKILL)
+        with self._lock:
+            self._live.discard(proc)
+
+    def stop_all(self) -> None:
+        self.stopping.set()
+        with self._lock:
+            live = list(self._live)
+        for proc in live:
+            self.stop(proc, grace_s=1.0)
+
+
+class Interrupted(Exception):
+    """The campaign is stopping; do not start or continue a run."""
+
+
+def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _wait(proc: subprocess.Popen[bytes], timeout_s: float, stopping: threading.Event) -> int | None:
+    """Exit code, or None on timeout. Raises Interrupted if the campaign stops."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc
+        if stopping.is_set():
+            raise Interrupted()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
         try:
-            proc.wait(timeout=3)
+            return proc.wait(timeout=min(0.05, remaining))
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            continue
 
 
-def fly(spec: RunSpec, tools: Tools, port_base: int, run_dir: Path, timeout_s: float, criteria: Criteria) -> dict[str, Any]:
-    """Run one hs-fsw + hs-sim pair and score it."""
+def fly(
+    spec: RunSpec,
+    tools: Tools,
+    port_base: int,
+    run_dir: Path,
+    timeout_s: float,
+    criteria: Criteria,
+    procs: ProcessGroups | None = None,
+) -> dict[str, Any]:
+    """Run one hs-fsw + hs-sim pair and score it. Raises Interrupted if stopped."""
+    procs = procs or ProcessGroups()
     run_dir.mkdir(parents=True, exist_ok=True)
     sim_out = run_dir / "sim"
     summary_path = sim_out / "summary.json"
@@ -355,27 +452,45 @@ def fly(spec: RunSpec, tools: Tools, port_base: int, run_dir: Path, timeout_s: f
     ]
     (run_dir / "commands.txt").write_text(shlex.join(fsw_cmd) + "\n" + shlex.join(sim_cmd) + "\n", encoding="utf-8")
     with open(run_dir / "fsw.log", "wb") as fsw_log, open(run_dir / "sim.log", "wb") as sim_log:
-        fsw_proc = subprocess.Popen(fsw_cmd, stdout=fsw_log, stderr=subprocess.STDOUT)
+        fsw_proc = procs.start(fsw_cmd, fsw_log)
+        sim_proc: subprocess.Popen[bytes] | None = None
         try:
-            sim_rc: int | None
-            try:
-                sim_rc = subprocess.run(sim_cmd, stdout=sim_log, stderr=subprocess.STDOUT, timeout=timeout_s).returncode
-            except subprocess.TimeoutExpired:
-                sim_rc = None
-            fsw_rc: int | None
-            try:
-                # fsw exits after the shutdown handshake (ICD 6.4); give it a moment.
-                fsw_rc = fsw_proc.wait(timeout=10 if sim_rc is not None else 0.1)
-            except subprocess.TimeoutExpired:
-                fsw_rc = None
+            sim_proc = procs.start(sim_cmd, sim_log)
+            sim_rc = _wait(sim_proc, timeout_s, procs.stopping)
+            # fsw exits after the shutdown handshake (ICD 6.4); give it a moment.
+            fsw_rc = _wait(fsw_proc, 10.0 if sim_rc is not None else 0.1, procs.stopping)
+            # A stop can end the pair before _wait sees it (hs-sim exits 0 on SIGINT).
+            if procs.stopping.is_set():
+                raise Interrupted()
         finally:
-            _stop(fsw_proc)
+            if sim_proc is not None:
+                procs.stop(sim_proc)
+            procs.stop(fsw_proc)
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None
     fsw = parse_fsw_output((run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace"))
-    result = evaluate(spec, sim_rc, fsw_rc, summary, fsw, criteria)
+    result = evaluate(
+        spec, sim_rc, fsw_rc, summary, fsw, criteria,
+        sim_log_tail=_last_line(run_dir / "sim.log") if sim_rc not in (0, None) else "",
+        fsw_log_tail=_last_line(run_dir / "fsw.log") if fsw_rc not in (0, None) else "",
+    )
     result["port_base"] = port_base
     result["dir"] = str(run_dir)
     return result
+
+
+def unscored(spec: RunSpec, reason: str) -> dict[str, Any]:
+    """Result of a run that did not produce outputs to score (interrupted, not run, runner error)."""
+    return {
+        "name": spec.name,
+        "seed": spec.seed,
+        "sim_args": list(spec.sim_args),
+        "fsw_args": list(spec.fsw_args),
+        "sim_exit": None,
+        "fsw_exit": None,
+        "pass": False,
+        "failures": [reason],
+        "metrics": {},
+    }
 
 
 def run_campaign(
@@ -387,28 +502,58 @@ def run_campaign(
     timeout_s: float,
     criteria: Criteria,
     log: Any = sys.stderr,
+    procs: ProcessGroups | None = None,
 ) -> dict[str, Any]:
+    """Fly every spec, at most `jobs` at a time.
+
+    Stops early when procs.stopping is set (run_campaign_interruptible sets it on
+    SIGINT/SIGTERM): no new run starts, running pairs are stopped, and the report
+    marks those runs "interrupted" and the rest "not run (interrupted)". An
+    exception inside one run becomes a failed run ("runner error: ...").
+    """
+    procs = procs or ProcessGroups()
     slots: queue.Queue[int] = queue.Queue()
     for i in range(jobs):
         slots.put(port_base + i * PORT_SLOT_STRIDE)
 
     def task(spec: RunSpec) -> dict[str, Any]:
+        if procs.stopping.is_set():
+            return unscored(spec, "not run (interrupted)")
         base = slots.get()
         try:
-            return fly(spec, tools, base, out / spec.name, timeout_s, criteria)
+            return fly(spec, tools, base, out / spec.name, timeout_s, criteria, procs)
+        except Interrupted:
+            return unscored(spec, "interrupted")
+        except Exception as e:  # noqa: BLE001 - one broken run must not lose the campaign report
+            return unscored(spec, f"runner error: {e!r}")
         finally:
             slots.put(base)
 
     start = time.monotonic()
     results: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(task, s): s for s in specs}
-        for fut in concurrent.futures.as_completed(futures):
-            r = fut.result()
-            results[r["name"]] = r
-            status = "PASS" if r["pass"] else "FAIL (" + "; ".join(r["failures"]) + ")"
-            print(f"hs-sil: {r['name']}: {status}", file=log, flush=True)
-    ordered = [results[s.name] for s in specs]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
+        pending = {pool.submit(task, s) for s in specs}
+        while pending:
+            done, pending = concurrent.futures.wait(
+                pending, timeout=0.1, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for fut in done:
+                r = fut.result()
+                results[r["name"]] = r
+                status = "PASS" if r["pass"] else "FAIL (" + "; ".join(r["failures"]) + ")"
+                print(f"hs-sil: {r['name']}: {status}", file=log, flush=True)
+            if procs.stopping.is_set():
+                procs.stop_all()
+    except BaseException:
+        procs.stopping.set()  # e.g. KeyboardInterrupt without run_campaign_interruptible
+        raise
+    finally:
+        if procs.stopping.is_set():
+            procs.stop_all()
+        pool.shutdown(wait=True, cancel_futures=True)
+    interrupted = procs.stopping.is_set()
+    ordered = [results.get(s.name) or unscored(s, "not run (interrupted)") for s in specs]
     return {
         "schema": "hoverslam.sil-report/1",
         "config": {
@@ -424,10 +569,37 @@ def run_campaign(
             "max_overruns": criteria.max_overruns,
         },
         "host": {"platform": sys.platform, "cpus": os.cpu_count()},
+        "interrupted": interrupted,
         "wall_time_s": time.monotonic() - start,
         "aggregate": aggregate(ordered),
         "runs": ordered,
     }
+
+
+def run_campaign_interruptible(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """run_campaign with SIGINT and SIGTERM turned into a clean stop (main thread only)."""
+    procs = ProcessGroups()
+
+    def on_signal(signum: int, _frame: Any) -> None:
+        if not procs.stopping.is_set():
+            print(f"hs-sil: {signal.Signals(signum).name}: stopping the campaign", file=sys.stderr, flush=True)
+        procs.stopping.set()
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return run_campaign(*args, procs=procs, **kwargs)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _remove_stale_runs(out: Path, specs: Sequence[RunSpec]) -> None:
+    """Delete seed-* directories of an earlier campaign that this one will not write."""
+    keep = {s.name for s in specs}
+    for d in sorted(out.glob("seed-*")):
+        if d.is_dir() and d.name not in keep and (d / "commands.txt").is_file():
+            shutil.rmtree(d)
+            print(f"hs-sil: removed stale {d}", file=sys.stderr)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -466,6 +638,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         if not path.is_file():
             print(f"hs-sil: not found: {path}", file=sys.stderr)
             return EXIT_USAGE
+    for path in (args.fsw, args.sim):
+        if not os.access(path, os.X_OK):
+            print(f"hs-sil: not executable: {path}", file=sys.stderr)
+            return EXIT_USAGE
     tools = Tools(
         fsw=args.fsw.resolve(),
         sim=args.sim.resolve(),
@@ -476,7 +652,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     specs = [RunSpec(seed=s, sim_args=tuple(args.sim_arg), fsw_args=tuple(args.fsw_arg)) for s in seeds]
     args.out.mkdir(parents=True, exist_ok=True)
-    report = run_campaign(
+    _remove_stale_runs(args.out, specs)
+    report = run_campaign_interruptible(
         specs, tools, args.out, args.jobs, args.port_base, args.timeout, Criteria(args.max_overruns)
     )
     (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -485,6 +662,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     print(md)
     agg = report["aggregate"]
     print(f"hs-sil: {agg['passed']}/{agg['runs']} passed; report in {args.out}/report.md", file=sys.stderr)
+    if report["interrupted"]:
+        return EXIT_INTERRUPTED
     return EXIT_OK if agg["failed"] == 0 else EXIT_FAILED
 
 

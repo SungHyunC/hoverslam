@@ -10,6 +10,7 @@ GitHub Actions (`ubuntu-latest`) is the reference environment.
 | g++ | 13.3 | Ubuntu 24.04 `build-essential` |
 | CMake | 3.28 (minimum 3.25) | Ubuntu 24.04 |
 | Ninja | 1.11 | Ubuntu 24.04 `ninja-build` |
+| Python | 3.10 or newer (3.12 on Ubuntu 24.04), standard library only | Ubuntu 24.04 |
 | Rust | stable (1.100 at bootstrap), minimal profile + rustfmt + clippy; MSRV 1.85 | rustup, user space |
 | GoogleTest | 1.17.0 | CMake FetchContent |
 | toml++ | 3.4.0 | CMake FetchContent |

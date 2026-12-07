@@ -62,7 +62,7 @@ with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
 | Time in HOVER | 10.00 s | 10.00 s | 10.01 s | 10 s commanded |
 | Touchdown vertical speed | 0.507 m/s | 0.511 m/s | 0.517 m/s | 2.0 m/s |
 | Touchdown lateral speed | 0.008 m/s | 0.029 m/s | 0.047 m/s | 0.5 m/s |
-| Touchdown tilt | 0.06° | 0.12° | 0.24° | |
+| Touchdown tilt | 0.06° | 0.12° | 0.24° | 10° |
 | Touchdown distance from pad center | 0.08 m | 0.11 m | 0.38 m | 2.0 m |
 | Propellant used (of 400 kg) | 154.9 kg | 154.9 kg | 155.0 kg | |
 | fsw cycle time, mean | 26 µs | 27 µs | 28 µs | 10 ms cycle |
@@ -70,7 +70,9 @@ with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
 | fsw cycle time, max | 64 µs | 109 µs | 159 µs | |
 | fsw overruns, lockstep retransmissions | 0 | 0 | 0 | |
 
-The flight metrics are deterministic per seed and identical in CI. The cycle times are
+The flight metrics are deterministic per seed: bit-identical between runs on the same
+machine and toolchain, and equal to CI's at the precision shown (across machines they
+differ by floating-point rounding, about 1e-14 relative). The cycle times are
 from WSL 2 on the development PC (AMD Ryzen 7 7800X3D) with four runs in parallel; they
 are measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the
 percentiles are upper edges of 1 µs histogram bins. They vary from run to run with host
@@ -93,7 +95,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 74, plus the dashboard's strict TypeScript build | `cargo test -p hs-ground` |
 | Message codecs and generator | 16 + 5, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner | 12 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner | 17 | `python3 -m unittest discover -s tools/sil` |
 | End to end | 10 SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
@@ -152,6 +154,11 @@ run fails.
 scripts/sil.sh --seeds 1-10 --jobs 4                # --no-build to skip the builds
 scripts/sil.sh --seeds 42 --out out/sil-42          # one seed; per-run logs in out/sil-42/seed-0042/
 ```
+
+Two campaigns at once on one machine need different port ranges, for example
+`--port-base 43000` for the second (each parallel run uses a slot of 200 ports from the
+base). Ctrl-C stops a campaign: running flights are stopped, the rest are skipped, and a
+partial report marks them; the exit code is then 130.
 
 Every concurrent run gets its own UDP port slot, and `--sim-arg`/`--fsw-arg` pass options
 through to each run, which is the hook for stage 3 dispersions and fault injection

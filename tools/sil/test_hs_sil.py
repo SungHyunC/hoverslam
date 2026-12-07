@@ -7,13 +7,18 @@ scripts/sil.sh in the sil-hover CI job.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import io
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
-import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +127,13 @@ class Evaluate(unittest.TestCase):
         r = hs_sil.evaluate(self.spec, 0, 0, summary(passed=False), self.fsw, hs_sil.Criteria())
         self.assertEqual(r["failures"], ["sim verdict: pass false"])
 
+    def test_log_tail_explains_a_non_zero_exit(self) -> None:
+        r = hs_sil.evaluate(
+            self.spec, 0, 1, summary(), self.fsw, hs_sil.Criteria(),
+            fsw_log_tail="hs-fsw: bind 127.0.0.1:41000: Address already in use",
+        )
+        self.assertEqual(r["failures"], ["hs-fsw exit 1 (hs-fsw: bind 127.0.0.1:41000: Address already in use)"])
+
     def test_exit_codes_and_missing_outputs(self) -> None:
         r = hs_sil.evaluate(self.spec, 4, 4, None, None, hs_sil.Criteria())
         self.assertEqual(
@@ -129,7 +141,7 @@ class Evaluate(unittest.TestCase):
             ["hs-sim exit 4", "hs-fsw exit 4", "no summary.json", "no execution-time statistics in hs-fsw output"],
         )
         r = hs_sil.evaluate(self.spec, None, None, summary(), self.fsw, hs_sil.Criteria())
-        self.assertEqual(r["failures"], ["hs-sim timed out", "hs-fsw timed out"])
+        self.assertEqual(r["failures"], ["hs-sim timed out", "hs-fsw still running after hs-sim ended"])
 
     def test_overrun_limit_is_optional(self) -> None:
         fsw = dict(self.fsw, overruns=2)
@@ -167,7 +179,17 @@ import sys
 print(open(sys.argv[0] + ".out").read(), end="")
 """
 
-# Seed 1 passes, 2 fails the hover check, 3 exits 4 without a summary, 4 hangs.
+# A wrapper around the fake fsw that leaves a grandchild behind (like a launcher
+# script would): it must die with the run's process group.
+FAKE_FSW_WRAPPER = """\
+#!/bin/sh
+sleep 60 &
+echo $! > "$0.child"
+exec "$(dirname "$0")/fake-fsw" "$@"
+"""
+
+# Seed 1 passes, 2 fails the hover check, 3 exits 4 with a reason on stderr,
+# 4 hangs, 5 writes a truncated summary.json, 6 hangs and records its pid.
 FAKE_SIM = """\
 #!/usr/bin/env python3
 import json, os, sys, time
@@ -175,58 +197,160 @@ args = sys.argv[1:]
 seed = int(args[args.index("--seed") + 1])
 out = args[args.index("--out-dir") + 1]
 template = json.load(open(sys.argv[0] + ".json"))
+os.makedirs(out, exist_ok=True)
 if seed == 3:
+    print("hs-sim: bind 127.0.0.1:45000: Address already in use", file=sys.stderr)
     sys.exit(4)
 if seed == 4:
     time.sleep(30)
+if seed == 6:
+    open(os.path.join(out, "pid"), "w").write(str(os.getpid()))
+    time.sleep(30)
+if seed == 5:
+    open(os.path.join(out, "summary.json"), "w").write('{"pass": ')
+    sys.exit(0)
 if seed == 2:
     template["pass"]["hover_ok"] = False
     template["pass"]["pass"] = False
-os.makedirs(out, exist_ok=True)
 json.dump(template, open(os.path.join(out, "summary.json"), "w"))
 """
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie still answers kill(0); count it as dead.
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
 @unittest.skipIf(os.name != "posix", "stand-in executables need a POSIX shebang")
 class Campaign(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        fsw, sim, wrapper = self.tmp / "fake-fsw", self.tmp / "fake-sim", self.tmp / "fake-fsw-wrapper"
+        fsw.write_text(FAKE_FSW)
+        Path(str(fsw) + ".out").write_text(FSW_STDOUT)
+        sim.write_text(FAKE_SIM)
+        Path(str(sim) + ".json").write_text(json.dumps(summary()))
+        wrapper.write_text(FAKE_FSW_WRAPPER)
+        for exe in (fsw, sim, wrapper):
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        self.wrapper = wrapper
+        self.tools = hs_sil.Tools(
+            fsw=fsw,
+            sim=sim,
+            scenario=REPO / "sim/scenarios/hover.toml",
+            sequence=REPO / "config/sequences/hover_demo.toml",
+            vehicle=REPO / "config/vehicle.toml",
+            fsw_config=REPO / "fsw/config/fsw.toml",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def campaign(self, seeds, jobs=2, tools=None, procs=None, timeout_s=2.0):
+        specs = [hs_sil.RunSpec(s, sim_args=("--quiet",)) for s in seeds]
+        return hs_sil.run_campaign(
+            specs, tools or self.tools, self.tmp / "out", jobs=jobs, port_base=45000, timeout_s=timeout_s,
+            criteria=hs_sil.Criteria(), log=io.StringIO(), procs=procs,
+        )
+
     def test_campaign_against_stand_ins(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_s:
-            tmp = Path(tmp_s)
-            fsw, sim = tmp / "fake-fsw", tmp / "fake-sim"
-            fsw.write_text(FAKE_FSW)
-            Path(str(fsw) + ".out").write_text(FSW_STDOUT)
-            sim.write_text(FAKE_SIM)
-            Path(str(sim) + ".json").write_text(json.dumps(summary()))
-            for exe in (fsw, sim):
-                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-            tools = hs_sil.Tools(
-                fsw=fsw,
-                sim=sim,
-                scenario=REPO / "sim/scenarios/hover.toml",
-                sequence=REPO / "config/sequences/hover_demo.toml",
-                vehicle=REPO / "config/vehicle.toml",
-                fsw_config=REPO / "fsw/config/fsw.toml",
-            )
-            specs = [hs_sil.RunSpec(s, sim_args=("--quiet",)) for s in (1, 2, 3, 4)]
-            report = hs_sil.run_campaign(
-                specs, tools, tmp / "out", jobs=2, port_base=45000, timeout_s=2.0,
-                criteria=hs_sil.Criteria(), log=io.StringIO(),
-            )
-            by_seed = {r["seed"]: r for r in report["runs"]}
-            self.assertEqual([r["seed"] for r in report["runs"]], [1, 2, 3, 4])
-            self.assertTrue(by_seed[1]["pass"], by_seed[1]["failures"])
-            self.assertEqual(by_seed[2]["failures"], ["sim verdict: hover_ok false"])
-            self.assertEqual(by_seed[3]["failures"], ["hs-sim exit 4", "no summary.json"])
-            self.assertIn("hs-sim timed out", by_seed[4]["failures"])
-            self.assertEqual({r["port_base"] for r in report["runs"]}, {45000, 45200})
-            self.assertIn("--quiet", (tmp / "out/seed-0001/commands.txt").read_text())
-            self.assertEqual(report["aggregate"]["passed"], 1)
+        report = self.campaign((1, 2, 3, 4, 5))
+        by_seed = {r["seed"]: r for r in report["runs"]}
+        self.assertEqual([r["seed"] for r in report["runs"]], [1, 2, 3, 4, 5])
+        self.assertTrue(by_seed[1]["pass"], by_seed[1]["failures"])
+        self.assertEqual(by_seed[2]["failures"], ["sim verdict: hover_ok false"])
+        self.assertEqual(
+            by_seed[3]["failures"],
+            ["hs-sim exit 4 (hs-sim: bind 127.0.0.1:45000: Address already in use)", "no summary.json"],
+        )
+        self.assertIn("hs-sim timed out", by_seed[4]["failures"])
+        # A run that raises (here: a truncated summary.json) is a failed run, not a lost campaign.
+        self.assertEqual(len(by_seed[5]["failures"]), 1)
+        self.assertTrue(by_seed[5]["failures"][0].startswith("runner error: JSONDecodeError"))
+        self.assertEqual({r["port_base"] for r in report["runs"] if "port_base" in r}, {45000, 45200})
+        self.assertIn("--quiet", (self.tmp / "out/seed-0001/commands.txt").read_text())
+        self.assertEqual(report["aggregate"]["passed"], 1)
+        self.assertFalse(report["interrupted"])
+
+    def test_wrapped_children_die_with_the_run(self) -> None:
+        tools = dataclasses.replace(self.tools, fsw=self.wrapper)
+        report = self.campaign((1,), tools=tools)
+        self.assertTrue(report["runs"][0]["pass"], report["runs"][0]["failures"])
+        child = int(Path(str(self.wrapper) + ".child").read_text())
+        self.assertFalse(_alive(child), "grandchild of the fsw wrapper outlived the run")
+
+    def test_stop_interrupts_running_pairs_and_skips_the_rest(self) -> None:
+        procs = hs_sil.ProcessGroups()
+        threading.Timer(0.5, procs.stopping.set).start()
+        start = time.monotonic()
+        report = self.campaign((6, 1, 2, 7), jobs=1, procs=procs, timeout_s=30.0)
+        self.assertLess(time.monotonic() - start, 5.0)
+        self.assertTrue(report["interrupted"])
+        self.assertEqual(
+            [r["failures"] for r in report["runs"]],
+            [["interrupted"], ["not run (interrupted)"], ["not run (interrupted)"], ["not run (interrupted)"]],
+        )
+        pid = int((self.tmp / "out/seed-0006/sim/pid").read_text())
+        self.assertFalse(_alive(pid), "hs-sim stand-in still running after the stop")
+        self.assertFalse((self.tmp / "out/seed-0001").exists(), "a seed started after the stop")
+
+    def test_sigint_to_the_runner_writes_a_partial_report_and_exits_130(self) -> None:
+        out = self.tmp / "out-sigint"
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(hs_sil.__file__)), "--fsw", str(self.tools.fsw), "--sim", str(self.tools.sim),
+             "--seeds", "1,6,2,7", "--jobs", "1", "--out", str(out), "--port-base", "45400", "--timeout", "30"],
+            cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 10
+        while not (out / "seed-0006/sim/pid").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, hs_sil.EXIT_INTERRUPTED, err.decode())
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["interrupted"])
+        self.assertEqual(
+            [(r["seed"], r["pass"], r["failures"][:1]) for r in report["runs"]],
+            [(1, True, []), (6, False, ["interrupted"]), (2, False, ["not run (interrupted)"]),
+             (7, False, ["not run (interrupted)"])],
+        )
+        self.assertIn("**Interrupted**", (out / "report.md").read_text())
+        self.assertFalse(_alive(int((out / "seed-0006/sim/pid").read_text())))
+        self.assertFalse((out / "seed-0002").exists())
+
+    def test_stale_seed_directories_are_removed(self) -> None:
+        out = self.tmp / "out-stale"
+        (out / "seed-0009").mkdir(parents=True)
+        (out / "seed-0009/commands.txt").write_text("old")
+        (out / "seed-other").mkdir()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = hs_sil.main(["--fsw", str(self.tools.fsw), "--sim", str(self.tools.sim), "--seeds", "1",
+                              "--out", str(out), "--port-base", "45600"])
+        self.assertEqual(rc, hs_sil.EXIT_OK)
+        self.assertFalse((out / "seed-0009").exists())
+        self.assertTrue((out / "seed-other").exists(), "only directories the runner wrote are removed")
 
     def test_main_exit_codes(self) -> None:
         self.assertEqual(hs_sil.main(["--fsw", "/nonexistent", "--sim", "/nonexistent"]), hs_sil.EXIT_USAGE)
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(
                 hs_sil.main(["--fsw", __file__, "--sim", __file__, "--seeds", "2-1", "--out", tmp]),
+                hs_sil.EXIT_USAGE,
+            )
+            plain = Path(tmp) / "not-executable"
+            plain.write_text("")
+            plain.chmod(0o644)
+            self.assertEqual(
+                hs_sil.main(["--fsw", str(plain), "--sim", str(self.tools.sim), "--out", tmp]),
                 hs_sil.EXIT_USAGE,
             )
 

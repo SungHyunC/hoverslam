@@ -33,6 +33,12 @@ Then, in a browser on Windows or Linux:
    handshake. The dashboard shows `LINK LOS` and keeps the whole flight on screen.
    Ctrl-C in the terminal stops `hs-ground`.
 
+If a component cannot start (most often a port already in use by another demo or SIL
+campaign), `demo.sh` stops at once and prints that component's error, for example
+`hs-ground: bind telemetry port 47200: Address already in use`; pick another
+`--port-base`. Ctrl-C, `kill` and a closed terminal stop all three processes within a
+second.
+
 `ABORT` (two clicks) works in any airborne mode and gives a controlled descent to the pad.
 Commands that are not valid in the current mode are nacked by fsw with `INVALID_IN_MODE`.
 

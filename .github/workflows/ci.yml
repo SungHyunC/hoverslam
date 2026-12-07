@@ -132,4 +132,4 @@ jobs:
             out/sil/seed-*/sim/summary.json
             out/sil/seed-*/*.log
             out/sil/seed-*/commands.txt
-          if-no-files-found: error
+          if-no-files-found: warn

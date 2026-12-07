@@ -878,7 +878,7 @@ struct TelemetryState {
   std::array<float, 2> gimbal_angle_cmd_rad{};
   /// Estimated total mass. [unit: kg]
   float mass_est_kg{};
-  /// Guidance target altitude (0 when none). [unit: m]
+  /// Guidance target altitude: height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1). 0 when none. [unit: m]
   float target_altitude_m{};
   /// GNC cycles since boot.
   std::uint32_t cycle_count{};
@@ -1105,7 +1105,7 @@ struct Command {
   std::uint32_t cmd_seq{};
   /// What to do.
   CommandOpcode opcode{};
-  /// LAUNCH: hover altitude above the pad (1..50). [unit: m]
+  /// LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50. [unit: m]
   float target_altitude_m{};
   /// LAUNCH: time to hold altitude before descent (0..60). [unit: s]
   float hover_duration_s{};

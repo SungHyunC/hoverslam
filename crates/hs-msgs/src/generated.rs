@@ -1035,7 +1035,7 @@ pub struct TelemetryState {
     pub gimbal_angle_cmd_rad: [f32; 2],
     /// Estimated total mass. [unit: `kg`]
     pub mass_est_kg: f32,
-    /// Guidance target altitude (0 when none). [unit: `m`]
+    /// Guidance target altitude: height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1). 0 when none. [unit: `m`]
     pub target_altitude_m: f32,
     /// GNC cycles since boot.
     pub cycle_count: u32,
@@ -1229,7 +1229,7 @@ pub struct Command {
     pub cmd_seq: u32,
     /// What to do.
     pub opcode: CommandOpcode,
-    /// LAUNCH: hover altitude above the pad (1..50). [unit: `m`]
+    /// LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50. [unit: `m`]
     pub target_altitude_m: f32,
     /// LAUNCH: time to hold altitude before descent (0..60). [unit: `s`]
     pub hover_duration_s: f32,

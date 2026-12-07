@@ -1,20 +1,50 @@
-//! hoverslam vehicle simulator (placeholder).
+//! hoverslam vehicle simulator.
 //!
 //! The simulator is the clock master of the software-in-the-loop setup: it
-//! integrates the 6-DOF vehicle at 1 kHz and exchanges `SensorFrame` /
+//! integrates the 6-DOF vehicle at 1 kHz (RK4) and exchanges `SensorFrame` /
 //! `ActuatorCommand` packets with flight software in lockstep at 100 Hz
-//! (see `docs/icd.md`). This crate currently only exposes the link constants.
+//! (see `docs/icd.md`). It can also fly standalone with a built-in
+//! controller or a scripted actuator profile.
+//!
+//! | Module | Content |
+//! |---|---|
+//! | [`math`] | `Vec3`, Hamilton quaternion |
+//! | [`rng`] | seeded xoshiro256++ streams |
+//! | [`config`] | `config/vehicle.toml` reader |
+//! | [`scenario`] | scenario TOML reader |
+//! | [`dynamics`] | forces, moments, ground contact, RK4 |
+//! | [`engine`] | ignition, throttle lag, gimbal servo and limits |
+//! | [`wind`] | steady wind plus Gauss-Markov gusts |
+//! | [`sensors`] | IMU, GNSS, altimeter, chamber pressure, gimbal resolver |
+//! | [`monitor`] | liftoff, touchdown, crash detection, flight statistics |
+//! | [`sim`] | one simulated run, stepped tick by tick |
+//! | [`control`] | `FlightComputer` trait, built-in controller, scripted profile |
+//! | [`lockstep`] | UDP lockstep link to fsw, `TruthState` sender |
+//! | [`runner`] | the run loop, truth CSV, run summary |
+//!
+//! There is no global state: a [`sim::Simulation`] owns everything it uses,
+//! so many runs can execute in parallel in one process.
+
+pub mod config;
+pub mod control;
+pub mod dynamics;
+pub mod engine;
+pub mod lockstep;
+pub mod math;
+pub mod monitor;
+pub mod rng;
+pub mod runner;
+pub mod scenario;
+pub mod sensors;
+pub mod sim;
+pub mod wind;
 
 /// Physics tick rate in Hz.
 pub const PHYSICS_RATE_HZ: u32 = 1000;
 /// A `SensorFrame` is sent every this many physics ticks (100 Hz fsw rate).
 pub const FSW_RATE_DIVIDER: u32 = 10;
-/// Default UDP port the simulator binds for the lockstep link.
-pub const DEFAULT_SIM_PORT: u16 = 47101;
-/// Default UDP port flight software listens on for the lockstep link.
-pub const DEFAULT_FSW_LOCKSTEP_PORT: u16 = 47100;
-/// Default UDP port the ground station listens on for `TruthState`.
-pub const DEFAULT_TRUTH_PORT: u16 = 47210;
+/// Default base UDP port (docs/icd.md, section 2).
+pub const DEFAULT_PORT_BASE: u16 = 47100;
 
 /// Mission elapsed time in microseconds for a physics tick.
 pub const fn met_us(tick: u64) -> u64 {

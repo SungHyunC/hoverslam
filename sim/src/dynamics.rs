@@ -1,0 +1,333 @@
+//! 6-DOF rigid-body dynamics, integrated with classical RK4.
+//!
+//! State: CoM position and velocity (world), attitude quaternion (body to
+//! world), body angular rate (body axes) and total mass. Inputs are held
+//! constant over one step (zero-order hold): thrust magnitude, gimbal angles
+//! and wind.
+//!
+//! Forces and moments:
+//!
+//! * gravity `m g0` along world −z (flat, non-rotating Earth);
+//! * thrust along the gimbaled nozzle axis, acting at the gimbal point, so
+//!   its moment about the CoM is `r_gimbal × F` (body axes);
+//! * aerodynamic drag `−½ ρ Cd A |v_rel| v_rel` at the CoM, with
+//!   `v_rel = v − wind` (no aerodynamic moment);
+//! * landing legs: per-leg vertical spring-damper ground contact with
+//!   viscous friction capped by Coulomb friction (see [`Plant::leg_forces`]).
+//!
+//! Rotational dynamics are Euler's equations with the principal inertia
+//! interpolated in mass. The `İ ω` term of the variable-mass system is
+//! neglected (simple model: propellant drains along the axis at low rate).
+//! Mass decreases at `T / (Isp g0)` while there is propellant.
+
+use crate::config::VehicleConfig;
+use crate::engine::thrust_direction;
+use crate::math::{Quat, Vec3};
+use crate::scenario::Contact;
+
+/// Rigid-body state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct State {
+    /// CoM position, world [m].
+    pub pos: Vec3,
+    /// CoM velocity, world [m/s].
+    pub vel: Vec3,
+    /// Attitude, body to world (unit quaternion).
+    pub q: Quat,
+    /// Body angular rate, body axes [rad/s].
+    pub omega: Vec3,
+    /// Total mass [kg].
+    pub mass: f64,
+}
+
+/// Time derivative of [`State`].
+#[derive(Debug, Clone, Copy)]
+struct Deriv {
+    dpos: Vec3,
+    dvel: Vec3,
+    dq: Quat,
+    domega: Vec3,
+    dmass: f64,
+}
+
+/// Inputs held constant over a step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Inputs {
+    /// Thrust magnitude [N].
+    pub thrust_n: f64,
+    /// Actual gimbal angles about body x and y [rad].
+    pub gimbal: [f64; 2],
+    /// Wind velocity, world [m/s].
+    pub wind: Vec3,
+}
+
+/// Net non-gravitational force and moment on the vehicle.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Loads {
+    /// Sum of thrust, drag and contact forces, world [N].
+    pub force_world: Vec3,
+    /// Moment about the CoM, body axes [N m].
+    pub torque_body: Vec3,
+    /// Number of legs touching the ground.
+    pub legs_in_contact: u32,
+    /// Largest leg compression [m] (0 when airborne).
+    pub max_compression_m: f64,
+    /// Sum of leg normal forces [N].
+    pub normal_force_n: f64,
+}
+
+/// Fixed physical parameters of the plant, precomputed from the vehicle
+/// file and the scenario's contact model.
+#[derive(Debug, Clone)]
+pub struct Plant {
+    g0: f64,
+    dry_mass: f64,
+    propellant_full: f64,
+    inertia_dry: Vec3,
+    inertia_full: Vec3,
+    gimbal_point: Vec3,
+    /// ½ ρ Cd A.
+    drag_k: f64,
+    /// Isp g0.
+    exhaust_velocity: f64,
+    legs: Vec<Vec3>,
+    k_leg: f64,
+    c_leg: f64,
+    c_friction: f64,
+    mu: f64,
+    /// Body point of the nose tip.
+    pub nose_body: Vec3,
+    /// Height of the CoM above the leg contact plane.
+    pub com_height: f64,
+}
+
+impl Plant {
+    /// Builds the plant from vehicle parameters and the contact model.
+    pub fn new(v: &VehicleConfig, contact: &Contact) -> Self {
+        let h = v.geometry.com_height_above_base_m;
+        let r = v.geometry.leg_footprint_radius_m;
+        let n = contact.leg_count;
+        let legs = (0..n)
+            .map(|i| {
+                let az = contact.first_leg_azimuth_rad
+                    + f64::from(i) * std::f64::consts::TAU / f64::from(n);
+                Vec3::new(r * az.cos(), r * az.sin(), -h)
+            })
+            .collect();
+        Self {
+            g0: v.environment.g0_mps2,
+            dry_mass: v.mass.dry_kg,
+            propellant_full: v.mass.propellant_kg,
+            inertia_dry: Vec3::from_array(v.inertia.dry_kg_m2),
+            inertia_full: Vec3::from_array(v.inertia.full_kg_m2),
+            gimbal_point: v.gimbal_point(),
+            drag_k: 0.5
+                * v.aero.air_density_kgpm3
+                * v.aero.drag_coefficient
+                * v.aero.reference_area_m2,
+            exhaust_velocity: v.engine.isp_s * v.environment.g0_mps2,
+            legs,
+            k_leg: contact.stiffness_npm,
+            c_leg: contact.damping_nspm,
+            c_friction: contact.friction_damping_nspm,
+            mu: contact.friction_coefficient,
+            nose_body: Vec3::new(0.0, 0.0, v.geometry.length_m - h),
+            com_height: h,
+        }
+    }
+
+    /// Standard gravity [m/s^2].
+    pub fn g0(&self) -> f64 {
+        self.g0
+    }
+
+    /// Dry mass [kg].
+    pub fn dry_mass(&self) -> f64 {
+        self.dry_mass
+    }
+
+    /// Leg contact points, body frame.
+    pub fn legs(&self) -> &[Vec3] {
+        &self.legs
+    }
+
+    /// Principal inertia at `mass` (linear between dry and full).
+    pub fn inertia(&self, mass: f64) -> Vec3 {
+        let frac = if self.propellant_full > 0.0 {
+            ((mass - self.dry_mass) / self.propellant_full).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.inertia_dry + (self.inertia_full - self.inertia_dry) * frac
+    }
+
+    /// CoM height that rests the vehicle upright on the pad in static
+    /// equilibrium (legs compressed by `m g / (n k)`).
+    pub fn resting_height(&self, mass: f64) -> f64 {
+        self.com_height - mass * self.g0 / (self.legs.len() as f64 * self.k_leg)
+    }
+
+    /// Ground reaction of the legs: for each leg tip below z = 0, normal force
+    /// `N = k d − c ḋ` (no adhesion, `N ≥ 0`) and horizontal friction
+    /// `−c_f v_tip`, capped at `μ N`.
+    pub fn leg_forces(&self, s: &State) -> Loads {
+        let mut out = Loads::default();
+        for &r_b in &self.legs {
+            let r_w = s.q.rotate(r_b);
+            let depth = -(s.pos.z + r_w.z);
+            if depth <= 0.0 {
+                continue;
+            }
+            let v_tip = s.vel + s.q.rotate(s.omega.cross(r_b));
+            let normal = self.k_leg * depth - self.c_leg * v_tip.z;
+            out.max_compression_m = out.max_compression_m.max(depth);
+            if normal <= 0.0 {
+                continue;
+            }
+            let mut fx = -self.c_friction * v_tip.x;
+            let mut fy = -self.c_friction * v_tip.y;
+            let ft = fx.hypot(fy);
+            let cap = self.mu * normal;
+            if ft > cap {
+                fx *= cap / ft;
+                fy *= cap / ft;
+            }
+            let f = Vec3::new(fx, fy, normal);
+            out.force_world += f;
+            out.torque_body += r_b.cross(s.q.rotate_inv(f));
+            out.legs_in_contact += 1;
+            out.normal_force_n += normal;
+        }
+        out
+    }
+
+    /// All non-gravitational loads for state `s` and inputs `u`.
+    pub fn loads(&self, s: &State, u: &Inputs) -> Loads {
+        let mut l = self.leg_forces(s);
+        if u.thrust_n != 0.0 {
+            let f_body = thrust_direction(u.gimbal) * u.thrust_n;
+            l.force_world += s.q.rotate(f_body);
+            l.torque_body += self.gimbal_point.cross(f_body);
+        }
+        if self.drag_k != 0.0 {
+            let v_rel = s.vel - u.wind;
+            l.force_world += v_rel * (-self.drag_k * v_rel.norm());
+        }
+        l
+    }
+
+    /// Specific force (`a − g`) at the CoM in body axes, what an ideal
+    /// accelerometer reads.
+    pub fn specific_force_body(&self, s: &State, u: &Inputs) -> Vec3 {
+        let l = self.loads(s, u);
+        s.q.rotate_inv(l.force_world / s.mass)
+    }
+
+    fn deriv(&self, s: &State, u: &Inputs) -> Deriv {
+        let l = self.loads(s, u);
+        let acc = l.force_world / s.mass - Vec3::Z * self.g0;
+        let i = self.inertia(s.mass);
+        let w = s.omega;
+        // Euler: I ω̇ = τ − ω × (I ω), principal axes.
+        let domega = (l.torque_body - w.cross(i.hadamard(w))).hadamard(Vec3::new(
+            1.0 / i.x,
+            1.0 / i.y,
+            1.0 / i.z,
+        ));
+        let dmass = if s.mass > self.dry_mass {
+            -u.thrust_n / self.exhaust_velocity
+        } else {
+            0.0
+        };
+        Deriv {
+            dpos: s.vel,
+            dvel: acc,
+            dq: s.q.derivative(w),
+            domega,
+            dmass,
+        }
+    }
+
+    fn advance(s: &State, d: &Deriv, h: f64) -> State {
+        State {
+            pos: s.pos + d.dpos * h,
+            vel: s.vel + d.dvel * h,
+            q: s.q.add_scaled(d.dq, h),
+            omega: s.omega + d.domega * h,
+            mass: s.mass + d.dmass * h,
+        }
+    }
+
+    /// One classical RK4 step of length `h` with inputs held constant.
+    /// The quaternion is renormalized and the mass clamped at the dry mass
+    /// after the step.
+    pub fn rk4_step(&self, s: &State, u: &Inputs, h: f64) -> State {
+        let k1 = self.deriv(s, u);
+        let k2 = self.deriv(&Self::advance(s, &k1, 0.5 * h), u);
+        let k3 = self.deriv(&Self::advance(s, &k2, 0.5 * h), u);
+        let k4 = self.deriv(&Self::advance(s, &k3, h), u);
+        let w = h / 6.0;
+        let sum = Deriv {
+            dpos: k1.dpos + (k2.dpos + k3.dpos) * 2.0 + k4.dpos,
+            dvel: k1.dvel + (k2.dvel + k3.dvel) * 2.0 + k4.dvel,
+            dq: k1
+                .dq
+                .add_scaled(k2.dq, 2.0)
+                .add_scaled(k3.dq, 2.0)
+                .add_scaled(k4.dq, 1.0),
+            domega: k1.domega + (k2.domega + k3.domega) * 2.0 + k4.domega,
+            dmass: k1.dmass + 2.0 * (k2.dmass + k3.dmass) + k4.dmass,
+        };
+        let mut next = Self::advance(s, &sum, w);
+        next.q = next.q.normalized();
+        next.mass = next.mass.max(self.dry_mass);
+        next
+    }
+
+    /// World position of a body-frame point.
+    pub fn point_world(s: &State, r_body: Vec3) -> Vec3 {
+        s.pos + s.q.rotate(r_body)
+    }
+
+    /// World velocity of a body-frame point.
+    pub fn point_velocity(s: &State, r_body: Vec3) -> Vec3 {
+        s.vel + s.q.rotate(s.omega.cross(r_body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn airborne_plant() -> (VehicleConfig, Plant) {
+        let v = VehicleConfig::baseline();
+        let p = Plant::new(&v, &Contact::default());
+        (v, p)
+    }
+
+    #[test]
+    fn resting_height_balances_weight() {
+        let (v, p) = airborne_plant();
+        let m = v.wet_mass_kg();
+        let s = State {
+            pos: Vec3::new(0.0, 0.0, p.resting_height(m)),
+            vel: Vec3::ZERO,
+            q: Quat::IDENTITY,
+            omega: Vec3::ZERO,
+            mass: m,
+        };
+        let l = p.leg_forces(&s);
+        assert_eq!(l.legs_in_contact, 4);
+        assert!((l.normal_force_n - m * p.g0()).abs() < 1e-6);
+        assert!(l.torque_body.norm() < 1e-9);
+    }
+
+    #[test]
+    fn legs_are_on_the_footprint_circle() {
+        let (v, p) = airborne_plant();
+        for leg in p.legs() {
+            assert!((leg.horizontal_norm() - v.geometry.leg_footprint_radius_m).abs() < 1e-12);
+            assert_eq!(leg.z, -v.geometry.com_height_above_base_m);
+        }
+    }
+}

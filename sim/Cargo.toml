@@ -1,6 +1,6 @@
 [package]
 name = "hs-sim"
-description = "6-DOF vehicle simulator, the lockstep clock master (placeholder)"
+description = "6-DOF vehicle simulator, the lockstep clock master"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,11 @@ path = "src/bin/hs-sim.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ctrlc = "3.4"
 hs-msgs.workspace = true
+serde.workspace = true
+serde_json = "1"
+toml.workspace = true
 
 [lints]
 workspace = true

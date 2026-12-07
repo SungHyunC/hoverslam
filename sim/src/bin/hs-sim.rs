@@ -1,15 +1,37 @@
-//! `hs-sim`: vehicle simulator entry point (placeholder).
+//! `hs-sim`: hoverslam 6-DOF vehicle simulator and lockstep clock master.
+//!
+//! ```text
+//! hs-sim --scenario sim/scenarios/hover.toml --seed 7 --standalone      # no fsw
+//! hs-sim --scenario sim/scenarios/hover.toml --pacing afap               # with hs-fsw
+//! ```
+//!
+//! Exit codes follow docs/icd.md section 6.6.
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
+use hs_sim::config::VehicleConfig;
+use hs_sim::control::{BuiltinController, FlightComputer, ScriptedProfile};
+use hs_sim::lockstep::{HandshakeError, LinkConfig, LockstepLink, Pacing, TruthSender};
+use hs_sim::runner::{run, summarize, RunOptions, Summary};
+use hs_sim::scenario::{Scenario, StandaloneController};
 
-/// Wall-clock pacing of the simulation.
+/// Exit code for usage and configuration errors.
+const EXIT_USAGE: u8 = 2;
+
+/// Wall-clock pacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Pacing {
+enum PacingArg {
     /// Tick n is not simulated before wall start + n ms (live demos).
     Realtime,
-    /// No sleeping, lockstep only (CI).
+    /// No sleeping (CI, Monte Carlo).
     Afap,
 }
 
@@ -17,33 +39,255 @@ enum Pacing {
 #[derive(Debug, Parser)]
 #[command(name = "hs-sim", version, about, long_about = None)]
 struct Cli {
+    /// Scenario file.
+    #[arg(long, default_value = "sim/scenarios/hover.toml")]
+    scenario: PathBuf,
+    /// RNG seed for sensor noise and wind (default: the scenario's seed).
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Fly without flight software, using the scenario's [standalone] controller.
+    #[arg(long)]
+    standalone: bool,
+    /// Wall-clock pacing. Default: realtime with fsw (ICD), afap standalone.
+    #[arg(long, value_enum)]
+    pacing: Option<PacingArg>,
+    /// Shorthand for --pacing realtime.
+    #[arg(long, conflicts_with = "pacing")]
+    realtime: bool,
     /// Vehicle parameters shared with flight software.
     #[arg(long, default_value = "config/vehicle.toml")]
     vehicle: PathBuf,
-    /// Wall-clock pacing.
-    #[arg(long, value_enum, default_value_t = Pacing::Realtime)]
-    pacing: Pacing,
-    /// Scenario RNG seed (sensor noise, wind).
-    #[arg(long, default_value_t = 1)]
-    seed: u64,
-    /// Simulated duration limit in seconds.
-    #[arg(long, default_value_t = 120.0)]
-    duration_s: f64,
+    /// Override the scenario's simulated duration limit [s].
+    #[arg(long)]
+    duration_s: Option<f64>,
     /// Base UDP port; the other ports are fixed offsets from it (docs/icd.md).
-    #[arg(long, default_value_t = 47100)]
+    #[arg(long, default_value_t = hs_sim::DEFAULT_PORT_BASE)]
     port_base: u16,
+    /// Output directory for truth.csv and summary.json
+    /// (default: out/sim/<scenario>-seed<seed>).
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Do not send TruthState to the ground station.
+    #[arg(long)]
+    no_truth_udp: bool,
+    /// Handshake timeout [s] (ICD: 10).
+    #[arg(long, default_value_t = 10.0)]
+    handshake_timeout_s: f64,
+    /// Print only errors.
+    #[arg(long, short)]
+    quiet: bool,
 }
 
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    println!(
-        "hs-sim {} (placeholder): physics {} Hz, fsw every {} ticks, schema 0x{:016X}",
-        env!("CARGO_PKG_VERSION"),
-        hs_sim::PHYSICS_RATE_HZ,
-        hs_sim::FSW_RATE_DIVIDER,
-        hs_msgs::SCHEMA_HASH
+struct Setup {
+    vehicle: VehicleConfig,
+    scenario: Scenario,
+    seed: u64,
+    pacing: Pacing,
+    out_dir: PathBuf,
+}
+
+fn setup(cli: &Cli) -> Result<Setup> {
+    let vehicle = VehicleConfig::load(&cli.vehicle)?;
+    let mut scenario = Scenario::load(&cli.scenario)?;
+    if let Some(d) = cli.duration_s {
+        scenario.scenario.duration_s = d;
+        scenario.validate().context("--duration-s")?;
+    }
+    anyhow::ensure!(
+        cli.handshake_timeout_s > 0.0 && cli.handshake_timeout_s.is_finite(),
+        "--handshake-timeout-s must be > 0"
     );
-    println!("{cli:?}");
-    println!("simulation not implemented yet");
-    Ok(())
+    let seed = cli.seed.unwrap_or(scenario.scenario.seed);
+    let pacing = match (cli.realtime, cli.pacing) {
+        (true, _) | (false, Some(PacingArg::Realtime)) => Pacing::Realtime,
+        (false, Some(PacingArg::Afap)) => Pacing::Afap,
+        (false, None) if cli.standalone => Pacing::Afap,
+        (false, None) => Pacing::Realtime,
+    };
+    let out_dir = cli
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("out/sim/{}-seed{seed}", scenario.scenario.name)));
+    Ok(Setup {
+        vehicle,
+        scenario,
+        seed,
+        pacing,
+        out_dir,
+    })
+}
+
+fn print_summary(s: &Summary) {
+    let td = s.touchdown.map_or_else(
+        || "no touchdown".to_owned(),
+        |t| {
+            format!(
+                "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad",
+                t.vertical_speed_mps,
+                t.lateral_speed_mps,
+                t.tilt_rad.to_degrees(),
+                t.position_error_m
+            )
+        },
+    );
+    let h = &s.flight.hover_error_settled;
+    let hover = if h.samples == 0 {
+        "no hover".to_owned()
+    } else {
+        format!(
+            "hover error mean {:+.3} m rms {:.3} m max {:.3} m",
+            h.mean_m, h.rms_m, h.max_abs_m
+        )
+    };
+    eprintln!(
+        "hs-sim: {} after {:.2} s simulated in {:.3} s wall ({:.0}x real time)\n\
+         hs-sim: max altitude {:.2} m, {hover}, propellant used {:.1} kg\n\
+         hs-sim: {td}\nhs-sim: {}",
+        serde_json::to_string(&s.end).unwrap_or_default(),
+        s.sim_time_s,
+        s.wall_time_s,
+        s.speed_factor,
+        s.flight.max_altitude_m,
+        s.propellant_used_kg,
+        if s.pass.pass { "PASS" } else { "FAIL" }
+    );
+}
+
+fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
+    let su = setup(cli).map_err(|e| (EXIT_USAGE, e))?;
+    std::fs::create_dir_all(&su.out_dir)
+        .with_context(|| format!("creating {}", su.out_dir.display()))
+        .map_err(|e| (1, e))?;
+    let csv_path = su.out_dir.join("truth.csv");
+    let summary_path = su.out_dir.join("summary.json");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = Arc::clone(&stop);
+        // A second Ctrl-C while shutting down falls through to the default handler.
+        let _ = ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed));
+    }
+
+    let mut truth_udp = if cli.no_truth_udp {
+        None
+    } else {
+        Some(
+            TruthSender::new(cli.port_base)
+                .context("TruthState socket")
+                .map_err(|e| (1, e))?,
+        )
+    };
+
+    let mut link = None;
+    let mut builtin;
+    let mut script;
+    let (fc, mode, loop_pacing): (&mut dyn FlightComputer, &str, Pacing) = if cli.standalone {
+        match su.scenario.standalone.controller {
+            StandaloneController::Builtin => {
+                builtin = BuiltinController::new(&su.vehicle, &su.scenario.mission);
+                (&mut builtin, "standalone-builtin", su.pacing)
+            }
+            StandaloneController::Script => {
+                script = ScriptedProfile::new(&su.scenario.standalone.script);
+                (&mut script, "standalone-script", su.pacing)
+            }
+        }
+    } else {
+        let mut cfg = LinkConfig::new(cli.port_base, su.pacing, su.seed);
+        cfg.handshake_timeout = Duration::from_secs_f64(cli.handshake_timeout_s);
+        if !cli.quiet {
+            eprintln!(
+                "hs-sim: waiting for fsw on 127.0.0.1:{} (handshake timeout {:?})",
+                cli.port_base, cfg.handshake_timeout
+            );
+        }
+        match LockstepLink::connect(cfg) {
+            Ok(l) => link = Some(l),
+            Err(e) => {
+                let code = match e {
+                    HandshakeError::Timeout(_) => 3,
+                    HandshakeError::Mismatch(_) => 5,
+                    HandshakeError::Io(_) => 1,
+                };
+                return Err((code, anyhow::Error::new(e)));
+            }
+        }
+        // The link paces frames itself.
+        (
+            link.as_mut().expect("just connected"),
+            "lockstep",
+            Pacing::Afap,
+        )
+    };
+
+    let file = File::create(&csv_path)
+        .with_context(|| format!("creating {}", csv_path.display()))
+        .map_err(|e| (1, e))?;
+    let mut csv = BufWriter::with_capacity(1 << 20, file);
+    let out = run(
+        &su.vehicle,
+        &su.scenario,
+        fc,
+        RunOptions {
+            seed: su.seed,
+            pacing: loop_pacing,
+            truth_log: Some(&mut csv),
+            truth_udp: truth_udp.as_mut(),
+            stop: Some(&stop),
+        },
+    );
+    drop(csv);
+
+    let (link_stats, fsw_report) = match link.as_mut() {
+        Some(l) => {
+            let report = l.shutdown(out.end.shutdown_reason(), out.sim.tick());
+            if report.is_none() && !cli.quiet {
+                eprintln!("hs-sim: fsw did not acknowledge SimShutdown");
+            }
+            (Some(l.stats), report)
+        }
+        None => (None, None),
+    };
+    let summary = summarize(
+        &su.scenario,
+        &out,
+        su.seed,
+        mode,
+        su.pacing,
+        link_stats,
+        fsw_report,
+    );
+    let json = serde_json::to_string_pretty(&summary).map_err(|e| (1, e.into()))?;
+    std::fs::write(&summary_path, format!("{json}\n"))
+        .with_context(|| format!("writing {}", summary_path.display()))
+        .map_err(|e| (1, e))?;
+    if !cli.quiet {
+        print_summary(&summary);
+        eprintln!(
+            "hs-sim: wrote {} and {}",
+            csv_path.display(),
+            summary_path.display()
+        );
+    }
+    if let hs_sim::runner::EndReason::FswTimeout { .. }
+    | hs_sim::runner::EndReason::VehicleLost { .. }
+    | hs_sim::runner::EndReason::SimError { .. } = &summary.end
+    {
+        eprintln!(
+            "hs-sim: error: {}",
+            serde_json::to_string(&summary.end).unwrap_or_default()
+        );
+    }
+    Ok(u8::try_from(summary.exit_code).unwrap_or(1))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match real_main(&cli) {
+        Ok(code) => ExitCode::from(code),
+        Err((code, e)) => {
+            eprintln!("hs-sim: error: {e:#}");
+            ExitCode::from(code)
+        }
+    }
 }

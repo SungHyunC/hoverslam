@@ -245,11 +245,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             web,
         } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle).await,
         Mode::ExportCsv { file, out_dir } => {
-            let reader = RecordReader::open(&file)?;
+            let mut reader = RecordReader::open(&file)?;
             if let Some(notice) = reader.schema_notice(&file) {
                 eprintln!("warning: {notice}");
             }
-            let records = reader.read_all()?;
+            let records = reader.read_to_end()?;
+            if reader.damage().is_damaged() {
+                eprintln!("warning: {}: {}", file.display(), reader.damage());
+            }
             let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
                 "{}: {} states, {} events, {} truth, {} uplink, {} plans, {} rejected, \
@@ -455,11 +458,15 @@ async fn replay_mode(
     web: WebArgs,
     vehicle: VehicleConfig,
 ) -> anyhow::Result<ExitCode> {
-    let reader = RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
+    let mut reader =
+        RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
     if let Some(notice) = reader.schema_notice(file) {
         tracing::warn!("{notice}");
     }
-    let records = reader.read_all()?;
+    let records = reader.read_to_end()?;
+    if reader.damage().is_damaged() {
+        tracing::warn!("{}: {}", file.display(), reader.damage());
+    }
     let span = records
         .last()
         .zip(records.first())

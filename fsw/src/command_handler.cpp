@@ -28,7 +28,7 @@ bool CommandHandler::enqueue(const msgs::Command& cmd, msgs::CommandSource sourc
     events.command_result(cmd.cmd_seq, cmd.opcode, source, msgs::NackReason::kQueueFull);
     return false;
   }
-  element(queue_, (head_ + count_) % kQueueCapacity) = Pending{cmd, source};
+  element(queue_, (head_ + count_) % kQueueCapacity) = Pending{.cmd = cmd, .source = source};
   ++count_;
   return true;
 }

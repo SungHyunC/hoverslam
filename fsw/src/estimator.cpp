@@ -168,10 +168,16 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
 
   state_.position_m = {axis_x_.position(), axis_y_.position(), axis_z_.position()};
   state_.velocity_mps = {axis_x_.velocity(), axis_y_.velocity(), axis_z_.velocity()};
-  state_.position_sigma_m = {std::sqrt(axis_x_.position_var()), std::sqrt(axis_y_.position_var()),
-                             std::sqrt(axis_z_.position_var())};
-  state_.velocity_sigma_mps = {std::sqrt(axis_x_.velocity_var()), std::sqrt(axis_y_.velocity_var()),
-                               std::sqrt(axis_z_.velocity_var())};
+  state_.position_sigma_m = {
+      std::sqrt(axis_x_.position_var()),
+      std::sqrt(axis_y_.position_var()),
+      std::sqrt(axis_z_.position_var()),
+  };
+  state_.velocity_sigma_mps = {
+      std::sqrt(axis_x_.velocity_var()),
+      std::sqrt(axis_y_.velocity_var()),
+      std::sqrt(axis_z_.velocity_var()),
+  };
 }
 
 void CascadedEstimator::propagate_attitude(const msgs::SensorFrame& frame, double dt_s) noexcept {

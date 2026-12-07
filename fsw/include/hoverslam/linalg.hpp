@@ -7,19 +7,19 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <span>
+#include <iterator>
 
 namespace hoverslam {
 
-/// Bounds-unchecked element access by runtime index (via std::span, so callers do not index
-/// std::array directly). The caller guarantees i < N.
+/// Bounds-unchecked element access by runtime index (callers do not index std::array
+/// directly). The caller guarantees i < N.
 template <typename T, std::size_t N>
 [[nodiscard]] constexpr T& element(std::array<T, N>& a, std::size_t i) noexcept {
-  return std::span<T, N>(a)[i];
+  return *std::next(a.begin(), static_cast<std::ptrdiff_t>(i));
 }
 template <typename T, std::size_t N>
 [[nodiscard]] constexpr const T& element(const std::array<T, N>& a, std::size_t i) noexcept {
-  return std::span<const T, N>(a)[i];
+  return *std::next(a.begin(), static_cast<std::ptrdiff_t>(i));
 }
 
 /// 3-vector of doubles (SI units; the frame is implied by the variable name).
@@ -28,8 +28,11 @@ struct Vec3 {
   double y = 0.0;
   double z = 0.0;
 
+  constexpr Vec3() noexcept = default;
+  constexpr Vec3(double x_in, double y_in, double z_in) noexcept : x(x_in), y(y_in), z(z_in) {}
+
   [[nodiscard]] static constexpr Vec3 from(const std::array<double, 3>& a) noexcept {
-    return {a[0], a[1], a[2]};
+    return {std::get<0>(a), std::get<1>(a), std::get<2>(a)};
   }
   [[nodiscard]] constexpr std::array<double, 3> to_array() const noexcept { return {x, y, z}; }
   [[nodiscard]] constexpr std::array<float, 3> to_float_array() const noexcept {
@@ -99,9 +102,17 @@ struct Quat {
   double y = 0.0;
   double z = 0.0;
 
+  constexpr Quat() noexcept = default;
+  constexpr Quat(double w_in, double x_in, double y_in, double z_in) noexcept
+      : w(w_in), x(x_in), y(y_in), z(z_in) {}
+
   [[nodiscard]] constexpr std::array<float, 4> to_float_array() const noexcept {
-    return {static_cast<float>(w), static_cast<float>(x), static_cast<float>(y),
-            static_cast<float>(z)};
+    return {
+        static_cast<float>(w),
+        static_cast<float>(x),
+        static_cast<float>(y),
+        static_cast<float>(z),
+    };
   }
   friend constexpr bool operator==(const Quat&, const Quat&) = default;
 };

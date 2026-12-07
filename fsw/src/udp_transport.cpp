@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "hoverslam/transport.hpp"
 #include <arpa/inet.h>
@@ -81,7 +82,9 @@ std::unique_ptr<UdpTransport> UdpTransport::open(std::uint16_t port_base, std::s
 
 std::optional<Datagram> UdpTransport::receive(std::span<std::uint8_t> buffer,
                                               std::chrono::microseconds timeout) {
-  std::array<pollfd, 2> fds{{{lockstep_fd_, POLLIN, 0}, {uplink_fd_, POLLIN, 0}}};
+  std::array<pollfd, 2> fds{};
+  std::get<0>(fds) = pollfd{.fd = lockstep_fd_, .events = POLLIN, .revents = 0};
+  std::get<1>(fds) = pollfd{.fd = uplink_fd_, .events = POLLIN, .revents = 0};
   const auto ms = std::chrono::ceil<std::chrono::milliseconds>(timeout).count();
   const int ready = ::poll(fds.data(), fds.size(), static_cast<int>(ms));
   if (ready <= 0) {
@@ -89,7 +92,7 @@ std::optional<Datagram> UdpTransport::receive(std::span<std::uint8_t> buffer,
   }
   // The lockstep socket first: it gates the simulation.
   for (const pollfd& p : fds) {
-    if ((p.revents & POLLIN) == 0) {
+    if ((static_cast<unsigned>(p.revents) & static_cast<unsigned>(POLLIN)) == 0U) {
       continue;
     }
     const ssize_t n = ::recv(p.fd, buffer.data(), buffer.size(), MSG_DONTWAIT | MSG_TRUNC);
@@ -110,7 +113,7 @@ void UdpTransport::send(int fd, std::uint16_t port, std::span<const std::uint8_t
   const ssize_t n = ::sendto(fd, packet.data(), packet.size(), MSG_DONTWAIT,
                              // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
                              reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-  if (n != static_cast<ssize_t>(packet.size())) {
+  if (std::cmp_not_equal(n, packet.size())) {
     ++send_errors_;  // ECONNREFUSED when nobody listens is expected for telemetry.
   }
 }

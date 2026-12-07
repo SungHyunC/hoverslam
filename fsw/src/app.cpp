@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstdint>
 #include <iomanip>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -58,9 +59,10 @@ void print_version(std::ostream& out) {
 
 template <typename T>
 bool parse_number(std::string_view text, T& out) {
-  const char* end = text.data() + text.size();
-  const auto [ptr, ec] = std::from_chars(text.data(), end, out);
-  return ec == std::errc{} && ptr == end;
+  const char* const first = text.data();
+  const char* const last = first + text.size();
+  const auto [ptr, ec] = std::from_chars(first, last, out);
+  return ec == std::errc{} && ptr == last;
 }
 
 void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode code,
@@ -83,9 +85,9 @@ void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode cod
 
 ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ostream& err) {
   Options opt;
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
-    const bool has_value = i + 1 < args.size();
+  for (auto it = args.begin(); it != args.end(); ++it) {
+    const std::string_view arg = *it;
+    const bool has_value = std::next(it) != args.end();
     if (arg == "-h" || arg == "--help") {
       out << kUsage;
       return ExitCode::kOk;
@@ -102,7 +104,7 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       err << "hs-fsw: unknown or incomplete option '" << arg << "'\n" << kUsage;
       return ExitCode::kUsage;
     }
-    const std::string_view value = args[++i];
+    const std::string_view value = *++it;
     if (arg == "--vehicle") {
       opt.vehicle_path = std::string(value);
     } else if (arg == "--config") {

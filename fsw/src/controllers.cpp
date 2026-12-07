@@ -142,7 +142,10 @@ AttitudeOutput AttitudeController::update(const Vec3& thrust_dir_world, const Qu
     saturated = saturated || angle_limited != value || rate_limited != angle_limited;
     return rate_limited;
   };
-  out.gimbal_rad = {limit(cmd[0], previous_[0]), limit(cmd[1], previous_[1])};
+  out.gimbal_rad = {
+      limit(std::get<0>(cmd), std::get<0>(previous_)),
+      limit(std::get<1>(cmd), std::get<1>(previous_)),
+  };
   out.saturated = saturated;
   previous_ = out.gimbal_rad;
   return out;

@@ -215,7 +215,11 @@ TEST_F(ClosedLoop, GnssLossInHoverTriggersAbortAndLanding) {
 
 TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
   std::vector<SequenceEntry> long_hover = sequence;
-  long_hover.back().command.hover_duration_s = 60.0;
+  for (SequenceEntry& entry : long_hover) {
+    if (entry.command.opcode == msgs::CommandOpcode::kLaunch) {
+      entry.command.hover_duration_s = 60.0;
+    }
+  }
   VehicleConfig light = vehicle;
   light.propellant_kg = 250.0;  // Not enough for a 60 s hover plus the descent.
   Plant plant(light, PlantOptions{});

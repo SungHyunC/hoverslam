@@ -1,6 +1,7 @@
 #include "hoverslam/flight_computer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -253,8 +254,10 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   t.body_rate_est_radps = nav.body_rate_radps.to_float_array();
   t.engine_on_cmd = output_.engine_on;
   t.throttle_cmd = static_cast<float>(output_.throttle);
-  t.gimbal_angle_cmd_rad = {static_cast<float>(output_.gimbal_angle_cmd_rad[0]),
-                            static_cast<float>(output_.gimbal_angle_cmd_rad[1])};
+  t.gimbal_angle_cmd_rad = {
+      static_cast<float>(std::get<0>(output_.gimbal_angle_cmd_rad)),
+      static_cast<float>(std::get<1>(output_.gimbal_angle_cmd_rad)),
+  };
   t.mass_est_kg = static_cast<float>(mass_kg_);
   t.target_altitude_m = FlightModeMachine::is_airborne(modes_.mode())
                             ? static_cast<float>(modes_.target_altitude_m())

@@ -33,10 +33,15 @@ class SequenceCursor {
 
   /// Next entry due at `met_us` (met_us >= entry.met_us), advancing past it; nullopt if none.
   [[nodiscard]] std::optional<msgs::Command> next_due(std::uint64_t met_us) noexcept {
-    if (index_ < entries_.size() && entries_[index_].met_us <= met_us) {
-      return entries_[index_++].command;
+    if (index_ >= entries_.size()) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    const SequenceEntry& entry = entries_.subspan(index_).front();
+    if (entry.met_us > met_us) {
+      return std::nullopt;
+    }
+    ++index_;
+    return entry.command;
   }
   [[nodiscard]] std::size_t remaining() const noexcept { return entries_.size() - index_; }
   [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }

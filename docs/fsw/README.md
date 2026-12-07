@@ -64,7 +64,8 @@ TelemetryState and 113 events sent).
 
 **Tests**: 160 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
-and ASan + UBSan builds. clang-tidy 18 runs with the repo config and reports nothing.
+and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
+version) reports nothing with `fsw/.clang-tidy`.
 
 ## Architecture
 
@@ -240,7 +241,7 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
 
 ```sh
 scripts/fsw.sh debug | release | asan     # configure, build, ctest
-scripts/clang-tidy.sh                     # CI runs it; locally: pip install clang-tidy==18.1.8
+scripts/clang-tidy.sh                     # CI runs it; locally: pip install "clang-tidy==23.*"
 
 # Fly against the real simulator (from the repo root)
 hs-fsw --sequence config/sequences/hover_demo.toml &

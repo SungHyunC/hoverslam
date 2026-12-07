@@ -115,7 +115,7 @@ class Section {
     }
     for (const auto& [key, value] : *table_) {
       const std::string_view name = key.str();
-      if (std::find(seen_.begin(), seen_.end(), name) == seen_.end()) {
+      if (std::ranges::find(seen_, name) == seen_.end()) {
         *error_ = "unknown key '" + qualified(name) + "'";
         return;
       }
@@ -327,7 +327,7 @@ Vec3 VehicleConfig::inertia_at(double mass_kg) const noexcept {
 
 std::optional<std::string> load_vehicle_config(const std::string& path, VehicleConfig& out) {
   toml::table table;
-  if (auto error = parse(path, table); error.has_value()) {
+  if (const auto error = parse(path, table); error.has_value()) {
     return prefixed(path, error);
   }
   VehicleConfig v;
@@ -344,13 +344,13 @@ std::optional<std::string> load_vehicle_config(const std::string& path, VehicleC
   if (error.has_value()) {
     return prefixed(path, error);
   }
-  out = v;
+  out = std::move(v);
   return std::nullopt;
 }
 
 std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out) {
   toml::table table;
-  if (auto error = parse(path, table); error.has_value()) {
+  if (const auto error = parse(path, table); error.has_value()) {
     return prefixed(path, error);
   }
   FswConfig c;

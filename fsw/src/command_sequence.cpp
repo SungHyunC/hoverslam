@@ -22,13 +22,13 @@ struct OpcodeName {
   msgs::CommandOpcode opcode;
 };
 
-constexpr std::array<OpcodeName, 5> kOpcodes{{
-    {"NOOP", msgs::CommandOpcode::kNoop},
-    {"ARM", msgs::CommandOpcode::kArm},
-    {"DISARM", msgs::CommandOpcode::kDisarm},
-    {"LAUNCH", msgs::CommandOpcode::kLaunch},
-    {"ABORT", msgs::CommandOpcode::kAbort},
-}};
+constexpr std::array kOpcodes{
+    OpcodeName{.name = "NOOP", .opcode = msgs::CommandOpcode::kNoop},
+    OpcodeName{.name = "ARM", .opcode = msgs::CommandOpcode::kArm},
+    OpcodeName{.name = "DISARM", .opcode = msgs::CommandOpcode::kDisarm},
+    OpcodeName{.name = "LAUNCH", .opcode = msgs::CommandOpcode::kLaunch},
+    OpcodeName{.name = "ABORT", .opcode = msgs::CommandOpcode::kAbort},
+};
 
 std::optional<msgs::CommandOpcode> parse_opcode(std::string_view name) {
   for (const OpcodeName& entry : kOpcodes) {
@@ -48,15 +48,15 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
       return "unknown key '" + std::string(k) + "'";
     }
   }
-  const std::optional<std::int64_t> met = table["met_us"].value_exact<std::int64_t>();
+  const std::optional<std::int64_t> met = table.at_path("met_us").value_exact<std::int64_t>();
   if (!met.has_value() || *met < 0) {
     return std::string("'met_us' must be a non-negative integer");
   }
-  const std::optional<std::int64_t> seq = table["cmd_seq"].value_exact<std::int64_t>();
-  if (!seq.has_value() || *seq < 0 || *seq > static_cast<std::int64_t>(UINT32_MAX)) {
+  const std::optional<std::int64_t> seq = table.at_path("cmd_seq").value_exact<std::int64_t>();
+  if (!seq.has_value() || *seq < 0 || std::cmp_greater(*seq, UINT32_MAX)) {
     return std::string("'cmd_seq' must be an integer in [0, 2^32)");
   }
-  const std::optional<std::string> name = table["opcode"].value_exact<std::string>();
+  const std::optional<std::string> name = table.at_path("opcode").value_exact<std::string>();
   const std::optional<msgs::CommandOpcode> opcode =
       name.has_value() ? parse_opcode(*name) : std::nullopt;
   if (!opcode.has_value()) {

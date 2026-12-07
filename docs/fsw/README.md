@@ -9,6 +9,24 @@ covers a hover demo: arm, climb to a commanded altitude, hover, descend, land, s
 All numbers come from a local run on WSL2 (Ubuntu 24.04, g++ 13.3, RelWithDebInfo). The
 tests that produce them are listed so you can reproduce them.
 
+**Against the real simulator** (`hs-fsw --sequence config/sequences/hover_demo.toml` with
+`hs-sim --scenario sim/scenarios/hover.toml --pacing afap`, scored by `hs-sim`'s
+`summary.json`; the hover statistics come from the sim's truth model):
+
+| Seed | Hover altitude error, settled (max / RMS) | Touchdown vertical / lateral | Off pad | Touchdown tilt | fsw exec max | Verdict |
+|---|---|---|---|---|---|---|
+| 1 | 0.048 m / 0.015 m | 0.51 m/s / 0.03 m/s | 0.09 m | 0.06° | 75 µs | PASS |
+| 7 | 0.046 m / 0.014 m | 0.51 m/s / 0.04 m/s | 0.08 m | 0.09° | 76 µs | PASS |
+| 42 | 0.055 m / 0.016 m | 0.51 m/s / 0.07 m/s | 0.05 m | 0.13° | 139 µs | PASS |
+
+"Settled" excludes the sim's `hover_settle_s` transient. Over the whole HOVER segment
+(seed 1) the error is 0.057 m max and 0.023 m RMS, and the horizontal drift is 0.08 m.
+Each run reaches a 20.01 m apex, hovers for exactly 10.0 s, uses 155 kg of propellant,
+lands about 39 s after start, and has 0 clamped commands, 0 retransmissions and 0
+overruns. Both processes exit 0.
+
+The rest of this section comes from the C++ test harness:
+
 **Hover demo** (`config/sequences/hover_demo.toml`: ARM at T+1 s, LAUNCH 20 m with a
 10 s hover at T+2 s). Truth taken from the test plant at 1 kHz.
 
@@ -25,7 +43,9 @@ of the target); after that the vehicle holds within a few centimetres. Ascent to
 takes 36.8 s. Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
 one-line summary) and `hs_fsw.sil_smoke`.
 
-**Per-cycle execution time** of the real process (`hs_fsw.sil_smoke`, 3,883 cycles,
+**Per-cycle execution time** against the real sim (seed 1, 3,919 cycles): mean 25 µs,
+p50 ≤ 25 µs, p99 ≤ 40 µs, p99.9 ≤ 60 µs, max 75 µs, 0 overruns. From the stand-in sim
+(`hs_fsw.sil_smoke`, 3,883 cycles,
 measured from SensorFrame decode to ActuatorCommand sent, including the `sendto` call):
 
 | mean | p50 | p99 | p99.9 | max | overruns (10 ms budget) |

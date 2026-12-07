@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::command::{CommandError, CommandManager, CommandRecord, CommandRequest, RetryPolicy};
+use crate::filesink::{FileSink, QUEUE_CAPACITY};
 use crate::recording::RecordWriter;
 use crate::telemetry::{Decoded, Processor, Source, Update};
 
@@ -209,8 +210,8 @@ struct Core {
     processor: Processor,
     commands: CommandManager,
     uplink: Option<(Arc<UdpSocket>, SocketAddr)>,
-    recorder: Option<RecordWriter<BufWriter<File>>>,
-    history: Option<BufWriter<File>>,
+    /// Recording and command history, written on their own thread.
+    files: Option<FileSink>,
     waiters: Vec<(u32, oneshot::Sender<CommandReply>)>,
     out: broadcast::Sender<Arc<str>>,
     shared: Arc<Mutex<Shared>>,
@@ -241,8 +242,7 @@ impl Core {
             processor: Processor::with_vehicle(cfg.los_timeout, cfg.vehicle),
             commands: CommandManager::new(cfg.policy),
             uplink: cfg.uplink,
-            recorder: cfg.recorder,
-            history: cfg.history,
+            files: FileSink::spawn(cfg.recorder, cfg.history, QUEUE_CAPACITY),
             waiters: Vec::new(),
             out,
             shared,
@@ -255,34 +255,29 @@ impl Core {
     async fn run(mut self, mut input: mpsc::Receiver<Input>) {
         while let Some(i) = input.recv().await {
             if let Input::Shutdown(done) = i {
-                self.finish();
+                self.finish().await;
                 let _ = done.send(());
                 return;
             }
             self.handle(i).await;
         }
         // Every sender dropped.
-        self.finish();
+        self.finish().await;
     }
 
     /// Flushes and closes the recording and the command history.
-    fn finish(&mut self) {
-        if let Some(r) = self.recorder.take() {
-            let n = r.records();
-            match r
-                .into_inner()
-                .and_then(|w| w.into_inner().map_err(|e| e.into_error()))
-            {
-                Ok(file) => match file.sync_all() {
-                    Ok(()) => tracing::info!("recording closed: {n} records"),
-                    Err(e) => tracing::error!("recording sync failed: {e}"),
-                },
-                Err(e) => tracing::error!("recording flush failed: {e}"),
-            }
-        }
-        if let Some(mut h) = self.history.take() {
-            if let Err(e) = h.flush() {
-                tracing::error!("command history flush failed: {e}");
+    async fn finish(&mut self) {
+        if let Some(f) = self.files.take() {
+            let dropped = f.dropped();
+            let report = f.finish().await;
+            if report.errors == 0 && dropped == 0 {
+                tracing::info!("recording closed: {} records", report.records);
+            } else {
+                tracing::error!(
+                    "recording closed: {} records, {} write errors, {dropped} writes dropped                      (disk too slow)",
+                    report.records,
+                    report.errors
+                );
             }
         }
         // Answer anyone still waiting.
@@ -322,11 +317,8 @@ impl Core {
     }
 
     fn publish_command(&mut self, r: &CommandRecord) {
-        if let Some(h) = self.history.as_mut() {
-            let line = serde_json::to_string(r).unwrap_or_default();
-            if let Err(e) = writeln!(h, "{line}").and_then(|()| h.flush()) {
-                tracing::error!("command history write failed: {e}");
-            }
+        if let Some(f) = self.files.as_mut() {
+            f.history(serde_json::to_string(r).unwrap_or_default());
         }
         match r.status {
             crate::command::CommandStatus::Pending if r.transmissions == 1 => {
@@ -368,10 +360,8 @@ impl Core {
                 tracing::warn!("uplink send failed: {e}");
             }
         }
-        if let Some(r) = self.recorder.as_mut() {
-            if let Err(e) = r.write(self.now, Source::Uplink, packet) {
-                tracing::error!("recording write failed: {e}");
-            }
+        if let Some(f) = self.files.as_mut() {
+            f.record(self.now, Source::Uplink, packet);
         }
     }
 
@@ -379,10 +369,8 @@ impl Core {
         match input {
             Input::Datagram { source, rx, bytes } => {
                 self.now = self.now.max(rx);
-                if let Some(r) = self.recorder.as_mut() {
-                    if let Err(e) = r.write(rx, source, &bytes) {
-                        tracing::error!("recording write failed: {e}");
-                    }
+                if let Some(f) = self.files.as_mut() {
+                    f.record(rx, source, &bytes);
                 }
                 let mut updates = Vec::new();
                 self.processor.poll(rx, &mut updates);
@@ -444,7 +432,7 @@ impl Core {
             }
             // Handled in `run` before dispatch.
             Input::Shutdown(done) => {
-                self.finish();
+                self.finish().await;
                 let _ = done.send(());
             }
             Input::Tick(now) => {
@@ -470,10 +458,10 @@ impl Core {
                 }
                 if now.saturating_sub(self.last_flush) >= Duration::from_secs(1) {
                     self.last_flush = now;
-                    if let Some(r) = self.recorder.as_mut() {
-                        if let Err(e) = r.flush() {
-                            tracing::error!("recording flush failed: {e}");
-                        }
+                    // Recording and command history reach the disk within
+                    // about a second.
+                    if let Some(f) = self.files.as_mut() {
+                        f.flush();
                     }
                 }
             }

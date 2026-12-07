@@ -65,6 +65,7 @@ class FaultMonitor {
   std::array<Filter, kCount> filters_{};
   std::uint32_t mask_ = 0;
   double since_fix_s_ = 0.0;
+  int imu_bad_cycles_ = 0;  ///< Consecutive cycles with an unusable IMU sample.
 };
 
 }  // namespace hoverslam

@@ -17,8 +17,10 @@ using msgs::Severity;
 /// Clear time for faults whose condition is instantaneous.
 constexpr double kDefaultClearS = 0.5;
 
-[[nodiscard]] std::uint32_t bit(FaultCode code) noexcept {
-  return 1U << (static_cast<std::uint32_t>(code) - 1U);
+/// Bit of `code` in TelemetryState.active_faults (value - 1); 0 for NONE.
+[[nodiscard]] constexpr std::uint32_t bit(FaultCode code) noexcept {
+  const auto value = static_cast<std::uint32_t>(code);
+  return value == 0U || value > 32U ? 0U : 1U << (value - 1U);
 }
 
 }  // namespace
@@ -31,9 +33,9 @@ bool FaultMonitor::active(FaultCode code) const noexcept {
 }
 
 bool FaultMonitor::abort_required() const noexcept {
-  constexpr std::uint32_t kAbortMask = (1U << 0U) /* IMU_INVALID */ | (1U << 1U) /* GNSS_LOST */ |
-                                       (1U << 3U) /* ENGINE_PRESSURE */ |
-                                       (1U << 4U) /* ATTITUDE_LIMIT */;
+  constexpr std::uint32_t kAbortMask = bit(FaultCode::kImuInvalid) | bit(FaultCode::kGnssLost) |
+                                       bit(FaultCode::kEnginePressure) |
+                                       bit(FaultCode::kAttitudeLimit);
   return (mask_ & kAbortMask) != 0U;
 }
 
@@ -79,8 +81,11 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
   const double dt = in.dt_s;
   since_fix_s_ = in.new_gnss_fix ? 0.0 : since_fix_s_ + dt;
 
-  evaluate(FaultCode::kImuInvalid, !in.imu_ok, 0.0, kDefaultClearS, dt, Severity::kCritical, 0.0F,
-           events);
+  // IMU: a fault only after imu_persist_cycles consecutive unusable samples; the estimator
+  // coasts through shorter dropouts.
+  imu_bad_cycles_ = in.imu_ok ? 0 : imu_bad_cycles_ + 1;
+  evaluate(FaultCode::kImuInvalid, imu_bad_cycles_ >= config_.imu_persist_cycles, 0.0,
+           kDefaultClearS, dt, Severity::kCritical, static_cast<float>(imu_bad_cycles_), events);
   evaluate(FaultCode::kGnssLost, since_fix_s_ > config_.gnss_timeout_s, 0.0, 0.0, dt,
            Severity::kError, static_cast<float>(since_fix_s_), events);
   evaluate(FaultCode::kAltimeterInvalid,
@@ -95,8 +100,10 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
            config_.pressure_persist_s, kDefaultClearS, dt, Severity::kCritical,
            static_cast<float>(in.measured_throttle), events);
 
-  evaluate(FaultCode::kAttitudeLimit, in.airborne && in.tilt_rad > config_.max_tilt_rad, 0.0,
-           kDefaultClearS, dt, Severity::kCritical, static_cast<float>(in.tilt_rad), events);
+  // The tilt estimate is a dead-reckoned guess while the IMU is out; IMU_INVALID covers it.
+  evaluate(FaultCode::kAttitudeLimit,
+           in.airborne && in.imu_ok && in.tilt_rad > config_.max_tilt_rad, 0.0, kDefaultClearS, dt,
+           Severity::kCritical, static_cast<float>(in.tilt_rad), events);
   evaluate(FaultCode::kLoopOverrun, in.overrun, 0.0, 1.0, dt, Severity::kWarning, 0.0F, events);
   evaluate(FaultCode::kPropellantLow,
            in.climbing_or_hovering && in.propellant_kg < in.propellant_needed_kg, 0.0, 1.0e9, dt,

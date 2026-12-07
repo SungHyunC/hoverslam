@@ -74,7 +74,11 @@ class FlightComputer {
 
  private:
   void process_commands(std::uint64_t met_us, double met_s) noexcept;
-  void run_fdir(const msgs::SensorFrame& frame, double dt, bool new_fix) noexcept;
+  /// Speed, tilt and tip-over checks of the touchdown; returns false for an out-of-limits
+  /// impact (the vehicle is then not reported LANDED).
+  [[nodiscard]] bool touchdown_in_limits(double tilt_rad) const noexcept;
+  void track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
+                    double height) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
 
@@ -96,7 +100,6 @@ class FlightComputer {
   msgs::ActuatorCommand output_{};
   CycleTiming timing_;
   std::uint32_t cycles_ = 0;
-  std::uint64_t last_tick_ = 0;
   std::uint32_t last_fix_count_ = 0;
   std::uint32_t seen_transitions_ = 0;
   double met_s_ = 0.0;
@@ -104,6 +107,11 @@ class FlightComputer {
   double expected_throttle_ = 0.0;  ///< First-order model of the commanded throttle.
   double engine_on_time_s_ = 0.0;
   double thrust_est_n_ = 0.0;
+  bool imu_degraded_ = false;          ///< IMU_INVALID: gimbal centred, vertical channel only.
+  bool crashed_ = false;               ///< Out-of-limits impact: engine off, never LANDED.
+  double approach_vz_max_ = 0.0;       ///< Peak estimated sink rate in the touchdown zone.
+  double approach_lateral_max_ = 0.0;  ///< Peak estimated horizontal speed there.
+  int tipped_fixes_ = 0;  ///< Consecutive GNSS fixes with the antenna far below upright.
 };
 
 }  // namespace hoverslam

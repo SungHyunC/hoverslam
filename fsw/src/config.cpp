@@ -314,6 +314,7 @@ void read_fsw(Section& root, FswConfig& c) {
   f.number("pressure_persist_s", c.faults.pressure_persist_s, 0.0);
   f.number("altimeter_check_below_m", c.faults.altimeter_check_below_m, 0.0);
   f.number("altimeter_persist_s", c.faults.altimeter_persist_s, 0.0);
+  f.integer("imu_persist_cycles", c.faults.imu_persist_cycles, 1, 100);
   f.finish();
 }
 

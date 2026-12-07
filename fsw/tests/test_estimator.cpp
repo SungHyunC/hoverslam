@@ -286,6 +286,68 @@ TEST_F(EstimatorTest, InvalidImuHoldsAttitudeAndSkipsPrediction) {
   EXPECT_TRUE(is_finite(est.state().position_m));
 }
 
+TEST_F(EstimatorTest, ImuOutageIsCountedAndEndsWithTheNextGoodSample) {
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  est.update(synth.frame(t), kDt);
+  EXPECT_EQ(est.state().imu_outage_cycles, 0U);
+  for (std::uint32_t i = 1; i <= 3; ++i) {
+    msgs::SensorFrame bad = synth.frame(t);
+    bad.imu_valid = false;
+    est.update(bad, kDt);
+    EXPECT_EQ(est.state().imu_outage_cycles, i);
+  }
+  est.update(synth.frame(t), kDt);
+  EXPECT_EQ(est.state().imu_outage_cycles, 0U);
+}
+
+TEST_F(EstimatorTest, ImuFreeModelPredictsTheGimbalTorque) {
+  // Hovering, IMU gone, the gimbal deflected 0.5 deg about body x: Euler's equation with the
+  // known thrust gives the angular acceleration tau_x / I_x = r_z T sin(dx) / I_x.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  est.update(synth.frame(t), kDt);
+  const double mass = vehicle.wet_mass_kg();
+  const double thrust = mass * vehicle.g0_mps2;
+  const double dx = 0.5 * M_PI / 180.0;
+  est.set_thrust_estimate(thrust, mass);
+  constexpr int kSteps = 30;  // 0.3 s: short against the 3 s GNSS observer
+  for (int i = 0; i < kSteps; ++i) {
+    msgs::SensorFrame bad = synth.frame(t);
+    bad.imu_valid = false;
+    bad.gimbal_angle_meas_rad = {dx, 0.0};
+    est.update(bad, kDt);
+  }
+  const double alpha =
+      vehicle.gimbal_point_body_m.z * thrust * std::sin(dx) / vehicle.inertia_at(mass).x;
+  EXPECT_NEAR(est.state().body_rate_radps.x, alpha * kSteps * kDt, 0.1 * std::abs(alpha) * 0.3);
+  EXPECT_NEAR(est.state().body_rate_radps.y, 0.0, 1e-6);
+}
+
+TEST_F(EstimatorTest, LongImuOutageStaysUprightAndInPlaceWithGnssAndAltimeter) {
+  // Ten seconds of hover without the IMU (gimbal centred, thrust = weight): the model plus
+  // GNSS and the altimeter keep attitude and position.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle, true, 5);
+  Truth t;
+  t.p = Vec3{0.0, 0.0, 23.0};
+  for (int i = 0; i < 300; ++i) {
+    est.update(synth.frame(t), kDt);
+  }
+  const double mass = vehicle.wet_mass_kg();
+  est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
+  for (int i = 0; i < 1000; ++i) {
+    msgs::SensorFrame bad = synth.frame(t);
+    bad.imu_valid = false;
+    est.update(bad, kDt);
+  }
+  EXPECT_LT(tilt_error(est.state().attitude, t.q), 0.01);
+  EXPECT_LT(norm(est.state().position_m - t.p), 0.5);
+  EXPECT_LT(norm(est.state().velocity_mps), 0.1);
+}
+
 TEST_F(EstimatorTest, ResetReinitializes) {
   CascadedEstimator est(vehicle, config);
   Synth synth(vehicle);

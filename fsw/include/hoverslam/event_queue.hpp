@@ -21,6 +21,8 @@ enum class InfoCode : std::uint8_t {
   kStaleSensorFrame = 5,   ///< SensorFrame older than the last one dropped (value: tick).
   kHoverStart = 6,         ///< Hover timer started (value: hover duration, s).
   kPropellantDescent = 7,  ///< Descent started early on propellant (value: remaining kg).
+  kHardImpact = 8,   ///< Out-of-limits touchdown: engine off, not LANDED (value: sink rate, m/s).
+  kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent (value: h).
 };
 
 class EventQueue {

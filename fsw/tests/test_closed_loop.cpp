@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
+#include <optional>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -38,13 +41,18 @@ struct FlightResult {
   double touchdown_offset_m = 0.0;
   double propellant_used_kg = 0.0;
   double landed_time_s = -1.0;
-  std::vector<FlightMode> modes;  ///< Distinct modes in visiting order.
+  std::vector<FlightMode> modes;             ///< Distinct modes in visiting order.
+  std::vector<msgs::TelemetryEvent> events;  ///< Every event the flight computer emitted.
   bool landed = false;
 };
 
+/// Called before every cycle, e.g. to inject sensor failures into the plant.
+using CycleHook = std::function<void(Plant&, const FlightComputer&)>;
+
 /// Flies until `max_s`, or until the vehicle has been LANDED and back in IDLE.
 FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s,
-                 const std::vector<std::pair<double, msgs::Command>>& uplink = {}) {
+                 const std::vector<std::pair<double, msgs::Command>>& uplink = {},
+                 const CycleHook& hook = {}) {
   FlightResult r;
   double sq_sum = 0.0;
   int hover_samples = 0;
@@ -58,6 +66,9 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
     }
     const msgs::ActuatorCommand cmd = fc.step(frame, plant.meta());
     const FlightMode mode = fc.mode();
+    while (const std::optional<msgs::TelemetryEvent> e = fc.events().pop()) {
+      r.events.push_back(*e);
+    }
     if (r.modes.empty() || r.modes.back() != mode) {
       r.modes.push_back(mode);
     }
@@ -83,6 +94,9 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
       break;
     }
     plant.advance(cmd);
+    if (hook) {
+      hook(plant, fc);
+    }
     frame = plant.sense();
   }
   r.hover_time_s = hover_samples * 0.01;
@@ -104,6 +118,12 @@ void print(const char* name, const FlightResult& r) {
       r.touchdown_lateral_mps, r.touchdown_offset_m, r.propellant_used_kg, r.landed_time_s);
 }
 
+/// Touchdown at the guidance touchdown speed (0.5 m/s; measured 0.50 to 0.54).
+void expect_soft_touchdown(const FlightResult& r) {
+  EXPECT_GT(r.touchdown_vz_mps, 0.4);
+  EXPECT_LT(r.touchdown_vz_mps, 0.65);
+}
+
 class ClosedLoop : public ::testing::Test {
  protected:
   VehicleConfig vehicle = testing::repo_vehicle();
@@ -122,13 +142,16 @@ TEST_F(ClosedLoop, HoverDemoNoiseFree) {
       FlightMode::kDescent, FlightMode::kLanded, FlightMode::kIdle};
   EXPECT_EQ(r.modes, expected);
   EXPECT_NEAR(r.hover_time_s, 10.0, 0.05);
-  EXPECT_LT(r.hover_err_max_m, 0.35);
-  EXPECT_LT(r.hover_err_rms_m, 0.1);
-  EXPECT_LT(r.max_height_m, 20.5);
-  EXPECT_LT(r.touchdown_vz_mps, 0.8);
-  EXPECT_LT(r.touchdown_lateral_mps, 0.1);
-  EXPECT_LT(r.touchdown_offset_m, 0.2);
-  EXPECT_LT(r.max_tilt_rad, 0.02);
+  // Bounds are about 2x the measured values (docs/fsw/README.md), so a real regression fails.
+  EXPECT_LT(r.hover_err_max_m, 0.1);   // measured 0.047
+  EXPECT_LT(r.hover_err_rms_m, 0.04);  // 0.019
+  EXPECT_LT(r.max_height_m, 20.05);    // 20.01: the shaper must not overshoot
+  expect_soft_touchdown(r);
+  EXPECT_LT(r.touchdown_lateral_mps, 0.02);  // 0.000
+  EXPECT_LT(r.touchdown_offset_m, 0.05);     // 0.000
+  EXPECT_LT(r.max_tilt_rad, 0.005);          // 0.000
+  EXPECT_GT(r.propellant_used_kg, 140.0);    // 154.9
+  EXPECT_LT(r.propellant_used_kg, 170.0);
 }
 
 TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
@@ -143,15 +166,15 @@ TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
   ASSERT_TRUE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kIdle);
   EXPECT_NEAR(r.hover_time_s, 10.0, 0.05);
-  EXPECT_LT(r.hover_err_max_m, 0.35);
-  EXPECT_LT(r.hover_err_rms_m, 0.15);
-  EXPECT_LT(r.hover_lateral_max_m, 1.0);
-  EXPECT_LT(r.est_height_err_max_m, 0.3);
-  EXPECT_LT(r.touchdown_vz_mps, 1.0);
-  EXPECT_LT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
-  EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
-  EXPECT_LT(r.touchdown_offset_m, 1.0);
-  EXPECT_LT(plant.touchdown_tilt(), vehicle.max_touchdown_tilt_rad);
+  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.048
+  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.020
+  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.249
+  EXPECT_LT(r.est_height_err_max_m, 0.03);  // 0.011
+  EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0040
+  expect_soft_touchdown(r);
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.026
+  EXPECT_LT(r.touchdown_offset_m, 0.4);     // 0.163
+  EXPECT_LT(plant.touchdown_tilt(), 0.01);
   EXPECT_EQ(fc.faults().active_mask(), 0U);
 }
 
@@ -166,10 +189,11 @@ TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("wind 3.6 m/s", r);
   ASSERT_TRUE(r.landed);
-  EXPECT_LT(r.hover_err_max_m, 0.4);
-  EXPECT_LT(r.hover_lateral_max_m, 1.5);
-  EXPECT_LT(r.touchdown_vz_mps, 1.0);
-  EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
+  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.047
+  EXPECT_LT(r.hover_lateral_max_m, 0.3);  // 0.145
+  expect_soft_touchdown(r);
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.030
+  EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.138
 }
 
 TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
@@ -186,8 +210,9 @@ TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
   ASSERT_TRUE(r.landed);
   EXPECT_NE(std::find(r.modes.begin(), r.modes.end(), FlightMode::kAbort), r.modes.end());
   EXPECT_EQ(std::find(r.modes.begin(), r.modes.end(), FlightMode::kHover), r.modes.end());
-  EXPECT_LT(r.max_height_m, 20.0);
-  EXPECT_LT(r.touchdown_vz_mps, 1.0);
+  EXPECT_LT(r.max_height_m, 13.5);  // 12.98: aborted at T+8 s on the way up
+  expect_soft_touchdown(r);
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);
 }
 
 TEST_F(ClosedLoop, GnssLossInHoverTriggersAbortAndLanding) {
@@ -210,7 +235,9 @@ TEST_F(ClosedLoop, GnssLossInHoverTriggersAbortAndLanding) {
   EXPECT_EQ(fc.mode(), FlightMode::kLanded);
   EXPECT_TRUE(fc.faults().active(msgs::FaultCode::kGnssLost));
   // Altimeter-aided vertical channel still lands softly.
-  EXPECT_LT(plant.touchdown_speed(), 1.0);
+  EXPECT_GT(plant.touchdown_speed(), 0.4);
+  EXPECT_LT(plant.touchdown_speed(), 0.65);
+  EXPECT_LT(plant.touchdown_lateral(), 0.1);
 }
 
 TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
@@ -230,8 +257,159 @@ TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
   ASSERT_TRUE(r.landed);
   EXPECT_LT(r.hover_time_s, 59.0);
   EXPECT_TRUE(fc.faults().active(msgs::FaultCode::kPropellantLow));
-  EXPECT_GT(plant.mass() - light.dry_mass_kg, light.propellant_reserve_kg * 0.5);
-  EXPECT_LT(r.touchdown_vz_mps, 1.0);
+  // Lands with the reserve intact (measured: 49 kg left of the 40 kg reserve).
+  EXPECT_GE(plant.mass() - light.dry_mass_kg, light.propellant_reserve_kg - 1.0);
+  EXPECT_LT(plant.mass() - light.dry_mass_kg, light.propellant_reserve_kg + 20.0);
+  expect_soft_touchdown(r);
+}
+
+int count_info(const FlightResult& r, InfoCode code) {
+  return static_cast<int>(std::count_if(r.events.begin(), r.events.end(), [&](const auto& e) {
+    return e.kind == msgs::EventKind::kInfo && e.code == static_cast<std::uint16_t>(code);
+  }));
+}
+
+bool visited(const FlightResult& r, FlightMode mode) {
+  return std::find(r.modes.begin(), r.modes.end(), mode) != r.modes.end();
+}
+
+/// Drops the IMU for good `after_s` seconds into HOVER.
+CycleHook lose_imu_in_hover(double after_s) {
+  return [after_s](Plant& plant, const FlightComputer& fc) {
+    if (fc.mode() == FlightMode::kHover &&
+        plant.time_s() - fc.modes().mode_entry_met_s() >= after_s) {
+      plant.set_imu_valid(false);
+    }
+  };
+}
+
+// Review finding: with the IMU gone the attitude loop used to steer on a frozen attitude and
+// rate and tumbled the vehicle (153 deg, 17 m/s impact, reported LANDED). Now the estimator
+// dead-reckons on the actuator model (measured gimbal angle and chamber pressure) with GNSS
+// tilt correction, and the vehicle comes down upright and inside every touchdown limit, also
+// when the real vehicle differs from the model fsw carries.
+struct ImuLossCase {
+  const char* name;
+  std::uint64_t seed;
+  double inertia_scale;  ///< Plant inertia / the inertia fsw assumes.
+  double gimbal_lag_scale;
+  Vec3 wind_mps;
+  Vec3 disturbance_torque_nm;
+};
+
+TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
+  const std::vector<ImuLossCase> cases{
+      {"nominal seed 3", 3, 1.0, 1.0, Vec3{}, Vec3{}},
+      {"nominal seed 11", 11, 1.0, 1.0, Vec3{}, Vec3{}},
+      {"nominal seed 42", 42, 1.0, 1.0, Vec3{}, Vec3{}},
+      {"inertia +25%", 3, 1.25, 1.0, Vec3{}, Vec3{}},
+      {"inertia -20%, gimbal 3x slower", 11, 0.8, 3.0, Vec3{}, Vec3{}},
+      {"wind 3.6 m/s", 7, 1.0, 1.0, Vec3{3.0, -2.0, 0.0}, Vec3{}},
+      {"unmodelled 60 N m torque (5 mm CoM offset)", 5, 1.0, 1.0, Vec3{}, Vec3{60.0, -30.0, 0.0}},
+  };
+  for (const ImuLossCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    VehicleConfig truth = vehicle;  // fsw keeps the nominal vehicle
+    truth.inertia_dry_kg_m2 = truth.inertia_dry_kg_m2 * c.inertia_scale;
+    truth.inertia_full_kg_m2 = truth.inertia_full_kg_m2 * c.inertia_scale;
+    truth.gimbal_time_constant_s *= c.gimbal_lag_scale;
+    PlantOptions options;
+    options.noise = true;
+    options.seed = c.seed;
+    options.wind_mps = c.wind_mps;
+    options.disturbance_torque_nm = c.disturbance_torque_nm;
+    Plant plant(truth, options);
+    CascadedEstimator est(vehicle, config.estimator);
+    FlightComputer fc(vehicle, config, est, sequence);
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu_in_hover(2.0));
+    print(c.name, r);
+    ASSERT_TRUE(plant.touched_down());
+    EXPECT_TRUE(visited(r, FlightMode::kAbort));
+    EXPECT_TRUE(r.landed);
+    EXPECT_EQ(count_info(r, InfoCode::kImuDegraded), 1);
+    EXPECT_EQ(count_info(r, InfoCode::kHardImpact), 0);
+    EXPECT_TRUE(fc.faults().active(msgs::FaultCode::kImuInvalid));
+    EXPECT_LT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
+    EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
+    EXPECT_LT(plant.touchdown_tilt(), vehicle.max_touchdown_tilt_rad);
+    EXPECT_LT(r.max_tilt_rad, vehicle.max_touchdown_tilt_rad);
+  }
+}
+
+TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
+  PlantOptions options;
+  options.noise = true;
+  options.seed = 5;
+  Plant plant(vehicle, options);
+  CascadedEstimator est(vehicle, config.estimator);
+  FlightComputer fc(vehicle, config, est, sequence);
+  // Every second, the IMU drops out for 1 to 9 consecutive samples (always below the
+  // 10-sample persistence), through ascent, hover and descent.
+  const CycleHook dropouts = [](Plant& p, const FlightComputer&) {
+    const std::uint64_t cycle = p.tick() / 10;
+    const std::uint64_t length = 1 + ((cycle / 100) % 9);
+    p.set_imu_valid(cycle % 100 >= length);
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, dropouts);
+  print("imu dropouts", r);
+  const std::vector<FlightMode> expected{
+      FlightMode::kIdle,    FlightMode::kArmed,  FlightMode::kAscent, FlightMode::kHover,
+      FlightMode::kDescent, FlightMode::kLanded, FlightMode::kIdle};
+  EXPECT_EQ(r.modes, expected);
+  EXPECT_FALSE(fc.faults().active(msgs::FaultCode::kImuInvalid));
+  EXPECT_EQ(count_info(r, InfoCode::kImuDegraded), 0);
+  EXPECT_LT(r.hover_err_max_m, 0.1);
+  EXPECT_LT(r.max_tilt_rad, 0.02);
+  EXPECT_LT(r.touchdown_vz_mps, 0.65);
+}
+
+TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {
+  // The engine dies in hover: ENGINE_PRESSURE, ABORT, and a 20 m fall. fsw must not call
+  // that a landing.
+  Plant plant(vehicle, PlantOptions{});
+  CascadedEstimator est(vehicle, config.estimator);
+  FlightComputer fc(vehicle, config, est, sequence);
+  const CycleHook engine_failure = [](Plant& p, const FlightComputer& f) {
+    if (f.mode() == FlightMode::kHover && p.time_s() - f.modes().mode_entry_met_s() >= 2.0) {
+      p.set_engine_failed(true);
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 60.0, {}, engine_failure);
+  ASSERT_TRUE(plant.touched_down());
+  EXPECT_GT(plant.touchdown_speed(), 10.0);
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(fc.mode(), FlightMode::kAbort);
+  EXPECT_EQ(count_info(r, InfoCode::kHardImpact), 1);
+  EXPECT_EQ(count_info(r, InfoCode::kTouchdown), 0);
+  // Engine off after the impact.
+  const msgs::ActuatorCommand last = fc.step(plant.sense(), plant.meta());
+  EXPECT_FALSE(last.engine_on);
+}
+
+TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {
+  // Review finding: clamped chamber-pressure noise used to drain the mass estimate on the pad
+  // (4.9 kg in 600 s). With the engine off nothing may be integrated.
+  PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  Plant plant(vehicle, options);
+  CascadedEstimator est(vehicle, config.estimator);
+  FlightComputer fc(vehicle, config, est, {});
+  for (int i = 0; i < 60'000; ++i) {
+    plant.advance(fc.step(plant.sense(), plant.meta()));
+  }
+  EXPECT_EQ(fc.mode(), FlightMode::kIdle);
+  EXPECT_DOUBLE_EQ(fc.mass_kg(), vehicle.wet_mass_kg());
+  EXPECT_DOUBLE_EQ(plant.mass(), vehicle.wet_mass_kg());
+}
+
+TEST_F(ClosedLoop, MassEstimateTracksTheBurn) {
+  Plant plant(vehicle, PlantOptions{});
+  CascadedEstimator est(vehicle, config.estimator);
+  FlightComputer fc(vehicle, config, est, sequence);
+  const FlightResult r = fly(plant, fc, 20.0, 90.0);
+  ASSERT_TRUE(r.landed);
+  EXPECT_NEAR(fc.mass_kg(), plant.mass(), 0.5);
 }
 
 }  // namespace

@@ -24,8 +24,9 @@ namespace hoverslam::testing {
 struct PlantOptions {
   bool noise = false;
   std::uint64_t seed = 1;
-  Vec3 wind_mps{};            ///< Constant wind (world frame) for the drag model.
-  Vec3 initial_rate_radps{};  ///< Initial body rate (disturbance tests).
+  Vec3 wind_mps{};               ///< Constant wind (world frame) for the drag model.
+  Vec3 initial_rate_radps{};     ///< Initial body rate (disturbance tests).
+  Vec3 disturbance_torque_nm{};  ///< Constant body torque fsw does not model (CoM offset).
 };
 
 class Plant {
@@ -172,7 +173,7 @@ class Plant {
     const Vec3 accel = ((rotate(attitude_, force_body) + drag) * (1.0 / mass_)) + gravity();
     const Vec3 inertia = v_.inertia_at(mass_);
     const Vec3 iw{inertia.x * omega_.x, inertia.y * omega_.y, inertia.z * omega_.z};
-    const Vec3 net = torque - cross(omega_, iw);
+    const Vec3 net = torque + options_.disturbance_torque_nm - cross(omega_, iw);
     const Vec3 alpha{net.x / inertia.x, net.y / inertia.y, net.z / inertia.z};
 
     velocity_ += accel * kDt;

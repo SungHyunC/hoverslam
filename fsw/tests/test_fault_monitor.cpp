@@ -59,10 +59,29 @@ TEST_F(FaultMonitorTest, NominalRaisesNothing) {
   EXPECT_TRUE(events.empty());
 }
 
-TEST_F(FaultMonitorTest, ImuInvalidRaisesImmediatelyAndClears) {
+TEST_F(FaultMonitorTest, ImuDropoutsShorterThanThePersistenceAreRiddenThrough) {
+  ASSERT_EQ(config.imu_persist_cycles, 10);
+  FaultInputs bad = nominal();
+  bad.imu_ok = false;
+  // One below the threshold, many times over, separated by single good samples: the count
+  // restarts on every good sample, so nothing is raised.
+  for (int burst = 0; burst < 50; ++burst) {
+    run(bad, config.imu_persist_cycles - 1);
+    run(nominal(), 1);
+  }
+  run(bad, 1);  // single-frame dropout
+  run(nominal(), 1);
+  EXPECT_FALSE(monitor.active(FaultCode::kImuInvalid));
+  EXPECT_FALSE(monitor.abort_required());
+  EXPECT_TRUE(events.empty());
+}
+
+TEST_F(FaultMonitorTest, ImuInvalidRaisesAtThePersistenceThresholdAndClears) {
   FaultInputs in = nominal();
   in.imu_ok = false;
-  run(in, 1);
+  run(in, config.imu_persist_cycles - 1);
+  EXPECT_FALSE(monitor.active(FaultCode::kImuInvalid));
+  run(in, 1);  // the 10th consecutive unusable sample
   EXPECT_TRUE(monitor.active(FaultCode::kImuInvalid));
   EXPECT_TRUE(monitor.abort_required());
   EXPECT_EQ(monitor.active_mask(), 1U << 0U);
@@ -72,8 +91,14 @@ TEST_F(FaultMonitorTest, ImuInvalidRaisesImmediatelyAndClears) {
   ASSERT_EQ(e.size(), 2U);
   EXPECT_EQ(e[0].kind, msgs::EventKind::kFaultRaised);
   EXPECT_EQ(e[0].severity, msgs::Severity::kCritical);
+  EXPECT_FLOAT_EQ(e[0].value, 10.0F);  // consecutive unusable samples
   EXPECT_EQ(e[1].kind, msgs::EventKind::kFaultCleared);
   EXPECT_EQ(e[1].fault, FaultCode::kImuInvalid);
+}
+
+TEST_F(FaultMonitorTest, NoneIsNeverActive) {
+  run(nominal(), 1);
+  EXPECT_FALSE(monitor.active(FaultCode::kNone));
 }
 
 TEST_F(FaultMonitorTest, GnssLostAfterTimeout) {

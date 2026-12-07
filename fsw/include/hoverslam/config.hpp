@@ -157,6 +157,9 @@ struct FaultConfig {
   double pressure_persist_s = 0.5;        ///< ...for this long.
   double altimeter_check_below_m = 80.0;  ///< ALTIMETER_INVALID only checked below this height.
   double altimeter_persist_s = 0.5;
+  /// IMU_INVALID after this many consecutive unusable IMU samples. Shorter dropouts are
+  /// bridged with the gimbal centred (see docs/fsw/README.md, FDIR).
+  int imu_persist_cycles = 10;
 };
 
 /// Mirror of fsw/config/fsw.toml.

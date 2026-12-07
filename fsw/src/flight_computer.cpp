@@ -26,6 +26,16 @@ constexpr double kMaxDtS = 0.1;
 constexpr double kDescentMarginS = 6.0;
 /// Number of engine time constants after ignition before the pressure check applies.
 constexpr double kSettleTimeConstants = 5.0;
+/// Below this measured throttle the engine is not burning (the minimum running throttle is
+/// 0.4; chamber-pressure noise is 0.0025 of full scale).
+constexpr double kMinBurnThrottle = 0.1;
+/// Touchdown assessment: sink rate and horizontal speed are tracked below this base height.
+constexpr double kTouchdownZoneM = 1.0;
+/// Tip-over: the GNSS antenna this far below its upright height on the pad, for
+/// kTipOverFixes consecutive fixes (4 sigma of the averaged vertical GNSS noise), means the
+/// vehicle is lying over by more than about 60 degrees.
+constexpr double kTipOverMarginM = 2.5;
+constexpr int kTipOverFixes = 3;
 
 ModeTimings mode_timings(const FswConfig& c) noexcept {
   ModeTimings t;
@@ -93,7 +103,6 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     dt = std::clamp(met_s - met_s_, 1e-4, kMaxDtS);
   }
   met_s_ = met_s;
-  last_tick_ = meta.tick;
 
   if (cycles_ == 0) {
     modes_.complete_boot(met_s, events_);
@@ -107,8 +116,15 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   thrust_est_n_ = std::isfinite(measured_throttle)
                       ? std::clamp(measured_throttle, 0.0, 1.5) * vehicle_.max_thrust_n
                       : expected_throttle_ * vehicle_.max_thrust_n;
-  mass_kg_ = std::max(vehicle_.dry_mass_kg,
-                      mass_kg_ - (thrust_est_n_ / (vehicle_.isp_s * vehicle_.g0_mps2) * dt));
+  // Propellant flows only while the engine burns: commanded on (last cycle), past the
+  // ignition delay, and producing real pressure. Integrating clamped sensor noise with the
+  // engine off would drain the estimate on the pad (about 0.5 kg per minute).
+  const bool burning = output_.engine_on && engine_on_time_s_ > vehicle_.ignition_delay_s &&
+                       std::isfinite(measured_throttle) && measured_throttle > kMinBurnThrottle;
+  if (burning) {
+    mass_kg_ = std::max(vehicle_.dry_mass_kg,
+                        mass_kg_ - (thrust_est_n_ / (vehicle_.isp_s * vehicle_.g0_mps2) * dt));
+  }
 
   // 1. Commands.
   process_commands(meta.met_us, met_s);
@@ -118,6 +134,8 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;
   }
+  // Actuator model for the estimator, used while the IMU is out.
+  estimator_->set_thrust_estimate(burning ? thrust_est_n_ : 0.0, mass_kg_);
   estimator_->update(frame, dt);
   const NavState& nav = estimator_->state();
   const double height = height_m();
@@ -151,12 +169,36 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // 4. Mode transitions.
   const FlightMode before = modes_.mode();
   const bool descending = before == FlightMode::kDescent || before == FlightMode::kAbort;
+  const bool airborne = FlightModeMachine::is_airborne(before);
+
+  // IMU lost in flight: from now on the gimbal stays centred (see control()).
+  const bool imu_invalid = faults_.active(msgs::FaultCode::kImuInvalid);
+  if (imu_invalid && !imu_degraded_ && airborne) {
+    events_.info(InfoCode::kImuDegraded, msgs::Severity::kCritical, static_cast<float>(height));
+  }
+  imu_degraded_ = imu_invalid && (airborne || imu_degraded_);
+
+  // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
+  // stays in ABORT with the engine off and a HARD_IMPACT event.
+  track_impact(frame, new_fix, descending, height);
+  bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
+  const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
+                                   approach_vz_max_ > vehicle_.max_touchdown_speed_mps;
+  const bool tipped_over = descending && tipped_fixes_ >= kTipOverFixes;
+  if (!crashed_ &&
+      (fast_ground_contact || tipped_over || (touchdown && !touchdown_in_limits(fi.tilt_rad)))) {
+    crashed_ = true;
+    touchdown = false;
+    events_.info(InfoCode::kHardImpact, msgs::Severity::kCritical,
+                 static_cast<float>(approach_vz_max_));
+  }
+
   ModeConditions mc;
   mc.met_s = met_s;
   mc.height_m = height;
   mc.vertical_speed_mps = vz;
-  mc.touchdown = touchdown_.update(descending, height, vz);
-  mc.abort_fault = faults_.abort_required();
+  mc.touchdown = touchdown;
+  mc.abort_fault = faults_.abort_required() || crashed_;
   mc.propellant_low = faults_.active(msgs::FaultCode::kPropellantLow);
   modes_.update(mc, events_);
 
@@ -196,9 +238,37 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   return output_;
 }
 
+void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
+                                  double height) noexcept {
+  const NavState& nav = estimator_->state();
+  if (!descending) {
+    approach_vz_max_ = 0.0;
+    approach_lateral_max_ = 0.0;
+  } else if (height < kTouchdownZoneM) {
+    approach_vz_max_ = std::max(approach_vz_max_, -nav.velocity_mps.z);
+    approach_lateral_max_ =
+        std::max(approach_lateral_max_, std::hypot(nav.velocity_mps.x, nav.velocity_mps.y));
+  }
+  // Tip-over from the raw GNSS antenna height, independent of the IMU and the estimator.
+  if (new_fix && frame.gnss_valid) {
+    const double upright_m = vehicle_.com_height_above_base_m + vehicle_.gnss_antenna_body_m.z;
+    const double antenna_z = std::get<2>(frame.gnss_position_m);
+    tipped_fixes_ =
+        std::isfinite(antenna_z) && antenna_z < upright_m - kTipOverMarginM ? tipped_fixes_ + 1 : 0;
+  }
+}
+
+bool FlightComputer::touchdown_in_limits(double tilt_rad) const noexcept {
+  const bool speed_ok = approach_vz_max_ <= vehicle_.max_touchdown_speed_mps &&
+                        approach_lateral_max_ <= vehicle_.max_touchdown_lateral_mps;
+  // Without the IMU the tilt is not observable; the speeds and the GNSS tip-over check remain.
+  const bool tilt_ok = imu_degraded_ || tilt_rad <= vehicle_.max_touchdown_tilt_rad;
+  return speed_ok && tilt_ok && tipped_fixes_ < kTipOverFixes;
+}
+
 void FlightComputer::control(double dt) noexcept {
   output_.mode = modes_.mode();
-  if (!guidance_out_.control_active) {
+  if (!guidance_out_.control_active || crashed_) {
     output_.engine_on = false;
     output_.throttle = 0.0;
     output_.gimbal_angle_cmd_rad = {0.0, 0.0};
@@ -207,17 +277,29 @@ void FlightComputer::control(double dt) noexcept {
     return;
   }
   const NavState& nav = estimator_->state();
-  const Vec3 lateral =
-      horizontal_.update(guidance_out_.hold_position_m, Vec3{}, nav.position_m, nav.velocity_mps);
-  const double cos_tilt = body_z_in_world(nav.attitude).z;
+  // Vertical channel: always flown. While the IMU is out the height and sink rate come from
+  // the altimeter and GNSS (with the thrust model as the estimator's prediction input).
+  const double cos_tilt = std::max(body_z_in_world(nav.attitude).z, 0.5);
   const VerticalOutput v = vertical_.update(
       guidance_out_.height_ref_m, guidance_out_.vz_ref_mps, guidance_out_.az_ref_mps2, height_m(),
       nav.velocity_mps.z, mass_kg_, cos_tilt, guidance_out_.integrate, dt);
+  output_.engine_on = guidance_out_.engine_on;
+  output_.throttle = v.throttle;
+
+  if (!imu_degraded_ && nav.imu_outage_cycles > 0) {
+    // Short dropout (below the IMU_INVALID persistence): centre the gimbal. The thrust then
+    // passes through the CoM and makes no torque, so the vehicle keeps its attitude and rate.
+    // Holding the last command instead would keep applying the torque the loop asked for
+    // (0.1 s of a 0.2 deg command already leaves 0.003 rad/s of rate).
+    output_.gimbal_angle_cmd_rad = {0.0, 0.0};
+    attitude_.reset();
+    return;
+  }
+  const Vec3 lateral =
+      horizontal_.update(guidance_out_.hold_position_m, Vec3{}, nav.position_m, nav.velocity_mps);
   const Vec3 thrust_dir{lateral.x, lateral.y, vehicle_.g0_mps2 + v.accel_cmd_mps2};
   const AttitudeOutput a = attitude_.update(thrust_dir, nav.attitude, nav.body_rate_radps,
                                             thrust_est_n_, vehicle_.inertia_at(mass_kg_), dt);
-  output_.engine_on = guidance_out_.engine_on;
-  output_.throttle = v.throttle;
   output_.gimbal_angle_cmd_rad = a.gimbal_rad;
 }
 

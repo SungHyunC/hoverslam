@@ -17,6 +17,14 @@ constexpr double kRefAccelTauS = 0.5;
 /// Floor on measurement variances, so a zero sigma in the config cannot make the filter
 /// overconfident.
 constexpr double kMinVariance = 1e-6;
+/// After an IMU outage longer than this, the gravity correction runs with a short time
+/// constant for a while so the dead-reckoned attitude re-converges quickly.
+constexpr std::uint32_t kLongOutageCycles = 25;
+constexpr double kRecoveryTauS = 0.5;
+constexpr double kRecoveryWindowS = 3.0;
+/// IMU-free model: observer time constant (s) and Kalman process-noise scale.
+constexpr double kModelObserverT = 3.0;
+constexpr double kModelProcessNoiseScale = 10.0;
 
 [[nodiscard]] bool imu_usable(const msgs::SensorFrame& f) noexcept {
   return f.imu_valid && is_finite(Vec3::from(f.imu_specific_force_mps2)) &&
@@ -88,7 +96,7 @@ void AxisKalman::update_velocity(double measured, double var) noexcept {
 // --- CascadedEstimator ---------------------------------------------------------------------
 
 CascadedEstimator::CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept
-    : vehicle_(std::move(vehicle)), config_(config) {}
+    : vehicle_(std::move(vehicle)), config_(config), model_force_{0.0, 0.0, vehicle_.g0_mps2} {}
 
 void CascadedEstimator::reset() noexcept {
   state_ = NavState{};
@@ -98,6 +106,11 @@ void CascadedEstimator::reset() noexcept {
   last_fix_count_ = 0;
   have_fix_ = false;
   corrected_ = false;
+  thrust_n_ = 0.0;
+  mass_kg_ = 0.0;
+  model_force_ = Vec3{0.0, 0.0, vehicle_.g0_mps2};
+  model_alpha_bias_ = Vec3{};
+  recovery_s_ = 0.0;
 }
 
 void CascadedEstimator::initialize(const msgs::SensorFrame& frame) noexcept {
@@ -145,13 +158,14 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
     propagate_attitude(frame, dt_s);
     update_reference_accel(frame, dt_s);
 
-    // Translational prediction with the IMU (zero input if the IMU is unusable).
-    Vec3 accel{};
-    if (imu_usable(frame)) {
-      accel = rotate(state_.attitude, Vec3::from(frame.imu_specific_force_mps2)) +
-              Vec3{0.0, 0.0, -vehicle_.g0_mps2};
-    }
-    const double q = square(config_.accel_process_sigma_mps2);
+    // Translational prediction with the IMU, or with the actuator model while the IMU is out.
+    // The model ignores drag and ground contact, so its process noise is larger and the
+    // altimeter and GNSS dominate.
+    const bool imu = imu_usable(frame);
+    const Vec3 force = imu ? Vec3::from(frame.imu_specific_force_mps2) : model_force_;
+    const Vec3 accel = rotate(state_.attitude, force) + Vec3{0.0, 0.0, -vehicle_.g0_mps2};
+    const double q =
+        square(config_.accel_process_sigma_mps2 * (imu ? 1.0 : kModelProcessNoiseScale));
     axis_x_.predict(accel.x, dt_s, q);
     axis_y_.predict(accel.y, dt_s, q);
     axis_z_.predict(accel.z, dt_s, q);
@@ -182,26 +196,76 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
 
 void CascadedEstimator::propagate_attitude(const msgs::SensorFrame& frame, double dt_s) noexcept {
   if (!imu_usable(frame)) {
-    return;  // Hold the last attitude; the fault monitor flags IMU_INVALID.
+    propagate_model(frame, dt_s);
+    return;
   }
+  if (state_.imu_outage_cycles >= kLongOutageCycles) {
+    recovery_s_ = kRecoveryWindowS;
+  }
+  state_.imu_outage_cycles = 0;
+  recovery_s_ = std::max(0.0, recovery_s_ - dt_s);
   const Vec3 omega = Vec3::from(frame.imu_angular_rate_radps);
   state_.body_rate_radps = omega;
   // Body-rate integration: q <- q ⊗ exp(omega dt).
-  Quat q = normalized(state_.attitude * from_rotation_vector(omega * dt_s));
+  state_.attitude = normalized(state_.attitude * from_rotation_vector(omega * dt_s));
+  const double tau = recovery_s_ > 0.0 ? kRecoveryTauS : config_.attitude_correction_tau_s;
+  const Vec3 error = tilt_error(Vec3::from(frame.imu_specific_force_mps2));
+  // Left-multiply: the correction is a small rotation expressed in the world frame.
+  state_.attitude =
+      normalized(from_rotation_vector(error * (dt_s / (tau + dt_s))) * state_.attitude);
+}
 
-  // Complementary correction toward the expected specific force (world frame).
-  const Vec3 f_world = rotate(q, Vec3::from(frame.imu_specific_force_mps2));
+void CascadedEstimator::propagate_model(const msgs::SensorFrame& frame, double dt_s) noexcept {
+  // IMU-free dead reckoning: the engine is the only large torque, and both its thrust
+  // (chamber pressure) and direction (gimbal resolver) are measured. Euler's equations with
+  // that torque predict the body rate; the GNSS-derived acceleration then corrects attitude,
+  // rate and a constant angular-acceleration bias (unknown torques such as a CoM offset)
+  // through a third-order observer with all poles at -1/kModelObserverT.
+  if (state_.imu_outage_cycles == 0) {
+    model_alpha_bias_ = Vec3{};
+  }
+  ++state_.imu_outage_cycles;
+  Vec3 force_body{0.0, 0.0, vehicle_.g0_mps2};  // engine off: resting on the ground
+  Vec3& w = state_.body_rate_radps;
+  if (thrust_n_ > 0.0 && mass_kg_ > 0.0) {
+    Vec3 gimbal{std::get<0>(frame.gimbal_angle_meas_rad), std::get<1>(frame.gimbal_angle_meas_rad),
+                0.0};
+    if (!is_finite(gimbal)) {
+      gimbal = Vec3{};
+    }
+    const Vec3 dir{std::sin(gimbal.y) * std::cos(gimbal.x), -std::sin(gimbal.x),
+                   std::cos(gimbal.y) * std::cos(gimbal.x)};
+    const Vec3 thrust = dir * thrust_n_;
+    const Vec3 torque = cross(vehicle_.gimbal_point_body_m, thrust);
+    const Vec3 inertia = vehicle_.inertia_at(mass_kg_);
+    const Vec3 iw{inertia.x * w.x, inertia.y * w.y, inertia.z * w.z};
+    const Vec3 net = torque - cross(w, iw);
+    w += (Vec3{net.x / inertia.x, net.y / inertia.y, net.z / inertia.z} + model_alpha_bias_) * dt_s;
+    force_body = thrust * (1.0 / mass_kg_);
+  }
+  model_force_ = force_body;
+  state_.attitude = normalized(state_.attitude * from_rotation_vector(w * dt_s));
+
+  constexpr double kT = kModelObserverT;
+  const Vec3 error = tilt_error(force_body);
+  state_.attitude = normalized(from_rotation_vector(error * (3.0 / kT * dt_s)) * state_.attitude);
+  const Vec3 error_body = rotate_inverse(state_.attitude, error);
+  w += error_body * (3.0 / (kT * kT) * dt_s);
+  model_alpha_bias_ += error_body * (1.0 / (kT * kT * kT) * dt_s);
+}
+
+Vec3 CascadedEstimator::tilt_error(const Vec3& force_body) noexcept {
+  // Rotation (world frame, rad) that would line the specific force (IMU or model) up with
+  // the expected one, a_ref - g. Zero while the magnitudes disagree (thrust transients).
+  const Vec3 f_world = rotate(state_.attitude, force_body);
   const Vec3 expected = ref_accel_world_ + Vec3{0.0, 0.0, vehicle_.g0_mps2};
   const double fn = norm(f_world);
   const double en = norm(expected);
   if (fn > 1.0 && en > 1.0 && std::abs(fn - en) < config_.accel_gate_mps2) {
-    const Vec3 error_axis = cross(f_world * (1.0 / fn), expected * (1.0 / en));
-    const double gain = dt_s / (config_.attitude_correction_tau_s + dt_s);
-    // Left-multiply: the correction is a small rotation expressed in the world frame.
-    q = normalized(from_rotation_vector(error_axis * gain) * q);
     corrected_ = true;
+    return cross(f_world * (1.0 / fn), expected * (1.0 / en));
   }
-  state_.attitude = q;
+  return Vec3{};
 }
 
 void CascadedEstimator::update_reference_accel(const msgs::SensorFrame& frame,

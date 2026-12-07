@@ -63,3 +63,5 @@ pressure_tolerance = 0.25       # [-] ENGINE_PRESSURE: |p / p_max - expected thr
 pressure_persist_s = 0.5        # [s] for this long
 altimeter_check_below_m = 80.0  # [m] ALTIMETER_INVALID is only checked below this height
 altimeter_persist_s = 0.5       # [s]
+imu_persist_cycles = 10         # [-] consecutive unusable IMU samples (100 ms) before IMU_INVALID;
+                                #     shorter dropouts coast with the gimbal centred

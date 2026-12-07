@@ -5,14 +5,19 @@
 // through the complete executive path (decode SensorFrame, commands from the sequence file
 // and the uplink, estimator, FDIR, modes, guidance, control, encode ActuatorCommand,
 // TelemetryState and TelemetryEvents) against the test plant, and asserts that not a single
-// allocation happened. Built as its own executable so the hook does not affect other tests.
+// allocation happened. A second run drives the off-nominal paths (sensor faults, degraded
+// descent, command errors, abort, hard impact, shutdown). Built as its own executable so the
+// hook does not affect other tests.
 
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -176,6 +181,201 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   EXPECT_TRUE(plant->touched_down());
   EXPECT_EQ(fc->mode(), msgs::FlightMode::kIdle);
   EXPECT_GE(exec->counters().events_sent, 100U);  // mode changes, acks, info
+}
+
+/// Event and command bookkeeping for the off-nominal run, without allocating.
+struct EventTally {
+  std::array<int, 6> by_kind{};      // EventKind 0..5
+  std::array<int, 16> info_codes{};  // InfoCode
+  std::array<int, 8> nack_reasons{};
+};
+
+void tally_events(const FakeTransport& t, std::size_t from, EventTally& tally) {
+  for (std::size_t i = from; i < t.sent(); ++i) {
+    const auto& p = t.packet(i);
+    if (p.apid() != msgs::TelemetryEvent::kApid) {
+      continue;
+    }
+    msgs::TelemetryEvent e{};
+    msgs::PacketMeta meta{};
+    if (msgs::decode(p.view(), e, meta) != msgs::DecodeError::kOk) {
+      continue;
+    }
+    element(tally.by_kind, static_cast<std::size_t>(e.kind) % tally.by_kind.size()) += 1;
+    if (e.kind == msgs::EventKind::kInfo) {
+      element(tally.info_codes, e.code % tally.info_codes.size()) += 1;
+    }
+    if (e.kind == msgs::EventKind::kCmdNack) {
+      element(tally.nack_reasons, static_cast<std::size_t>(e.nack_reason) % 8U) += 1;
+    }
+  }
+}
+
+// Review request: the off-nominal paths must be allocation-free too. One counted run drives
+// short IMU dropouts, a permanent IMU loss in hover (IMU_INVALID, degraded descent), uplink
+// errors (duplicate, stale, invalid in mode, QUEUE_FULL), duplicate and stale SensorFrames, an
+// operator ABORT on a second flight, an engine failure and hard impact on a third, and a
+// SimShutdown with its acknowledgement.
+TEST(NoAllocation, OffNominalPathsAllocateNothing) {
+  // --- init (allocation allowed) ---
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
+  CascadedEstimator estimator(vehicle, config.estimator);
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 4;
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+
+  constexpr int kCycles = 10'000;
+  EventTally tally;
+  int lost = 0;
+  bool saw_abort = false;
+  bool saw_landed_after_abort = false;
+  auto uplink = [&](std::uint32_t seq, msgs::CommandOpcode op) {
+    msgs::Command c{};
+    c.cmd_seq = seq;
+    c.opcode = op;
+    if (op == msgs::CommandOpcode::kLaunch) {
+      c.target_altitude_m = 10.0F;
+      c.hover_duration_s = 3.0F;
+    }
+    transport->inject_msg(Link::kUplink, c, msgs::PacketMeta{});
+    (void)exec->poll_once();
+  };
+
+  // --- the real-time part: count every allocation ---
+  g_allocations = 0;
+  g_counting = true;
+  for (int i = 0; i < kCycles; ++i) {
+    const std::size_t sent_before = transport->sent();
+    // Flight 1 (sequence file): short dropouts on the way up, then the IMU dies in hover.
+    if (i >= 300 && i < 1200) {
+      plant->set_imu_valid(i % 200 >= 5);
+    }
+    if (i == 1500) {
+      plant->set_imu_valid(false);
+    }
+    if (i == 3000) {
+      plant->set_imu_valid(true);
+    }
+    // Uplink errors during the ascent of flight 1.
+    switch (i) {
+      case 400:
+        uplink(1, msgs::CommandOpcode::kNoop);
+        break;
+      case 401:
+        uplink(1, msgs::CommandOpcode::kNoop);  // duplicate: re-acked
+        break;
+      case 402:
+        uplink(2, msgs::CommandOpcode::kDisarm);  // INVALID_IN_MODE
+        break;
+      case 403:
+        uplink(1, msgs::CommandOpcode::kNoop);  // STALE_SEQUENCE
+        break;
+      case 404:
+        for (std::uint32_t s = 3; s < 12; ++s) {
+          uplink(s, msgs::CommandOpcode::kNoop);  // the ninth is QUEUE_FULL
+        }
+        break;
+      // Flight 2: ARM, LAUNCH, operator ABORT on the way up.
+      case 3600:
+        uplink(20, msgs::CommandOpcode::kArm);
+        break;
+      case 3700:
+        uplink(21, msgs::CommandOpcode::kLaunch);
+        break;
+      case 4300:
+        uplink(22, msgs::CommandOpcode::kAbort);
+        break;
+      // Flight 3: the engine fails in the climb; the vehicle falls (hard impact).
+      case 6000:
+        uplink(23, msgs::CommandOpcode::kArm);
+        break;
+      case 6100:
+        uplink(24, msgs::CommandOpcode::kLaunch);
+        break;
+      default:
+        break;
+    }
+    if (i == 6700) {
+      plant->set_engine_failed(true);
+    }
+
+    const msgs::SensorFrame frame = plant->sense();
+    const msgs::PacketMeta meta = plant->meta();
+    if (i == 600) {
+      msgs::PacketMeta old = meta;
+      old.tick -= 20;  // stale: dropped
+      transport->inject_msg(Link::kLockstep, frame, old);
+      (void)exec->poll_once();
+    }
+    transport->inject_msg(Link::kLockstep, frame, meta);
+    (void)exec->poll_once();
+    if (i == 500) {
+      transport->inject_msg(Link::kLockstep, frame, meta);  // duplicate: cached answer
+      (void)exec->poll_once();
+    }
+    const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+    tally_events(*transport, sent_before, tally);
+    if (!cmd.has_value()) {
+      ++lost;
+      continue;
+    }
+    saw_abort = saw_abort || fc->mode() == msgs::FlightMode::kAbort;
+    saw_landed_after_abort =
+        saw_landed_after_abort || (i > 4300 && fc->mode() == msgs::FlightMode::kLanded);
+    plant->advance(*cmd);
+  }
+  msgs::SimShutdown shutdown{};
+  shutdown.reason = msgs::ShutdownReason::kComplete;
+  shutdown.final_tick = plant->tick();
+  transport->inject_msg(Link::kLockstep, shutdown, msgs::PacketMeta{});
+  (void)exec->poll_once();
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+
+  const auto kind = [&](msgs::EventKind k) {
+    return element(tally.by_kind, static_cast<std::size_t>(k));
+  };
+  const auto info = [&](InfoCode c) {
+    return element(tally.info_codes, static_cast<std::size_t>(c));
+  };
+  const auto nack = [&](msgs::NackReason r) {
+    return element(tally.nack_reasons, static_cast<std::size_t>(r));
+  };
+  std::printf(
+      "[no-alloc off-nominal] %d cycles, %zu allocations, faults raised %d cleared %d, nacks %d, "
+      "imu degraded %d, hard impact %d, duplicate frames %llu, stale %llu\n",
+      kCycles, allocations, kind(msgs::EventKind::kFaultRaised),
+      kind(msgs::EventKind::kFaultCleared), kind(msgs::EventKind::kCmdNack),
+      info(InfoCode::kImuDegraded), info(InfoCode::kHardImpact),
+      static_cast<unsigned long long>(exec->counters().duplicate_frames),
+      static_cast<unsigned long long>(exec->counters().stale_frames));
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(lost, 0);
+  // Every off-nominal path really ran.
+  EXPECT_GE(kind(msgs::EventKind::kFaultRaised), 2);  // IMU_INVALID, ENGINE_PRESSURE
+  EXPECT_GE(kind(msgs::EventKind::kFaultCleared), 1);
+  EXPECT_EQ(nack(msgs::NackReason::kInvalidInMode), 1);
+  EXPECT_EQ(nack(msgs::NackReason::kStaleSequence), 1);
+  EXPECT_EQ(nack(msgs::NackReason::kQueueFull), 1);
+  EXPECT_EQ(info(InfoCode::kImuDegraded), 1);
+  EXPECT_EQ(info(InfoCode::kHardImpact), 1);
+  EXPECT_GE(info(InfoCode::kTouchdown), 2);  // flight 1 (degraded) and flight 2 (abort)
+  EXPECT_TRUE(saw_abort);
+  EXPECT_TRUE(saw_landed_after_abort);
+  EXPECT_EQ(exec->counters().duplicate_frames, 1U);
+  EXPECT_EQ(exec->counters().stale_frames, 1U);
+  EXPECT_EQ(fc->mode(), msgs::FlightMode::kAbort);  // after the hard impact: never LANDED
+  EXPECT_EQ(exec->phase(), Executive::Phase::kLinger);
+  EXPECT_TRUE(transport->last<msgs::FswShutdownAck>().has_value());
 }
 
 }  // namespace

@@ -263,9 +263,9 @@ TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
   expect_soft_touchdown(r);
 }
 
-int count_info(const FlightResult& r, InfoCode code) {
+int count_info(const FlightResult& r, msgs::InfoCode code) {
   return static_cast<int>(std::count_if(r.events.begin(), r.events.end(), [&](const auto& e) {
-    return e.kind == msgs::EventKind::kInfo && e.code == static_cast<std::uint16_t>(code);
+    return e.kind == msgs::EventKind::kInfo && e.code == code;
   }));
 }
 
@@ -326,8 +326,8 @@ TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
     ASSERT_TRUE(plant.touched_down());
     EXPECT_TRUE(visited(r, FlightMode::kAbort));
     EXPECT_TRUE(r.landed);
-    EXPECT_EQ(count_info(r, InfoCode::kImuDegraded), 1);
-    EXPECT_EQ(count_info(r, InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kImuDegraded), 1);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
     EXPECT_TRUE(fc.faults().active(msgs::FaultCode::kImuInvalid));
     EXPECT_LT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
     EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
@@ -357,7 +357,7 @@ TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
       FlightMode::kDescent, FlightMode::kLanded, FlightMode::kIdle};
   EXPECT_EQ(r.modes, expected);
   EXPECT_FALSE(fc.faults().active(msgs::FaultCode::kImuInvalid));
-  EXPECT_EQ(count_info(r, InfoCode::kImuDegraded), 0);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kImuDegraded), 0);
   EXPECT_LT(r.hover_err_max_m, 0.1);
   EXPECT_LT(r.max_tilt_rad, 0.02);
   EXPECT_LT(r.touchdown_vz_mps, 0.65);
@@ -379,8 +379,8 @@ TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {
   EXPECT_GT(plant.touchdown_speed(), 10.0);
   EXPECT_FALSE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kAbort);
-  EXPECT_EQ(count_info(r, InfoCode::kHardImpact), 1);
-  EXPECT_EQ(count_info(r, InfoCode::kTouchdown), 0);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kTouchdown), 0);
   // Engine off after the impact.
   const msgs::ActuatorCommand last = fc.step(plant.sense(), plant.meta());
   EXPECT_FALSE(last.engine_on);

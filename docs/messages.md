@@ -5,27 +5,29 @@
 Generated from `interface/messages.toml`. Framing, timing and link behavior are in
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
-- Protocol version: `1`
-- Schema hash: `0xC7B1BB89D0C1C437`
+- Protocol version: `2`
+- Schema hash: `0x67B3B36258197D10`
 
 ## Packets
 
-| APID | Name | Type | Link | Packet bytes |
-|---|---|---|---|---|
-| `0x010` | [SimHello](#simhello) | TM | sim -> fsw (lockstep) | 59 |
-| `0x011` | [FswHelloAck](#fswhelloack) | TM | fsw -> sim (lockstep) | 35 |
-| `0x012` | [SimShutdown](#simshutdown) | TM | sim -> fsw (lockstep) | 33 |
-| `0x013` | [FswShutdownAck](#fswshutdownack) | TM | fsw -> sim (lockstep) | 40 |
-| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 159 |
-| `0x021` | [ActuatorCommand](#actuatorcommand) | TM | fsw -> sim (lockstep) | 50 |
-| `0x030` | [TruthState](#truthstate) | TM | sim -> ground (truth, optional) | 161 |
-| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 124 |
-| `0x101` | [TelemetryEvent](#telemetryevent) | TM | fsw -> ground (downlink) | 49 |
-| `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 37 |
+| APID | Name | Type | Link | Packet bytes | Enum decode |
+|---|---|---|---|---|---|
+| `0x010` | [SimHello](#simhello) | TM | sim -> fsw (lockstep) | 59 | strict |
+| `0x011` | [FswHelloAck](#fswhelloack) | TM | fsw -> sim (lockstep) | 35 | strict |
+| `0x012` | [SimShutdown](#simshutdown) | TM | sim -> fsw (lockstep) | 33 | strict |
+| `0x013` | [FswShutdownAck](#fswshutdownack) | TM | fsw -> sim (lockstep) | 40 |  |
+| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 159 |  |
+| `0x021` | [ActuatorCommand](#actuatorcommand) | TM | fsw -> sim (lockstep) | 50 | strict |
+| `0x030` | [TruthState](#truthstate) | TM | sim -> ground (truth, optional) | 161 |  |
+| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 124 | open |
+| `0x101` | [TelemetryEvent](#telemetryevent) | TM | fsw -> ground (downlink) | 49 | open |
+| `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 37 | strict |
+
+Enum decode (`enum_decode` in messages.toml, icd.md section 7): a `strict` decoder rejects a packet whose enum field holds an undefined value; an `open` decoder keeps the raw value and decodes the rest.
 
 ### SimHello
 
-APID `0x010`, link sim -> fsw (lockstep), payload 35 B, packet 59 B.
+APID `0x010`, link sim -> fsw (lockstep), payload 35 B, packet 59 B, enum decode strict.
 
 First packet of a run. Repeated every 100 ms until FswHelloAck arrives.
 
@@ -41,7 +43,7 @@ First packet of a run. Repeated every 100 ms until FswHelloAck arrives.
 
 ### FswHelloAck
 
-APID `0x011`, link fsw -> sim (lockstep), payload 11 B, packet 35 B.
+APID `0x011`, link fsw -> sim (lockstep), payload 11 B, packet 35 B, enum decode strict.
 
 fsw's answer to SimHello. Only status OK starts the run.
 
@@ -53,7 +55,7 @@ fsw's answer to SimHello. Only status OK starts the run.
 
 ### SimShutdown
 
-APID `0x012`, link sim -> fsw (lockstep), payload 9 B, packet 33 B.
+APID `0x012`, link sim -> fsw (lockstep), payload 9 B, packet 33 B, enum decode strict.
 
 End of run. Repeated every 100 ms (max 10) until FswShutdownAck arrives.
 
@@ -96,7 +98,7 @@ Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The second
 
 ### ActuatorCommand
 
-APID `0x021`, link fsw -> sim (lockstep), payload 26 B, packet 50 B.
+APID `0x021`, link fsw -> sim (lockstep), payload 26 B, packet 50 B, enum decode strict.
 
 fsw output for tick n, answering SensorFrame(n). Held by the sim until the next command.
 
@@ -126,7 +128,7 @@ Simulator ground truth at about 50 Hz, for the dashboard and post-run scoring. N
 
 ### TelemetryState
 
-APID `0x100`, link fsw -> ground (downlink), payload 100 B, packet 124 B.
+APID `0x100`, link fsw -> ground (downlink), payload 100 B, packet 124 B, enum decode open.
 
 Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 
@@ -152,7 +154,7 @@ Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 
 ### TelemetryEvent
 
-APID `0x101`, link fsw -> ground (downlink), payload 25 B, packet 49 B.
+APID `0x101`, link fsw -> ground (downlink), payload 25 B, packet 49 B, enum decode open.
 
 Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` are zero.
 
@@ -168,12 +170,12 @@ Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` a
 | 14 | `cmd_opcode` | `CommandOpcode` |  |  | CMD_ACK / CMD_NACK: opcode of the command. |
 | 15 | `cmd_source` | `CommandSource` |  |  | CMD_ACK / CMD_NACK: uplink or sequence file. |
 | 16 | `nack_reason` | `NackReason` |  |  | CMD_NACK: reason. |
-| 17 | `code` | `u32` |  |  | INFO: event code; otherwise 0. |
+| 17 | `code` | `InfoCode` |  |  | INFO: event code; NONE otherwise. |
 | 21 | `value` | `f32` |  |  | Optional numeric detail (for example the value that tripped a fault). |
 
 ### Command
 
-APID `0x180`, link ground -> fsw (uplink), payload 13 B, packet 37 B.
+APID `0x180`, link ground -> fsw (uplink), payload 13 B, packet 37 B, enum decode strict.
 
 Ground command. Arguments not used by the opcode must be zero.
 
@@ -274,6 +276,23 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
+
+### InfoCode
+
+Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here. Encoded as `u32`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | Not an INFO event (the code field of every other event kind). |
+| 1 | `BOOT_COMPLETE` | `BootComplete` | fsw initialization finished. value: command-sequence entries loaded. |
+| 2 | `LOCKSTEP_GAP` | `LockstepGap` | SensorFrame ticks were skipped. value: missing ticks. |
+| 3 | `TOUCHDOWN` | `Touchdown` | Touchdown confirmed within limits. value: vertical speed estimate [m/s]. |
+| 4 | `ENGINE_CUTOFF` | `EngineCutoff` | Engine commanded off after touchdown. value: base height [m]. |
+| 5 | `STALE_SENSOR_FRAME` | `StaleSensorFrame` | Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead. |
+| 6 | `HOVER_START` | `HoverStart` | Hover timer started. value: hover duration [s]. |
+| 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
+| 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
+| 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
 
 ### PacingMode
 

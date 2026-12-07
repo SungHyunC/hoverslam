@@ -46,7 +46,7 @@ std::vector<msgs::TelemetryEvent> drain(EventQueue& q) {
 TEST(EventQueue, FifoWithMonotonicIds) {
   EventQueue q;
   EXPECT_TRUE(q.empty());
-  q.info(InfoCode::kTouchdown, msgs::Severity::kInfo, 0.5F);
+  q.info(msgs::InfoCode::kTouchdown, msgs::Severity::kInfo, 0.5F);
   q.mode_change(msgs::FlightMode::kIdle, msgs::FlightMode::kArmed, msgs::Severity::kInfo);
   q.fault(msgs::FaultCode::kGnssLost, true, msgs::Severity::kError, 1.5F);
   q.fault(msgs::FaultCode::kGnssLost, false, msgs::Severity::kError, 0.0F);
@@ -56,7 +56,7 @@ TEST(EventQueue, FifoWithMonotonicIds) {
     EXPECT_EQ(events[i].event_id, i);
   }
   EXPECT_EQ(events[0].kind, EventKind::kInfo);
-  EXPECT_EQ(events[0].code, static_cast<std::uint32_t>(InfoCode::kTouchdown));
+  EXPECT_EQ(events[0].code, msgs::InfoCode::kTouchdown);
   EXPECT_EQ(events[1].kind, EventKind::kModeChange);
   EXPECT_EQ(events[1].mode_to, msgs::FlightMode::kArmed);
   EXPECT_EQ(events[2].kind, EventKind::kFaultRaised);
@@ -68,7 +68,7 @@ TEST(EventQueue, FifoWithMonotonicIds) {
 TEST(EventQueue, OverflowDropsOldestAndCounts) {
   EventQueue q;
   for (int i = 0; i < 40; ++i) {
-    q.info(InfoCode::kLockstepGap, msgs::Severity::kInfo, static_cast<float>(i));
+    q.info(msgs::InfoCode::kLockstepGap, msgs::Severity::kInfo, static_cast<float>(i));
   }
   EXPECT_EQ(q.size(), EventQueue::kCapacity);
   EXPECT_EQ(q.dropped(), 8);

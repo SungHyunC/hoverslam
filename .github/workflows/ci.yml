@@ -100,6 +100,7 @@ jobs:
           cache: npm
           cache-dependency-path: ground/web/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npm run build
 
   sil-hover:

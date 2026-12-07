@@ -15,9 +15,9 @@
 namespace hoverslam::msgs {
 
 /// meta.protocol_version of interface/messages.toml.
-inline constexpr std::uint16_t kProtocolVersion = 1;
+inline constexpr std::uint16_t kProtocolVersion = 2;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0xC7B1BB89D0C1C437ULL;
+inline constexpr std::uint64_t kSchemaHash = 0x67B3B36258197D10ULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -59,7 +59,7 @@ enum class FlightMode : std::uint8_t {
     case FlightMode::kLanded: return "LANDED";
     case FlightMode::kAbort: return "ABORT";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Ground command opcodes.
@@ -93,7 +93,7 @@ enum class CommandOpcode : std::uint8_t {
     case CommandOpcode::kLaunch: return "LAUNCH";
     case CommandOpcode::kAbort: return "ABORT";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Why a command was rejected.
@@ -127,7 +127,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kStaleSequence: return "STALE_SEQUENCE";
     case NackReason::kQueueFull: return "QUEUE_FULL";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Where a command entered flight software.
@@ -152,7 +152,7 @@ enum class CommandSource : std::uint8_t {
     case CommandSource::kUplink: return "UPLINK";
     case CommandSource::kSequence: return "SEQUENCE";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Discriminator for TelemetryEvent.
@@ -189,7 +189,7 @@ enum class EventKind : std::uint8_t {
     case EventKind::kCmdAck: return "CMD_ACK";
     case EventKind::kCmdNack: return "CMD_NACK";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Event severity.
@@ -223,7 +223,7 @@ enum class Severity : std::uint8_t {
     case Severity::kError: return "ERROR";
     case Severity::kCritical: return "CRITICAL";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_faults.
@@ -269,7 +269,56 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLockstepLost: return "LOCKSTEP_LOST";
     case FaultCode::kPropellantLow: return "PROPELLANT_LOW";
   }
-  return "?";
+  return "UNKNOWN";
+}
+
+/// Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here.
+enum class InfoCode : std::uint32_t {
+  kNone = 0,  ///< Not an INFO event (the code field of every other event kind).
+  kBootComplete = 1,  ///< fsw initialization finished. value: command-sequence entries loaded.
+  kLockstepGap = 2,  ///< SensorFrame ticks were skipped. value: missing ticks.
+  kTouchdown = 3,  ///< Touchdown confirmed within limits. value: vertical speed estimate [m/s].
+  kEngineCutoff = 4,  ///< Engine commanded off after touchdown. value: base height [m].
+  kStaleSensorFrame = 5,  ///< Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead.
+  kHoverStart = 6,  ///< Hover timer started. value: hover duration [s].
+  kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
+  kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
+  kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+};
+
+/// True if `value` is a defined InfoCode enumerator.
+[[nodiscard]] constexpr bool is_valid(InfoCode value) noexcept {
+  switch (value) {
+    case InfoCode::kNone:
+    case InfoCode::kBootComplete:
+    case InfoCode::kLockstepGap:
+    case InfoCode::kTouchdown:
+    case InfoCode::kEngineCutoff:
+    case InfoCode::kStaleSensorFrame:
+    case InfoCode::kHoverStart:
+    case InfoCode::kPropellantDescent:
+    case InfoCode::kHardImpact:
+    case InfoCode::kImuDegraded:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(InfoCode value) noexcept {
+  switch (value) {
+    case InfoCode::kNone: return "NONE";
+    case InfoCode::kBootComplete: return "BOOT_COMPLETE";
+    case InfoCode::kLockstepGap: return "LOCKSTEP_GAP";
+    case InfoCode::kTouchdown: return "TOUCHDOWN";
+    case InfoCode::kEngineCutoff: return "ENGINE_CUTOFF";
+    case InfoCode::kStaleSensorFrame: return "STALE_SENSOR_FRAME";
+    case InfoCode::kHoverStart: return "HOVER_START";
+    case InfoCode::kPropellantDescent: return "PROPELLANT_DESCENT";
+    case InfoCode::kHardImpact: return "HARD_IMPACT";
+    case InfoCode::kImuDegraded: return "IMU_DEGRADED";
+  }
+  return "UNKNOWN";
 }
 
 /// How the simulator paces wall-clock time.
@@ -294,7 +343,7 @@ enum class PacingMode : std::uint8_t {
     case PacingMode::kRealtime: return "REALTIME";
     case PacingMode::kAsFastAsPossible: return "AS_FAST_AS_POSSIBLE";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Result of the lockstep handshake, sent by fsw.
@@ -325,7 +374,7 @@ enum class HandshakeStatus : std::uint8_t {
     case HandshakeStatus::kSchemaMismatch: return "SCHEMA_MISMATCH";
     case HandshakeStatus::kRateUnsupported: return "RATE_UNSUPPORTED";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// Why the simulator is ending the run.
@@ -359,10 +408,11 @@ enum class ShutdownReason : std::uint8_t {
     case ShutdownReason::kVehicleLost: return "VEHICLE_LOST";
     case ShutdownReason::kSimError: return "SIM_ERROR";
   }
-  return "?";
+  return "UNKNOWN";
 }
 
 /// First packet of a run. Repeated every 100 ms until FswHelloAck arrives. Link: sim -> fsw (lockstep).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct SimHello {
   static constexpr std::string_view kName = "SimHello";
   static constexpr std::uint16_t kApid = 0x010;
@@ -433,6 +483,7 @@ constexpr void encode_into(const SimHello& msg, const PacketMeta& meta, std::spa
 }
 
 /// fsw's answer to SimHello. Only status OK starts the run. Link: fsw -> sim (lockstep).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct FswHelloAck {
   static constexpr std::string_view kName = "FswHelloAck";
   static constexpr std::uint16_t kApid = 0x011;
@@ -487,6 +538,7 @@ constexpr void encode_into(const FswHelloAck& msg, const PacketMeta& meta, std::
 }
 
 /// End of run. Repeated every 100 ms (max 10) until FswShutdownAck arrives. Link: sim -> fsw (lockstep).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct SimShutdown {
   static constexpr std::string_view kName = "SimShutdown";
   static constexpr std::uint16_t kApid = 0x012;
@@ -695,6 +747,7 @@ constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::
 }
 
 /// fsw output for tick n, answering SensorFrame(n). Held by the sim until the next command. Link: fsw -> sim (lockstep).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct ActuatorCommand {
   static constexpr std::string_view kName = "ActuatorCommand";
   static constexpr std::uint16_t kApid = 0x021;
@@ -850,6 +903,8 @@ constexpr void encode_into(const TruthState& msg, const PacketMeta& meta, std::s
 }
 
 /// Periodic vehicle state at 50 Hz (every 2nd fsw cycle). Link: fsw -> ground (downlink).
+/// Enum decode: open. decode() keeps an undefined enum value (check it with
+/// is_valid()) instead of returning kBadEnum.
 struct TelemetryState {
   static constexpr std::string_view kName = "TelemetryState";
   static constexpr std::uint16_t kApid = 0x100;
@@ -945,9 +1000,6 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
   }
   TelemetryState tmp{};
   tmp.mode = static_cast<FlightMode>(wire::get<std::uint8_t>(in, kHeaderSize + 0));
-  if (!is_valid(tmp.mode)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.active_faults = wire::get<std::uint32_t>(in, kHeaderSize + 1);
   tmp.position_est_m[0] = wire::get<float>(in, kHeaderSize + 5);
   tmp.position_est_m[1] = wire::get<float>(in, kHeaderSize + 9);
@@ -982,6 +1034,8 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
 }
 
 /// Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` are zero. Link: fsw -> ground (downlink).
+/// Enum decode: open. decode() keeps an undefined enum value (check it with
+/// is_valid()) instead of returning kBadEnum.
 struct TelemetryEvent {
   static constexpr std::string_view kName = "TelemetryEvent";
   static constexpr std::uint16_t kApid = 0x101;
@@ -1010,8 +1064,8 @@ struct TelemetryEvent {
   CommandSource cmd_source{};
   /// CMD_NACK: reason.
   NackReason nack_reason{};
-  /// INFO: event code; otherwise 0.
-  std::uint32_t code{};
+  /// INFO: event code; NONE otherwise.
+  InfoCode code{};
   /// Optional numeric detail (for example the value that tripped a fault).
   float value{};
 
@@ -1032,7 +1086,7 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
   wire::put(out, kHeaderSize + 14, static_cast<std::uint8_t>(msg.cmd_opcode));
   wire::put(out, kHeaderSize + 15, static_cast<std::uint8_t>(msg.cmd_source));
   wire::put(out, kHeaderSize + 16, static_cast<std::uint8_t>(msg.nack_reason));
-  wire::put(out, kHeaderSize + 17, msg.code);
+  wire::put(out, kHeaderSize + 17, static_cast<std::uint32_t>(msg.code));
   wire::put(out, kHeaderSize + 21, msg.value);
   wire::write_crc(out);
 }
@@ -1053,39 +1107,15 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
   TelemetryEvent tmp{};
   tmp.event_id = wire::get<std::uint32_t>(in, kHeaderSize + 0);
   tmp.kind = static_cast<EventKind>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
-  if (!is_valid(tmp.kind)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.severity = static_cast<Severity>(wire::get<std::uint8_t>(in, kHeaderSize + 5));
-  if (!is_valid(tmp.severity)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.mode_from = static_cast<FlightMode>(wire::get<std::uint8_t>(in, kHeaderSize + 6));
-  if (!is_valid(tmp.mode_from)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.mode_to = static_cast<FlightMode>(wire::get<std::uint8_t>(in, kHeaderSize + 7));
-  if (!is_valid(tmp.mode_to)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.fault = static_cast<FaultCode>(wire::get<std::uint16_t>(in, kHeaderSize + 8));
-  if (!is_valid(tmp.fault)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.cmd_seq = wire::get<std::uint32_t>(in, kHeaderSize + 10);
   tmp.cmd_opcode = static_cast<CommandOpcode>(wire::get<std::uint8_t>(in, kHeaderSize + 14));
-  if (!is_valid(tmp.cmd_opcode)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.cmd_source = static_cast<CommandSource>(wire::get<std::uint8_t>(in, kHeaderSize + 15));
-  if (!is_valid(tmp.cmd_source)) {
-    return DecodeError::kBadEnum;
-  }
   tmp.nack_reason = static_cast<NackReason>(wire::get<std::uint8_t>(in, kHeaderSize + 16));
-  if (!is_valid(tmp.nack_reason)) {
-    return DecodeError::kBadEnum;
-  }
-  tmp.code = wire::get<std::uint32_t>(in, kHeaderSize + 17);
+  tmp.code = static_cast<InfoCode>(wire::get<std::uint32_t>(in, kHeaderSize + 17));
   tmp.value = wire::get<float>(in, kHeaderSize + 21);
   msg = tmp;
   meta = tmp_meta;
@@ -1093,6 +1123,7 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
 }
 
 /// Ground command. Arguments not used by the opcode must be zero. Link: ground -> fsw (uplink).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct Command {
   static constexpr std::string_view kName = "Command";
   static constexpr std::uint16_t kApid = 0x180;

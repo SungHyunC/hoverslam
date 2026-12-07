@@ -106,7 +106,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 
   if (cycles_ == 0) {
     modes_.complete_boot(met_s, events_);
-    events_.info(InfoCode::kBootComplete, msgs::Severity::kInfo,
+    events_.info(msgs::InfoCode::kBootComplete, msgs::Severity::kInfo,
                  static_cast<float>(sequence_.size()));
   }
 
@@ -174,7 +174,8 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // IMU lost in flight: from now on the gimbal stays centred (see control()).
   const bool imu_invalid = faults_.active(msgs::FaultCode::kImuInvalid);
   if (imu_invalid && !imu_degraded_ && airborne) {
-    events_.info(InfoCode::kImuDegraded, msgs::Severity::kCritical, static_cast<float>(height));
+    events_.info(msgs::InfoCode::kImuDegraded, msgs::Severity::kCritical,
+                 static_cast<float>(height));
   }
   imu_degraded_ = imu_invalid && (airborne || imu_degraded_);
 
@@ -189,7 +190,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
       (fast_ground_contact || tipped_over || (touchdown && !touchdown_in_limits(fi.tilt_rad)))) {
     crashed_ = true;
     touchdown = false;
-    events_.info(InfoCode::kHardImpact, msgs::Severity::kCritical,
+    events_.info(msgs::InfoCode::kHardImpact, msgs::Severity::kCritical,
                  static_cast<float>(approach_vz_max_));
   }
 
@@ -207,15 +208,16 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   const FlightMode mode = modes_.mode();
   if (entered) {
     if (mode == FlightMode::kLanded) {
-      events_.info(InfoCode::kTouchdown, msgs::Severity::kInfo, static_cast<float>(vz));
-      events_.info(InfoCode::kEngineCutoff, msgs::Severity::kInfo, static_cast<float>(height));
+      events_.info(msgs::InfoCode::kTouchdown, msgs::Severity::kInfo, static_cast<float>(vz));
+      events_.info(msgs::InfoCode::kEngineCutoff, msgs::Severity::kInfo,
+                   static_cast<float>(height));
     }
     if (mode == FlightMode::kHover) {
-      events_.info(InfoCode::kHoverStart, msgs::Severity::kInfo,
+      events_.info(msgs::InfoCode::kHoverStart, msgs::Severity::kInfo,
                    static_cast<float>(modes_.hover_duration_s()));
     }
     if (mode == FlightMode::kDescent && mc.propellant_low) {
-      events_.info(InfoCode::kPropellantDescent, msgs::Severity::kWarning,
+      events_.info(msgs::InfoCode::kPropellantDescent, msgs::Severity::kWarning,
                    static_cast<float>(fi.propellant_kg));
     }
     if (mode == FlightMode::kAscent) {

@@ -91,10 +91,10 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 171 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 174 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
-| Ground station | 74, plus the dashboard's strict TypeScript build | `cargo test -p hs-ground` |
-| Message codecs and generator | 16 + 5, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
+| Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
+| Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner | 17 | `python3 -m unittest discover -s tools/sil` |
 | End to end | 10 SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` |
 

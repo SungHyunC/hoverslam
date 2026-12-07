@@ -1,20 +1,10 @@
 // Flight-mode timeline: one colored band per mode segment along MET.
 
-import type { FlightMode } from "./types";
-
-export const MODE_COLORS: Record<FlightMode, string> = {
-  BOOT: "#4b5563",
-  IDLE: "#6b7280",
-  ARMED: "#d29922",
-  ASCENT: "#4ea1ff",
-  HOVER: "#3fb950",
-  DESCENT: "#b48cff",
-  LANDED: "#8b98a5",
-  ABORT: "#f85149",
-};
+import { modeColor } from "./names";
+import type { FlightMode, WireName } from "./types";
 
 interface Segment {
-  mode: FlightMode;
+  mode: WireName<FlightMode>;
   start: number;
   end: number;
 }
@@ -34,7 +24,7 @@ export class ModeTimeline {
   }
 
   /** Records the mode seen at `met` (seconds). */
-  add(mode: FlightMode, met: number): void {
+  add(mode: WireName<FlightMode>, met: number): void {
     const last = this.segments[this.segments.length - 1];
     if (last && met < last.end) {
       // MET went backwards: the vehicle restarted. Start a fresh timeline.
@@ -76,7 +66,7 @@ export class ModeTimeline {
     for (const s of this.segments) {
       const x0 = x(s.start);
       const x1 = Math.max(x(s.end), x0 + 1);
-      g.fillStyle = MODE_COLORS[s.mode];
+      g.fillStyle = modeColor(s.mode);
       g.fillRect(x0, 4, x1 - x0, 30);
       const label = s.mode;
       if (x1 - x0 > g.measureText(label).width + 6) {

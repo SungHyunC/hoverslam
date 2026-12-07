@@ -206,6 +206,12 @@ impl<R: Read> RecordReader<R> {
         self.header
     }
 
+    /// Operator notice if the file was recorded with another packet schema
+    /// than this build's, `None` if they match. See [`schema_notice`].
+    pub fn schema_notice(&self, file: &Path) -> Option<String> {
+        schema_notice(file, self.header.schema_hash)
+    }
+
     /// Next record, `Ok(None)` at a clean end of file. A record cut short by
     /// a crash during recording also ends the file cleanly.
     pub fn next_record(&mut self) -> Result<Option<Record>, RecordingError> {
@@ -261,6 +267,24 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// What a schema mismatch means and what to do about it, or `None` if
+/// `recorded` is this build's `hs_msgs::SCHEMA_HASH`.
+pub fn schema_notice(file: &Path, recorded: u64) -> Option<String> {
+    let ours = hs_msgs::SCHEMA_HASH;
+    (recorded != ours).then(|| {
+        format!(
+            "{} was recorded with packet schema 0x{recorded:016X}, but this hs-ground decodes \
+             schema 0x{ours:016X} (protocol {}). Packets whose layout differs are counted as \
+             rejected and left out; enum values this build does not define are shown as \
+             UNKNOWN(n). To read the file exactly, use the hs-ground built from the commit \
+             that recorded it: `git log -S 0x{recorded:016X} --oneline -- docs/messages.md` \
+             names it.",
+            file.display(),
+            hs_msgs::PROTOCOL_VERSION,
+        )
+    })
 }
 
 #[cfg(test)]

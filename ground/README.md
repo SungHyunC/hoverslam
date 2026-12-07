@@ -46,7 +46,7 @@ With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 | `hs-ground live` | Telemetry + truth receive, command uplink, dashboard. Records to `runs/hs-ground-<unix>.hsrec` and logs every command state change to `runs/hs-ground-<unix>-commands.jsonl` (`--record-dir`, `--no-record`). |
 | `hs-ground record --out f.hsrec [--duration s]` | Headless recording, no uplink, no dashboard (CI). |
 | `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. |
-| `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`. |
+| `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`. Warns if the recording's schema hash differs from this build's, with the command that finds the matching build. |
 | `hs-ground cmd <noop\|arm\|disarm\|launch\|abort> [--target-altitude m] [--hover-duration s]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
 | `hs-ground fake-vehicle [--script] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |
 
@@ -80,10 +80,20 @@ allowed.
   gimbaled thrust line.
 * **Throttle and gimbal** (commanded).
 * **Flight-mode timeline** along MET.
-* **Events**: mode changes, faults, command acks and nacks, by severity.
+* **Events**: mode changes, faults, command acks and nacks, and INFO events by
+  name (`HOVER_START`, `TOUCHDOWN`, `HARD_IMPACT`, ...; the codes are the
+  `InfoCode` enum, [`docs/icd.md`](../docs/icd.md) §7.1), by severity. The JSON
+  and `events.csv` carry the name in `code`. Kind-specific fields appear only
+  for their kind: `code` for INFO, `mode_from`/`mode_to` for MODE_CHANGE,
+  `fault` for FAULT_*, `cmd_seq`/`cmd_opcode`/`cmd_source` for CMD_ACK and
+  CMD_NACK, `nack_reason` for CMD_NACK (absent in the JSON, empty in the CSV).
+  An enum value this build does not define (a newer fsw) is shown as
+  `UNKNOWN(n)` and counted as a decode warning; the packet is kept (ICD §7).
+
+  ![Events of a SIL flight with named INFO events (events panel expanded to show all 12) and the link panel with the decode-warning count](../docs/img/dashboard-event-names.jpg)
 * **Link**: AOS/LOS counts, time since the last packet, loss %, rejected
   datagrams by reason (CRC, size, header, enum/bool, unknown or misrouted
-  APID), lost events (`event_id` gaps) and events fsw dropped onboard, and per
+  APID), decode warnings (accepted packets with `UNKNOWN(n)` enum values), lost events (`event_id` gaps) and events fsw dropped onboard, and per
   APID the rate, received, lost, reordered and duplicate counts.
 * **Commands**: ARM, DISARM, LAUNCH (target altitude, hover duration), NOOP and
   a two-click ABORT. Buttons valid in the current flight mode are highlighted;
@@ -110,7 +120,7 @@ The protocol logic is sans-IO and unit tested without sockets or clocks:
 
 | Module | Role |
 |---|---|
-| `telemetry::Processor` | Strict decode via `hs_msgs::decode_any`, port/APID check, per-APID sequence tracking, event-id gaps, link monitors. Takes `(source, rx time, bytes)`, returns updates. |
+| `telemetry::Processor` | Decode via `hs_msgs::decode_any` (enum policy per message, ICD §7; undefined values of the open downlink counted as warnings), port/APID check, per-APID sequence tracking, event-id gaps, link monitors. Takes `(source, rx time, bytes)`, returns updates. |
 | `seq::SequenceTracker` | 14-bit sequence accounting with wrap: gaps count as lost; a missing count that arrives later moves from lost to reordered; repeats are duplicates; a jump far backwards resyncs (sender restart). |
 | `link::LinkMonitor` | AOS on the first valid packet; LOS when nothing valid arrives for 500 ms (25 frames at 50 Hz). |
 | `command::CommandManager` | First `cmd_seq` = `last_cmd_seq + 1` from the first telemetry; ICD argument checks before uplink; matches `CMD_ACK`/`CMD_NACK` (source `UPLINK`) by `cmd_seq`; retransmits the identical bytes after 500 ms, 3 times, then reports `TIMED_OUT`; marks a timed-out command as processed only if `last_cmd_seq` later equals its `cmd_seq`. One command is outstanding at a time, so a lost ack is answered by fsw's re-ack of the same `cmd_seq`; others are refused with `BUSY` until it completes, except ABORT, which pre-empts it (`SUPERSEDED`). A `STALE_SEQUENCE` answer to a retransmission means the outcome is lost (`UNKNOWN`). |
@@ -138,9 +148,19 @@ argument ranges, `QUEUE_FULL` beyond 8, re-ack of a repeated `cmd_seq`,
 ticks, MET and per-APID sequence counts. It is a test double, not guidance:
 the profile only needs to look plausible.
 
+## Format changes
+
+* Protocol 2 (`InfoCode`): the `events.csv` `code` column holds names
+  (`BOOT_COMPLETE`, `HARD_IMPACT`, ...) instead of the integers protocol 1
+  wrote, and is empty for events other than INFO; the other kind-specific
+  columns are likewise empty where they do not apply. Scripts that read the
+  numbers can map them with the table in [`docs/icd.md`](../docs/icd.md) §7.1.
+  A protocol 1 recording still exports (the wire layout did not change, so
+  its codes get the same names), with the schema-mismatch warning.
+
 ## Tests
 
-`cargo test -p hs-ground` (74 tests, about 3 s):
+`cargo test -p hs-ground` (81 tests, about 3 s):
 
 | Area | Tests |
 |---|---|
@@ -149,11 +169,12 @@ the profile only needs to look plausible.
 | Link | AOS, LOS exactly after the timeout, re-acquisition, LOS discovered at the next packet in a replay. |
 | Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation, JSON parsing. |
 | Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`. |
+| Event names | INFO events are described by their `InfoCode` name (all nine); an undefined code (10, 255) with a valid CRC is kept, shown as `UNKNOWN(n)` in the JSON, text and CSV, re-encodes to the same bytes and counts as a decode warning, not a rejection; an undefined event kind shows every field; each kind-specific field appears only for its kind; undefined fault bits are named `UNKNOWN(code)`; the recording schema-mismatch notice names both hashes and how to find the matching build. |
 | Recording and replay | Round trip, truncated tails, bad headers; processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
 | End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), Ctrl-C-equivalent shutdown flushing every received record to the recording. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
 
-The web dashboard is type-checked (`strict`) and built in CI (`npm run build`).
+The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`.
 
 ## Measured (WSL 2, Ubuntu 24.04, release build, loopback)
 

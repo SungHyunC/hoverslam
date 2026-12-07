@@ -91,7 +91,7 @@ async fn ack_nack_and_launch() {
         .await
         .unwrap();
     assert_eq!(r.status, CommandStatus::Nacked);
-    assert_eq!(r.nack_reason, Some("INVALID_IN_MODE"));
+    assert_eq!(r.nack_reason.as_deref(), Some("INVALID_IN_MODE"));
     assert_eq!(r.cmd_seq, 1, "session starts at last_cmd_seq + 1");
 
     let r = s

@@ -52,7 +52,7 @@ class FlightComputer {
   /// Executive-detected faults (LOOP_OVERRUN is passed through step via timing).
   void set_fault(msgs::FaultCode code, bool active, float value) noexcept;
   void set_timing(const CycleTiming& timing) noexcept { timing_ = timing; }
-  void info_event(InfoCode code, msgs::Severity severity, float value) noexcept {
+  void info_event(msgs::InfoCode code, msgs::Severity severity, float value) noexcept {
     events_.info(code, severity, value);
   }
 

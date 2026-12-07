@@ -14,8 +14,11 @@ fn scalar_type(schema: &Schema, s: &Scalar) -> String {
     }
 }
 
-fn field_type(schema: &Schema, f: &Field) -> String {
-    let base = scalar_type(schema, &f.scalar);
+fn field_type(schema: &Schema, m: &Message, f: &Field) -> String {
+    let base = match &f.scalar {
+        Scalar::Enum(i) if m.is_open() => format!("Open<{}>", schema.enums[*i].name),
+        s => scalar_type(schema, s),
+    };
     match f.array {
         Some(n) => format!("[{base}; {n}]"),
         None => base,
@@ -52,10 +55,14 @@ fn encode_elem(f: &Field, expr: &str, off: usize) -> String {
     }
 }
 
-fn decode_elem(schema: &Schema, f: &Field, off: usize) -> String {
+fn decode_elem(schema: &Schema, m: &Message, f: &Field, off: usize) -> String {
     match &f.scalar {
         Scalar::Prim(Prim::Bool) => format!("get_bool(p, {off})?"),
         Scalar::Prim(prim) => format!("{}::from_be_bytes(take(p, {off}))", prim.name()),
+        Scalar::Enum(i) if m.is_open() => {
+            let repr = schema.enum_reprs[*i].name();
+            format!("Open::from_repr({repr}::from_be_bytes(take(p, {off})))")
+        }
         Scalar::Enum(i) => {
             let repr = schema.enum_reprs[*i].name();
             format!(
@@ -73,7 +80,7 @@ pub fn generated_rs(schema: &Schema) -> String {
         "//! Packet types of every hoverslam link (see docs/icd.md and docs/messages.md).\n\n",
     );
     o.push_str(
-        "use crate::wire::{get_bool, put, take, DecodeError, Message, PacketMeta, PacketType};\n\n",
+        "use crate::wire::{\n    get_bool, put, take, DecodeError, Message, Open, PacketMeta, PacketType, WireEnum,\n};\n\n",
     );
     let _ = writeln!(o, "/// `meta.protocol_version` of interface/messages.toml.");
     let _ = writeln!(
@@ -147,6 +154,17 @@ pub fn generated_rs(schema: &Schema) -> String {
         o.push_str("        }\n    }\n}\n\n");
         let _ = writeln!(o, "impl core::fmt::Display for {} {{", e.name);
         o.push_str("    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {\n        f.write_str(self.name())\n    }\n}\n\n");
+        let _ = writeln!(o, "impl WireEnum for {} {{", e.name);
+        let _ = writeln!(o, "    type Repr = {r};\n");
+        let _ = writeln!(
+            o,
+            "    fn to_repr(self) -> {r} {{\n        Self::to_repr(self)\n    }}\n"
+        );
+        let _ = writeln!(
+            o,
+            "    fn from_repr(value: {r}) -> Option<Self> {{\n        Self::from_repr(value)\n    }}\n"
+        );
+        o.push_str("    fn name(self) -> &'static str {\n        Self::name(self)\n    }\n}\n\n");
     }
 
     for m in &schema.messages {
@@ -167,6 +185,18 @@ pub fn generated_rs(schema: &Schema) -> String {
         let _ = writeln!(
             o,
             "            Self::{0}(_) => <{0} as Message>::NAME,",
+            m.name
+        );
+    }
+    o.push_str("        }\n    }\n\n");
+    o.push_str(
+        "    /// Enum fields holding a value the schema does not define (open messages only).\n",
+    );
+    o.push_str("    pub fn unknown_enum_values(&self) -> usize {\n        match self {\n");
+    for m in &schema.messages {
+        let _ = writeln!(
+            o,
+            "            Self::{}(m) => m.unknown_enum_values(),",
             m.name
         );
     }
@@ -191,17 +221,18 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
     let n = &m.name;
     let _ = writeln!(
         o,
-        "/// {}\n///\n/// Link: {}. APID 0x{:03X}, {} bytes.",
+        "/// {}\n///\n/// Link: {}. APID 0x{:03X}, {} bytes. Enum decode: {}.",
         m.doc,
         m.link,
         m.apid,
-        m.packet_size()
+        m.packet_size(),
+        m.enum_decode.name()
     );
     let _ = writeln!(o, "#[derive(Debug, Clone, Copy, PartialEq, Default)]");
     let _ = writeln!(o, "pub struct {n} {{");
     for f in &m.fields {
         let _ = writeln!(o, "    /// {}", doc_line(f));
-        let _ = writeln!(o, "    pub {}: {},", f.name, field_type(schema, f));
+        let _ = writeln!(o, "    pub {}: {},", f.name, field_type(schema, m, f));
     }
     o.push_str("}\n\n");
 
@@ -232,7 +263,7 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
         match f.array {
             Some(count) => {
                 let elems: Vec<String> = (0..count)
-                    .map(|i| decode_elem(schema, f, f.offset + i * f.elem_size))
+                    .map(|i| decode_elem(schema, m, f, f.offset + i * f.elem_size))
                     .collect();
                 let _ = writeln!(o, "            {}: [", f.name);
                 for e in elems {
@@ -245,12 +276,30 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
                     o,
                     "            {}: {},",
                     f.name,
-                    decode_elem(schema, f, f.offset)
+                    decode_elem(schema, m, f, f.offset)
                 );
             }
         }
     }
-    o.push_str("        })\n    }\n}\n\n");
+    o.push_str("        })\n    }\n");
+    if m.is_open() {
+        o.push_str("\n    fn unknown_enum_values(&self) -> usize {\n        let mut n = 0;\n");
+        for f in m
+            .fields
+            .iter()
+            .filter(|f| matches!(f.scalar, Scalar::Enum(_)))
+        {
+            for i in 0..f.count() {
+                let expr = match f.array {
+                    Some(_) => format!("self.{}[{i}]", f.name),
+                    None => format!("self.{}", f.name),
+                };
+                let _ = writeln!(o, "        n += usize::from(!{expr}.is_known());");
+            }
+        }
+        o.push_str("        n\n    }\n");
+    }
+    o.push_str("}\n\n");
 
     let _ = writeln!(o, "impl {n} {{");
     let _ = writeln!(o, "    /// Encodes into a fixed-size packet buffer.");
@@ -264,11 +313,16 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
     o.push_str("        let _ = self.encode_into(meta, &mut buf);\n        buf\n    }\n}\n\n");
 }
 
-fn value_literal(schema: &Schema, f: &Field, v: Value) -> String {
+fn value_literal(schema: &Schema, m: &Message, f: &Field, v: Value) -> String {
     match (&f.scalar, v) {
         (Scalar::Enum(i), Value::Variant(idx)) => {
             let e = &schema.enums[*i];
-            format!("{}::{}", e.name, camel(&e.variants[idx].name))
+            let lit = format!("{}::{}", e.name, camel(&e.variants[idx].name));
+            if m.is_open() {
+                format!("Open::Known({lit})")
+            } else {
+                lit
+            }
         }
         (Scalar::Prim(p), Value::Unsigned(u)) => format!("0x{u:X}_{}", p.name()),
         (Scalar::Prim(p), Value::Signed(i)) => format!("-0x{:X}_{}", i.unsigned_abs(), p.name()),
@@ -294,7 +348,10 @@ pub fn golden_rs(schema: &Schema, goldens: &[Golden]) -> String {
         o.push_str("    Golden {\n");
         let _ = writeln!(o, "        sample: {} {{", m.name);
         for (f, vals) in m.fields.iter().zip(&g.values) {
-            let lits: Vec<String> = vals.iter().map(|v| value_literal(schema, f, *v)).collect();
+            let lits: Vec<String> = vals
+                .iter()
+                .map(|v| value_literal(schema, m, f, *v))
+                .collect();
             match f.array {
                 Some(_) => {
                     let _ = writeln!(o, "            {}: [{}],", f.name, lits.join(", "));

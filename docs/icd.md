@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Baseline for stage 1 (hover demo) |
-| Protocol version | 1 (`meta.protocol_version` in `interface/messages.toml`) |
+| Protocol version | 2 (`meta.protocol_version` in `interface/messages.toml`); 2 made `TelemetryEvent.code` the `InfoCode` enum and the downlink messages decode enums open (section 7) |
 | Packet definitions | [`interface/messages.toml`](../interface/messages.toml) (normative), [messages.md](messages.md) (generated field tables) |
 | Parties | `hs-sim` (simulator, Rust), `hs-fsw` (flight software, C++), `hs-ground` (ground station, Rust + web dashboard) |
 
@@ -253,11 +253,71 @@ both modes.
   `event_id` increments by one per event so the ground can detect gaps.
 * Events: mode transitions (`MODE_CHANGE`), fault raise/clear (`FAULT_RAISED`,
   `FAULT_CLEARED`), command acks and nacks (`CMD_ACK`, `CMD_NACK`), and
-  informational events (`INFO` with a `code`).
+  informational events (`INFO` with a `code`). Every code is an enum in
+  `messages.toml` (section 7.1), so the ground can name each event.
+* **Undefined enum values.** Every message declares `enum_decode` in
+  `messages.toml`, and msggen generates the matching Rust and C++ decoders:
+  * `open`: `TelemetryState` and `TelemetryEvent`, the downlink the ground
+    only displays. A decoder keeps an enum value the schema does not define
+    (for example an `InfoCode` added by a newer fsw), decodes the rest of the
+    packet and re-encodes it unchanged; framing, CRC and bool checks still
+    apply. hs-ground shows the value as `UNKNOWN(n)`, with `n` the decimal
+    wire value, in its log, CSV export and dashboard, and counts it as a
+    decode warning (`warnings` in the link statistics), never as a rejected
+    packet.
+  * `strict` (the default): `Command` and every sim ↔ fsw lockstep message,
+    whose values drive behaviour. A packet with an undefined value is
+    rejected (`BadEnum`) like a CRC error and counted as a decode error. fsw
+    drops such a `Command` without a nack (section 8.2); in lockstep the
+    retransmission and timeout rules of section 6.3 apply, so a persistent
+    mismatch ends the run. msggen refuses `open` on a telecommand.
+
+  `TruthState` has no enum fields. Changing a message's `enum_decode`
+  changes the schema hash.
 * In as-fast-as-possible mode telemetry still carries simulated-time stamps;
   the ground records everything and can replay it at real speed.
 * `TruthState` (sim → ground, 50 Hz, optional) is ground truth for the dashboard
   and post-run scoring. It MUST NOT be sent to fsw.
+
+### 7.1 Event codes
+
+`TelemetryEvent.value` carries the detail listed here (0 where none is given).
+
+**INFO codes** (`InfoCode`, field `code`; `NONE` for every other event kind):
+
+| Code | Name | Severity | Sent when | `value` |
+|---|---|---|---|---|
+| 0 | `NONE` | | the event is not `INFO` | |
+| 1 | `BOOT_COMPLETE` | INFO | fsw finished initialization (with BOOT → IDLE) | command-sequence entries loaded |
+| 2 | `LOCKSTEP_GAP` | WARNING | `SensorFrame` ticks were skipped | missing ticks |
+| 3 | `TOUCHDOWN` | INFO | touchdown confirmed within the `vehicle.toml` limits | vertical speed estimate [m/s] |
+| 4 | `ENGINE_CUTOFF` | INFO | engine commanded off after touchdown | base height [m] |
+| 5 | `STALE_SENSOR_FRAME` | | reserved, not sent: fsw drops a stale frame and counts it | |
+| 6 | `HOVER_START` | INFO | the hover timer starts (ASCENT → HOVER) | hover duration [s] |
+| 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
+| 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: sink rate or lateral speed in the last metre, or tilt at touchdown, over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Engine off, the mode stays ABORT and never becomes LANDED | peak sink rate in the last metre [m/s] |
+| 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model | base height when IMU_INVALID was raised [m] |
+
+**Fault codes** (`FaultCode`, field `fault` of `FAULT_RAISED` and
+`FAULT_CLEARED`; bit `code − 1` of `TelemetryState.active_faults`). Detection
+thresholds and responses belong to fsw (`docs/fsw/README.md`, FDIR). The
+Severity and `value` columns describe `FAULT_RAISED`. `FAULT_CLEARED` is
+always severity INFO, and its `value` is the same quantity at the moment the
+fault cleared:
+
+| Code | Name | Severity | Raised when | `value` |
+|---|---|---|---|---|
+| 1 | `IMU_INVALID` | CRITICAL | `imu_valid` false or non-finite for `imu_persist_cycles` consecutive cycles | consecutive bad cycles |
+| 2 | `GNSS_LOST` | ERROR | no new GNSS fix for longer than the allowed gap | seconds since the last fix |
+| 3 | `ALTIMETER_INVALID` | WARNING | altimeter invalid while airborne below its check height | base height [m] |
+| 4 | `ENGINE_PRESSURE` | CRITICAL | chamber pressure inconsistent with the commanded throttle | measured throttle [1] |
+| 5 | `ATTITUDE_LIMIT` | CRITICAL | tilt from vertical beyond the safety limit while airborne and the IMU is valid (without the IMU the tilt is not observable; `IMU_INVALID` covers it) | tilt [rad] |
+| 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget | |
+| 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
+| 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
+
+Codes are never reused (section 10); a new code is a new enum value and changes
+the schema hash.
 
 ## 8. Commanding (ground → fsw)
 

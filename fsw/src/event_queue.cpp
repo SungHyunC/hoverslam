@@ -66,11 +66,11 @@ void EventQueue::command_result(std::uint32_t cmd_seq, msgs::CommandOpcode opcod
   push(e);
 }
 
-void EventQueue::info(InfoCode code, msgs::Severity severity, float value) noexcept {
+void EventQueue::info(msgs::InfoCode code, msgs::Severity severity, float value) noexcept {
   msgs::TelemetryEvent e{};
   e.kind = msgs::EventKind::kInfo;
   e.severity = severity;
-  e.code = static_cast<std::uint32_t>(code);
+  e.code = code;
   e.value = value;
   push(e);
 }

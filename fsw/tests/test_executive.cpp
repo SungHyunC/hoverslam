@@ -191,7 +191,7 @@ TEST_F(ExecutiveTest, StaleFramesDroppedAndGapsReported) {
     msgs::PacketMeta m{};
     if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk &&
         e.kind == msgs::EventKind::kInfo &&
-        e.code == static_cast<std::uint32_t>(InfoCode::kLockstepGap)) {
+        e.code == msgs::InfoCode::kLockstepGap) {
       gap_event = true;
       EXPECT_FLOAT_EQ(e.value, 30.0F);
     }
@@ -236,6 +236,37 @@ TEST_F(ExecutiveTest, UplinkCommandAckedNextCycleAndBadPacketsDropped) {
   (void)cycle();
   (void)cycle();
   EXPECT_EQ(transport.last<msgs::TelemetryState>()->last_cmd_seq, 1U);
+}
+
+// Command decodes strict (docs/icd.md section 7): an opcode this build does not
+// define is rejected before it reaches the flight computer, like any other
+// undecodable command (section 8.2: dropped without a nack, counted).
+TEST_F(ExecutiveTest, UnknownOpcodeIsRejected) {
+  hello();
+  (void)cycle();
+  msgs::Command arm{};
+  arm.cmd_seq = 1;
+  arm.opcode = msgs::CommandOpcode::kArm;
+  msgs::Command::Buffer unknown = msgs::encode(arm, msgs::PacketMeta{});
+  unknown[msgs::kHeaderSize + 4] = 0x7F;  // opcode, valid CRC
+  msgs::wire::write_crc(unknown);
+  transport.clear();
+  transport.inject(Link::kUplink, unknown);
+  EXPECT_FALSE(exec.poll_once().has_value());
+  EXPECT_EQ(exec.counters().decode_errors, 1U);
+  EXPECT_EQ(exec.counters().commands, 0U);
+  (void)cycle();
+  (void)cycle();
+  EXPECT_EQ(fc.mode(), FlightMode::kIdle);
+  for (std::size_t i = 0; i < transport.sent(); ++i) {
+    msgs::TelemetryEvent e{};
+    msgs::PacketMeta m{};
+    if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk) {
+      EXPECT_NE(e.kind, msgs::EventKind::kCmdAck);
+      EXPECT_NE(e.kind, msgs::EventKind::kCmdNack);
+    }
+  }
+  EXPECT_EQ(transport.last<msgs::TelemetryState>()->last_cmd_seq, 0U);
 }
 
 TEST_F(ExecutiveTest, InvalidCommandIsNacked) {

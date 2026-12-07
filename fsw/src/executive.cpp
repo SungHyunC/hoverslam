@@ -226,7 +226,7 @@ void Executive::on_sensor_frame(std::span<const std::uint8_t> datagram) noexcept
   const std::uint64_t expected = first_frame_ ? last_meta_.tick + divider_ : start_tick_;
   if (meta.tick > expected) {
     ++counters_.lockstep_gaps;
-    fc_->info_event(InfoCode::kLockstepGap, msgs::Severity::kWarning,
+    fc_->info_event(msgs::InfoCode::kLockstepGap, msgs::Severity::kWarning,
                     static_cast<float>(meta.tick - expected));
   }
   first_frame_ = true;

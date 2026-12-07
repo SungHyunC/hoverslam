@@ -219,7 +219,7 @@ pub struct CommandRecord {
     /// Round trip from first transmission to ack/nack, ms.
     pub latency_ms: Option<f64>,
     /// NACK reason name.
-    pub nack_reason: Option<&'static str>,
+    pub nack_reason: Option<String>,
     /// MET of the ack/nack event, s.
     pub ack_met_s: Option<f64>,
     /// For timed-out commands: telemetry showed `last_cmd_seq == cmd_seq`, so
@@ -405,7 +405,7 @@ impl CommandManager {
         meta: &PacketMeta,
         now: Duration,
     ) -> Option<CommandRecord> {
-        if !matches!(e.kind, EventKind::CmdAck | EventKind::CmdNack)
+        if !matches!(e.kind.known(), Some(EventKind::CmdAck | EventKind::CmdNack))
             || e.cmd_source != CommandSource::Uplink
         {
             return None;
@@ -418,7 +418,7 @@ impl CommandManager {
         {
             let mut f = self.in_flight.take()?;
             let r = &mut f.record;
-            if e.cmd_opcode.name() != r.opcode {
+            if e.cmd_opcode.name() != Some(r.opcode) {
                 tracing::warn!(
                     "ack for #{} echoes opcode {} but {} was sent",
                     r.cmd_seq,
@@ -426,17 +426,17 @@ impl CommandManager {
                     r.opcode
                 );
             }
-            match e.kind {
-                EventKind::CmdAck => r.status = CommandStatus::Acked,
+            match e.kind.known() {
+                Some(EventKind::CmdAck) => r.status = CommandStatus::Acked,
                 // A retransmission answered as stale: the original was
                 // processed or overtaken, but its answer was lost.
                 _ if e.nack_reason == hs_msgs::NackReason::StaleSequence && r.transmissions > 1 => {
                     r.status = CommandStatus::Unknown;
-                    r.nack_reason = Some(e.nack_reason.name());
+                    r.nack_reason = Some(e.nack_reason.to_string());
                 }
                 _ => {
                     r.status = CommandStatus::Nacked;
-                    r.nack_reason = Some(e.nack_reason.name());
+                    r.nack_reason = Some(e.nack_reason.to_string());
                 }
             }
             r.completed_s = Some(now.as_secs_f64());
@@ -455,7 +455,7 @@ impl CommandManager {
             r.status = CommandStatus::Acked;
         } else {
             r.status = CommandStatus::Nacked;
-            r.nack_reason = Some(e.nack_reason.name());
+            r.nack_reason = Some(e.nack_reason.to_string());
         }
         r.ack_met_s = Some(ack_met_s);
         r.latency_ms = Some((now.as_secs_f64() - r.submitted_s) * 1e3);
@@ -524,10 +524,10 @@ mod tests {
 
     fn reply(kind: EventKind, cmd_seq: u32, reason: NackReason) -> TelemetryEvent {
         TelemetryEvent {
-            kind,
+            kind: kind.into(),
             cmd_seq,
-            nack_reason: reason,
-            cmd_opcode: CommandOpcode::Arm,
+            nack_reason: reason.into(),
+            cmd_opcode: CommandOpcode::Arm.into(),
             ..Default::default()
         }
     }
@@ -600,7 +600,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r.status, CommandStatus::Nacked);
-        assert_eq!(r.nack_reason, Some("INVALID_IN_MODE"));
+        assert_eq!(r.nack_reason.as_deref(), Some("INVALID_IN_MODE"));
     }
 
     #[test]
@@ -608,7 +608,7 @@ mod tests {
         let mut m = started(0);
         m.submit(arm(), ms(0)).unwrap();
         let mut e = reply(EventKind::CmdAck, 1, NackReason::None);
-        e.cmd_source = CommandSource::Sequence;
+        e.cmd_source = CommandSource::Sequence.into();
         assert!(m.on_event(&e, &PacketMeta::default(), ms(10)).is_none());
         assert!(m.pending().is_some());
     }

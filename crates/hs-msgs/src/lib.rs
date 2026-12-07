@@ -25,6 +25,6 @@ pub mod wire;
 
 pub use generated::*;
 pub use wire::{
-    crc16_ccitt_false, peek_apid, BufferTooSmall, DecodeError, Message, PacketMeta, PacketType,
-    HEADER_SIZE, MAX_DATAGRAM_SIZE, PACKET_OVERHEAD,
+    crc16_ccitt_false, peek_apid, BufferTooSmall, DecodeError, Message, Open, PacketMeta,
+    PacketType, WireEnum, HEADER_SIZE, MAX_DATAGRAM_SIZE, PACKET_OVERHEAD,
 };

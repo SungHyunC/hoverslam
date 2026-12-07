@@ -2,7 +2,9 @@
 //!
 //! `export` decodes every record and writes `state.csv`, `events.csv`,
 //! `truth.csv` and `uplink.csv` into a directory. Rejected datagrams are
-//! counted, not exported.
+//! counted, not exported. Enum columns hold the ICD name, or `UNKNOWN(n)` for
+//! a value this build does not define; kind-specific event columns are empty
+//! for kinds they do not belong to (docs/icd.md section 7).
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -12,7 +14,7 @@ use hs_msgs::{decode_any, AnyPacket};
 
 use crate::recording::Record;
 use crate::vehicle::VehicleConfig;
-use crate::view::{describe_event, Attitude};
+use crate::view::{describe_event, Attitude, EventFields};
 
 /// Row counts written by [`export`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub struct ExportSummary {
     pub uplinks: u64,
     /// Records that failed to decode.
     pub rejected: u64,
+    /// Undefined enum values written as `UNKNOWN(n)` (open messages).
+    pub unknown_enum_values: u64,
 }
 
 const STATE_HEADER: &str =
@@ -83,6 +87,7 @@ pub fn export(
             sum.rejected += 1;
             continue;
         };
+        sum.unknown_enum_values += packet.unknown_enum_values() as u64;
         let head = format!(
             "{},{},{},{}",
             r.rx.as_secs_f64(),
@@ -122,20 +127,29 @@ pub fn export(
                 sum.states += 1;
             }
             AnyPacket::TelemetryEvent(e) => {
+                // Kind-specific columns are empty where they do not apply.
+                let f = EventFields::of(e.kind);
+                let when = |used: bool, v: &dyn std::fmt::Display| {
+                    if used {
+                        v.to_string()
+                    } else {
+                        String::new()
+                    }
+                };
                 writeln!(
                     events,
                     "{head},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     e.event_id,
                     e.kind,
                     e.severity,
-                    e.mode_from,
-                    e.mode_to,
-                    e.fault,
-                    e.cmd_seq,
-                    e.cmd_opcode,
-                    e.cmd_source,
-                    e.nack_reason,
-                    e.code,
+                    when(f.mode, &e.mode_from),
+                    when(f.mode, &e.mode_to),
+                    when(f.fault, &e.fault),
+                    when(f.cmd, &e.cmd_seq),
+                    when(f.cmd, &e.cmd_opcode),
+                    when(f.cmd, &e.cmd_source),
+                    when(f.nack, &e.nack_reason),
+                    when(f.code, &e.code),
                     e.value,
                     quote(&describe_event(&e)),
                 )?;

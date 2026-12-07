@@ -84,11 +84,11 @@ fn processing_is_deterministic() {
     let modes: Vec<_> = a
         .iter()
         .filter_map(|u| match u {
-            Update::Event(e) if e.kind == "MODE_CHANGE" => Some(e.mode_to),
+            Update::Event(e) if e.kind == "MODE_CHANGE" => e.mode_to.clone(),
             _ => None,
         })
         .collect();
-    assert!(modes.contains(&"HOVER"), "{modes:?}");
+    assert!(modes.iter().any(|m| m == "HOVER"), "{modes:?}");
     std::fs::remove_file(&path).ok();
 }
 
@@ -179,4 +179,76 @@ fn csv_export_has_every_packet() {
     assert!(events.contains("MODE_CHANGE"));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
+    use hs_msgs::{EventKind, FlightMode, Open, PacketMeta, TelemetryEvent};
+    let path = temp_path("unknown.hsrec");
+    let mut w = RecordWriter::create(&path).unwrap();
+    let info = TelemetryEvent {
+        event_id: 1,
+        kind: EventKind::Info.into(),
+        code: Open::Unknown(10),
+        value: 0.5,
+        ..Default::default()
+    };
+    let mode = TelemetryEvent {
+        event_id: 2,
+        kind: EventKind::ModeChange.into(),
+        mode_from: FlightMode::Idle.into(),
+        mode_to: FlightMode::Armed.into(),
+        ..Default::default()
+    };
+    for (i, e) in [info, mode].iter().enumerate() {
+        let meta = PacketMeta {
+            seq_count: i as u16,
+            ..Default::default()
+        };
+        w.write(
+            Duration::from_millis(i as u64),
+            Source::Telemetry,
+            &e.encode(&meta),
+        )
+        .unwrap();
+    }
+    w.into_inner().unwrap();
+    let reader = RecordReader::open(&path).unwrap();
+    assert_eq!(reader.schema_notice(&path), None);
+    let records = reader.read_all().unwrap();
+    let dir = temp_path("unknown-csv");
+    let s = hs_ground::csv::export(
+        &records,
+        &dir,
+        &hs_ground::vehicle::VehicleConfig::builtin(),
+    )
+    .unwrap();
+    assert_eq!((s.events, s.rejected, s.unknown_enum_values), (2, 0, 1));
+    let csv = std::fs::read_to_string(dir.join("events.csv")).unwrap();
+    let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
+    let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
+    let (code, mode_to, opcode) = (col("code"), col("mode_to"), col("cmd_opcode"));
+    assert_eq!(rows[1][code], "UNKNOWN(10)");
+    assert_eq!((rows[1][mode_to], rows[1][opcode]), ("", ""));
+    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(10) (value 0.500)");
+    assert_eq!((rows[2][code], rows[2][mode_to]), ("", "ARMED"));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn schema_mismatch_notice_says_what_and_how() {
+    let file = std::path::Path::new("runs/old.hsrec");
+    assert_eq!(
+        hs_ground::recording::schema_notice(file, hs_msgs::SCHEMA_HASH),
+        None
+    );
+    let n = hs_ground::recording::schema_notice(file, 0xC571_2E91_394D_3E46).unwrap();
+    assert!(n.contains("runs/old.hsrec"), "{n}");
+    assert!(n.contains("0xC5712E91394D3E46"), "{n}");
+    assert!(
+        n.contains(&format!("0x{:016X}", hs_msgs::SCHEMA_HASH)),
+        "{n}"
+    );
+    assert!(n.contains("git log -S 0xC5712E91394D3E46"), "{n}");
 }

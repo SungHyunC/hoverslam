@@ -67,15 +67,19 @@ fn golden_packets_decode() {
         match packet {
             AnyPacket::TelemetryState(s) => {
                 assert_eq!(json["type"], "state");
-                assert_eq!(json["mode"], s.mode.name());
+                assert_eq!(json["mode"], s.mode.to_string());
                 assert_eq!(json["last_cmd_seq"], s.last_cmd_seq);
                 assert_eq!(json["cycle_count"], s.cycle_count);
             }
             AnyPacket::TelemetryEvent(e) => {
                 assert_eq!(json["type"], "event");
                 assert_eq!(json["event_id"], e.event_id);
-                assert_eq!(json["kind"], e.kind.name());
-                assert_eq!(json["nack_reason"], e.nack_reason.name());
+                assert_eq!(json["kind"], e.kind.to_string());
+                if e.kind == hs_msgs::EventKind::CmdNack {
+                    assert_eq!(json["nack_reason"], e.nack_reason.to_string());
+                } else {
+                    assert!(json.get("nack_reason").is_none(), "{json}");
+                }
             }
             AnyPacket::TruthState(_) => assert_eq!(json["type"], "truth"),
             AnyPacket::Command(c) => {

@@ -23,7 +23,7 @@ pub fn messages_md(schema: &Schema) -> String {
     let _ = writeln!(o, "- Schema hash: `0x{:016X}`\n", schema.hash);
 
     o.push_str(
-        "## Packets\n\n| APID | Name | Type | Link | Packet bytes |\n|---|---|---|---|---|\n",
+        "## Packets\n\n| APID | Name | Type | Link | Packet bytes | Enum decode |\n|---|---|---|---|---|---|\n",
     );
     for m in &schema.messages {
         let pt = match m.packet_type {
@@ -32,25 +32,40 @@ pub fn messages_md(schema: &Schema) -> String {
         };
         let _ = writeln!(
             o,
-            "| `0x{:03X}` | [{}](#{}) | {pt} | {} | {} |",
+            "| `0x{:03X}` | [{}](#{}) | {pt} | {} | {} | {} |",
             m.apid,
             m.name,
             m.name.to_ascii_lowercase(),
             m.link,
-            m.packet_size()
+            m.packet_size(),
+            if m.has_enum() {
+                m.enum_decode.name()
+            } else {
+                ""
+            }
         );
     }
+    o.push_str(
+        "\nEnum decode (`enum_decode` in messages.toml, icd.md section 7): a `strict` \
+         decoder rejects a packet whose enum field holds an undefined value; an `open` \
+         decoder keeps the raw value and decodes the rest.\n",
+    );
     o.push('\n');
 
     for m in &schema.messages {
         let _ = writeln!(o, "### {}\n", m.name);
         let _ = writeln!(
             o,
-            "APID `0x{:03X}`, link {}, payload {} B, packet {} B.\n",
+            "APID `0x{:03X}`, link {}, payload {} B, packet {} B{}.\n",
             m.apid,
             m.link,
             m.payload_size,
-            m.packet_size()
+            m.packet_size(),
+            if m.has_enum() {
+                format!(", enum decode {}", m.enum_decode.name())
+            } else {
+                String::new()
+            }
         );
         let _ = writeln!(o, "{}\n", m.doc);
         o.push_str(

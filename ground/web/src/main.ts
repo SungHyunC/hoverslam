@@ -1,12 +1,391 @@
-// hoverslam dashboard placeholder. The live telemetry view arrives with the
-// ground-station work; hs-ground will serve decoded packets over WebSocket.
+// hoverslam ground-station dashboard: live plots, flight mode, events, link
+// statistics and the command panel, fed by hs-ground over WebSocket.
 
-const DASHBOARD_WS_PORT = 47280;
+import "./style.css";
 
-const app = document.querySelector<HTMLElement>("#app");
-if (app) {
-  app.innerHTML = `
-    <h1>hoverslam ground station</h1>
-    <p>Dashboard placeholder. Expecting hs-ground on ws://localhost:${DASHBOARD_WS_PORT}.</p>
-  `;
+import { drawAttitude } from "./attitude";
+import { LiveChart } from "./charts";
+import { Connection, defaultUrl, type ConnectionState } from "./connection";
+import { Series } from "./series";
+import { MODE_COLORS, ModeTimeline } from "./timeline";
+import type {
+  CommandMsg,
+  CommandRecord,
+  CommandRequest,
+  EventMsg,
+  FlightMode,
+  HelloMsg,
+  LinkState,
+  ServerMsg,
+  StateMsg,
+  StatsMsg,
+} from "./types";
+
+/** Points kept per chart: 10 minutes at 50 Hz. */
+const MAX_POINTS = 30_000;
+/** Visible MET window of the charts, seconds. */
+const WINDOW_S = 90;
+const MAX_EVENTS = 300;
+
+function $(id: string): HTMLElement {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`missing #${id}`);
+  return el;
 }
+
+function fmt(v: number, digits = 2): string {
+  return Number.isFinite(v) ? v.toFixed(digits) : "-";
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+// ---------------------------------------------------------------- data
+
+const altSeries = new Series(4, MAX_POINTS); // met, z, target, truth z
+const vzSeries = new Series(3, MAX_POINTS); // met, vz, truth vz
+const attSeries = new Series(4, MAX_POINTS); // met, tilt x, tilt y, tilt
+const thrSeries = new Series(4, MAX_POINTS); // met, throttle, gimbal x, gimbal y
+let truthZ = NaN;
+let truthVz = NaN;
+let lastStateRx = -Infinity;
+let lastState: StateMsg | null = null;
+let stationMode: HelloMsg["mode"] | null = null;
+const commands = new Map<number, CommandRecord>();
+const seenEvents = new Set<string>();
+
+// ---------------------------------------------------------------- views
+
+const charts = {
+  alt: new LiveChart(
+    $("chart-alt"),
+    {
+      title: "Altitude (CoM z, world)",
+      yLabel: "m",
+      lines: [
+        { label: "z est", color: "#4ea1ff", width: 2 },
+        { label: "target", color: "#3fb950", dash: [6, 4] },
+        { label: "z truth", color: "#8b98a5", dash: [2, 3] },
+      ],
+    },
+    altSeries,
+  ),
+  vz: new LiveChart(
+    $("chart-vz"),
+    {
+      title: "Vertical speed",
+      yLabel: "m/s",
+      lines: [
+        { label: "vz est", color: "#ffb347", width: 2 },
+        { label: "vz truth", color: "#8b98a5", dash: [2, 3] },
+      ],
+    },
+    vzSeries,
+  ),
+  att: new LiveChart(
+    $("chart-att"),
+    {
+      title: "Attitude (tilt from vertical)",
+      yLabel: "deg",
+      lines: [
+        { label: "about x", color: "#ff6b9a" },
+        { label: "about y", color: "#5fd38d" },
+        { label: "total", color: "#d6dde4", width: 2 },
+      ],
+    },
+    attSeries,
+  ),
+  thr: new LiveChart(
+    $("chart-thr"),
+    {
+      title: "Throttle and gimbal (commanded)",
+      yLabel: "throttle",
+      y2Label: "gimbal deg",
+      yRange: [0, 1.05],
+      lines: [
+        { label: "throttle", color: "#ffb347", width: 2 },
+        { label: "gimbal x", color: "#ff6b9a", scale: "y2" },
+        { label: "gimbal y", color: "#5fd38d", scale: "y2" },
+      ],
+    },
+    thrSeries,
+  ),
+};
+const timeline = new ModeTimeline($("timeline") as HTMLCanvasElement);
+const attCanvas = $("att-indicator") as HTMLCanvasElement;
+drawAttitude(attCanvas, 0, 0, [0, 0]);
+timeline.draw();
+
+function setBadge(id: string, text: string, cls: "ok" | "warn" | "bad" | "") {
+  const el = $(id);
+  el.textContent = text;
+  el.className = `badge ${cls}`;
+}
+
+function resetData(): void {
+  [altSeries, vzSeries, attSeries, thrSeries].forEach((s) => s.clear());
+  lastStateRx = -Infinity;
+  lastState = null;
+  commands.clear();
+  seenEvents.clear();
+  timeline.clear();
+  ($("events").querySelector("tbody") as HTMLElement).innerHTML = "";
+  renderCommands();
+}
+
+function onHello(m: HelloMsg): void {
+  resetData();
+  stationMode = m.mode;
+  const label = m.mode === "replay" ? `replay` : m.mode;
+  setBadge("station-mode", label, m.mode === "live" ? "ok" : "warn");
+  $("station-mode").title = `${m.recording ?? "not recording"}\nschema ${m.schema_hash}`;
+  updateButtons();
+}
+
+function onState(s: StateMsg): void {
+  // Backlog and live stream can overlap on connect: keep time monotonic.
+  if (s.rx_s <= lastStateRx) return;
+  lastStateRx = s.rx_s;
+  lastState = s;
+  const t = s.met_s;
+  altSeries.push([t, s.position_m[2], s.target_altitude_m > 0 ? s.target_altitude_m : NaN, truthZ]);
+  vzSeries.push([t, s.velocity_mps[2], truthVz]);
+  attSeries.push([t, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.attitude.tilt_deg]);
+  thrSeries.push([t, s.throttle, s.gimbal_deg[0], s.gimbal_deg[1]]);
+  timeline.add(s.mode, t);
+}
+
+function renderState(): void {
+  const s = lastState;
+  if (!s) return;
+  const mode = $("flight-mode");
+  mode.textContent = s.mode;
+  mode.style.background = MODE_COLORS[s.mode];
+  mode.style.color = "#0d1117";
+  $("met").textContent = `${fmt(s.met_s, 2)} s`;
+  $("ro-alt").textContent = `${fmt(s.position_m[2])} m`;
+  $("ro-vz").textContent = `${fmt(s.velocity_mps[2])} m/s`;
+  $("ro-thr").textContent = s.engine_on ? `${fmt(s.throttle * 100, 0)} %` : "off";
+  $("ro-tilt").textContent = `${fmt(s.attitude.tilt_deg)}°`;
+  $("ro-mass").textContent = `${fmt(s.mass_kg, 1)} kg`;
+  $("ro-exec").textContent = `${s.exec_time_last_us} / ${s.exec_time_max_us} µs`;
+  $("faults").textContent = s.faults.join(" ");
+  drawAttitude(attCanvas, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.gimbal_deg);
+  updateButtons();
+}
+
+function onEvent(e: EventMsg): void {
+  const key = `${e.event_id}:${e.tick}`;
+  if (seenEvents.has(key)) return;
+  seenEvents.add(key);
+  const body = $("events").querySelector("tbody") as HTMLElement;
+  const tr = document.createElement("tr");
+  tr.className = `sev-${e.severity}`;
+  tr.innerHTML = `<td class="num">${fmt(e.met_s, 2)}</td><td>${esc(e.severity)}</td><td>${esc(e.text)}</td>`;
+  body.prepend(tr);
+  while (body.childElementCount > MAX_EVENTS) body.lastElementChild?.remove();
+  if (e.kind === "MODE_CHANGE") timeline.add(e.mode_to, e.met_s);
+}
+
+function linkBadge(state: LinkState): void {
+  const map: Record<LinkState, ["ok" | "warn" | "bad", string]> = {
+    ACQUIRED: ["ok", "AOS"],
+    LOST: ["bad", "LOS"],
+    NO_SIGNAL: ["warn", "no signal"],
+  };
+  const [cls, text] = map[state];
+  setBadge("link", `link ${text}`, cls);
+}
+
+function onStats(s: StatsMsg): void {
+  linkBadge(s.telemetry.state);
+  const r = s.rejected;
+  const rejected = r.wrong_size + r.bad_header + r.unknown_apid + r.bad_crc + r.bad_value + r.unexpected_apid;
+  const since = s.telemetry.since_last_s;
+  const rows = s.apids
+    .map(
+      (a) =>
+        `<tr><td>${esc(a.name)}</td><td class="num">0x${a.apid.toString(16).padStart(3, "0")}</td>` +
+        `<td class="num">${a.rate_hz.toFixed(0)}</td><td class="num">${a.received}</td>` +
+        `<td class="num">${a.lost}</td><td class="num">${a.reordered}</td><td class="num">${a.duplicates}</td></tr>`,
+    )
+    .join("");
+  const received = s.apids.reduce((n, a) => n + a.received, 0);
+  const lost = s.apids.reduce((n, a) => n + a.lost, 0);
+  const lossPct = received + lost > 0 ? (100 * lost) / (received + lost) : 0;
+  $("linkstats").innerHTML = `
+    <div class="linkgrid">
+      <div><span>fsw downlink</span><b>${s.telemetry.state}</b></div>
+      <div><span>AOS / LOS</span><b>${s.telemetry.aos_count} / ${s.telemetry.los_count}</b></div>
+      <div><span>last packet</span><b>${since == null ? "-" : `${(since * 1000).toFixed(0)} ms ago`}</b></div>
+      <div><span>packet loss</span><b>${lossPct.toFixed(2)} %</b></div>
+      <div><span>datagrams</span><b>${s.datagrams}</b></div>
+      <div><span>rejected</span><b>${rejected} (CRC ${r.bad_crc})</b></div>
+      <div><span>events lost (link)</span><b>${s.events_lost}</b></div>
+      <div><span>events dropped (fsw)</span><b>${s.events_dropped_onboard}</b></div>
+      <div><span>sim truth</span><b>${s.truth.state}</b></div>
+      <div><span>bytes</span><b>${(s.bytes / 1024).toFixed(1)} KiB</b></div>
+    </div>
+    <table>
+      <thead><tr><th>APID</th><th class="num">id</th><th class="num">Hz</th><th class="num">rx</th>
+      <th class="num">lost</th><th class="num">reord</th><th class="num">dup</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+function onCommand(c: CommandMsg): void {
+  const prev = commands.get(c.cmd_seq);
+  // Final states win over late "pending" updates from the backlog.
+  if (prev && prev.status !== "PENDING" && c.status === "PENDING") return;
+  commands.set(c.cmd_seq, c);
+  renderCommands();
+  if (c.type === "command_sent") setCmdMsg(`sent ${c.opcode} as #${c.cmd_seq}`, false);
+}
+
+function renderCommands(): void {
+  const body = $("cmd-history").querySelector("tbody") as HTMLElement;
+  const list = [...commands.values()].sort((a, b) => b.cmd_seq - a.cmd_seq);
+  body.innerHTML = list
+    .map((c) => {
+      const args = c.opcode === "LAUNCH" ? `${c.target_altitude_m} m, ${c.hover_duration_s} s` : "";
+      const lat = c.latency_ms == null ? "" : `${c.latency_ms.toFixed(1)} ms`;
+      let detail = c.nack_reason ?? "";
+      if (c.status === "TIMED_OUT") {
+        detail = c.confirmed_by_telemetry ? "processed per last_cmd_seq (ack lost)" : "no ack";
+      }
+      return (
+        `<tr><td class="num">${c.cmd_seq}</td><td>${esc(c.opcode)}</td><td>${args}</td>` +
+        `<td class="st-${c.status}">${c.status}</td><td class="num">${c.transmissions}</td>` +
+        `<td class="num">${lat}</td><td>${esc(detail)}</td></tr>`
+      );
+    })
+    .join("");
+}
+
+// ---------------------------------------------------------------- commands
+
+const VALID_IN: Record<CommandRequest["opcode"], FlightMode[]> = {
+  NOOP: [...(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DESCENT", "LANDED", "ABORT"] as const)],
+  ARM: ["IDLE"],
+  DISARM: ["ARMED"],
+  LAUNCH: ["ARMED"],
+  ABORT: ["ASCENT", "HOVER", "DESCENT"],
+};
+
+let conn: Connection;
+let abortArmedUntil = 0;
+
+function setCmdMsg(text: string, err: boolean): void {
+  const el = $("cmd-msg");
+  el.textContent = text;
+  el.className = err ? "err" : "";
+}
+
+function updateButtons(): void {
+  const uplink = stationMode === "live" && conn?.isOpen;
+  document.querySelectorAll<HTMLButtonElement>("button[data-op]").forEach((b) => {
+    const op = b.dataset.op as CommandRequest["opcode"];
+    b.disabled = !uplink;
+    // Highlight what the current mode accepts; others can still be sent and
+    // will be nacked by fsw (INVALID_IN_MODE).
+    b.classList.toggle("valid", !!lastState && op !== "NOOP" && op !== "ABORT" && VALID_IN[op].includes(lastState.mode));
+  });
+}
+
+function sendCommand(op: CommandRequest["opcode"]): void {
+  const req: CommandRequest = { type: "command", opcode: op };
+  if (op === "LAUNCH") {
+    req.target_altitude_m = Number(($("target") as HTMLInputElement).value);
+    req.hover_duration_s = Number(($("hover") as HTMLInputElement).value);
+  }
+  if (!conn.send(req)) setCmdMsg("not connected", true);
+}
+
+document.querySelectorAll<HTMLButtonElement>("button[data-op]").forEach((b) => {
+  b.addEventListener("click", () => {
+    const op = b.dataset.op as CommandRequest["opcode"];
+    if (op === "ABORT") {
+      // Two-step: first click arms the button for 3 s.
+      const now = Date.now();
+      if (now > abortArmedUntil) {
+        abortArmedUntil = now + 3000;
+        b.classList.add("confirm");
+        b.textContent = "CONFIRM ABORT";
+        window.setTimeout(() => {
+          b.classList.remove("confirm");
+          b.textContent = "ABORT";
+        }, 3000);
+        return;
+      }
+      abortArmedUntil = 0;
+      b.classList.remove("confirm");
+      b.textContent = "ABORT";
+    }
+    sendCommand(op);
+  });
+});
+
+// ---------------------------------------------------------------- wiring
+
+let dirty = false;
+
+function onMessage(m: ServerMsg): void {
+  switch (m.type) {
+    case "hello":
+      onHello(m);
+      break;
+    case "state":
+      onState(m);
+      dirty = true;
+      break;
+    case "truth":
+      truthZ = m.position_m[2];
+      truthVz = m.velocity_mps[2];
+      break;
+    case "event":
+      onEvent(m);
+      break;
+    case "link":
+      if (m.link === "telemetry") linkBadge(m.transition === "AOS" ? "ACQUIRED" : "LOST");
+      break;
+    case "stats":
+      onStats(m);
+      break;
+    case "command":
+    case "command_sent":
+      onCommand(m);
+      break;
+    case "command_error":
+      setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
+      break;
+    case "uplink":
+      break;
+  }
+}
+
+function onConnState(s: ConnectionState): void {
+  setBadge("conn", s === "open" ? "connected" : s, s === "open" ? "ok" : s === "closed" ? "bad" : "warn");
+  updateButtons();
+}
+
+conn = new Connection(defaultUrl(window.location), { onMessage, onState: onConnState });
+
+/** Redraw at display rate, not at telemetry rate. */
+function frame(): void {
+  if (dirty) {
+    dirty = false;
+    const tEnd = altSeries.columns[0][altSeries.length - 1] ?? 0;
+    const tStart = altSeries.columns[0][0] ?? 0;
+    const range = { min: Math.max(tEnd - WINDOW_S, tStart), max: Math.max(tEnd, tStart + 1) };
+    charts.alt.update(altSeries);
+    charts.vz.update(vzSeries);
+    charts.att.update(attSeries);
+    charts.thr.update(thrSeries);
+    for (const c of Object.values(charts)) c.plot.setScale("x", range);
+    renderState();
+    timeline.draw();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);

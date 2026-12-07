@@ -6,7 +6,63 @@
     <title>hoverslam ground station</title>
   </head>
   <body>
-    <main id="app"></main>
+    <header class="topbar">
+      <div class="brand">hoverslam <span>ground</span></div>
+      <div class="badge" id="station-mode">-</div>
+      <div class="badge" id="conn">connecting</div>
+      <div class="badge" id="link">NO SIGNAL</div>
+      <div class="mode" id="flight-mode">-</div>
+      <div class="kv"><span>MET</span><b id="met">-</b></div>
+      <div class="kv"><span>alt z</span><b id="ro-alt">-</b></div>
+      <div class="kv"><span>v<sub>z</sub></span><b id="ro-vz">-</b></div>
+      <div class="kv"><span>throttle</span><b id="ro-thr">-</b></div>
+      <div class="kv"><span>tilt</span><b id="ro-tilt">-</b></div>
+      <div class="kv"><span>mass</span><b id="ro-mass">-</b></div>
+      <div class="kv"><span>GNC</span><b id="ro-exec">-</b></div>
+      <div class="faults" id="faults"></div>
+    </header>
+    <main class="grid">
+      <section class="panel"><div id="chart-alt"></div></section>
+      <section class="panel"><div id="chart-vz"></div></section>
+      <section class="panel attitude">
+        <div id="chart-att"></div>
+        <canvas id="att-indicator" width="200" height="210"></canvas>
+      </section>
+      <section class="panel"><div id="chart-thr"></div></section>
+      <section class="panel wide">
+        <h2>Flight-mode timeline</h2>
+        <canvas id="timeline" height="64"></canvas>
+      </section>
+      <section class="panel">
+        <h2>Events</h2>
+        <div class="scroll"><table id="events"><tbody></tbody></table></div>
+      </section>
+      <section class="panel">
+        <h2>Link</h2>
+        <div id="linkstats"></div>
+      </section>
+      <section class="panel wide">
+        <h2>Commands</h2>
+        <div class="cmd-row">
+          <button data-op="ARM">ARM</button>
+          <button data-op="DISARM">DISARM</button>
+          <label>target <input id="target" type="number" min="1" max="50" step="0.5" value="20" /> m</label>
+          <label>hover <input id="hover" type="number" min="0" max="60" step="0.5" value="10" /> s</label>
+          <button data-op="LAUNCH">LAUNCH</button>
+          <button data-op="NOOP" class="quiet">NOOP</button>
+          <button data-op="ABORT" class="danger">ABORT</button>
+          <span id="cmd-msg"></span>
+        </div>
+        <div class="scroll short">
+          <table id="cmd-history">
+            <thead>
+              <tr><th>seq</th><th>opcode</th><th>args</th><th>status</th><th>tx</th><th>latency</th><th>detail</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

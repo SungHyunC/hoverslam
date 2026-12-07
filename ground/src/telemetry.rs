@@ -1,0 +1,497 @@
+//! Telemetry ingest: strict decode through `hs-msgs`, per-APID sequence
+//! accounting, link status and event-gap detection.
+//!
+//! [`Processor`] is sans-IO: it takes raw datagrams with their receive time and
+//! returns [`Update`]s. The live station and replay feed it identically, so a
+//! replayed recording reproduces exactly the updates seen live.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+use hs_msgs::{decode_any, AnyPacket, DecodeError, Message, TelemetryEvent, TelemetryState};
+use serde::Serialize;
+
+use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
+use crate::seq::{SeqStats, SequenceTracker};
+use crate::view::{EventView, StateView, TruthView, UplinkView};
+
+/// Which socket a datagram came from (or went to).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`.
+    Telemetry,
+    /// sim truth port (+110): `TruthState`.
+    Truth,
+    /// A `Command` the ground station uplinked (recorded, not received).
+    Uplink,
+}
+
+impl Source {
+    /// Tag byte used in recordings.
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Telemetry => 0,
+            Self::Truth => 1,
+            Self::Uplink => 2,
+        }
+    }
+
+    /// Inverse of [`Source::tag`].
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Telemetry),
+            1 => Some(Self::Truth),
+            2 => Some(Self::Uplink),
+            _ => None,
+        }
+    }
+
+    /// Whether a decoded packet belongs on this link.
+    fn accepts(self, p: &AnyPacket) -> bool {
+        matches!(
+            (self, p),
+            (Self::Telemetry, AnyPacket::TelemetryState(_))
+                | (Self::Telemetry, AnyPacket::TelemetryEvent(_))
+                | (Self::Truth, AnyPacket::TruthState(_))
+                | (Self::Uplink, AnyPacket::Command(_))
+        )
+    }
+}
+
+/// Rejected datagrams by reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DecodeErrorCounts {
+    /// Wrong size for the APID, or shorter than a header.
+    pub wrong_size: u64,
+    /// Version, type, secondary-header flag, sequence flags or data length.
+    pub bad_header: u64,
+    /// Unknown APID.
+    pub unknown_apid: u64,
+    /// CRC mismatch.
+    pub bad_crc: u64,
+    /// Undefined enum value or bool other than 0/1.
+    pub bad_value: u64,
+    /// Valid packet of a type that does not belong on this port.
+    pub unexpected_apid: u64,
+}
+
+impl DecodeErrorCounts {
+    fn count(&mut self, e: DecodeError) {
+        match e {
+            DecodeError::WrongSize => self.wrong_size += 1,
+            DecodeError::BadVersion
+            | DecodeError::WrongPacketType
+            | DecodeError::NoSecondaryHeader
+            | DecodeError::BadSequenceFlags
+            | DecodeError::BadDataLength => self.bad_header += 1,
+            DecodeError::WrongApid => self.unknown_apid += 1,
+            DecodeError::BadCrc => self.bad_crc += 1,
+            DecodeError::BadEnum | DecodeError::BadBool => self.bad_value += 1,
+        }
+    }
+
+    /// Total rejected datagrams.
+    pub fn total(&self) -> u64 {
+        self.wrong_size
+            + self.bad_header
+            + self.unknown_apid
+            + self.bad_crc
+            + self.bad_value
+            + self.unexpected_apid
+    }
+}
+
+/// Per-APID statistics.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApidStats {
+    /// APID.
+    pub apid: u16,
+    /// Message name.
+    pub name: &'static str,
+    /// Sequence accounting.
+    #[serde(flatten)]
+    pub seq: SeqStats,
+    /// Packets received in the last second (receive time).
+    pub rate_hz: f64,
+}
+
+/// Link and decoding statistics snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkStats {
+    /// Snapshot time, seconds since start.
+    pub rx_s: f64,
+    /// fsw downlink status.
+    pub telemetry: LinkStatus,
+    /// sim truth link status.
+    pub truth: LinkStatus,
+    /// Datagrams received (valid or not).
+    pub datagrams: u64,
+    /// Bytes received.
+    pub bytes: u64,
+    /// Rejections by reason.
+    pub rejected: DecodeErrorCounts,
+    /// Per-APID accounting.
+    pub apids: Vec<ApidStats>,
+    /// Gaps in `TelemetryEvent.event_id` (events lost on the link).
+    pub events_lost: u64,
+    /// Events fsw dropped from its own queue (`TelemetryState.events_dropped`).
+    pub events_dropped_onboard: u16,
+}
+
+/// Something the dashboard (or a log) should know about.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Update {
+    /// Decoded `TelemetryState`.
+    State(StateView),
+    /// Decoded `TelemetryEvent`.
+    Event(EventView),
+    /// Decoded `TruthState`.
+    Truth(TruthView),
+    /// Uplinked `Command` (from a recording).
+    Uplink(UplinkView),
+    /// Link state change.
+    Link {
+        /// Which link.
+        link: Source,
+        /// `"AOS"` or `"LOS"`.
+        transition: &'static str,
+        /// When, seconds since start.
+        rx_s: f64,
+    },
+    /// Periodic statistics.
+    Stats(LinkStats),
+}
+
+/// Result of decoding one datagram, before the view is built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Decoded {
+    /// A `TelemetryState` with its header.
+    State(TelemetryState, hs_msgs::PacketMeta),
+    /// A `TelemetryEvent` with its header.
+    Event(TelemetryEvent, hs_msgs::PacketMeta),
+    /// Anything else that was accepted.
+    Other,
+}
+
+/// Stateful telemetry ingest.
+#[derive(Debug)]
+pub struct Processor {
+    telemetry_link: LinkMonitor,
+    truth_link: LinkMonitor,
+    seq: BTreeMap<u16, (&'static str, SequenceTracker, VecDeque<Duration>)>,
+    rejected: DecodeErrorCounts,
+    datagrams: u64,
+    bytes: u64,
+    last_event_id: Option<u32>,
+    events_lost: u64,
+    events_dropped_onboard: u16,
+}
+
+impl Default for Processor {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOS_TIMEOUT)
+    }
+}
+
+impl Processor {
+    /// New processor with the given loss-of-signal timeout for both links.
+    pub fn new(los_timeout: Duration) -> Self {
+        Self {
+            telemetry_link: LinkMonitor::new(los_timeout),
+            truth_link: LinkMonitor::new(los_timeout),
+            seq: BTreeMap::new(),
+            rejected: DecodeErrorCounts::default(),
+            datagrams: 0,
+            bytes: 0,
+            last_event_id: None,
+            events_lost: 0,
+            events_dropped_onboard: 0,
+        }
+    }
+
+    /// Rejection counters.
+    pub fn rejected(&self) -> DecodeErrorCounts {
+        self.rejected
+    }
+
+    /// Ingests one datagram received at `rx` on `source`. Appends updates to
+    /// `out` and returns the decoded packet (for command tracking).
+    pub fn ingest(
+        &mut self,
+        source: Source,
+        rx: Duration,
+        bytes: &[u8],
+        out: &mut Vec<Update>,
+    ) -> Option<Decoded> {
+        self.datagrams += 1;
+        self.bytes += bytes.len() as u64;
+        let (packet, meta) = match decode_any(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.rejected.count(e);
+                return None;
+            }
+        };
+        if !source.accepts(&packet) {
+            self.rejected.unexpected_apid += 1;
+            return None;
+        }
+        let apid = hs_msgs::peek_apid(bytes).unwrap_or_default();
+        let (_, tracker, times) = self
+            .seq
+            .entry(apid)
+            .or_insert_with(|| (packet.name(), SequenceTracker::new(), VecDeque::new()));
+        tracker.observe(meta.seq_count);
+        times.push_back(rx);
+        while times
+            .front()
+            .is_some_and(|t| rx.saturating_sub(*t) > Duration::from_secs(1))
+        {
+            times.pop_front();
+        }
+
+        let link = match source {
+            Source::Telemetry => Some(&mut self.telemetry_link),
+            Source::Truth => Some(&mut self.truth_link),
+            Source::Uplink => None,
+        };
+        if let Some(link) = link {
+            for t in link.on_valid(rx) {
+                out.push(link_update(source, t));
+            }
+        }
+
+        match packet {
+            AnyPacket::TelemetryState(s) => {
+                self.events_dropped_onboard = s.events_dropped;
+                out.push(Update::State(StateView::new(&s, &meta, rx)));
+                Some(Decoded::State(s, meta))
+            }
+            AnyPacket::TelemetryEvent(e) => {
+                if let Some(last) = self.last_event_id {
+                    let ahead = e.event_id.wrapping_sub(last);
+                    // Forward gaps only; a lower id means fsw restarted.
+                    if ahead > 1 && ahead < u32::MAX / 2 {
+                        self.events_lost += u64::from(ahead - 1);
+                    }
+                }
+                self.last_event_id = Some(e.event_id);
+                out.push(Update::Event(EventView::new(&e, &meta, rx)));
+                Some(Decoded::Event(e, meta))
+            }
+            AnyPacket::TruthState(t) => {
+                out.push(Update::Truth(TruthView::new(&t, &meta, rx)));
+                Some(Decoded::Other)
+            }
+            AnyPacket::Command(c) => {
+                out.push(Update::Uplink(UplinkView::new(&c, &meta, rx)));
+                Some(Decoded::Other)
+            }
+            _ => Some(Decoded::Other),
+        }
+    }
+
+    /// Checks link timeouts at `now`.
+    pub fn poll(&mut self, now: Duration, out: &mut Vec<Update>) {
+        if let Some(t) = self.telemetry_link.poll(now) {
+            out.push(link_update(Source::Telemetry, t));
+        }
+        if let Some(t) = self.truth_link.poll(now) {
+            out.push(link_update(Source::Truth, t));
+        }
+    }
+
+    /// Statistics snapshot at `now`.
+    pub fn stats(&self, now: Duration) -> LinkStats {
+        LinkStats {
+            rx_s: now.as_secs_f64(),
+            telemetry: self.telemetry_link.status(now),
+            truth: self.truth_link.status(now),
+            datagrams: self.datagrams,
+            bytes: self.bytes,
+            rejected: self.rejected,
+            apids: self
+                .seq
+                .iter()
+                .map(|(&apid, (name, t, times))| ApidStats {
+                    apid,
+                    name,
+                    seq: t.stats(),
+                    rate_hz: times
+                        .iter()
+                        .filter(|x| now.saturating_sub(**x) <= Duration::from_secs(1))
+                        .count() as f64,
+                })
+                .collect(),
+            events_lost: self.events_lost,
+            events_dropped_onboard: self.events_dropped_onboard,
+        }
+    }
+
+    /// Sequence stats for one message type.
+    pub fn seq_stats<M: Message>(&self) -> Option<SeqStats> {
+        self.seq.get(&M::APID).map(|(_, t, _)| t.stats())
+    }
+
+    /// Events lost on the link (event-id gaps).
+    pub fn events_lost(&self) -> u64 {
+        self.events_lost
+    }
+}
+
+fn link_update(link: Source, t: LinkTransition) -> Update {
+    let (transition, at) = match t {
+        LinkTransition::Aos(at) => ("AOS", at),
+        LinkTransition::Los(at) => ("LOS", at),
+    };
+    Update::Link {
+        link,
+        transition,
+        rx_s: at.as_secs_f64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hs_msgs::{EventKind, PacketMeta, TruthState};
+
+    fn state(seq: u16) -> Vec<u8> {
+        TelemetryState::default()
+            .encode(&PacketMeta {
+                seq_count: seq,
+                tick: u64::from(seq) * 20,
+                met_us: u64::from(seq) * 20_000,
+            })
+            .to_vec()
+    }
+
+    fn event(seq: u16, id: u32) -> Vec<u8> {
+        TelemetryEvent {
+            event_id: id,
+            kind: EventKind::Info,
+            ..Default::default()
+        }
+        .encode(&PacketMeta {
+            seq_count: seq,
+            ..Default::default()
+        })
+        .to_vec()
+    }
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    #[test]
+    fn bad_crc_is_rejected_and_counted() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        let mut b = state(0);
+        let last = b.len() - 1;
+        b[last] ^= 0xFF;
+        assert!(p.ingest(Source::Telemetry, ms(0), &b, &mut out).is_none());
+        assert!(out.is_empty(), "a bad packet produces no update and no AOS");
+        assert_eq!(p.rejected().bad_crc, 1);
+    }
+
+    #[test]
+    fn wrong_port_is_rejected() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        let t = TruthState::default().encode(&PacketMeta::default());
+        assert!(p.ingest(Source::Telemetry, ms(0), &t, &mut out).is_none());
+        assert_eq!(p.rejected().unexpected_apid, 1);
+        assert!(p.ingest(Source::Truth, ms(0), &t, &mut out).is_some());
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        p.ingest(Source::Telemetry, ms(0), &[1, 2, 3], &mut out);
+        p.ingest(
+            Source::Telemetry,
+            ms(0),
+            &[0x0F, 0xFF, 0xC0, 0, 0, 0],
+            &mut out,
+        );
+        let r = p.rejected();
+        assert_eq!(r.wrong_size, 1);
+        assert_eq!(r.unknown_apid, 1);
+        assert_eq!(r.total(), 2);
+    }
+
+    #[test]
+    fn loss_and_reorder_per_apid() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        for (i, s) in [0u16, 1, 3, 2, 6, 7].iter().enumerate() {
+            p.ingest(Source::Telemetry, ms(i as u64 * 20), &state(*s), &mut out);
+        }
+        // Event APID is tracked independently.
+        p.ingest(Source::Telemetry, ms(200), &event(0, 0), &mut out);
+        p.ingest(Source::Telemetry, ms(220), &event(1, 1), &mut out);
+        let s = p.seq_stats::<TelemetryState>().unwrap();
+        assert_eq!((s.received, s.lost, s.reordered), (6, 2, 1));
+        let e = p.seq_stats::<TelemetryEvent>().unwrap();
+        assert_eq!((e.received, e.lost), (2, 0));
+    }
+
+    #[test]
+    fn event_id_gaps_count_lost_events() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        for (seq, id) in [(0u16, 10u32), (1, 11), (2, 14), (3, 15)] {
+            p.ingest(Source::Telemetry, ms(0), &event(seq, id), &mut out);
+        }
+        assert_eq!(p.events_lost(), 2);
+    }
+
+    #[test]
+    fn link_aos_and_los() {
+        let mut p = Processor::new(ms(500));
+        let mut out = Vec::new();
+        p.ingest(Source::Telemetry, ms(100), &state(0), &mut out);
+        assert!(matches!(
+            out[0],
+            Update::Link {
+                transition: "AOS",
+                ..
+            }
+        ));
+        assert!(matches!(out[1], Update::State(_)));
+        out.clear();
+        p.poll(ms(700), &mut out);
+        assert_eq!(
+            out,
+            vec![Update::Link {
+                link: Source::Telemetry,
+                transition: "LOS",
+                rx_s: 0.6
+            }]
+        );
+        let st = p.stats(ms(700));
+        assert_eq!(st.telemetry.los_count, 1);
+        assert_eq!(st.truth.aos_count, 0);
+    }
+
+    #[test]
+    fn rate_counts_last_second() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        for i in 0..100u16 {
+            p.ingest(
+                Source::Telemetry,
+                ms(u64::from(i) * 20),
+                &state(i),
+                &mut out,
+            );
+        }
+        let st = p.stats(ms(99 * 20));
+        assert_eq!(st.apids[0].rate_hz, 51.0);
+        assert_eq!(st.apids[0].name, "TelemetryState");
+    }
+}

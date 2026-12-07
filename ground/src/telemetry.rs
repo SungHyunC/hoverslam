@@ -212,11 +212,78 @@ pub struct Processor {
     warnings: DecodeWarnings,
     datagrams: u64,
     bytes: u64,
-    last_event_id: Option<u32>,
-    events_lost: u64,
+    event_ids: EventIdTracker,
     events_dropped_onboard: u16,
     last_plan_id: Option<u32>,
     vehicle: VehicleConfig,
+}
+
+/// How many missing event ids are remembered for late (reordered) arrivals,
+/// and how far below the newest id an event may be before tracking resyncs.
+pub const EVENT_REORDER_WINDOW: u32 = 1024;
+/// An event whose header tick is this much older than the newest event's
+/// comes from a restarted fsw (ticks are 1 ms), not from link reordering.
+pub const EVENT_RESTART_TICKS: u64 = 1000;
+
+/// Counts `TelemetryEvent.event_id` gaps as lost events. Like
+/// [`SequenceTracker`], it only advances on forward progress and takes a
+/// missing id that arrives late back out of the lost count, so a reordered
+/// pair (10, 12, 11, 13) loses nothing. A restart of fsw (the tick goes back
+/// by more than [`EVENT_RESTART_TICKS`], or the id by more than the window)
+/// starts tracking over and keeps the count so far.
+#[derive(Debug, Clone, Default)]
+pub struct EventIdTracker {
+    newest: Option<(u32, u64)>,
+    missing: VecDeque<u32>,
+    lost: u64,
+}
+
+impl EventIdTracker {
+    /// Events currently counted as lost.
+    pub fn lost(&self) -> u64 {
+        self.lost
+    }
+
+    /// Records one event id with its header tick.
+    pub fn observe(&mut self, id: u32, tick: u64) {
+        let Some((newest, newest_tick)) = self.newest else {
+            self.newest = Some((id, tick));
+            return;
+        };
+        if tick.saturating_add(EVENT_RESTART_TICKS) < newest_tick {
+            // fsw restarted.
+            self.newest = Some((id, tick));
+            self.missing.clear();
+            return;
+        }
+        let ahead = id.wrapping_sub(newest);
+        if ahead == 0 {
+            return; // duplicate of the newest
+        }
+        if ahead < u32::MAX / 2 {
+            let gap = ahead - 1;
+            for m in gap.saturating_sub(EVENT_REORDER_WINDOW)..gap {
+                if self.missing.len() == EVENT_REORDER_WINDOW as usize {
+                    self.missing.pop_front();
+                }
+                self.missing
+                    .push_back(newest.wrapping_add(1).wrapping_add(m));
+            }
+            self.lost += u64::from(gap);
+            self.newest = Some((id, tick.max(newest_tick)));
+            return;
+        }
+        if let Some(pos) = self.missing.iter().position(|&m| m == id) {
+            self.missing.remove(pos);
+            self.lost -= 1;
+            return;
+        }
+        if newest.wrapping_sub(id) >= EVENT_REORDER_WINDOW {
+            self.newest = Some((id, tick));
+            self.missing.clear();
+        }
+        // Otherwise a duplicate of an id already seen.
+    }
 }
 
 impl Default for Processor {
@@ -243,8 +310,7 @@ impl Processor {
             warnings: DecodeWarnings::default(),
             datagrams: 0,
             bytes: 0,
-            last_event_id: None,
-            events_lost: 0,
+            event_ids: EventIdTracker::default(),
             events_dropped_onboard: 0,
             last_plan_id: None,
         }
@@ -334,14 +400,7 @@ impl Processor {
                 Some(Decoded::State(s, meta))
             }
             AnyPacket::TelemetryEvent(e) => {
-                if let Some(last) = self.last_event_id {
-                    let ahead = e.event_id.wrapping_sub(last);
-                    // Forward gaps only; a lower id means fsw restarted.
-                    if ahead > 1 && ahead < u32::MAX / 2 {
-                        self.events_lost += u64::from(ahead - 1);
-                    }
-                }
-                self.last_event_id = Some(e.event_id);
+                self.event_ids.observe(e.event_id, meta.tick);
                 out.push(Update::Event(EventView::new(&e, &meta, rx)));
                 Some(Decoded::Event(e, meta))
             }
@@ -413,7 +472,7 @@ impl Processor {
                         .count() as f64,
                 })
                 .collect(),
-            events_lost: self.events_lost,
+            events_lost: self.event_ids.lost(),
             events_dropped_onboard: self.events_dropped_onboard,
         }
     }
@@ -425,7 +484,7 @@ impl Processor {
 
     /// Events lost on the link (event-id gaps).
     pub fn events_lost(&self) -> u64 {
-        self.events_lost
+        self.event_ids.lost()
     }
 }
 
@@ -603,6 +662,48 @@ mod tests {
             p.ingest(Source::Telemetry, ms(0), &event(seq, id), &mut out);
         }
         assert_eq!(p.events_lost(), 2);
+    }
+
+    #[test]
+    fn reordered_events_are_not_lost() {
+        // 10, 12, 11, 13 used to count 11 as lost twice (review of PR #2).
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        for (seq, id) in [(0u16, 10u32), (1, 12), (2, 11), (3, 13)] {
+            p.ingest(Source::Telemetry, ms(0), &event(seq, id), &mut out);
+        }
+        assert_eq!(p.events_lost(), 0);
+        // Same packets swapped on the link: one reordered, nothing lost.
+        let mut p = Processor::default();
+        for (seq, id) in [(0u16, 10u32), (2, 12), (1, 11), (3, 13)] {
+            p.ingest(Source::Telemetry, ms(0), &event(seq, id), &mut out);
+        }
+        assert_eq!(p.events_lost(), 0);
+        let s = p.seq_stats::<TelemetryEvent>().unwrap();
+        assert_eq!((s.lost, s.reordered), (0, 1));
+    }
+
+    #[test]
+    fn event_id_tracker_late_duplicate_restart_and_wrap() {
+        let mut t = EventIdTracker::default();
+        let tick = 50_000;
+        for id in [10, 14, 12, 12, 13, 15] {
+            t.observe(id, tick + u64::from(id));
+        }
+        // 11 is still missing; 12 and 13 came late; the second 12 is a duplicate.
+        assert_eq!(t.lost(), 1);
+        // fsw restart (ticks start over): the new run's ids are tracked on
+        // their own; only its own gap (6..=15) counts, not the old run's ids.
+        for id in [0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20] {
+            t.observe(id, 100 + u64::from(id));
+        }
+        assert_eq!(t.lost(), 1 + 10);
+        // Late arrival across the u32 wrap.
+        let mut t = EventIdTracker::default();
+        for id in [u32::MAX, 1, 0] {
+            t.observe(id, 0);
+        }
+        assert_eq!(t.lost(), 0);
     }
 
     #[test]

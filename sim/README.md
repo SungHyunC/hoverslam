@@ -53,9 +53,14 @@ still exits 0; `summary.json` carries the verdict.
   max and min altitude, hover altitude error (mean, RMS, max over the whole
   HOVER segment and after the `hover_settle_s` transient), horizontal drift,
   touchdown (vertical and lateral speed, tilt, distance from the pad, per-limit
-  flags), propellant used and left, clamped-command counts, lockstep link
+  flags; every touchdown is assessed, bounces and hops included, and the
+  summary reports the latest one and the count), time in HOVER, propellant
+  used and left, clamped-command counts, lockstep link
   statistics and fsw's shutdown report (lockstep runs), and pass/fail flags.
-  Hover statistics use the mode fsw reports in `ActuatorCommand.mode`.
+  Hover statistics use the mode fsw reports in `ActuatorCommand.mode`. When
+  the mission has a hover, `hover_ok` requires HOVER to cover the commanded
+  hover duration (after the settling transient, within one fsw cycle) as well
+  as the error limit, so a flight software that skips or cuts the hover fails.
 
 ### Scenarios
 
@@ -119,7 +124,7 @@ required; every other key has a default, and unknown keys are errors.
 
 ## Tests
 
-`cargo test -p hs-sim` (part of `scripts/rust.sh` and CI): 74 tests, about 3 s
+`cargo test -p hs-sim` (part of `scripts/rust.sh` and CI): 78 tests, about 3 s
 in a debug build.
 
 | Suite | What it checks |
@@ -127,8 +132,8 @@ in a debug build.
 | `tests/physics.rs` | Free fall against the analytic solution (1e-9 m); fall with drag against the `tanh` terminal-velocity solution; thrust equal to weight is an equilibrium (no drift in 10 s); constant thrust against the rocket equation with gravity loss; mass stops at the dry mass; constant body rate gives `q0 ⊗ exp(ω t / 2)` (1e-10 rad); torque-free tumble conserves angular momentum and rotational energy (1e-10 relative); free fall conserves mechanical energy and horizontal momentum; drag only removes energy; gimbaled thrust gives the expected angular acceleration; inertia follows mass. |
 | `tests/ground.rs` | Rest on the pad without creep; soft touchdown assessed with the impact speed `√(2 g h)` and the run ends after 2 s settled; hard, lateral and tilted touchdowns are crashes; tip-over; out of bounds; duration limit. |
 | `tests/sensors.rs` | IMU white noise equals `N/√T` (2 %); turn-on bias spread equals the bias instability; bias random walk grows as `√t`; GNSS noise per axis, 10 Hz rate and 50 ms latency; altimeter noise, slant geometry, max range and invalid geometry; 1 g on the pad; noise scale 0 gives perfect sensors; chamber-pressure noise; seeding. |
-| `tests/runs.rs` | Standalone hover scenario passes; same seed gives a byte-identical truth log and a different seed does not; scripted open-loop profile; eight further seeds land safely. |
-| `tests/lockstep.rs` | Against a mock fsw on loopback UDP: one command per frame with per-APID sequence counts; lockstep run bit-identical to the same commands standalone; real-time pacing (1 s sim ≈ 1 s wall) gives the same trajectory as afap; a lost frame is retransmitted byte-identically; wrong-tick and garbage datagrams are dropped and counted; a silent fsw times out after 5 retransmissions (`FSW_TIMEOUT`, exit 4); `SimHello` repeats until acked; a refused handshake is a mismatch; no fsw is a handshake timeout. |
+| `tests/runs.rs` | Standalone hover scenario passes; same seed gives a byte-identical truth log and a different seed does not; scripted open-loop profile; eight further seeds land safely; a soft first contact followed by a hop that lands at 3.4 m/s fails the run; a flight computer that skips HOVER or reports it for only 5 of 10 s fails `hover_ok`, the full hover passes. |
+| `tests/lockstep.rs` | Against a mock fsw on loopback UDP: one command per frame with per-APID sequence counts; lockstep run bit-identical to the same commands standalone; real-time pacing (1 s sim takes at least 1 s wall) gives the same trajectory as afap; a lost frame is retransmitted byte-identically; wrong-tick and garbage datagrams are dropped and counted; a silent fsw times out after 5 retransmissions (`FSW_TIMEOUT`, exit 4); `SimHello` repeats until acked; a refused handshake is a mismatch; no fsw is a handshake timeout. |
 | `tests/cli.rs` | The binary: outputs, and exit codes 0, 2, 3 and 6. |
 | unit tests | quaternion algebra, RNG reference vector and moments, wind gust statistics, engine ignition, lag, clamping, rate limit and flameout, config and scenario validation. |
 

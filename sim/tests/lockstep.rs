@@ -1,6 +1,13 @@
 //! Lockstep protocol against a mock flight-software client on loopback UDP.
 //!
 //! Every test uses its own `port_base`, so they can run in parallel.
+//!
+//! The assertions are on protocol outcomes, not on wall-clock timing: tests
+//! that are not about retransmission give fsw a 2 s answer deadline (so a
+//! stalled CI runner cannot trigger a retransmission), and the
+//! retransmission tests only assert what must happen however slow the host
+//! is (at least the forced retransmissions, identical bytes, the final
+//! outcome).
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::thread::JoinHandle;
@@ -160,9 +167,13 @@ fn spawn_mock(port_base: u16, b: MockBehavior) -> JoinHandle<MockLog> {
     })
 }
 
-fn fast_link(port_base: u16, pacing: Pacing) -> LinkConfig {
+/// Answer deadline for tests that are not about retransmission.
+const PATIENT: Duration = Duration::from_secs(2);
+
+fn fast_link(port_base: u16, pacing: Pacing, command_timeout: Duration) -> LinkConfig {
     let mut c = LinkConfig::new(port_base, pacing, 77);
-    c.handshake_timeout = Duration::from_secs(2);
+    c.handshake_timeout = Duration::from_secs(5);
+    c.command_timeout = command_timeout;
     c
 }
 
@@ -179,9 +190,11 @@ fn lockstep_run(
     behavior: MockBehavior,
     pacing: Pacing,
     duration_s: f64,
+    command_timeout: Duration,
 ) -> (EndReason, Vec<u8>, LockstepLink, MockLog) {
     let mock = spawn_mock(port_base, behavior);
-    let mut link = LockstepLink::connect(fast_link(port_base, pacing)).expect("handshake");
+    let mut link =
+        LockstepLink::connect(fast_link(port_base, pacing, command_timeout)).expect("handshake");
     let v = VehicleConfig::baseline();
     let s = short_scenario(duration_s);
     let mut csv = Vec::new();
@@ -208,7 +221,8 @@ fn lockstep_run(
 
 #[test]
 fn full_run_exchanges_one_command_per_frame() {
-    let (end, _, link, log) = lockstep_run(52_100, MockBehavior::default(), Pacing::Afap, 3.0);
+    let (end, _, link, log) =
+        lockstep_run(52_100, MockBehavior::default(), Pacing::Afap, 3.0, PATIENT);
     assert_eq!(end, EndReason::DurationReached);
     // Frames at ticks 0, 10, ..., 2990: the run ends at tick 3000 before sending frame 3000.
     assert_eq!(log.frames.len(), 300);
@@ -228,7 +242,8 @@ fn full_run_exchanges_one_command_per_frame() {
 
 #[test]
 fn lockstep_run_is_bit_identical_to_the_same_commands_standalone() {
-    let (_, lockstep_csv, _, _) = lockstep_run(52_200, MockBehavior::default(), Pacing::Afap, 3.0);
+    let (_, lockstep_csv, _, _) =
+        lockstep_run(52_200, MockBehavior::default(), Pacing::Afap, 3.0, PATIENT);
     let v = VehicleConfig::baseline();
     let s = short_scenario(3.0);
     let mut script = ScriptedProfile::new(&mock_script());
@@ -255,21 +270,24 @@ fn lockstep_run_is_bit_identical_to_the_same_commands_standalone() {
 #[test]
 fn realtime_pacing_gives_the_same_trajectory_as_afap() {
     let t0 = Instant::now();
-    let (_, rt, link, log) = lockstep_run(52_300, MockBehavior::default(), Pacing::Realtime, 1.0);
+    let (_, rt, _, log) = lockstep_run(
+        52_300,
+        MockBehavior::default(),
+        Pacing::Realtime,
+        1.0,
+        PATIENT,
+    );
     let wall = t0.elapsed();
-    let (_, afap, _, _) = lockstep_run(52_310, MockBehavior::default(), Pacing::Afap, 1.0);
+    let (_, afap, _, _) = lockstep_run(52_310, MockBehavior::default(), Pacing::Afap, 1.0, PATIENT);
     assert!(rt == afap, "pacing changed the trajectory");
     assert_eq!(log.hello_pacing, Some(PacingMode::Realtime));
-    // 1 s of simulated time took about 1 s of wall time.
+    // Pacing never lets 1 s of simulated time pass in less than ~1 s of wall
+    // time (frame 990 is not sent before 0.99 s). No upper bound: a slow host
+    // may only make it later, which is not a protocol failure.
     assert!(
         wall >= Duration::from_millis(980),
         "realtime run too fast: {wall:?}"
     );
-    assert!(
-        wall < Duration::from_secs(5),
-        "realtime run too slow: {wall:?}"
-    );
-    assert!(link.stats.deadline_misses < 10, "{:?}", link.stats);
 }
 
 #[test]
@@ -278,11 +296,16 @@ fn lost_frame_is_retransmitted_identically() {
         drop_first_frame_at: Some(100),
         ..Default::default()
     };
-    let (end, _, link, log) = lockstep_run(52_400, b, Pacing::Afap, 0.5);
+    let (end, _, link, log) =
+        lockstep_run(52_400, b, Pacing::Afap, 0.5, Duration::from_millis(200));
     assert_eq!(end, EndReason::DurationReached);
-    assert_eq!(link.stats.retransmissions, 1);
+    assert!(link.stats.retransmissions >= 1, "{:?}", link.stats);
     assert_eq!(log.retransmit_identical, Some(true));
-    assert_eq!(log.frames.len(), 50);
+    // Every frame 0..490 was answered once the retransmission got through.
+    let mut ticks: Vec<u64> = log.frames.iter().map(|&(t, _)| t).collect();
+    ticks.dedup();
+    assert_eq!(ticks, (0..50).map(|i| i * 10).collect::<Vec<u64>>());
+    assert_eq!(link.stats.commands_received, 50);
 }
 
 #[test]
@@ -291,7 +314,7 @@ fn wrong_tick_and_garbage_are_dropped() {
         noise_at: Some(200),
         ..Default::default()
     };
-    let (end, _, link, _) = lockstep_run(52_500, b, Pacing::Afap, 0.5);
+    let (end, _, link, _) = lockstep_run(52_500, b, Pacing::Afap, 0.5, PATIENT);
     assert_eq!(end, EndReason::DurationReached);
     assert_eq!(link.stats.dropped_packets, 1);
     assert_eq!(link.stats.decode_errors, 1);
@@ -305,11 +328,14 @@ fn silent_fsw_times_out_after_retransmissions() {
         ..Default::default()
     };
     let t0 = Instant::now();
-    let (end, _, link, log) = lockstep_run(52_600, b, Pacing::Afap, 5.0);
+    let (end, _, link, log) = lockstep_run(52_600, b, Pacing::Afap, 5.0, Duration::from_millis(20));
     assert_eq!(end, EndReason::FswTimeout { tick: 300 });
     assert_eq!(end.exit_code(), 4);
-    assert_eq!(link.stats.retransmissions, 5);
-    // 6 transmissions x 20 ms.
+    // The dead fsw forces all 5 retransmissions of frame 300 (a slow host may
+    // add retransmissions of earlier frames, which fsw then answered).
+    assert!(link.stats.retransmissions >= 5, "{:?}", link.stats);
+    assert_eq!(link.stats.commands_received, 30);
+    // At least 6 transmissions x 20 ms passed before giving up.
     assert!(t0.elapsed() >= Duration::from_millis(120));
     assert_eq!(log.shutdown, Some((ShutdownReason::FswTimeout, 300)));
 }
@@ -320,10 +346,11 @@ fn hello_is_repeated_until_acked() {
         ignore_hellos: 2,
         ..Default::default()
     };
-    let (end, _, link, log) = lockstep_run(52_700, b, Pacing::Afap, 0.1);
+    let (end, _, link, log) = lockstep_run(52_700, b, Pacing::Afap, 0.1, PATIENT);
     assert_eq!(end, EndReason::DurationReached);
-    assert_eq!(log.hellos, 3);
-    assert_eq!(link.stats.hellos_sent, 3);
+    // Two ignored hellos force at least two repeats; a slow mock may see more.
+    assert!(log.hellos >= 3, "{}", log.hellos);
+    assert!(link.stats.hellos_sent >= 3, "{:?}", link.stats);
 }
 
 #[test]
@@ -333,7 +360,7 @@ fn refused_handshake_is_an_interface_mismatch() {
         ..Default::default()
     };
     let mock = spawn_mock(52_800, b);
-    let err = LockstepLink::connect(fast_link(52_800, Pacing::Afap)).unwrap_err();
+    let err = LockstepLink::connect(fast_link(52_800, Pacing::Afap, PATIENT)).unwrap_err();
     assert!(
         matches!(err, HandshakeError::Mismatch(ref m) if m.contains("SchemaMismatch")),
         "{err}"
@@ -343,7 +370,7 @@ fn refused_handshake_is_an_interface_mismatch() {
 
 #[test]
 fn absent_fsw_is_a_handshake_timeout() {
-    let mut cfg = fast_link(52_900, Pacing::Afap);
+    let mut cfg = fast_link(52_900, Pacing::Afap, PATIENT);
     cfg.handshake_timeout = Duration::from_millis(350);
     let t0 = Instant::now();
     let err = LockstepLink::connect(cfg).unwrap_err();

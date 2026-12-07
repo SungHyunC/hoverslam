@@ -268,12 +268,16 @@ pub fn run(
 pub struct PassFlags {
     /// The vehicle was not lost and the run was not aborted by an error.
     pub vehicle_intact: bool,
-    /// Touchdown happened and was within the `[landing]` limits.
+    /// At least one touchdown happened and every touchdown (bounces and hops
+    /// included) was within the `[landing]` limits.
     pub touchdown_ok: bool,
     /// Touchdown within `[pass] max_landing_position_error_m` of the pad center.
     pub landing_position_ok: bool,
-    /// Settled hover error within `[pass] max_hover_altitude_error_m`
-    /// (true if the run had no hover).
+    /// If the mission has a hover (`hover_duration_s > 0`): HOVER was
+    /// reported long enough to cover the commanded hover duration (after the
+    /// `hover_settle_s` transient, within one fsw cycle) and the settled
+    /// hover error stayed within `[pass] max_hover_altitude_error_m`.
+    /// Always true for missions without a hover.
     pub hover_ok: bool,
     /// Every flag above (with `require_landing`).
     pub pass: bool,
@@ -306,8 +310,12 @@ pub struct Summary {
     pub target_altitude_m: f64,
     /// Flight statistics.
     pub flight: FlightStats,
-    /// Touchdown assessment.
+    /// Assessment of the latest touchdown (the failing one, if any).
     pub touchdown: Option<Touchdown>,
+    /// Touchdowns, bounces and hops included.
+    pub touchdown_count: u32,
+    /// Time with `ActuatorCommand.mode == HOVER` [s].
+    pub hover_time_s: f64,
     /// Propellant used [kg].
     pub propellant_used_kg: f64,
     /// Propellant left [kg].
@@ -322,6 +330,28 @@ pub struct Summary {
     pub fsw: Option<FswReport>,
     /// Pass/fail.
     pub pass: PassFlags,
+}
+
+/// Hover verdict from the HOVER sample counts (ticks, all and after the
+/// settling transient) and the largest settled error.
+fn hover_ok(
+    scenario: &Scenario,
+    all_samples: u64,
+    settled_samples: u64,
+    max_abs_error_m: f64,
+) -> bool {
+    let m = &scenario.mission;
+    if m.hover_duration_s <= 0.0 {
+        return true;
+    }
+    // Settled window the mission asks for, minus one fsw cycle of slack for
+    // the frame on which the mode switches.
+    let required_s = (m.hover_duration_s - scenario.pass.hover_settle_s).max(0.0);
+    let required_ticks = (required_s / DT).round() as u64;
+    let slack = u64::from(FSW_RATE_DIVIDER);
+    all_samples > 0
+        && settled_samples + slack >= required_ticks
+        && max_abs_error_m <= scenario.pass.max_hover_altitude_error_m
 }
 
 /// Builds the summary of a finished run.
@@ -348,7 +378,13 @@ pub fn summarize(
         .touchdown
         .is_some_and(|t| t.position_error_m <= p.max_landing_position_error_m);
     let hover = &mon.stats.hover_error_settled;
-    let hover_ok = hover.samples == 0 || hover.max_abs_m <= p.max_hover_altitude_error_m;
+    let hover_time_s = mon.stats.hover_error_all.samples as f64 * DT;
+    let hover_ok = hover_ok(
+        scenario,
+        mon.stats.hover_error_all.samples,
+        hover.samples,
+        hover.max_abs_m,
+    );
     let landed_ok = !p.require_landing || (touchdown_ok && landing_position_ok);
     let pass = intact && hover_ok && landed_ok && !matches!(out.end, EndReason::FswTimeout { .. });
     Summary {
@@ -369,6 +405,8 @@ pub fn summarize(
         target_altitude_m: scenario.mission.target_altitude_m,
         flight: mon.stats.clone(),
         touchdown: mon.touchdown,
+        touchdown_count: mon.touchdown_count,
+        hover_time_s,
         propellant_used_kg: sim.propellant_used_kg(),
         propellant_remaining_kg: sim.propellant_kg(),
         clamped_throttle_commands: sim.engine().clamps.throttle,

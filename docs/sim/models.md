@@ -94,8 +94,8 @@ does not bounce at t = 0 (tested: velocity stays below 1e-9 m/s for 5 s).
 | Event | Rule |
 |---|---|
 | Liftoff | 50 consecutive ticks with no leg in contact. |
-| Touchdown | First leg contact after liftoff. Assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, horizontal distance of the base center from the pad center. |
-| Hard touchdown | Any of vertical speed > `max_touchdown_speed_mps` (2 m/s), lateral > `max_touchdown_lateral_mps` (0.5 m/s), tilt > `max_touchdown_tilt_rad` (10°). Ends the run: `VEHICLE_LOST`. |
+| Touchdown | Every leg contact after a flight: the first one after liftoff, and every later one after the vehicle has been off the ground for 10 ticks (bounce, hop, touch-and-go). Each is assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, horizontal distance of the base center from the pad center. The summary reports the latest assessment and the count. |
+| Hard touchdown | Any touchdown with vertical speed > `max_touchdown_speed_mps` (2 m/s), lateral > `max_touchdown_lateral_mps` (0.5 m/s), tilt > `max_touchdown_tilt_rad` (10°). Ends the run: `VEHICLE_LOST`. |
 | Tip-over | Any leg in contact and tilt > `tip_over_tilt_rad` (25°): `VEHICLE_LOST`. |
 | Gear failure | Leg compression > `max_compression_m` (0.15 m): `VEHICLE_LOST`. |
 | Body strike | Nose tip below z = 0: `VEHICLE_LOST`. |

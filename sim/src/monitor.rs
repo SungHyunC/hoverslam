@@ -12,6 +12,10 @@ use crate::scenario::Scenario;
 
 /// Consecutive ticks without leg contact that count as liftoff.
 const LIFTOFF_TICKS: u32 = 50;
+/// Consecutive ticks without leg contact after a touchdown that count as a
+/// bounce or hop: the next contact is assessed as a new touchdown. Short
+/// enough to catch any real bounce, long enough to ignore contact chatter.
+const REARM_TICKS: u32 = 10;
 /// Speed below which a landed vehicle counts as settled [m/s].
 const SETTLED_SPEED_MPS: f64 = 0.05;
 /// Body rate below which a landed vehicle counts as settled [rad/s].
@@ -92,7 +96,7 @@ pub enum GroundPhase {
     OnPad,
     /// Flying.
     Airborne,
-    /// Touched down after a flight.
+    /// Touched down after a flight (a bounce or hop returns to `Airborne`).
     Landed,
 }
 
@@ -220,8 +224,11 @@ pub struct Monitor {
     hover_start_tick: Option<u64>,
     /// Velocity and tilt at the last tick without leg contact (impact state).
     last_free: (Vec3, f64),
-    /// Touchdown assessment, once it happened.
+    /// Assessment of the latest touchdown (the one that ended the run if
+    /// it broke the limits).
     pub touchdown: Option<Touchdown>,
+    /// Touchdowns so far, bounces and hops included.
+    pub touchdown_count: u32,
     /// Statistics.
     pub stats: FlightStats,
 }
@@ -249,6 +256,7 @@ impl Monitor {
             hover_start_tick: None,
             last_free: (Vec3::ZERO, 0.0),
             touchdown: None,
+            touchdown_count: 0,
             stats: FlightStats::default(),
         }
     }
@@ -288,14 +296,18 @@ impl Monitor {
             GroundPhase::Airborne => {
                 if in_contact {
                     self.phase = GroundPhase::Landed;
+                    self.airborne_ticks = 0;
+                    self.settled_ticks = 0;
                     let td = self.assess(o, met);
                     self.touchdown = Some(td);
+                    self.touchdown_count += 1;
                     if !td.ok() {
                         return Self::lost(
                             LossKind::HardTouchdown,
                             format!(
-                                "touchdown at t = {met:.3} s outside limits: vertical {:.2} m/s \
+                                "touchdown {} at t = {met:.3} s outside limits: vertical {:.2} m/s \
                                  (max {:.2}), lateral {:.2} m/s (max {:.2}), tilt {:.1} deg (max {:.1})",
+                                self.touchdown_count,
                                 td.vertical_speed_mps,
                                 self.max_vertical,
                                 td.lateral_speed_mps,
@@ -307,7 +319,19 @@ impl Monitor {
                     }
                 }
             }
-            GroundPhase::Landed => {}
+            GroundPhase::Landed => {
+                // Every touchdown is assessed: leaving the ground again
+                // (bounce, hop, touch-and-go) re-arms the assessment.
+                if in_contact {
+                    self.airborne_ticks = 0;
+                } else {
+                    self.airborne_ticks += 1;
+                    if self.airborne_ticks >= REARM_TICKS {
+                        self.phase = GroundPhase::Airborne;
+                        self.settled_ticks = 0;
+                    }
+                }
+            }
         }
 
         if o.nose_z < 0.0 {

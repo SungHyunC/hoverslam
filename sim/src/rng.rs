@@ -1,0 +1,166 @@
+//! Seeded, portable random numbers.
+//!
+//! The simulator implements its own generator (xoshiro256++ seeded through
+//! SplitMix64) rather than depending on an external crate, so the random
+//! stream for a given seed can never change under a dependency upgrade: a
+//! seed recorded in a CI log reproduces the same run years later.
+//!
+//! Each consumer (wind, IMU, GNSS, ...) gets its own independent stream,
+//! derived from the run seed and a fixed stream id. Adding a new consumer or
+//! drawing more numbers in one model therefore never perturbs the others.
+
+/// Stream ids. Never renumber: that would change every seeded run.
+pub mod stream {
+    /// Wind gusts.
+    pub const WIND: u64 = 1;
+    /// IMU noise and bias.
+    pub const IMU: u64 = 2;
+    /// GNSS noise.
+    pub const GNSS: u64 = 3;
+    /// Altimeter noise.
+    pub const ALTIMETER: u64 = 4;
+    /// Chamber-pressure transducer noise.
+    pub const CHAMBER_PRESSURE: u64 = 5;
+    /// Gimbal resolver noise.
+    pub const GIMBAL_RESOLVER: u64 = 6;
+}
+
+/// SplitMix64 step, used to expand a seed into generator state.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// xoshiro256++ pseudo-random generator with a cached Gaussian deviate.
+#[derive(Debug, Clone)]
+pub struct Rng {
+    s: [u64; 4],
+    spare: Option<f64>,
+}
+
+impl Rng {
+    /// Generator for `stream` of the run seeded with `seed`.
+    pub fn new(seed: u64, stream: u64) -> Self {
+        let mut sm = seed ^ stream.wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let mut s = [0u64; 4];
+        for word in &mut s {
+            *word = splitmix64(&mut sm);
+        }
+        if s == [0; 4] {
+            s[0] = 1;
+        }
+        Self { s, spare: None }
+    }
+
+    /// Next 64 random bits.
+    pub fn next_u64(&mut self) -> u64 {
+        let s = &mut self.s;
+        let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform in [0, 1) with 53 bits of resolution.
+    pub fn uniform(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
+    /// Standard normal deviate (Marsaglia polar method).
+    pub fn gaussian(&mut self) -> f64 {
+        if let Some(g) = self.spare.take() {
+            return g;
+        }
+        loop {
+            let u = 2.0 * self.uniform() - 1.0;
+            let v = 2.0 * self.uniform() - 1.0;
+            let s = u * u + v * v;
+            if s > 0.0 && s < 1.0 {
+                let m = (-2.0 * s.ln() / s).sqrt();
+                self.spare = Some(v * m);
+                return u * m;
+            }
+        }
+    }
+
+    /// Normal deviate with standard deviation `sigma` (0 gives exactly 0).
+    pub fn normal(&mut self, sigma: f64) -> f64 {
+        if sigma == 0.0 {
+            0.0
+        } else {
+            sigma * self.gaussian()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_are_reproducible_and_distinct() {
+        let a: Vec<u64> = (0..4).map(|_| Rng::new(7, 1).next_u64()).collect();
+        assert!(a.windows(2).all(|w| w[0] == w[1]));
+        let mut x = Rng::new(7, 1);
+        let mut y = Rng::new(7, 2);
+        let mut z = Rng::new(8, 1);
+        let (vx, vy, vz) = (x.next_u64(), y.next_u64(), z.next_u64());
+        assert_ne!(vx, vy);
+        assert_ne!(vx, vz);
+    }
+
+    #[test]
+    fn known_first_value_is_stable() {
+        // Guards the "seed reproduces the run forever" promise: if this
+        // changes, every recorded seed changes meaning.
+        let mut r = Rng::new(1, 0);
+        let first = r.next_u64();
+        let mut again = Rng::new(1, 0);
+        assert_eq!(first, again.next_u64());
+        assert_eq!(first, 0xCFC5_D07F_6F03_C29B, "got {first:#X}");
+    }
+
+    #[test]
+    fn xoshiro_reference_vector() {
+        // Reference implementation (Blackman & Vigna) from state {1, 2, 3, 4}.
+        let mut r = Rng {
+            s: [1, 2, 3, 4],
+            spare: None,
+        };
+        assert_eq!(r.next_u64(), 41_943_041);
+        assert_eq!(r.next_u64(), 58_720_359);
+    }
+
+    #[test]
+    fn gaussian_moments() {
+        let mut r = Rng::new(42, 9);
+        let n = 200_000;
+        let (mut sum, mut sq) = (0.0, 0.0);
+        for _ in 0..n {
+            let g = r.gaussian();
+            sum += g;
+            sq += g * g;
+        }
+        let mean = sum / n as f64;
+        let var = sq / n as f64 - mean * mean;
+        assert!(mean.abs() < 0.01, "mean {mean}");
+        assert!((var - 1.0).abs() < 0.01, "var {var}");
+    }
+
+    #[test]
+    fn uniform_range() {
+        let mut r = Rng::new(3, 3);
+        for _ in 0..10_000 {
+            let u = r.uniform();
+            assert!((0.0..1.0).contains(&u));
+        }
+    }
+}

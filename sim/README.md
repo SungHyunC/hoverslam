@@ -1,6 +1,219 @@
 # sim: vehicle simulator (Rust)
 
-Status: placeholder. `hs-sim --help` shows the planned options. The simulator
-will integrate the 6-DOF vehicle at 1 kHz (RK4), model the engine, gimbal,
-mass depletion, wind, ground contact and sensors with seeded noise, and act as
-the lockstep clock master for fsw (see `docs/icd.md`, section 6).
+`hs-sim` is the "world" of the hoverslam software-in-the-loop setup: a 6-DOF
+model of the hopper (rigid body, engine and gimbal, mass depletion, drag and
+wind, landing legs) with seeded sensor models, and the **clock master** of the
+lockstep link to the flight software ([docs/icd.md](../docs/icd.md) section 6).
+It can also fly on its own, with a built-in controller or a scripted actuator
+profile, so it is testable without fsw.
+
+Model equations and parameters: [docs/sim/models.md](../docs/sim/models.md).
+
+## Usage
+
+```sh
+# Standalone hover demo (built-in controller), as fast as possible:
+cargo run --release -p hs-sim -- --scenario sim/scenarios/hover.toml --seed 1 --standalone
+
+# With flight software (start hs-fsw first), real time for the dashboard:
+hs-fsw --sequence config/sequences/hover_demo.toml &
+cargo run --release -p hs-sim -- --scenario sim/scenarios/hover.toml --realtime
+
+# CI / Monte Carlo style: lockstep as fast as possible, own port base per run:
+cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--scenario <file>` | `sim/scenarios/hover.toml` | Scenario TOML |
+| `--seed <n>` | scenario's `seed` | RNG seed for wind and sensor noise |
+| `--standalone` | off | Fly with the scenario's `[standalone]` controller instead of fsw |
+| `--pacing realtime\|afap`, `--realtime` | realtime with fsw (ICD §6.5), afap standalone | Wall-clock pacing |
+| `--vehicle <file>` | `config/vehicle.toml` | Vehicle parameters (shared with fsw) |
+| `--duration-s <s>` | scenario's | Simulated time limit |
+| `--port-base <p>` | 47100 | UDP ports are fixed offsets from it (ICD §2) |
+| `--out-dir <dir>` | `out/sim/<scenario>-seed<seed>` | Where `truth.csv` and `summary.json` go |
+| `--no-truth-udp` | off | Do not send `TruthState` to the ground station (port base + 110, 50 Hz) |
+| `--handshake-timeout-s <s>` | 10 | ICD §6.1 |
+
+Exit codes (ICD §6.6): 0 complete or Ctrl-C, 1 internal error, 2 usage or
+configuration error, 3 handshake timeout, 4 fsw stopped answering, 5 interface
+mismatch, 6 vehicle lost. A run that completes but misses its pass criteria
+still exits 0; `summary.json` carries the verdict.
+
+### Outputs
+
+* **`truth.csv`**: ground truth at `[output] truth_log_hz` (default 100 Hz):
+  tick, MET, position, velocity, quaternion, body rate, mass, thrust and
+  throttle (actual and commanded), gimbal (actual and commanded), wind,
+  altitude, tilt, legs in contact, flight mode of the active command. Floats
+  are printed in shortest round-trip form, so the file is lossless and two
+  identical runs produce byte-identical files.
+* **`summary.json`**: how the run ended, simulated and wall time, speed,
+  max and min altitude, hover altitude error (mean, RMS, max over the whole
+  HOVER segment and after the `hover_settle_s` transient), horizontal drift,
+  touchdown (vertical and lateral speed, tilt, distance from the pad, per-limit
+  flags; every touchdown is assessed, bounces and hops included, and the
+  summary reports the latest one and the count), time in HOVER, propellant
+  used and left, clamped-command counts, lockstep link
+  statistics and fsw's shutdown report (lockstep runs), and pass/fail flags.
+  Hover statistics use the mode fsw reports in `ActuatorCommand.mode`. When
+  the mission has a hover, `hover_ok` requires HOVER to cover the commanded
+  hover duration (after the settling transient, within one fsw cycle) as well
+  as the error limit, so a flight software that skips or cuts the hover fails.
+
+### Scenarios
+
+A scenario holds everything about a run that is not the vehicle: mission
+profile (`[mission]`: ARM and LAUNCH times, target altitude, hover duration,
+matching `config/sequences/hover_demo.toml`), initial state, wind, sensor
+parameters beyond the vehicle file (bias random walk, GNSS latency, resolver
+noise, global noise scale), contact model, limits, output rates, pass criteria,
+standalone controller and lockstep transport delay. Only `[scenario]` is
+required; every other key has a default, and unknown keys are errors.
+[`scenarios/hover.toml`](scenarios/hover.toml) states every key with its unit.
+
+## Design
+
+```
+            +--------------------------- runner::run ---------------------------+
+            |  every tick:          sim.step()  (RK4, actuators, contact,       |
+            |                                    sensors, monitor)              |
+            |  every 10th tick:     frame = sim.sensor_frame()                  |
+            |                       cmd = flight_computer.cycle(frame, truth)   |
+            |                       sim.command(cmd)                            |
+            |  at log rates:        truth.csv row, TruthState datagram          |
+            +-------------------------------------------------------------------+
+   FlightComputer = LockstepLink (UDP to hs-fsw) | BuiltinController | ScriptedProfile
+```
+
+* **One loop for every mode.** Standalone and lockstep runs differ only in the
+  `FlightComputer`, so the trajectory is a pure function of (vehicle,
+  scenario, seed, command sequence). A lockstep run against a mock fsw is
+  bit-identical to a standalone run fed the same commands, and real-time and
+  as-fast-as-possible pacing give identical trajectories (both tested).
+* **No global state.** A `Simulation` owns its plant, actuators, wind,
+  sensors and monitor; many can run in one process (stage-3 Monte Carlo).
+* **Portable seeded randomness.** The simulator carries its own xoshiro256++
+  generator (pinned by a reference-vector test) instead of a crate whose
+  stream could change on upgrade, and gives each noise source its own stream.
+* **Strict inputs.** `vehicle.toml` rejects unknown and missing keys (same
+  rule as fsw); scenarios reject unknown keys and out-of-range values.
+* **Lockstep per the ICD.** `SimHello` every 100 ms until `FswHelloAck`
+  (mismatch: exit 5, 10 s timeout: exit 3); `SensorFrame(n)` retransmitted
+  byte-identically every 20 ms, five times at most, then `SimShutdown(FSW_TIMEOUT)`
+  and exit 4; commands for another tick and undecodable datagrams are dropped
+  and counted; per-APID sequence counters; real-time deadline misses counted;
+  `SimShutdown` every 100 ms (10 at most) until `FswShutdownAck`.
+
+| Module | Content |
+|---|---|
+| `math` | `Vec3`, Hamilton quaternion |
+| `rng` | seeded xoshiro256++ streams |
+| `config` | `config/vehicle.toml` reader and validation |
+| `scenario` | scenario TOML reader and validation |
+| `dynamics` | forces, moments, leg contact, RK4 |
+| `engine` | ignition, throttle lag, gimbal servo and limits, clamping |
+| `wind` | steady wind plus Gauss-Markov gusts |
+| `sensors` | IMU, GNSS, altimeter, chamber pressure, gimbal resolver |
+| `monitor` | liftoff, touchdown assessment, crash detection, flight statistics |
+| `sim` | one run, stepped tick by tick |
+| `control` | `FlightComputer`, built-in controller, scripted profile |
+| `lockstep` | UDP lockstep link, `TruthState` sender |
+| `runner` | the run loop, truth CSV, run summary |
+
+## Tests
+
+`cargo test -p hs-sim` (part of `scripts/rust.sh` and CI): 78 tests, about 3 s
+in a debug build.
+
+| Suite | What it checks |
+|---|---|
+| `tests/physics.rs` | Free fall against the analytic solution (1e-9 m); fall with drag against the `tanh` terminal-velocity solution; thrust equal to weight is an equilibrium (no drift in 10 s); constant thrust against the rocket equation with gravity loss; mass stops at the dry mass; constant body rate gives `q0 ⊗ exp(ω t / 2)` (1e-10 rad); torque-free tumble conserves angular momentum and rotational energy (1e-10 relative); free fall conserves mechanical energy and horizontal momentum; drag only removes energy; gimbaled thrust gives the expected angular acceleration; inertia follows mass. |
+| `tests/ground.rs` | Rest on the pad without creep; soft touchdown assessed with the impact speed `√(2 g h)` and the run ends after 2 s settled; hard, lateral and tilted touchdowns are crashes; tip-over; out of bounds; duration limit. |
+| `tests/sensors.rs` | IMU white noise equals `N/√T` (2 %); turn-on bias spread equals the bias instability; bias random walk grows as `√t`; GNSS noise per axis, 10 Hz rate and 50 ms latency; altimeter noise, slant geometry, max range and invalid geometry; 1 g on the pad; noise scale 0 gives perfect sensors; chamber-pressure noise; seeding. |
+| `tests/runs.rs` | Standalone hover scenario passes; same seed gives a byte-identical truth log and a different seed does not; scripted open-loop profile; eight further seeds land safely; a soft first contact followed by a hop that lands at 3.4 m/s fails the run; a flight computer that skips HOVER or reports it for only 5 of 10 s fails `hover_ok`, the full hover passes. |
+| `tests/lockstep.rs` | Against a mock fsw on loopback UDP: one command per frame with per-APID sequence counts; lockstep run bit-identical to the same commands standalone; real-time pacing (1 s sim takes at least 1 s wall) gives the same trajectory as afap; a lost frame is retransmitted byte-identically; wrong-tick and garbage datagrams are dropped and counted; a silent fsw times out after 5 retransmissions (`FSW_TIMEOUT`, exit 4); `SimHello` repeats until acked; a refused handshake is a mismatch; no fsw is a handshake timeout. |
+| `tests/cli.rs` | The binary: outputs, and exit codes 0, 2, 3 and 6. |
+| unit tests | quaternion algebra, RNG reference vector and moments, wind gust statistics, engine ignition, lag, clamping, rate limit and flameout, config and scenario validation. |
+
+`cargo run --release -p hs-sim --example mock_fsw -- <port_base>` starts a
+minimal fsw stand-in (handshake, open-loop commands, shutdown ack) for trying
+the lockstep mode without the C++ flight software.
+
+## Measured numbers
+
+Release build, WSL 2 (Ubuntu 24.04) on an AMD Ryzen 7 7800X3D, one core.
+
+**Simulation speed** (simulated seconds per wall-clock second):
+
+| Run | Speed |
+|---|---|
+| Standalone hover, 36 s simulated, truth CSV at 100 Hz | 1100 to 1300x real time (27 to 34 ms wall) |
+| Standalone hover, no CSV (physics, sensors, controller only) | 1800 to 2150x real time (about 0.5 µs per physics tick) |
+| 100 standalone hover runs, seeds 1 to 100, sequential, including process start and CSV | 4.0 s wall in total |
+| Lockstep with `mock_fsw`, `--pacing afap`, 30 s simulated | 84x real time; 3000 frames, 0 retransmissions, mean round trip 101 µs, max 3.8 ms |
+| `--realtime`, 5 s simulated | 4.99 s wall |
+
+Lockstep speed is bounded by the UDP round trip, not by the physics: each
+`SensorFrame` costs about 0.1 ms of loopback latency against 5 µs of
+simulation, so stage-3 Monte Carlo should run many lockstep pairs in
+parallel (one `--port-base` each).
+
+**Standalone hover scenario** (built-in controller, wind 2.2 m/s steady with
+1 m/s gusts, full sensor noise; 100 seeds):
+
+| Metric | min / median / max over seeds 1 to 100 |
+|---|---|
+| Pass | 100 of 100 |
+| Touchdown vertical speed | 0.600 / 0.601 / 0.602 m/s |
+| Touchdown lateral speed | 0.000 / 0.002 / 0.006 m/s |
+| Touchdown tilt | 0.002 / 0.025 / 0.068 deg |
+| Touchdown distance from pad center | 0.002 / 0.012 / 0.026 m |
+| Hover altitude error RMS (after 2 s settling) | 0.044 / 0.044 / 0.045 m |
+| Hover altitude error max | 0.091 / 0.092 / 0.093 m |
+| Propellant used | 142.1 / 142.2 / 142.2 kg (of 400) |
+| Flight time (to settled after landing) | 36.1 s |
+
+These numbers describe the built-in truth-feedback controller, which exists
+to exercise the simulator; flight performance with the real GNC is reported by
+the integration runs with `hs-fsw`.
+
+Summary of the seed-1 run (`hs-sim --standalone --seed 1`):
+
+```json
+{
+  "scenario": "hover", "seed": 1, "mode": "standalone-builtin", "pacing": "afap",
+  "end": { "kind": "landed" }, "exit_code": 0,
+  "final_tick": 36144, "sim_time_s": 36.144, "wall_time_s": 0.0323, "speed_factor": 1120.1,
+  "target_altitude_m": 20.0,
+  "flight": {
+    "max_altitude_m": 20.015, "min_altitude_m": -0.0098,
+    "max_tilt_airborne_rad": 0.00062, "max_speed_mps": 3.000,
+    "liftoff_met_s": 2.293, "hover_start_met_s": 9.911,
+    "hover_error_settled": { "samples": 8000, "mean_m": -0.033, "rms_m": 0.044, "max_abs_m": 0.092 },
+    "hover_max_horizontal_drift_m": 0.0092
+  },
+  "touchdown": {
+    "met_s": 33.746, "vertical_speed_mps": 0.601, "lateral_speed_mps": 0.0003,
+    "tilt_rad": 0.00017, "position_error_m": 0.0049,
+    "vertical_ok": true, "lateral_ok": true, "tilt_ok": true
+  },
+  "propellant_used_kg": 142.23, "propellant_remaining_kg": 257.77,
+  "pass": { "vehicle_intact": true, "touchdown_ok": true, "landing_position_ok": true,
+            "hover_ok": true, "pass": true }
+}
+```
+
+(Abridged; the file also holds the full hover statistics, clamp counts and,
+for lockstep runs, link statistics and fsw's report.)
+
+## Limitations and next steps
+
+* Flat, non-rotating Earth, constant air density, no aerodynamic moments, no
+  propellant slosh, no `İ ω` term; CoM fixed in the body.
+* The legs are point contacts on a flat pad; no terrain.
+* Stage 2 will add an offset landing pad and terrain to the contact model and
+  scoring against the pad position; stage 3 dispersions plug into
+  `VehicleConfig` (the sim's copy) and the scenario, and fault injection into
+  the sensor and engine models.

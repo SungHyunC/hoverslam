@@ -1,0 +1,76 @@
+# Stage-1 hover demo: lift off from the pad, climb to 20 m, hover 10 s, land.
+#
+# The [mission] timing matches config/sequences/hover_demo.toml (ARM at T+1 s,
+# LAUNCH to 20 m with a 10 s hover at T+2 s), so a lockstep run with
+# `hs-fsw --sequence config/sequences/hover_demo.toml` is scored against the
+# same target. Altitudes are heights of the landing-gear base above the pad.
+#
+#   hs-sim --scenario sim/scenarios/hover.toml --standalone          # built-in controller
+#   hs-sim --scenario sim/scenarios/hover.toml --pacing afap         # with hs-fsw
+
+[scenario]
+name = "hover"
+description = "Launch, climb to 20 m, hover 10 s, land on the pad"
+seed = 1
+duration_s = 90.0                   # [s] hard limit; normally ends 2 s after landing
+settle_time_s = 2.0                 # [s] landed and settled this long ends the run
+
+[mission]
+arm_met_s = 1.0                     # [s]
+launch_met_s = 2.0                  # [s]
+target_altitude_m = 20.0            # [m] base height above the pad
+hover_duration_s = 10.0             # [s]
+climb_rate_mps = 3.0                # [m/s] built-in controller only
+descent_rate_mps = 2.0              # [m/s] built-in controller only
+final_descent_rate_mps = 0.6        # [m/s] built-in controller only
+final_descent_height_m = 3.0        # [m]   built-in controller only
+
+[initial]
+on_pad = true                       # rest on the legs in static equilibrium
+
+[wind]
+steady_mps = [2.0, 1.0, 0.0]        # [m/s] world E, N, U
+gust_sigma_mps = [1.0, 1.0, 0.3]    # [m/s] 1-sigma per axis
+gust_time_constant_s = 2.0          # [s]
+
+[sensors]
+noise_scale = 1.0                   # [-] 0 = perfect sensors
+
+[sensors.imu]
+accel_bias_random_walk_mps2_rts = 1.0e-5   # [m/s^2/sqrt(s)]
+gyro_bias_random_walk_radps_rts = 1.0e-6   # [rad/s/sqrt(s)]
+
+[sensors.gnss]
+latency_s = 0.05                    # [s] measurement to availability
+first_fix_s = 0.0                   # [s]
+
+[sensors.gimbal_resolver]
+sigma_rad = 1.0e-4                  # [rad]
+
+[contact]
+leg_count = 4
+stiffness_npm = 3.0e5               # [N/m] per leg (about 1 cm static compression)
+damping_nspm = 1.5e4                # [N s/m] per leg (damping ratio about 0.8)
+friction_damping_nspm = 2.0e4       # [N s/m] per leg
+friction_coefficient = 0.8          # [-]
+max_compression_m = 0.15            # [m] gear failure beyond this
+tip_over_tilt_rad = 0.4363323129985824  # [rad] 25 deg
+
+[limits]
+max_horizontal_distance_m = 200.0   # [m]
+max_altitude_m = 200.0              # [m]
+
+[output]
+truth_log_hz = 100                  # [Hz] must divide 1000; 0 disables truth.csv
+
+[pass]
+hover_settle_s = 2.0                # [s] ignore the start of HOVER
+max_hover_altitude_error_m = 0.5    # [m]
+max_landing_position_error_m = 2.0  # [m]
+require_landing = true
+
+[standalone]
+controller = "builtin"              # "builtin" or "script"
+
+[lockstep]
+transport_delay_ticks = 0           # [tick] extra actuator delay (ICD 6.2)

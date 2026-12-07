@@ -1,0 +1,511 @@
+//! Scenario files (`sim/scenarios/*.toml`): everything about a run that is not
+//! the vehicle itself: mission profile, initial state, wind, sensor error
+//! parameters beyond the vehicle file, ground contact, limits, outputs and
+//! pass criteria.
+//!
+//! Every section and key except `[scenario]` has a default, so a scenario
+//! states only what it changes. Unknown keys are errors.
+
+use std::path::Path;
+
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+
+/// A complete scenario.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    /// `[scenario]`: identity, seed and duration.
+    pub scenario: ScenarioMeta,
+    /// `[mission]`: the flight profile (built-in controller and scoring).
+    #[serde(default)]
+    pub mission: Mission,
+    /// `[initial]`: initial vehicle state.
+    #[serde(default)]
+    pub initial: Initial,
+    /// `[wind]`: steady wind plus seeded gusts.
+    #[serde(default)]
+    pub wind: Wind,
+    /// `[sensors]`: sensor parameters not in `vehicle.toml`.
+    #[serde(default)]
+    pub sensors: SensorParams,
+    /// `[contact]`: landing-leg contact model.
+    #[serde(default)]
+    pub contact: Contact,
+    /// `[limits]`: out-of-bounds limits.
+    #[serde(default)]
+    pub limits: Limits,
+    /// `[output]`: log rates.
+    #[serde(default)]
+    pub output: Output,
+    /// `[pass]`: pass/fail criteria for the run summary.
+    #[serde(default)]
+    pub pass: PassCriteria,
+    /// `[standalone]`: what flies the vehicle without flight software.
+    #[serde(default)]
+    pub standalone: Standalone,
+    /// `[lockstep]`: link options.
+    #[serde(default)]
+    pub lockstep: LockstepParams,
+}
+
+/// `[scenario]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioMeta {
+    /// Short name, used in output file names.
+    pub name: String,
+    /// Free text.
+    #[serde(default)]
+    pub description: String,
+    /// Default seed (the `--seed` option overrides it).
+    #[serde(default = "one")]
+    pub seed: u64,
+    /// Simulated time limit [s]; reaching it ends the run with `COMPLETE`.
+    pub duration_s: f64,
+    /// The run ends early once the vehicle has landed and stayed settled this long [s].
+    #[serde(default = "two")]
+    pub settle_time_s: f64,
+}
+
+/// `[mission]`: matches `config/sequences/hover_demo.toml` by default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Mission {
+    /// MET of the ARM command [s].
+    pub arm_met_s: f64,
+    /// MET of the LAUNCH command [s].
+    pub launch_met_s: f64,
+    /// Hover altitude: height of the landing-gear base above the pad [m].
+    pub target_altitude_m: f64,
+    /// Time to hold the target altitude [s].
+    pub hover_duration_s: f64,
+    /// Built-in controller: climb rate [m/s].
+    pub climb_rate_mps: f64,
+    /// Built-in controller: descent rate [m/s].
+    pub descent_rate_mps: f64,
+    /// Built-in controller: final descent rate below `final_descent_height_m` [m/s].
+    pub final_descent_rate_mps: f64,
+    /// Built-in controller: height where the final descent starts [m].
+    pub final_descent_height_m: f64,
+}
+
+impl Default for Mission {
+    fn default() -> Self {
+        Self {
+            arm_met_s: 1.0,
+            launch_met_s: 2.0,
+            target_altitude_m: 20.0,
+            hover_duration_s: 10.0,
+            climb_rate_mps: 3.0,
+            descent_rate_mps: 2.0,
+            final_descent_rate_mps: 0.6,
+            final_descent_height_m: 3.0,
+        }
+    }
+}
+
+/// `[initial]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Initial {
+    /// Start resting on the pad in static equilibrium (ignores `position_m[2]`).
+    pub on_pad: bool,
+    /// CoM position, world [m].
+    pub position_m: [f64; 3],
+    /// CoM velocity, world [m/s].
+    pub velocity_mps: [f64; 3],
+    /// Initial attitude as a rotation vector (axis times angle), body to world [rad].
+    pub attitude_rotvec_rad: [f64; 3],
+    /// Body angular rate [rad/s].
+    pub body_rate_radps: [f64; 3],
+    /// Propellant at t = 0 [kg]; negative means the vehicle file's full load.
+    pub propellant_kg: f64,
+}
+
+impl Default for Initial {
+    fn default() -> Self {
+        Self {
+            on_pad: true,
+            position_m: [0.0; 3],
+            velocity_mps: [0.0; 3],
+            attitude_rotvec_rad: [0.0; 3],
+            body_rate_radps: [0.0; 3],
+            propellant_kg: -1.0,
+        }
+    }
+}
+
+/// `[wind]`: steady wind plus first-order Gauss-Markov gusts per axis.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wind {
+    /// Steady wind velocity, world [m/s].
+    pub steady_mps: [f64; 3],
+    /// Stationary 1-sigma gust speed per axis, world [m/s].
+    pub gust_sigma_mps: [f64; 3],
+    /// Gust correlation time [s].
+    pub gust_time_constant_s: f64,
+}
+
+impl Default for Wind {
+    fn default() -> Self {
+        Self {
+            steady_mps: [0.0; 3],
+            gust_sigma_mps: [0.0; 3],
+            gust_time_constant_s: 2.0,
+        }
+    }
+}
+
+/// `[sensors]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SensorParams {
+    /// Multiplies every noise and bias term (0 gives perfect sensors).
+    pub noise_scale: f64,
+    /// `[sensors.imu]`
+    pub imu: ImuParams,
+    /// `[sensors.gnss]`
+    pub gnss: GnssParams,
+    /// `[sensors.gimbal_resolver]`
+    pub gimbal_resolver: ResolverParams,
+}
+
+impl Default for SensorParams {
+    fn default() -> Self {
+        Self {
+            noise_scale: 1.0,
+            imu: ImuParams::default(),
+            gnss: GnssParams::default(),
+            gimbal_resolver: ResolverParams::default(),
+        }
+    }
+}
+
+/// `[sensors.imu]`: bias random walk (the vehicle file gives white noise and
+/// bias instability, used as the turn-on bias sigma).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ImuParams {
+    /// Accelerometer bias random walk [m/s^2/sqrt(s)].
+    pub accel_bias_random_walk_mps2_rts: f64,
+    /// Gyro bias random walk [rad/s/sqrt(s)].
+    pub gyro_bias_random_walk_radps_rts: f64,
+}
+
+impl Default for ImuParams {
+    fn default() -> Self {
+        Self {
+            accel_bias_random_walk_mps2_rts: 1.0e-5,
+            gyro_bias_random_walk_radps_rts: 1.0e-6,
+        }
+    }
+}
+
+/// `[sensors.gnss]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GnssParams {
+    /// Delay from the measurement instant to the fix being available [s].
+    pub latency_s: f64,
+    /// MET of the first fix [s] (time to first fix).
+    pub first_fix_s: f64,
+}
+
+impl Default for GnssParams {
+    fn default() -> Self {
+        Self {
+            latency_s: 0.05,
+            first_fix_s: 0.0,
+        }
+    }
+}
+
+/// `[sensors.gimbal_resolver]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ResolverParams {
+    /// 1-sigma resolver noise [rad].
+    pub sigma_rad: f64,
+}
+
+impl Default for ResolverParams {
+    fn default() -> Self {
+        Self { sigma_rad: 1.0e-4 }
+    }
+}
+
+/// `[contact]`: four landing legs, each a vertical spring-damper with
+/// viscous friction capped by Coulomb friction.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Contact {
+    /// Number of legs, evenly spaced on the footprint circle.
+    pub leg_count: u32,
+    /// Azimuth of the first leg from body +x toward +y [rad].
+    pub first_leg_azimuth_rad: f64,
+    /// Vertical stiffness per leg [N/m].
+    pub stiffness_npm: f64,
+    /// Vertical damping per leg [N s/m].
+    pub damping_nspm: f64,
+    /// Horizontal viscous friction per leg [N s/m].
+    pub friction_damping_nspm: f64,
+    /// Coulomb friction coefficient (caps the horizontal force at mu N).
+    pub friction_coefficient: f64,
+    /// Leg compression beyond which the gear fails (crash) [m].
+    pub max_compression_m: f64,
+    /// Tilt while on the ground beyond which the vehicle has tipped over [rad].
+    pub tip_over_tilt_rad: f64,
+}
+
+impl Default for Contact {
+    fn default() -> Self {
+        Self {
+            leg_count: 4,
+            first_leg_azimuth_rad: std::f64::consts::FRAC_PI_4,
+            stiffness_npm: 3.0e5,
+            damping_nspm: 1.5e4,
+            friction_damping_nspm: 2.0e4,
+            friction_coefficient: 0.8,
+            max_compression_m: 0.15,
+            tip_over_tilt_rad: 0.4363323129985824, // 25 deg
+        }
+    }
+}
+
+/// `[limits]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    /// Horizontal distance from the pad beyond which the vehicle is lost [m].
+    pub max_horizontal_distance_m: f64,
+    /// Altitude beyond which the vehicle is lost [m].
+    pub max_altitude_m: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_horizontal_distance_m: 200.0,
+            max_altitude_m: 200.0,
+        }
+    }
+}
+
+/// `[output]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Output {
+    /// Truth CSV rate [Hz]; must divide 1000. 0 disables the CSV.
+    pub truth_log_hz: u32,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self { truth_log_hz: 100 }
+    }
+}
+
+/// `[pass]`: pass/fail thresholds (landing limits come from `vehicle.toml`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PassCriteria {
+    /// Ignore this much of the start of HOVER when computing hover error [s].
+    pub hover_settle_s: f64,
+    /// Largest allowed |altitude error| during the settled hover [m].
+    pub max_hover_altitude_error_m: f64,
+    /// Largest allowed horizontal distance from the pad at touchdown [m].
+    pub max_landing_position_error_m: f64,
+    /// The vehicle must land (not just survive until the time limit).
+    pub require_landing: bool,
+}
+
+impl Default for PassCriteria {
+    fn default() -> Self {
+        Self {
+            hover_settle_s: 2.0,
+            max_hover_altitude_error_m: 0.5,
+            max_landing_position_error_m: 2.0,
+            require_landing: true,
+        }
+    }
+}
+
+/// What flies the vehicle in `--standalone` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StandaloneController {
+    /// Built-in truth-feedback hover controller flying `[mission]`.
+    #[default]
+    Builtin,
+    /// Open-loop scripted actuator profile (`[[standalone.script]]`).
+    Script,
+}
+
+/// `[standalone]`
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Standalone {
+    /// Controller kind.
+    pub controller: StandaloneController,
+    /// Piecewise-constant actuator profile, sorted by `t_s`.
+    pub script: Vec<ScriptStep>,
+}
+
+/// One step of a scripted actuator profile, held from `t_s` until the next step.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptStep {
+    /// Start time (MET) [s].
+    pub t_s: f64,
+    /// Engine run command.
+    pub engine_on: bool,
+    /// Throttle command [-].
+    #[serde(default)]
+    pub throttle: f64,
+    /// Gimbal command about body x and y [rad].
+    #[serde(default)]
+    pub gimbal_rad: [f64; 2],
+}
+
+/// `[lockstep]`
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct LockstepParams {
+    /// Extra actuator transport delay in whole physics ticks (ICD 6.2 step 3).
+    pub transport_delay_ticks: u32,
+}
+
+fn one() -> u64 {
+    1
+}
+fn two() -> f64 {
+    2.0
+}
+
+impl Scenario {
+    /// Reads and validates a scenario file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading scenario {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in scenario {}", path.display()))
+    }
+
+    /// Parses and validates scenario TOML text.
+    pub fn parse(text: &str) -> Result<Self> {
+        let s: Self = toml::from_str(text)?;
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// The bundled hover scenario (`sim/scenarios/hover.toml`).
+    pub fn hover() -> Self {
+        Self::parse(include_str!("../scenarios/hover.toml")).expect("bundled hover scenario")
+    }
+
+    /// Range checks.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.scenario.name.is_empty(),
+            "scenario.name must not be empty"
+        );
+        ensure!(
+            self.scenario.duration_s > 0.0 && self.scenario.duration_s <= 3600.0,
+            "scenario.duration_s must be in (0, 3600]"
+        );
+        ensure!(
+            self.scenario.settle_time_s >= 0.0,
+            "settle_time_s must be >= 0"
+        );
+        let hz = self.output.truth_log_hz;
+        ensure!(
+            hz == 0 || (hz <= 1000 && 1000 % hz == 0),
+            "output.truth_log_hz must be 0 or divide 1000, got {hz}"
+        );
+        ensure!(
+            self.wind.gust_time_constant_s > 0.0,
+            "gust time constant must be > 0"
+        );
+        ensure!(
+            self.wind.gust_sigma_mps.iter().all(|&s| s >= 0.0),
+            "gust sigma must be >= 0"
+        );
+        ensure!(self.sensors.noise_scale >= 0.0, "noise_scale must be >= 0");
+        ensure!(
+            self.sensors.gnss.latency_s >= 0.0,
+            "gnss latency must be >= 0"
+        );
+        ensure!(
+            self.contact.leg_count >= 3,
+            "contact.leg_count must be >= 3"
+        );
+        ensure!(
+            self.contact.stiffness_npm > 0.0,
+            "contact stiffness must be > 0"
+        );
+        ensure!(self.mission.climb_rate_mps > 0.0, "climb rate must be > 0");
+        ensure!(
+            self.mission.descent_rate_mps > 0.0,
+            "descent rate must be > 0"
+        );
+        ensure!(
+            self.mission.final_descent_rate_mps > 0.0,
+            "final descent rate must be > 0"
+        );
+        ensure!(
+            self.standalone
+                .script
+                .windows(2)
+                .all(|w| w[0].t_s <= w[1].t_s),
+            "standalone.script must be sorted by t_s"
+        );
+        ensure!(
+            self.standalone.controller != StandaloneController::Script
+                || !self.standalone.script.is_empty(),
+            "standalone.controller = \"script\" needs at least one [[standalone.script]] step"
+        );
+        Ok(())
+    }
+
+    /// Simulated duration in physics ticks.
+    pub fn duration_ticks(&self) -> u64 {
+        (self.scenario.duration_s * f64::from(crate::PHYSICS_RATE_HZ)).round() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_hover_scenario_parses() {
+        let s = Scenario::hover();
+        assert_eq!(s.scenario.name, "hover");
+        assert_eq!(s.mission.target_altitude_m, 20.0);
+        assert_eq!(s.mission.hover_duration_s, 10.0);
+    }
+
+    #[test]
+    fn minimal_scenario_uses_defaults() {
+        let s = Scenario::parse("[scenario]\nname = \"x\"\nduration_s = 5.0\n").unwrap();
+        assert_eq!(s.scenario.seed, 1);
+        assert!(s.initial.on_pad);
+        assert_eq!(s.output.truth_log_hz, 100);
+        assert_eq!(s.duration_ticks(), 5000);
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        let err =
+            Scenario::parse("[scenario]\nname = \"x\"\nduration_s = 5.0\n[wind]\nspeed = 3\n")
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("speed"));
+    }
+
+    #[test]
+    fn bad_log_rate_is_rejected() {
+        let s = "[scenario]\nname = \"x\"\nduration_s = 5.0\n[output]\ntruth_log_hz = 300\n";
+        assert!(Scenario::parse(s).is_err());
+    }
+}

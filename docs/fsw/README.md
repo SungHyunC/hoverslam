@@ -1,0 +1,359 @@
+# hs-fsw: stage-1 flight software
+
+The flight software of the hoverslam hopper: a C++20 100 Hz GNC loop that flies the
+vehicle in lockstep with the simulator (interface: [docs/icd.md](../icd.md)). Stage 1
+covers a hover demo: arm, climb to a commanded altitude, hover, descend, land, safe.
+
+## Measured results
+
+All numbers come from a local run on WSL2 (Ubuntu 24.04, g++ 13.3, RelWithDebInfo). The
+tests that produce them are listed so you can reproduce them.
+
+**Against the real simulator** (`hs-fsw --sequence config/sequences/hover_demo.toml` with
+`hs-sim --scenario sim/scenarios/hover.toml --pacing afap`, scored by `hs-sim`'s
+`summary.json`; the hover statistics come from the sim's truth model):
+
+| Seed | Hover altitude error, settled (max / RMS) | Touchdown vertical / lateral | Off pad | Touchdown tilt | fsw exec max | Verdict |
+|---|---|---|---|---|---|---|
+| 1 | 0.048 m / 0.015 m | 0.51 m/s / 0.03 m/s | 0.09 m | 0.06° | 75 µs | PASS |
+| 7 | 0.046 m / 0.014 m | 0.51 m/s / 0.04 m/s | 0.08 m | 0.09° | 76 µs | PASS |
+| 42 | 0.055 m / 0.016 m | 0.51 m/s / 0.07 m/s | 0.05 m | 0.13° | 139 µs | PASS |
+
+"Settled" excludes the sim's `hover_settle_s` transient. Over the whole HOVER segment
+(seed 1) the error is 0.057 m max and 0.023 m RMS, and the horizontal drift is 0.08 m.
+Each run reaches a 20.01 m apex, hovers for exactly 10.0 s, uses 155 kg of propellant,
+lands about 39 s after start, and has 0 clamped commands, 0 retransmissions and 0
+overruns. Both processes exit 0.
+
+The rest of this section comes from the C++ test harness:
+
+**Hover demo** (`config/sequences/hover_demo.toml`: ARM at T+1 s, LAUNCH 20 m with a
+10 s hover at T+2 s). Truth taken from the test plant at 1 kHz.
+
+| Run | Altitude error in HOVER (max / RMS) | Lateral drift in HOVER | Touchdown vertical / lateral | Off pad | Propellant |
+|---|---|---|---|---|---|
+| Noise-free | 0.048 m / 0.020 m | 0.00 m | 0.51 m/s / 0.00 m/s | 0.00 m | 155 kg |
+| Sensor noise per `vehicle.toml` | 0.049 m / 0.020 m | 0.25 m | 0.51 m/s / 0.03 m/s | 0.16 m | 155 kg |
+| Noise + 3.6 m/s wind | 0.048 m / 0.019 m | 0.15 m | 0.51 m/s / 0.03 m/s | 0.14 m | 155 kg |
+| Real `hs-fsw` process over UDP (`hs_fsw.sil_smoke`, noise) | 0.047 m / 0.022 m | n/a | 0.51 m/s / 0.01 m/s | 0.24 m | n/a |
+
+Touchdown limits from `vehicle.toml` are 2.0 m/s vertical and 0.5 m/s lateral. The
+maximum altitude error happens at hover capture (ASCENT ends within 0.3 m and 0.3 m/s
+of the target); after that the vehicle holds within a few centimetres. Ascent to landing
+takes 36.8 s. Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
+one-line summary) and `hs_fsw.sil_smoke`.
+
+**Per-cycle execution time** against the real sim (seed 1, 3,919 cycles): mean 25 µs,
+p50 ≤ 25 µs, p99 ≤ 40 µs, p99.9 ≤ 60 µs, max 75 µs, 0 overruns. From the stand-in sim
+(`hs_fsw.sil_smoke`, 3,883 cycles,
+measured from SensorFrame decode to ActuatorCommand sent, including the `sendto` call):
+
+| mean | p50 | p99 | p99.9 | max | overruns (10 ms budget) |
+|---|---|---|---|---|---|
+| 26 µs | ≤ 25 µs | ≤ 41 µs | ≤ 67 µs | 154 µs | 0 |
+
+Lockstep round trip seen by the stand-in sim: p50 68 µs, p99 102 µs, so a 38 s flight
+completes in 0.29 s of wall time (135× real time) in as-fast-as-possible pacing.
+
+**No heap allocation in the cycle**: `NoAllocation.TenThousandLockstepCyclesAllocateNothing`
+replaces the global `operator new` with a counting hook and flies 10,000 lockstep cycles
+through the complete executive path: decode, sequence and uplink commands with acks, GNC,
+encode, and TelemetryState and TelemetryEvent downlink. The run covers a full flight
+plus 60 s on the pad. Result: **0 allocations** (3,481 engine-on cycles, 5,000
+TelemetryState and 113 events sent). `NoAllocation.OffNominalPathsAllocateNothing` counts
+another 10,000 cycles through the off-nominal paths, with **0 allocations**:
+- short IMU dropouts, then a permanent IMU loss in hover (IMU_INVALID, degraded descent and
+  landing)
+- uplink errors: a duplicate re-ack, INVALID_IN_MODE, STALE_SEQUENCE and QUEUE_FULL
+- a duplicate and a stale SensorFrame
+- a second flight with an operator ABORT
+- a third flight with an engine failure, ENGINE_PRESSURE and a hard impact
+- SimShutdown and its acknowledgement
+
+**IMU loss in hover** (`ClosedLoop.ImuLossInHoverLandsUprightInLimits`, test plant, the IMU
+lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
+
+| Case | Max tilt | Touchdown vertical / lateral | Off pad |
+|---|---|---|---|
+| Seeds 3, 11, 42 | 0.5 to 0.8° | 0.50 to 0.54 m/s / 0.07 to 0.10 m/s | 0.1 to 0.4 m |
+| Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.7° | 0.50 to 0.53 m/s / 0.02 to 0.13 m/s | 0.1 to 0.4 m |
+| 3.6 m/s wind | 0.4° | 0.53 m/s / 0.06 m/s | 0.1 m |
+| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.5° | 0.53 m/s / 0.36 m/s | 3.6 m |
+
+Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED.
+
+**Tests**: 171 CTest cases (GoogleTest, the allocation test binary, `--help` and
+`--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
+and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
+version) reports nothing with `fsw/.clang-tidy`.
+
+## Architecture
+
+```
+            UDP :base+0                                         UDP :base+1
+ hs-sim ───SensorFrame──▶ ┌──────────────── Executive ────────────────┐ ──ActuatorCommand──▶ hs-sim
+                          │ handshake · lockstep · dup/stale/gap ·     │
+ hs-ground ──Command────▶ │ shutdown · timeouts · cycle timing         │ ──TelemetryState──▶ hs-ground
+            UDP :base+101 │            FlightComputer::step()          │   TelemetryEvent   UDP :base+100
+                          │  1 commands   CommandHandler ◀ SequenceCursor
+                          │  2 estimate   StateEstimator (CascadedEstimator)
+                          │  3 FDIR       FaultMonitor
+                          │  4 modes      FlightModeMachine + TouchdownDetector
+                          │  5 guidance   Guidance (reference trajectories)
+                          │  6 control    Horizontal → Vertical → Attitude
+                          └────────────────────────────────────────────┘
+```
+
+| Module | Header | Role |
+|---|---|---|
+| Executive | `executive.hpp` | Lockstep client of ICD §6: handshake checks, one cycle per new SensorFrame, cached re-send for duplicates, stale and gap handling, 50 Hz TelemetryState, ≤ 8 events per cycle, shutdown ack with run statistics, handshake (exit 3) and lockstep (exit 4, engine-off command and fault event) timeouts. Talks to the world only through `Transport` and `Clock`. |
+| Transport | `transport.hpp`, `udp_transport.hpp` | `poll()`-based UDP on 127.0.0.1 with the ICD port offsets. Tests use an in-memory fake. |
+| FlightComputer | `flight_computer.hpp` | One GNC cycle with no I/O. It owns every module below and builds the telemetry snapshot. |
+| Commands | `command_handler.hpp`, `command_sequence.hpp` | Bounded queue (8, `QUEUE_FULL`). Per-source sequence numbers: a duplicate gets its original ack or nack again, a lower number gets `STALE_SEQUENCE`. Arguments are validated, and every command gets exactly one ack or nack event. The sequence file (ICD §8.3) is validated at init and fed into the same handler, keyed to simulated MET. |
+| Events | `event_queue.hpp` | 32-entry ring that drops the oldest entry and counts the drop. `event_id` is monotonic, so the ground can see gaps. |
+| Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
+| Estimation | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`. |
+| Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
+| Control | `controllers.hpp` | Horizontal PD, vertical PID with feedforward, attitude PD to gimbal. |
+| FDIR | `fault_monitor.hpp` | Persistence-filtered faults and the abort decision. |
+| Config | `config.hpp` | Strict loaders for `config/vehicle.toml` and `fsw/config/fsw.toml`. |
+
+### Real-time rules
+
+* Everything that can allocate or throw happens in `run()` before the loop: TOML parsing,
+  the sequence file, sockets, and `make_unique` of the executive and flight computer. After
+  that, all state lives in fixed-size members such as `std::array` rings and a 4096-bin
+  timing histogram. The cycle has no `std::function`, no containers that grow, no strings,
+  and no exceptions; GNC functions are `noexcept`.
+* Each cycle is timed from SensorFrame receipt to ActuatorCommand sent. Last, max and
+  overrun count go out in every TelemetryState, and a cycle over budget raises
+  `LOOP_OVERRUN`. The mean, percentiles and max are printed at exit and reported to the
+  sim in `FswShutdownAck`.
+* Simulated time drives all behaviour (`met_us` from the frame header). Wall time is
+  used only for link timeouts and the timing statistics, so a SIL run is deterministic.
+
+## Altitude
+
+"Altitude" (`LAUNCH target_altitude_m`, `TelemetryState.target_altitude_m`) is the
+**height of the base centre (landing-gear plane) above the pad**. It reads 0 when the
+vehicle sits on the pad:
+
+    h = p_com.z + (R_body→world · [0, 0, −com_height_above_base_m]).z
+
+Position and velocity in telemetry stay CoM quantities (ICD). Guidance, the vertical
+controller, touchdown detection and the propellant check all work on `h`
+(`FlightComputer::height_m()`); the test plant and the stand-in sim score with the same
+formula.
+
+## Flight modes
+
+```
+BOOT ─init─▶ IDLE ─ARM─▶ ARMED ─LAUNCH─▶ ASCENT ─captured─▶ HOVER ─timer─▶ DESCENT ─touchdown─▶ LANDED ─5 s─▶ IDLE
+              ▲    ◀DISARM─                 │  └──propellant low──────────────▶│                    ▲
+              │                             └──── ABORT (command or fault) ────┴──▶ ABORT ─touchdown─┘
+```
+
+IDLE is the safe state ("SAFE"): engine off, disarmed.
+
+| Transition | Guard |
+|---|---|
+| BOOT → IDLE | first cycle (initialization complete); also emits INFO `BOOT_COMPLETE` |
+| IDLE → ARMED | `ARM` |
+| ARMED → IDLE | `DISARM` |
+| ARMED → ASCENT | `LAUNCH(target 1–50 m, hover 0–60 s)` |
+| ASCENT → HOVER | \|h − target\| < 0.3 m and \|v_z\| < 0.3 m/s |
+| HOVER → DESCENT | hover duration elapsed |
+| ASCENT/HOVER → DESCENT | `PROPELLANT_LOW`: remaining propellant < reserve + hover flow × (h / descent speed + 6 s) |
+| ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT) |
+| DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
+| DESCENT → ABORT | out-of-limits impact (INFO `HARD_IMPACT`); the engine is cut and the vehicle stays in ABORT |
+| LANDED → IDLE | 5 s after touchdown with the engine off |
+
+Every command not listed for the current mode is nacked with `INVALID_IN_MODE` and changes
+nothing (BOOT accepts only NOOP). `NOOP` is acked in every mode. Arguments are checked
+before the mode: an out-of-range LAUNCH gets `BAD_ARGUMENT`. All 35 (mode, opcode) pairs
+are covered by `ModeMachineTest.CommandMatrix`.
+
+ABORT is a controlled descent: it starts bumplessly from the measured height and vertical
+speed, holds the horizontal position where the abort began, and descends at up to 3 m/s
+(DESCENT: 2 m/s). It slows to 0.5 m/s for the last metre and lands like a normal descent.
+
+INFO event codes (`TelemetryEvent.code`): 1 BOOT_COMPLETE (value: sequence entries),
+2 LOCKSTEP_GAP (value: missing ticks), 3 TOUCHDOWN (v_z), 4 ENGINE_CUTOFF (h),
+5 STALE_SENSOR_FRAME, 6 HOVER_START (hover duration), 7 PROPELLANT_DESCENT (remaining kg),
+8 HARD_IMPACT (critical; peak sink rate in the touchdown zone, m/s), 9 IMU_DEGRADED (critical;
+base height when IMU_INVALID was raised in flight).
+
+### Touchdown assessment
+
+An out-of-limits impact is never reported as LANDED. fsw cuts the engine, raises INFO
+`HARD_IMPACT` and stays in ABORT (DESCENT goes to ABORT). The ICD has no CRASH mode;
+ABORT with the engine off is the closest truthful state. Any of these checks trips it:
+
+* the peak estimated sink rate below 1 m base height exceeds `max_touchdown_speed_mps`
+  (checked as soon as the vehicle is near the ground, so a fall is caught on impact)
+* the peak horizontal speed there exceeds `max_touchdown_lateral_mps`
+* the estimated tilt exceeds `max_touchdown_tilt_rad` (only while the IMU is valid)
+* tip-over, which is independent of the IMU and the estimator: the raw GNSS antenna height is
+  more than 2.5 m below its upright height on the pad for 3 consecutive fixes. That is 4 σ of
+  the averaged GNSS vertical noise, and it means the vehicle lies over by more than about 60°.
+
+## Estimation
+
+`StateEstimator` is the seam: `reset()`, `update(SensorFrame, dt)`, `state() → NavState`
+(CoM position and velocity, attitude, body rate, 1-σ uncertainties). Stage 2 can drop in a
+full error-state EKF without touching guidance or control.
+
+`CascadedEstimator` (stage 1):
+
+* **Attitude**: gyro integration with the quaternion exponential map, plus a complementary
+  correction (τ = 5 s) that rotates the measured specific force toward the expected one.
+  The expected specific force is `a_ref − g`, where `a_ref` is the low-passed derivative of
+  GNSS velocity. A plain gravity-vector filter assumes zero acceleration and would pull a
+  tilted, sideways-accelerating rocket upright. With the reference, the tilt error during a
+  1 m/s² lateral acceleration stays under 0.75°; without it, the error is more than 5×
+  larger (`EstimatorTest.ConstantHorizontalAccelerationKeepsAttitude`). The correction is
+  gated off while the two magnitudes disagree by more than 0.3 m/s². The first frame aligns
+  tilt from the accelerometer (static alignment).
+* **Without the IMU** (`NavState.imu_outage_cycles > 0`): the estimator dead-reckons on the
+  actuator model. The engine is the only large torque, and both its thrust (chamber pressure)
+  and its direction (gimbal resolver) are measured. Euler's equations with that torque, using
+  the inertia interpolated in mass, give the body rate. The thrust over mass, along the
+  gimbal direction, replaces the accelerometer in the Kalman prediction, with 10× the process
+  noise. The tilt error against the GNSS-derived acceleration then drives a third-order
+  observer (all poles at −1/3 s) that corrects the attitude, the body rate and a constant
+  angular-acceleration bias. The bias absorbs unknown torques such as a CoM offset. After an
+  outage of more than 25 samples, the IMU correction runs with τ = 0.5 s for 3 s so the
+  attitude re-converges.
+* **Position and velocity**: one 2-state Kalman filter per world axis, driven by the
+  specific force rotated to the world frame plus gravity. GNSS position and velocity are
+  applied on each new fix, corrected for the antenna lever arm (including ω × r). The
+  altimeter is tilt-compensated (`range · cos θ` minus the mount lever arm) and ignored
+  beyond 37° of tilt or when flagged invalid.
+* Known limits, left for stage 2: no gyro or accelerometer bias states (the configured
+  instabilities are 1e-5 rad/s and 1e-4 m/s²), yaw is unobservable and uncontrolled (a
+  single gimbal has no roll authority), and the ground is flat.
+
+## Control
+
+```
+hold point ─▶ Horizontal PD ─▶ a_xy ─┐
+                                     ├─▶ thrust direction (g + a_z, a_xy), tilt ≤ 8.6° ─▶ Attitude PD ─▶ gimbal (δx, δy)
+h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z) / cos θ ─▶ throttle
+```
+
+* **Vertical**: PID on altitude. Reference acceleration is fed forward and the mass
+  estimate supplies the gravity and mass feedforward. Thrust is divided by cos(tilt). The
+  acceleration command is limited to ±5 m/s² and the throttle to [0.4, 1.0]. Anti-windup
+  uses conditional integration: the integrator freezes while the acceleration limit or a
+  throttle limit is active in the direction of the error, it is clamped to ±2 m/s², and it
+  is off while the vehicle is on the pad.
+* **Horizontal**: PD to the hold point (the launch point, or the abort point), limited to
+  1.5 m/s². This sets the tilt of the thrust direction.
+* **Attitude**: PD on the rotation vector from body +z to the desired thrust axis, with
+  rate damping. The resulting angular acceleration is multiplied by the inertia
+  (interpolated in mass) to get a torque, then turned into gimbal angles via the gimbal
+  lever: τx = r_z T δx and τy = r_z T δy, with T estimated from chamber pressure.
+  Commands are limited to the gimbal angle limit (7°) and rate limit (20°/s) from
+  `vehicle.toml`.
+* **Guidance**: ASCENT holds the reference on the pad for a 0.8 s spool-up while ignition
+  completes, then climbs on a trapezoid (2.5 m/s, 1 m/s²). The discrete braking law never
+  overshoots the target. DESCENT commands v_z = −clamp(0.5·h, 0.5, 2.0) m/s, rate-limited
+  to 1 m/s². Touchdown comes from the estimate (altimeter-dominated at 2 cm σ). The engine
+  cuts after 50 ms of confirmed ground contact.
+* **Mass**: integrated from thrust estimated from chamber pressure, ṁ = T / (Isp g0). It
+  integrates only while the engine is burning: commanded on, past the ignition delay, and
+  above 10% chamber pressure. Integrating rectified pressure noise with the engine off would
+  drain the estimate on the pad (the review measured 4.9 kg in 10 minutes; now exactly 0,
+  `ClosedLoop.TenMinutesOnThePadKeepTheMassEstimate`).
+* **IMU dropouts and IMU loss**: while a sample is missing, the gimbal is centred, because
+  steering on a stale attitude and rate is what tumbled the vehicle. The thrust then passes
+  through the CoM and makes no torque. Holding the last command instead would keep applying
+  the torque the loop asked for: 0.1 s of a 0.2° command leaves 0.003 rad/s of rate. Once
+  IMU_INVALID is raised (10 consecutive samples), the mission aborts. The attitude loop then
+  steers on the IMU-free estimate (see Estimation) with the normal gains and limits, and the
+  vehicle flies the ABORT descent and lands. Centring the gimbal for the whole descent is not
+  enough: the 0.2 to 0.3° tilt at the moment of loss alone gives about 0.5 m/s of drift in
+  a 12 s descent, and the test plant measured up to 2.25 m/s, outside the 0.5 m/s limit.
+
+## FDIR
+
+| Fault | Condition | Response |
+|---|---|---|
+| IMU_INVALID | `imu_valid` false or non-finite for 10 consecutive samples (`imu_persist_cycles`; see below) | abort if airborne; INFO IMU_DEGRADED; IMU-free estimate, see Control |
+| GNSS_LOST | no new fix for > 1 s | abort if airborne (altimeter keeps the vertical channel) |
+| ALTIMETER_INVALID | invalid below 80 m while airborne for 0.5 s | warning |
+| ENGINE_PRESSURE | \|p/p_max − modelled throttle\| > 0.25 for 0.5 s, after ignition delay + 5τ | abort |
+| ATTITUDE_LIMIT | tilt > 20° while airborne and the IMU is valid | abort |
+| LOOP_OVERRUN | previous cycle over 10 ms | warning, clears after 1 s |
+| LOCKSTEP_LOST | sim silent for 2 s | engine-off command, fault event, exit 4 |
+| PROPELLANT_LOW | see the mode table | early DESCENT (latched) |
+
+**IMU persistence: 10 samples (100 ms).** A single bad sample used to abort the mission.
+Below the threshold, the estimator coasts and the gimbal is centred, so a short dropout costs
+almost nothing. The worst case at full gimbal and hover thrust is α = 2.5 m × 11.8 kN ×
+sin 7° / 3708 kg·m² ≈ 1 rad/s². A dead-reckoned attitude is then off by at most ½αt² = 0.3°
+after 100 ms; with the gimbal centred, it is off by far less. That is well inside the 20°
+attitude limit and the controller's margin. A longer window would leave a genuinely failed
+IMU unflagged for longer. `FaultMonitorTest.ImuDropoutsShorterThanThePersistence...` and
+`...RaisesAtThePersistenceThreshold...` cover both sides of the threshold.
+`ClosedLoop.ShortImuDropoutsDoNotAbortTheMission` flies the whole mission with 1 to 9
+sample dropouts every second.
+
+## Configuration
+
+* `config/vehicle.toml` (shared with the sim): read strictly. Every key is required, and
+  unknown keys, wrong types and out-of-range values are rejected with the dotted key name.
+* `fsw/config/fsw.toml`: gains, guidance profile, touchdown and fault thresholds, and
+  executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
+  this file, and a test keeps the two in sync.
+
+## Build, test, run
+
+```sh
+scripts/fsw.sh debug | release | asan     # configure, build, ctest
+scripts/clang-tidy.sh                     # CI runs it; locally: pip install "clang-tidy==23.*"
+
+# Fly against the real simulator (from the repo root)
+hs-fsw --sequence config/sequences/hover_demo.toml &
+cargo run --release -p hs-sim -- --pacing afap
+
+# Or without Rust: the stand-in simulator built with the tests
+fsw/tests/sil_smoke.sh $B/hs-fsw $B/tests/hs-fsw-fake-sim . 47100 --noise
+```
+
+`hs-fsw --help` lists the options: `--vehicle`, `--config`, `--sequence`, `--port-base`,
+`--handshake-timeout`, `--dry-run`, `--version`. Exit codes follow ICD §6.6. On exit,
+hs-fsw prints a summary with the final mode, the timing percentiles and the link counters.
+
+### Test map
+
+| Area | Tests |
+|---|---|
+| Math | `Linalg.*` |
+| Config | `VehicleConfig.*`, `FswConfig.*`: shared files load; unknown, missing, mistyped and out-of-range keys are rejected |
+| Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` |
+| Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
+| Estimation | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating |
+| Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
+| FDIR | `FaultMonitorTest.*`, `CycleStats.*` |
+| Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
+| End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal and off-nominal) |
+
+The `ClosedLoop.*` flights cover:
+- nominal, sensor noise and wind
+- operator abort and GNSS loss
+- low propellant
+- IMU loss in hover (6 cases, including model mismatch and an unmodelled torque)
+- short IMU dropouts
+- an engine failure that must not be reported LANDED
+- 10 minutes on the pad, and mass tracking through the burn
+
+Their bounds are about 2× the measured values, with lower bounds on the touchdown speed, so
+a regression fails them.
+
+The closed-loop harness (`fsw/tests/support/plant.hpp`) is a 6-DOF rigid body at 1 kHz.
+It models the actuators from `vehicle.toml` (ignition delay, throttle lag and clamp,
+gimbal servo lag with angle and rate limits), mass depletion, drag with wind, flat-ground
+contact, and ICD-conformant sensors with optional seeded noise. It is a test fixture, not
+the truth model; `hs-sim` is.

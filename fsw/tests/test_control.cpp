@@ -1,0 +1,390 @@
+// Controllers and guidance against small internal plant models.
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/controllers.hpp"
+#include "hoverslam/guidance.hpp"
+#include "hoverslam/linalg.hpp"
+#include "hoverslam/msgs/messages.hpp"
+
+namespace hoverslam {
+namespace {
+
+constexpr double kDt = 0.01;
+constexpr double kDeg = M_PI / 180.0;
+
+// --- Vertical ------------------------------------------------------------------------------
+
+/// 1-D vertical plant: thrust with first-order lag and the engine's throttle clamp.
+struct VerticalPlant {
+  double mass;
+  double g = 9.80665;
+  double max_thrust = 20000.0;
+  double tau = 0.1;
+  double h = 0.0;
+  double vz = 0.0;
+  double throttle = 0.0;
+
+  void step(double throttle_cmd, double dt) {
+    throttle += (std::clamp(throttle_cmd, 0.4, 1.0) - throttle) * dt / (tau + dt);
+    const double a = (throttle * max_thrust / mass) - g;
+    vz += a * dt;
+    h += vz * dt;
+    if (h < 0.0) {
+      h = 0.0;
+      vz = std::max(vz, 0.0);
+    }
+  }
+};
+
+class VerticalTest : public ::testing::Test {
+ protected:
+  VehicleConfig v;
+  VerticalConfig c;
+  VerticalController ctl{c, v.g0_mps2, v.max_thrust_n, v.throttle_min, v.throttle_max};
+};
+
+TEST_F(VerticalTest, FeedforwardHoldsHoverWithZeroError) {
+  const VerticalOutput out = ctl.update(10.0, 0.0, 0.0, 10.0, 0.0, 1100.0, 1.0, true, kDt);
+  EXPECT_NEAR(out.thrust_n, 1100.0 * v.g0_mps2, 1e-9);
+  EXPECT_NEAR(out.throttle, 1100.0 * v.g0_mps2 / v.max_thrust_n, 1e-12);
+  EXPECT_FALSE(out.saturated);
+  // Tilt compensation: same vertical force needs more thrust.
+  const VerticalOutput tilted = ctl.update(10.0, 0.0, 0.0, 10.0, 0.0, 1100.0, 0.9, true, kDt);
+  EXPECT_NEAR(tilted.thrust_n, out.thrust_n / 0.9, 1e-6);
+}
+
+TEST_F(VerticalTest, TracksShapedReferenceDespiteMassError) {
+  // The controller believes 1200 kg; the plant weighs 1165 kg (3% model error). The
+  // reference is shaped as in flight (Guidance::shape), with its acceleration fed forward.
+  VerticalPlant p{1165.0};
+  p.h = 5.0;
+  p.throttle = 1165.0 * p.g / p.max_thrust;
+  double ref = 5.0;
+  double ref_v = 0.0;
+  double overshoot = 0.0;
+  double worst_tracking = 0.0;
+  for (int i = 0; i < 3000; ++i) {
+    const double ref_a = Guidance::shape(10.0, 2.5, 1.0, kDt, ref, ref_v);
+    const VerticalOutput out = ctl.update(ref, ref_v, ref_a, p.h, p.vz, 1200.0, 1.0, true, kDt);
+    p.step(out.throttle, kDt);
+    overshoot = std::max(overshoot, p.h - 10.0);
+    worst_tracking = std::max(worst_tracking, std::abs(p.h - ref));
+  }
+  EXPECT_NEAR(p.h, 10.0, 0.01);  // integral action removes the steady-state error
+  EXPECT_NEAR(p.vz, 0.0, 0.01);
+  EXPECT_LT(overshoot, 0.2);
+  EXPECT_LT(worst_tracking, 0.3);
+  EXPECT_LT(ctl.integral(), 0.0);  // it learned that the vehicle is lighter
+}
+
+TEST_F(VerticalTest, RawStepSettles) {
+  VerticalPlant p{1200.0};
+  p.h = 5.0;
+  p.throttle = 1200.0 * p.g / p.max_thrust;
+  for (int i = 0; i < 3000; ++i) {
+    const VerticalOutput out = ctl.update(10.0, 0.0, 0.0, p.h, p.vz, 1200.0, 1.0, true, kDt);
+    p.step(out.throttle, kDt);
+  }
+  EXPECT_NEAR(p.h, 10.0, 0.01);
+}
+
+TEST_F(VerticalTest, AntiWindupFreezesIntegratorWhileSaturated) {
+  // Classic windup case: the vehicle is held down (too heavy to climb at full command)
+  // for 5 s with a 5 m altitude error. Conditional integration must keep the integral at
+  // zero, so once released the response is the plain PD one, not a windup overshoot.
+  VerticalPlant p{2500.0};
+  p.throttle = 0.6;
+  for (int i = 0; i < 500; ++i) {
+    const VerticalOutput out = ctl.update(5.0, 0.0, 0.0, p.h, p.vz, 1200.0, 1.0, true, kDt);
+    EXPECT_TRUE(out.saturated);
+    p.step(out.throttle, kDt);
+  }
+  EXPECT_DOUBLE_EQ(p.h, 0.0);
+  EXPECT_DOUBLE_EQ(ctl.integral(), 0.0);
+
+  p.mass = 1200.0;  // released
+  double overshoot = 0.0;
+  for (int i = 0; i < 3000; ++i) {
+    const VerticalOutput out = ctl.update(5.0, 0.0, 0.0, p.h, p.vz, 1200.0, 1.0, true, kDt);
+    p.step(out.throttle, kDt);
+    overshoot = std::max(overshoot, p.h - 5.0);
+  }
+  EXPECT_NEAR(p.h, 5.0, 0.01);
+
+  // Same step from the pad with a fresh controller: the response after the hold matches.
+  VerticalController fresh{c, v.g0_mps2, v.max_thrust_n, v.throttle_min, v.throttle_max};
+  VerticalPlant q{1200.0};
+  q.throttle = 0.6;
+  double fresh_overshoot = 0.0;
+  for (int i = 0; i < 3000; ++i) {
+    const VerticalOutput out = fresh.update(5.0, 0.0, 0.0, q.h, q.vz, 1200.0, 1.0, true, kDt);
+    q.step(out.throttle, kDt);
+    fresh_overshoot = std::max(fresh_overshoot, q.h - 5.0);
+  }
+  EXPECT_NEAR(overshoot, fresh_overshoot, 0.05);
+
+  // Without anti-windup the integral would have reached its limit during the hold.
+  EXPECT_GT(c.ki_per_s3 * 5.0 * 5.0, c.integrator_limit_mps2);
+}
+
+TEST_F(VerticalTest, IntegratorFrozenWhenDisabledAndOnReset) {
+  for (int i = 0; i < 100; ++i) {
+    (void)ctl.update(5.0, 0.0, 0.0, 0.0, 0.0, 1200.0, 1.0, false, kDt);
+  }
+  EXPECT_DOUBLE_EQ(ctl.integral(), 0.0);
+  (void)ctl.update(5.0, 0.0, 0.0, 4.0, 0.0, 1200.0, 1.0, true, kDt);
+  EXPECT_GT(ctl.integral(), 0.0);
+  ctl.reset();
+  EXPECT_DOUBLE_EQ(ctl.integral(), 0.0);
+}
+
+TEST_F(VerticalTest, ThrottleStaysWithinEngineLimits) {
+  const VerticalOutput low = ctl.update(0.0, -5.0, 0.0, 30.0, 0.0, 1200.0, 1.0, true, kDt);
+  EXPECT_DOUBLE_EQ(low.throttle, v.throttle_min);
+  EXPECT_TRUE(low.saturated);
+  const VerticalOutput high = ctl.update(30.0, 5.0, 0.0, 0.0, 0.0, 1200.0, 1.0, true, kDt);
+  EXPECT_DOUBLE_EQ(high.accel_cmd_mps2, c.accel_limit_mps2);  // acceleration limit
+  EXPECT_TRUE(high.saturated);
+  EXPECT_LT(high.throttle, v.throttle_max);
+  const VerticalOutput heavy = ctl.update(30.0, 5.0, 0.0, 0.0, 0.0, 1800.0, 1.0, true, kDt);
+  EXPECT_DOUBLE_EQ(heavy.throttle, v.throttle_max);  // engine limit
+}
+
+// --- Attitude ------------------------------------------------------------------------------
+
+/// Pitch/yaw rigid body with gimbal servo lag, thrust at the gimbal point below the CoM.
+struct AttitudePlant {
+  explicit AttitudePlant(const VehicleConfig& config) : v(config) {}
+  VehicleConfig v;
+  Quat q;
+  Vec3 w;
+  std::array<double, 2> gimbal{};
+  double thrust = 11000.0;
+  double mass = 1150.0;
+
+  void step(const std::array<double, 2>& cmd, double dt) {
+    for (std::size_t i = 0; i < 2; ++i) {
+      const double goal = clamp_abs(element(cmd, i), v.gimbal_limit_rad);
+      element(gimbal, i) += clamp_abs((goal - element(gimbal, i)) / v.gimbal_time_constant_s,
+                                      v.gimbal_rate_limit_radps) *
+                            dt;
+    }
+    const Vec3 d{std::sin(gimbal[1]) * std::cos(gimbal[0]), -std::sin(gimbal[0]),
+                 std::cos(gimbal[1]) * std::cos(gimbal[0])};
+    const Vec3 tau = cross(v.gimbal_point_body_m, d * thrust);
+    const Vec3 inertia = v.inertia_at(mass);
+    w += Vec3{tau.x / inertia.x, tau.y / inertia.y, 0.0} * dt;
+    q = normalized(q * from_rotation_vector(w * dt));
+  }
+};
+
+class AttitudeTest : public ::testing::Test {
+ protected:
+  VehicleConfig v;
+  AttitudeConfig c;
+  AttitudeController ctl{c, v};
+};
+
+TEST_F(AttitudeTest, RecoversFromInitialTiltWithoutLargeOvershoot) {
+  AttitudePlant p{v};
+  p.q = from_axis_angle(Vec3{1, 1, 0}, 6.0 * kDeg);
+  double min_dot_axis = 1.0;  // track overshoot: tilt about the original axis changing sign
+  for (int i = 0; i < 600; ++i) {
+    const AttitudeOutput out =
+        ctl.update(Vec3{0, 0, 1}, p.q, p.w, p.thrust, v.inertia_at(p.mass), kDt);
+    p.step(out.gimbal_rad, kDt);
+    const Vec3 z = body_z_in_world(p.q);
+    min_dot_axis = std::min(min_dot_axis, (z.x - z.y) / std::sqrt(2.0));
+  }
+  EXPECT_LT(tilt_angle(p.q), 0.05 * kDeg);
+  EXPECT_LT(norm(p.w), 1e-3);
+  // Initial tilt displaced the nose along (+y... ) direction; overshoot bounded to 25%.
+  EXPECT_GT(min_dot_axis, -std::sin(6.0 * kDeg) * 0.25);
+}
+
+TEST_F(AttitudeTest, TracksTiltedThrustDirection) {
+  AttitudePlant p{v};
+  const Vec3 desired = normalized(Vec3{0.08, -0.05, 1.0}, Vec3{0, 0, 1});
+  for (int i = 0; i < 800; ++i) {
+    const AttitudeOutput out = ctl.update(desired, p.q, p.w, p.thrust, v.inertia_at(p.mass), kDt);
+    p.step(out.gimbal_rad, kDt);
+  }
+  EXPECT_LT(std::acos(dot(body_z_in_world(p.q), desired)), 0.05 * kDeg);
+}
+
+TEST_F(AttitudeTest, RespectsGimbalAngleAndRateLimits) {
+  // A huge error saturates; every step obeys the limits.
+  const Quat q = from_axis_angle(Vec3{1, 0, 0}, 0.4);
+  std::array<double, 2> prev{0.0, 0.0};
+  bool saw_saturation = false;
+  for (int i = 0; i < 100; ++i) {
+    const AttitudeOutput out =
+        ctl.update(Vec3{0, 0, 1}, q, Vec3{}, 11000.0, Vec3{3000, 3000, 200}, kDt);
+    for (std::size_t k = 0; k < 2; ++k) {
+      EXPECT_LE(std::abs(out.gimbal_rad[k]), v.gimbal_limit_rad + 1e-12);
+      EXPECT_LE(std::abs(out.gimbal_rad[k] - prev[k]), v.gimbal_rate_limit_radps * kDt + 1e-12);
+    }
+    saw_saturation = saw_saturation || out.saturated;
+    prev = out.gimbal_rad;
+  }
+  EXPECT_TRUE(saw_saturation);
+  EXPECT_NEAR(std::abs(prev[0]), v.gimbal_limit_rad, 1e-12);
+  ctl.reset();
+  const AttitudeOutput after =
+      ctl.update(Vec3{0, 0, 1}, q, Vec3{}, 11000.0, Vec3{3000, 3000, 200}, kDt);
+  EXPECT_NEAR(std::abs(after.gimbal_rad[0]), v.gimbal_rate_limit_radps * kDt, 1e-12);
+}
+
+TEST_F(AttitudeTest, GimbalSignPushesNoseTowardTarget) {
+  // To tilt the nose toward +x (positive rotation about +y), the thrust at the base must
+  // push toward -x: delta_y < 0 with the gimbal below the CoM.
+  const AttitudeOutput out =
+      ctl.update(Vec3{0.1, 0.0, 1.0}, Quat{}, Vec3{}, 11000.0, Vec3{3000, 3000, 200}, kDt);
+  EXPECT_LT(out.gimbal_rad[1], 0.0);
+  EXPECT_DOUBLE_EQ(out.gimbal_rad[0], 0.0);
+  EXPECT_GT(out.tilt_error_body.y, 0.0);
+}
+
+TEST_F(AttitudeTest, LimitTilt) {
+  const Vec3 d = AttitudeController::limit_tilt(Vec3{1.0, 0.0, 1.0}, 0.1);
+  EXPECT_NEAR(std::acos(d.z), 0.1, 1e-12);
+  EXPECT_NEAR(norm(d), 1.0, 1e-12);
+  EXPECT_GT(d.x, 0.0);
+  const Vec3 small = AttitudeController::limit_tilt(Vec3{0.01, 0.0, 1.0}, 0.1);
+  EXPECT_NEAR(small.x, 0.01 / std::sqrt(1.0001), 1e-12);
+  EXPECT_EQ(AttitudeController::limit_tilt(Vec3{0, 0, -1}, 0.1), (Vec3{0, 0, 1}));
+}
+
+// --- Horizontal ----------------------------------------------------------------------------
+
+TEST(Horizontal, PositionHoldConverges) {
+  const HorizontalConfig c;
+  const HorizontalController ctl(c);
+  Vec3 p{2.0, -1.5, 0.0};
+  Vec3 vel{0.3, 0.0, 0.0};
+  double peak = 0.0;
+  Vec3 a{};  // Lateral acceleration follows the command through a 0.3 s attitude-loop lag.
+  for (int i = 0; i < 4000; ++i) {
+    const Vec3 cmd = ctl.update(Vec3{}, Vec3{}, p, vel);
+    peak = std::max(peak, norm(cmd));
+    a += (cmd - a) * (kDt / 0.3);
+    vel += a * kDt;
+    p += vel * kDt;
+  }
+  EXPECT_LT(norm(p), 0.01);
+  EXPECT_LT(norm(vel), 0.01);
+  EXPECT_LE(peak, c.accel_limit_mps2 + 1e-12);
+}
+
+TEST(Horizontal, AccelerationIsLimited) {
+  const HorizontalConfig c;
+  const HorizontalController ctl(c);
+  const Vec3 a = ctl.update(Vec3{}, Vec3{}, Vec3{100.0, 100.0, 0.0}, Vec3{});
+  EXPECT_NEAR(norm(a), c.accel_limit_mps2, 1e-12);
+  EXPECT_LT(a.x, 0.0);
+  EXPECT_DOUBLE_EQ(a.z, 0.0);
+}
+
+// --- Guidance ------------------------------------------------------------------------------
+
+TEST(Guidance, ShapeIsSpeedAndAccelLimitedWithoutOvershoot) {
+  double pos = 0.0;
+  double vel = 0.0;
+  double max_v = 0.0;
+  double max_a = 0.0;
+  double max_pos = 0.0;
+  int steps = 0;
+  while (steps < 5000 && !(pos == 20.0 && vel == 0.0)) {
+    const double a = Guidance::shape(20.0, 2.5, 1.0, kDt, pos, vel);
+    max_v = std::max(max_v, std::abs(vel));
+    max_a = std::max(max_a, std::abs(a));
+    max_pos = std::max(max_pos, pos);
+    ++steps;
+  }
+  EXPECT_DOUBLE_EQ(pos, 20.0);
+  EXPECT_LE(max_v, 2.5 + 1e-12);
+  EXPECT_LE(max_a, 1.0 + 1e-9);
+  EXPECT_LE(max_pos, 20.0 + 1e-9);
+  // Trapezoid: 2.5 s up, 5.5 s cruise, 2.5 s down = 10.5 s (plus discretization).
+  EXPECT_NEAR(steps * kDt, 10.5, 0.3);
+}
+
+TEST(Guidance, AscentHoverDescentProfile) {
+  const GuidanceConfig c;
+  Guidance g(c);
+  using msgs::FlightMode;
+  GuidanceOutput out = g.update(FlightMode::kIdle, false, 0.0, 0.0, 0.0, 0.0, Vec3{}, kDt);
+  EXPECT_FALSE(out.engine_on);
+  EXPECT_FALSE(out.control_active);
+
+  // Spool-up: reference holds on the pad.
+  out = g.update(FlightMode::kAscent, true, 0.0, 20.0, 0.0, 0.0, Vec3{1.0, 2.0, 3.0}, kDt);
+  EXPECT_TRUE(out.engine_on);
+  EXPECT_DOUBLE_EQ(out.height_ref_m, 0.0);
+  EXPECT_FALSE(out.integrate);
+  EXPECT_DOUBLE_EQ(out.hold_position_m.x, 1.0);
+  out = g.update(FlightMode::kAscent, false, c.spool_up_s - 0.01, 20.0, 0.0, 0.0, Vec3{}, kDt);
+  EXPECT_DOUBLE_EQ(out.height_ref_m, 0.0);
+
+  double t = c.spool_up_s;
+  for (int i = 0; i < 1500; ++i, t += kDt) {
+    out = g.update(FlightMode::kAscent, false, t, 20.0, out.height_ref_m, 0.0, Vec3{}, kDt);
+  }
+  EXPECT_NEAR(out.height_ref_m, 20.0, 1e-9);
+  EXPECT_DOUBLE_EQ(out.hold_position_m.x, 1.0);  // launch point held
+
+  out = g.update(FlightMode::kDescent, true, 0.0, 20.0, 20.0, 0.0, Vec3{}, kDt);
+  double min_vz = 0.0;
+  for (int i = 0; i < 3000 && out.height_ref_m > 0.0; ++i) {
+    out = g.update(FlightMode::kDescent, false, i * kDt, 20.0, out.height_ref_m, 0.0, Vec3{}, kDt);
+    min_vz = std::min(min_vz, out.vz_ref_mps);
+    EXPECT_LE(std::abs(out.az_ref_mps2), c.descent_accel_mps2 + 1e-9);
+  }
+  EXPECT_NEAR(min_vz, -c.descent_speed_mps, 1e-9);
+  EXPECT_NEAR(out.vz_ref_mps, -c.touchdown_speed_mps, 1e-9);  // slow at the ground
+}
+
+TEST(Guidance, AbortStartsFromMeasuredStateAndDescendsFaster) {
+  const GuidanceConfig c;
+  Guidance g(c);
+  using msgs::FlightMode;
+  GuidanceOutput out =
+      g.update(FlightMode::kAbort, true, 0.0, 20.0, 12.0, 2.0, Vec3{3.0, 0.0, 0.0}, kDt);
+  EXPECT_NEAR(out.vz_ref_mps, 2.0 - (c.descent_accel_mps2 * kDt), 1e-9);  // bumpless
+  EXPECT_DOUBLE_EQ(out.hold_position_m.x, 3.0);
+  double min_vz = 0.0;
+  for (int i = 0; i < 2000; ++i) {
+    out = g.update(FlightMode::kAbort, false, i * kDt, 20.0, out.height_ref_m, 0.0, Vec3{}, kDt);
+    min_vz = std::min(min_vz, out.vz_ref_mps);
+  }
+  EXPECT_NEAR(min_vz, -c.abort_descent_speed_mps, 1e-9);
+}
+
+TEST(Touchdown, NeedsConsecutiveConfirmations) {
+  const TouchdownConfig c;
+  TouchdownDetector d(c);
+  for (int i = 0; i < c.confirm_cycles - 1; ++i) {
+    EXPECT_FALSE(d.update(true, 0.05, 0.0));
+  }
+  EXPECT_FALSE(d.update(true, 0.05, -0.5));  // still moving: count restarts
+  for (int i = 0; i < c.confirm_cycles - 1; ++i) {
+    EXPECT_FALSE(d.update(true, 0.05, 0.0));
+  }
+  EXPECT_TRUE(d.update(true, 0.05, 0.0));
+  d.reset();
+  EXPECT_FALSE(d.update(true, 0.05, 0.0));
+  TouchdownDetector hovering(c);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_FALSE(hovering.update(false, 0.05, 0.0));  // only while descending
+    EXPECT_FALSE(d.update(true, 1.0, 0.0));           // not near the ground
+  }
+}
+
+}  // namespace
+}  // namespace hoverslam

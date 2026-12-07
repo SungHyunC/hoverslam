@@ -279,7 +279,7 @@ fields = [
   { name = "throttle_cmd", type = "f32", unit = "1", doc = "Commanded throttle." },
   { name = "gimbal_angle_cmd_rad", type = "f32[2]", unit = "rad", frame = "body", doc = "Commanded gimbal angles about body x and y." },
   { name = "mass_est_kg", type = "f32", unit = "kg", doc = "Estimated total mass." },
-  { name = "target_altitude_m", type = "f32", unit = "m", doc = "Guidance target altitude (0 when none)." },
+  { name = "target_altitude_m", type = "f32", unit = "m", doc = "Guidance target altitude: height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1). 0 when none." },
   { name = "cycle_count", type = "u32", doc = "GNC cycles since boot." },
   { name = "exec_time_last_us", type = "u32", unit = "us", doc = "Execution time of the last GNC cycle." },
   { name = "exec_time_max_us", type = "u32", unit = "us", doc = "Worst GNC cycle execution time since boot." },
@@ -322,6 +322,6 @@ doc = "Ground command. Arguments not used by the opcode must be zero."
 fields = [
   { name = "cmd_seq", type = "u32", doc = "Command sequence number, strictly increasing per ground session (starts at last_cmd_seq + 1)." },
   { name = "opcode", type = "CommandOpcode", doc = "What to do." },
-  { name = "target_altitude_m", type = "f32", unit = "m", doc = "LAUNCH: hover altitude above the pad (1..50)." },
+  { name = "target_altitude_m", type = "f32", unit = "m", doc = "LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50." },
   { name = "hover_duration_s", type = "f32", unit = "s", doc = "LAUNCH: time to hold altitude before descent (0..60)." },
 ]

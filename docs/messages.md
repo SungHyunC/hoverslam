@@ -142,7 +142,7 @@ Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 | 58 | `throttle_cmd` | `f32` | 1 |  | Commanded throttle. |
 | 62 | `gimbal_angle_cmd_rad` | `f32[2]` | rad | body | Commanded gimbal angles about body x and y. |
 | 70 | `mass_est_kg` | `f32` | kg |  | Estimated total mass. |
-| 74 | `target_altitude_m` | `f32` | m |  | Guidance target altitude (0 when none). |
+| 74 | `target_altitude_m` | `f32` | m |  | Guidance target altitude: height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1). 0 when none. |
 | 78 | `cycle_count` | `u32` |  |  | GNC cycles since boot. |
 | 82 | `exec_time_last_us` | `u32` | us |  | Execution time of the last GNC cycle. |
 | 86 | `exec_time_max_us` | `u32` | us |  | Worst GNC cycle execution time since boot. |
@@ -181,7 +181,7 @@ Ground command. Arguments not used by the opcode must be zero.
 |---|---|---|---|---|---|
 | 0 | `cmd_seq` | `u32` |  |  | Command sequence number, strictly increasing per ground session (starts at last_cmd_seq + 1). |
 | 4 | `opcode` | `CommandOpcode` |  |  | What to do. |
-| 5 | `target_altitude_m` | `f32` | m |  | LAUNCH: hover altitude above the pad (1..50). |
+| 5 | `target_altitude_m` | `f32` | m |  | LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50. |
 | 9 | `hover_duration_s` | `f32` | s |  | LAUNCH: time to hold altitude before descent (0..60). |
 
 ## Enums

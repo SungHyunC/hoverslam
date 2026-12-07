@@ -26,6 +26,7 @@ The key words MUST, SHOULD and MAY are used as in RFC 2119.
 | Gimbal | Two angles `(δx, δy)` in rad: rotation of the thrust line about body +x, then about body +y. Thrust direction in body axes: `d = (sin δy · cos δx, −sin δx, cos δy · cos δx)`. Zero gimbal: thrust along +z (pushes the vehicle up). The force acts at the gimbal point `engine.gimbal_point_body_m` (2.5 m below the CoM), so torque `τ = r_gimbal × F`. |
 | Specific force | Accelerometer output `f = a − g` in body axes; at rest on the pad it reads about `(0, 0, +9.81)`. |
 | Altimeter | Slant range along body −z from the sensor mount to the ground plane. |
+| Altitude | Height of the base center (center of the landing-gear plane) above the pad, **not** the CoM height: `h = p_com.z + (R_body_to_world · (0, 0, −com_height_above_base_m)).z`, with `geometry.com_height_above_base_m` from `config/vehicle.toml` (3.0 m). It reads 0 when the vehicle sits on the pad. This definition applies to `Command.target_altitude_m`, `TelemetryState.target_altitude_m`, every altitude shown to an operator, and run-summary altitude statistics. Position and velocity fields (`position_m`, `position_est_m`, `gnss_position_m`, velocities) remain CoM (or antenna) quantities. |
 | Throttle | Fraction of `engine.max_thrust_n`, 0..1. While the engine runs, the plant clamps it to `[throttle_min, throttle_max]` = [0.4, 1.0]. |
 
 Vehicle parameters (mass, inertia, engine, sensors, limits) come from
@@ -267,7 +268,7 @@ both modes.
 | `NOOP` | any | none, always acked | — |
 | `ARM` | `IDLE` | → `ARMED` | — |
 | `DISARM` | `ARMED` | → `IDLE` | — |
-| `LAUNCH` | `ARMED` | → `ASCENT` | `target_altitude_m` in [1, 50], `hover_duration_s` in [0, 60] |
+| `LAUNCH` | `ARMED` | → `ASCENT` | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
 | `ABORT` | `ASCENT`, `HOVER`, `DESCENT` | → `ABORT` | — |
 
 Arguments an opcode does not use MUST be zero. A command outside its valid modes

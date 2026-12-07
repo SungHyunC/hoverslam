@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::config::VehicleConfig;
 use crate::control::{CycleError, FlightComputer};
+use crate::dispersion::Draw;
 use crate::lockstep::{encode_sensor_frame, next, FswReport, LinkStats, Pacing, TruthSender};
 use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown};
 use crate::scenario::Scenario;
@@ -353,6 +354,8 @@ pub struct Summary {
     pub link: Option<LinkStats>,
     /// fsw's shutdown report (lockstep runs only, if it acked).
     pub fsw: Option<FswReport>,
+    /// Dispersion draw of this run (`null` when `[dispersions]` is off).
+    pub dispersions: Option<Draw>,
     /// Pass/fail.
     pub pass: PassFlags,
 }
@@ -438,6 +441,7 @@ pub fn summarize(
         clamped_gimbal_commands: sim.engine().clamps.gimbal,
         link,
         fsw,
+        dispersions: sim.dispersion().copied(),
         pass: PassFlags {
             vehicle_intact: intact,
             touchdown_ok,

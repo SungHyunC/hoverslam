@@ -47,6 +47,9 @@ pub struct Scenario {
     /// `[lockstep]`: link options.
     #[serde(default)]
     pub lockstep: LockstepParams,
+    /// `[dispersions]`: per-seed parameter dispersions (off by default).
+    #[serde(default)]
+    pub dispersions: crate::dispersion::DispersionParams,
 }
 
 /// `[scenario]`
@@ -157,6 +160,8 @@ pub struct Wind {
     pub gust_sigma_mps: [f64; 3],
     /// Gust correlation time [s].
     pub gust_time_constant_s: f64,
+    /// `[wind.turbulence]`: continuous turbulence (off by default).
+    pub turbulence: TurbulenceParams,
 }
 
 impl Default for Wind {
@@ -165,6 +170,44 @@ impl Default for Wind {
             steady_mps: [0.0; 3],
             gust_sigma_mps: [0.0; 3],
             gust_time_constant_s: 2.0,
+            turbulence: TurbulenceParams::default(),
+        }
+    }
+}
+
+/// Continuous-turbulence model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurbulenceModel {
+    /// No turbulence.
+    #[default]
+    None,
+    /// Dryden spectra, MIL-F-8785C / MIL-HDBK-1797 low-altitude form
+    /// (see [`crate::wind`]).
+    Dryden,
+}
+
+/// `[wind.turbulence]`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TurbulenceParams {
+    /// Model.
+    pub model: TurbulenceModel,
+    /// Mean wind speed 20 ft (6.1 m) above ground, which sets the intensity
+    /// `σ_w = 0.1 W20`. MIL-F-8785C: light 15 kt (7.7 m/s), moderate 30 kt
+    /// (15.4 m/s), severe 45 kt (23.2 m/s) [m/s].
+    pub w20_mps: f64,
+    /// Floor on the speed through the air mass used to turn spatial into
+    /// temporal frequency (Taylor hypothesis) [m/s].
+    pub min_airspeed_mps: f64,
+}
+
+impl Default for TurbulenceParams {
+    fn default() -> Self {
+        Self {
+            model: TurbulenceModel::None,
+            w20_mps: 7.7,
+            min_airspeed_mps: 1.0,
         }
     }
 }
@@ -442,6 +485,16 @@ impl Scenario {
             self.wind.gust_sigma_mps.iter().all(|&s| s >= 0.0),
             "gust sigma must be >= 0"
         );
+        let t = &self.wind.turbulence;
+        ensure!(
+            t.w20_mps >= 0.0 && t.w20_mps.is_finite(),
+            "wind.turbulence.w20_mps must be >= 0"
+        );
+        ensure!(
+            t.min_airspeed_mps >= 0.1 && t.min_airspeed_mps.is_finite(),
+            "wind.turbulence.min_airspeed_mps must be >= 0.1"
+        );
+        self.dispersions.validate()?;
         ensure!(self.sensors.noise_scale >= 0.0, "noise_scale must be >= 0");
         ensure!(
             self.sensors.gnss.latency_s >= 0.0,

@@ -108,6 +108,11 @@ pub struct Plant {
     pub nose_body: Vec3,
     /// Height of the CoM above the leg contact plane.
     pub com_height: f64,
+    /// Body point of the base center (the landing-gear plane on the vehicle axis).
+    pub base_body: Vec3,
+    /// Fixed thrust-axis misalignment about body x and y, added to the
+    /// gimbal angles in the thrust direction [rad] (dispersion).
+    thrust_misalignment: [f64; 2],
 }
 
 impl Plant {
@@ -142,7 +147,23 @@ impl Plant {
             mu: contact.friction_coefficient,
             nose_body: Vec3::new(0.0, 0.0, v.geometry.length_m - h),
             com_height: h,
+            base_body: Vec3::new(0.0, 0.0, -h),
+            thrust_misalignment: [0.0; 2],
         }
+    }
+
+    /// Applies the CoM-offset lateral part and thrust misalignment of a
+    /// dispersion draw. The vehicle passed to [`Plant::new`] must already
+    /// carry the axial offset and mass changes
+    /// ([`crate::dispersion::Draw::apply_to_vehicle`]).
+    pub fn apply_dispersion(&mut self, d: &crate::dispersion::Draw) {
+        let lateral = Vec3::new(d.com_offset_m[0], d.com_offset_m[1], 0.0);
+        for leg in &mut self.legs {
+            *leg -= lateral;
+        }
+        self.nose_body -= lateral;
+        self.base_body -= lateral;
+        self.thrust_misalignment = d.thrust_misalignment_rad;
     }
 
     /// Standard gravity [m/s^2].
@@ -214,7 +235,13 @@ impl Plant {
     pub fn loads(&self, s: &State, u: &Inputs) -> Loads {
         let mut l = self.leg_forces(s);
         if u.thrust_n != 0.0 {
-            let f_body = thrust_direction(u.gimbal) * u.thrust_n;
+            let m = self.thrust_misalignment;
+            let dir = if m == [0.0; 2] {
+                thrust_direction(u.gimbal)
+            } else {
+                thrust_direction([u.gimbal[0] + m[0], u.gimbal[1] + m[1]])
+            };
+            let f_body = dir * u.thrust_n;
             l.force_world += s.q.rotate(f_body);
             l.torque_body += self.gimbal_point.cross(f_body);
         }

@@ -208,7 +208,9 @@ fn bad_site_file_is_a_usage_error() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
     let _ = std::fs::remove_file(&bad);
+}
 
+#[test]
 fn port_base_beyond_the_icd_range_is_a_usage_error() {
     let dir = out_dir("portbase");
     for p in ["65356", "65500", "0"] {

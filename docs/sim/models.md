@@ -20,7 +20,7 @@ One physics tick is 1 ms (`PHYSICS_RATE_HZ = 1000`). Each tick:
 3. Integrate the rigid body with classical RK4 over 1 ms, with thrust, gimbal
    and wind held constant over the step. Renormalize the quaternion, clamp the
    mass at the dry mass.
-4. Post-step: leg loads, IMU accumulation, GNSS epoch, wind gust step, phase
+4. Post-step: leg loads, IMU accumulation, GNSS epoch, wind gust and turbulence step, phase
    monitor.
 
 Every 10th tick (100 Hz) the sensors are sampled and the flight computer
@@ -67,9 +67,109 @@ q̇ = ½ q ⊗ (0, ω)
 
 * Drag at the CoM: `F = −½ ρ Cd A |v_rel| v_rel`, `v_rel = v − w`, with the
   same `Cd A` axially and laterally (`aero.*`). No aerodynamic moment.
-* Wind `w = w_steady + g(t)`; each world axis carries an independent
-  first-order Gauss-Markov gust `g[k+1] = a g[k] + σ √(1 − a²) n[k]`,
+* Wind `w = w_steady + g(t) + u_turb(t)`; each world axis carries an
+  independent first-order Gauss-Markov gust `g[k+1] = a g[k] + σ √(1 − a²) n[k]`,
   `a = exp(−Δt/τ)`, started in its stationary distribution (`[wind]`).
+* The wind is evaluated at the CoM and held over each RK4 step; it acts only
+  through drag (there is no aerodynamic moment, so turbulence moves the
+  vehicle but does not torque it directly).
+
+### Continuous turbulence (Dryden, low altitude)
+
+`[wind.turbulence] model = "dryden"` adds continuous turbulence; the default
+`"none"` adds nothing, so the hover scenario is unchanged. The model is the
+Dryden form of MIL-F-8785C §3.7.2 (Flying Qualities of Piloted Airplanes,
+1980) with the low-altitude scale lengths and intensities of MIL-HDBK-1797
+(1997), the same form as the common Dryden wind-turbulence blocks of
+simulation toolboxes. With `h` the CoM height above the pad in feet,
+clamped to the model's range 10 ft ≤ h ≤ 1000 ft:
+
+| Quantity | Value |
+|---|---|
+| Vertical scale length | `L_w = h` |
+| Horizontal scale lengths | `L_u = L_v = h / (0.177 + 0.000823 h)^1.2` |
+| Vertical intensity | `σ_w = 0.1 W20` |
+| Horizontal intensities | `σ_u = σ_v = σ_w / (0.177 + 0.000823 h)^0.4` |
+| Longitudinal spectrum | `Φ_u(Ω) = σ_u² (2 L_u/π) / (1 + (L_u Ω)²)` |
+| Lateral and vertical spectra | `Φ_v(Ω) = σ_v² (L_v/π) (1 + 3 (L_v Ω)²) / (1 + (L_v Ω)²)²`, `Φ_w` alike |
+
+* `W20` (`w20_mps`) is the mean wind speed 20 ft (6.1 m) above ground and
+  sets the intensity. MIL-F-8785C gives 15 kt (7.7 m/s) for light, 30 kt
+  (15.4 m/s) for moderate and 45 kt (23.2 m/s) for severe turbulence; the
+  default is light. At 20 m and light turbulence `σ_u ≈ 1.4 m/s`,
+  `σ_w = 0.77 m/s`, `L_u ≈ 116 m`, `L_w = 20 m`.
+* Axes: u along the horizontal steady-wind direction (world +x if it is
+  calm), v horizontal to its left, w up.
+* Spatial to temporal frequency by Taylor's frozen-turbulence hypothesis,
+  `ω = Ω V`, with `V = max(|v − w_steady|, min_airspeed_mps)`: the speed of
+  the vehicle through the mean air mass. The floor (default 1 m/s) keeps the
+  correlation times finite for a vehicle hovering in calm air; there the
+  hypothesis is only an approximation, which is the usual compromise for
+  hovering vehicles.
+* Realization, per axis, driven by unit white noise on the `TURBULENCE`
+  stream: u is a unit-variance Gauss-Markov process `z₁` with time constant
+  `T_u = L_u / V` (exact discretization), scaled by `σ_u`; v and w pass
+  `z₁` (time constant `T = L/V`) through a second lag `z₂ = z₁ / (1 + T s)`
+  (zero-order hold) and output `(σ/√2)(√3 z₁ + (1 − √3) z₂)`, whose spectrum
+  is exactly the Dryden `(1 + √3 T s)/(1 + T s)²` form with variance σ². The
+  states start in their stationary joint distribution; `σ`, `L` and `T` are
+  re-evaluated every tick from the current height and speed.
+* Tested (`wind.rs` unit tests): scale lengths and intensities against the
+  formulas, standard deviation of each axis against σ (8 % for u, 4 % for w
+  over 6000 s), the autocorrelation at one time constant against `e⁻¹` (u)
+  and `½ e⁻¹` (w), and seeding.
+
+## Per-seed dispersions
+
+`[dispersions] enabled = true` perturbs the vehicle, engine and sensors by a
+draw that depends only on the seed. The flight software keeps reading the
+nominal `vehicle.toml`; only the simulator's copy changes, which is what makes
+the dispersions a test of the GNC's robustness. Off (the default), nothing is
+drawn and the run is bit-identical to a run without the section.
+
+Each quantity is an additive offset in the unit of its key, with one of two
+distributions:
+
+| Spec | Distribution |
+|---|---|
+| `{ sigma = s, bound = b }` | normal `N(0, s²)` truncated to `[−b, b]` by redrawing (`bound` defaults to `3 s`; at 3σ the standard deviation is 0.986 s) |
+| `{ dist = "uniform", bound = b }` | uniform on `[−b, b]` (standard deviation `b/√3`) |
+
+An omitted key is not dispersed (draws exactly 0). Vector quantities draw
+each axis independently from the same spec.
+
+| Key | Unit | Applied as |
+|---|---|---|
+| `dry_mass_kg` | kg | dry mass `+ d`; dry inertia scaled by the dry-mass ratio |
+| `propellant_kg` | kg | propellant load `+ d` (the full load, or `initial.propellant_kg` if given); full inertia scaled by the wet-mass ratio |
+| `com_offset_lateral_m` | m | CoM moved off the axis along body x and y: legs, gimbal point, base, nose, GNSS antenna and altimeter mount move by `−d` in body axes. A thrust through the gimbal then has the moment `r_g × F`, about `T d` for a centered gimbal |
+| `com_offset_axial_m` | m | CoM moved up along body +z (gimbal arm and CoM height above the base grow by `d`) |
+| `thrust_bias_fraction` | – | actual thrust `× (1 + d)`. Mass flow follows the actual thrust (same Isp); chamber pressure reads the actual thrust. Bound must be < 0.5 |
+| `thrust_misalignment_rad` | rad | fixed angles added to the gimbal angles inside the thrust direction (about body x, then y); the resolver still reads the gimbal itself |
+| `throttle_time_constant_fraction` | – | throttle lag `× (1 + d)`. Bound must be < 0.5 |
+| `gnss_position_bias_horizontal_m`, `gnss_position_bias_vertical_m` | m | constant offset of every GNSS position fix (E, N; U) |
+| `altimeter_bias_m` | m | constant offset of the altimeter range (before the clamp at 0) |
+| `chamber_pressure_bias_pa` | Pa | constant offset of the chamber-pressure reading |
+| `gimbal_resolver_bias_rad` | rad | constant offset of each resolver axis |
+
+* IMU turn-on biases are already a per-seed draw (`N(0, bias instability)` per
+  axis on the IMU stream, scaled by `noise_scale`), so they are not repeated
+  here.
+* Inertia about the shifted CoM is not corrected (`m d²` ≤ 1 kg m² for a few
+  centimetres against 2500 kg m²), and the IMU stays modelled at the CoM.
+* **Seeding.** Each quantity draws from its own stream
+  `DISPERSION_BASE + index` (`dispersion::Quantity`, indices never
+  renumbered), separate from the wind and noise streams. Seed N therefore
+  gives the same draw for a quantity whatever else is dispersed, turning
+  dispersions on does not change the noise, and new quantities can be added
+  without moving existing draws.
+* **Recorded.** `summary.json` carries the draw under `dispersions`
+  (`null` when off).
+
+[`sim/scenarios/hover_dispersed.toml`](../../sim/scenarios/hover_dispersed.toml)
+flies the stage-1 mission with light turbulence and every dispersion at
+plausible 1σ levels (1 % mass, 1 cm lateral CoM, 1 % thrust, 0.1°
+misalignment, ±20 % throttle lag, 0.3 / 0.5 m GNSS bias, ...).
 
 ## Ground contact (landing legs)
 

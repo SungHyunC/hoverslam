@@ -33,6 +33,11 @@ pub mod stream {
     /// Altimeter dropouts (separate from its noise, so a dropout probability of
     /// 0 leaves every other draw unchanged).
     pub const ALTIMETER_DROPOUT: u64 = 7;
+    /// Dryden turbulence.
+    pub const TURBULENCE: u64 = 8;
+    /// Per-run dispersions: each dispersed quantity draws from its own
+    /// stream `DISPERSION_BASE + index` (see `crate::dispersion`).
+    pub const DISPERSION_BASE: u64 = 0x100;
 }
 
 /// SplitMix64 step, used to expand a seed into generator state.

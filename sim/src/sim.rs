@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use hs_msgs::{ActuatorCommand, FlightMode, SensorFrame, TruthState};
 
 use crate::config::VehicleConfig;
+use crate::dispersion::Draw;
 use crate::dynamics::{Inputs, Loads, Plant, State};
 use crate::engine::Engine;
 use crate::math::{Quat, Vec3};
@@ -92,17 +93,39 @@ pub struct Simulation {
     commands_applied: u64,
     monitor: Monitor,
     end: Option<PhysicsEnd>,
+    dispersion: Option<Draw>,
 }
 
 impl Simulation {
     /// Sets up the run at tick 0.
-    pub fn new(vehicle: &VehicleConfig, scenario: &Scenario, seed: u64) -> Self {
-        let plant = Plant::new(vehicle, &scenario.contact);
+    ///
+    /// With `[dispersions] enabled`, the run flies the simulator's copy of
+    /// the vehicle with the draw for `seed` applied ([`crate::dispersion`]);
+    /// `vehicle` stays the nominal one the flight software also reads.
+    pub fn new(nominal: &VehicleConfig, scenario: &Scenario, seed: u64) -> Self {
+        let dispersion = Draw::new(&scenario.dispersions, seed);
+        let dispersed;
+        let vehicle = match &dispersion {
+            Some(d) => {
+                dispersed = d.apply_to_vehicle(nominal);
+                &dispersed
+            }
+            None => nominal,
+        };
+        let mut plant = Plant::new(vehicle, &scenario.contact);
+        if let Some(d) = &dispersion {
+            plant.apply_dispersion(d);
+        }
         let init = &scenario.initial;
         let propellant = if init.propellant_kg < 0.0 {
             vehicle.mass.propellant_kg
         } else {
-            init.propellant_kg.min(vehicle.mass.propellant_kg)
+            match &dispersion {
+                Some(d) => {
+                    (init.propellant_kg + d.propellant_kg).clamp(0.0, vehicle.mass.propellant_kg)
+                }
+                None => init.propellant_kg.min(vehicle.mass.propellant_kg),
+            }
         };
         let mass = vehicle.mass.dry_kg + propellant;
         let mut pos = Vec3::from_array(init.position_m);
@@ -124,7 +147,7 @@ impl Simulation {
             state,
             initial_mass: mass,
             engine: Engine::new(vehicle),
-            wind: Wind::new(&scenario.wind, seed, DT),
+            wind: Wind::new(&scenario.wind, seed, DT, state.pos.z),
             sensors: Sensors::new(vehicle, &scenario.sensors, seed, PHYSICS_RATE_HZ, frame_dt),
             inputs: Inputs::default(),
             loads: Loads::default(),
@@ -134,7 +157,12 @@ impl Simulation {
             commands_applied: 0,
             monitor: Monitor::new(vehicle, scenario, PHYSICS_RATE_HZ),
             end: None,
+            dispersion,
         };
+        if let Some(d) = sim.dispersion {
+            sim.engine.set_thrust_scale(1.0 + d.thrust_bias_fraction);
+            sim.sensors.apply_dispersion(&d);
+        }
         sim.inputs.wind = sim.wind.velocity();
         sim.loads = sim.plant.loads(&sim.state, &sim.inputs);
         let sf = sim.plant.specific_force_body(&sim.state, &sim.inputs);
@@ -143,6 +171,11 @@ impl Simulation {
             sim.sensors.gnss.measure(0, &sim.state);
         }
         sim
+    }
+
+    /// The dispersion draw of this run (`None` when dispersions are off).
+    pub fn dispersion(&self) -> Option<&Draw> {
+        self.dispersion.as_ref()
     }
 
     /// Replaces the engine model (tests: start with the engine running).
@@ -219,7 +252,7 @@ impl Simulation {
 
     /// Ground truth at the current tick.
     pub fn truth(&self) -> Truth {
-        let base = Plant::point_world(&self.state, Vec3::new(0.0, 0.0, -self.plant.com_height));
+        let base = Plant::point_world(&self.state, self.plant.base_body);
         Truth {
             tick: self.tick,
             state: self.state,
@@ -267,7 +300,7 @@ impl Simulation {
         if self.sensors.gnss.is_epoch(self.tick) {
             self.sensors.gnss.measure(self.tick, &self.state);
         }
-        self.wind.step();
+        self.wind.step(self.state.pos.z, self.state.vel);
 
         if self.end.is_none() {
             let obs = self.observation();
@@ -278,8 +311,7 @@ impl Simulation {
 
     fn observation(&self) -> Observation {
         let s = &self.state;
-        let h = self.plant.com_height;
-        let base = Plant::point_world(s, Vec3::new(0.0, 0.0, -h));
+        let base = Plant::point_world(s, self.plant.base_body);
         let nose = Plant::point_world(s, self.plant.nose_body);
         Observation {
             tick: self.tick,

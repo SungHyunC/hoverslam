@@ -12,9 +12,10 @@
 //! | [`rng`] | seeded xoshiro256++ streams |
 //! | [`config`] | `config/vehicle.toml` reader |
 //! | [`scenario`] | scenario TOML reader |
+//! | [`dispersion`] | per-seed vehicle, engine and sensor dispersions |
 //! | [`dynamics`] | forces, moments, ground contact, RK4 |
 //! | [`engine`] | ignition, throttle lag, gimbal servo and limits |
-//! | [`wind`] | steady wind plus Gauss-Markov gusts |
+//! | [`wind`] | steady wind, Gauss-Markov gusts, Dryden turbulence |
 //! | [`sensors`] | IMU, GNSS, altimeter, chamber pressure, gimbal resolver |
 //! | [`monitor`] | liftoff, touchdown, crash detection, flight statistics |
 //! | [`sim`] | one simulated run, stepped tick by tick |
@@ -27,6 +28,7 @@
 
 pub mod config;
 pub mod control;
+pub mod dispersion;
 pub mod dynamics;
 pub mod engine;
 pub mod lockstep;

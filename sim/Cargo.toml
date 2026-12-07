@@ -1,0 +1,24 @@
+[package]
+name = "hs-sim"
+description = "6-DOF vehicle simulator, the lockstep clock master (placeholder)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "hs_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hs-sim"
+path = "src/bin/hs-sim.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hs-msgs.workspace = true
+
+[lints]
+workspace = true

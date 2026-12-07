@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(hoverslam_fsw
+  VERSION 0.1.0
+  DESCRIPTION "hoverslam flight software"
+  LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(HS_BUILD_TESTS "Build the GoogleTest suite" ON)
+option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HS_WERROR "Treat compiler warnings as errors" ON)
+
+include(cmake/Warnings.cmake)
+include(cmake/Dependencies.cmake)
+
+if(HS_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# Repository root, used to locate config/ and interface/ at build and test time.
+get_filename_component(HS_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
+# --- Generated message codecs (header-only, from tools/msggen) ---------------
+add_library(hs_msgs INTERFACE)
+add_library(hoverslam::msgs ALIAS hs_msgs)
+target_include_directories(hs_msgs INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(hs_msgs INTERFACE cxx_std_20)
+
+# --- Flight software core ------------------------------------------------------
+add_library(hs_fsw_core STATIC
+  src/app.cpp)
+add_library(hoverslam::fsw_core ALIAS hs_fsw_core)
+target_include_directories(hs_fsw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(hs_fsw_core
+  PUBLIC hs_msgs
+  PRIVATE tomlplusplus::tomlplusplus)
+hs_set_warnings(hs_fsw_core)
+
+# --- Executable ----------------------------------------------------------------
+add_executable(hs_fsw src/main.cpp)
+set_target_properties(hs_fsw PROPERTIES OUTPUT_NAME hs-fsw)
+target_link_libraries(hs_fsw PRIVATE hs_fsw_core)
+hs_set_warnings(hs_fsw)
+
+# --- Tests ---------------------------------------------------------------------
+if(HS_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

@@ -1,0 +1,23 @@
+# Force LF everywhere so scripts and generated files behave identically in
+# WSL, Linux CI and on Windows checkouts.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.toml text eol=lf
+*.rs text eol=lf
+*.hpp text eol=lf
+*.cpp text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# Generated from interface/messages.toml by tools/msggen.
+fsw/include/hoverslam/msgs/** linguist-generated=true
+fsw/tests/generated/** linguist-generated=true
+crates/hs-msgs/src/generated.rs linguist-generated=true
+crates/hs-msgs/tests/golden_vectors/** linguist-generated=true
+interface/golden/** linguist-generated=true
+docs/messages.md linguist-generated=true
+
+*.png binary
+*.jpg binary
+*.ico binary

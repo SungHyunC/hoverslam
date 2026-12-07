@@ -1,0 +1,22 @@
+# Build outputs (prefer ~/.cache/hoverslam on the Linux filesystem, see docs/dev-setup.md)
+/target/
+/build/
+fsw/build/
+/out/
+compile_commands.json
+.cache/
+
+# Web
+node_modules/
+ground/web/dist/
+
+# Run artifacts
+*.hsrec
+/runs/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

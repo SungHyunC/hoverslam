@@ -1,0 +1,327 @@
+# hoverslam interface definition: the single source of truth for every packet.
+#
+# tools/msggen reads this file and generates:
+#   fsw/include/hoverslam/msgs/*.hpp        (header-only C++20, no heap)
+#   crates/hs-msgs/src/generated.rs         (Rust, no_std)
+#   docs/messages.md                        (field tables)
+#   golden vectors for the cross-language tests
+#
+# Regenerate after any edit:   cargo run -p msggen
+# CI fails if the committed generated files differ from a fresh run.
+#
+# Wire format (see docs/icd.md for the full contract):
+#   CCSDS primary header (6 B) | time secondary header (16 B) | payload | CRC-16/CCITT-FALSE (2 B)
+#   All multi-byte fields are big-endian. Floats are IEEE-754 binary32/binary64.
+#   bool is one byte, 0 or 1; anything else is a decode error.
+#   Enums are encoded as their `repr` integer; unknown values are a decode error.
+#
+# Field types: u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool, an enum name, or a
+# fixed array of a scalar type written as "f64[3]".
+#
+# Units are SI. Frames: "world" = ENU, origin at pad center, z up.
+# "body" = vehicle body frame, origin at the center of mass, +z toward the nose.
+# Quaternions are scalar-first Hamilton (w, x, y, z), rotating body to world.
+#
+# Compatibility rules: never reuse an APID or an enum value; add fields only by
+# bumping meta.protocol_version (sim and fsw compare it in the handshake).
+
+[meta]
+protocol_version = 1
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+[[enum]]
+name = "FlightMode"
+repr = "u8"
+doc = "Flight-software mode (state machine state)."
+variants = [
+  { name = "BOOT", value = 0, doc = "Initializing; no actuation." },
+  { name = "IDLE", value = 1, doc = "On the pad, disarmed. Engine commanded off." },
+  { name = "ARMED", value = 2, doc = "Armed and ready; waiting for LAUNCH." },
+  { name = "ASCENT", value = 3, doc = "Engine lit, climbing to the target altitude." },
+  { name = "HOVER", value = 4, doc = "Holding the target altitude for the hover duration." },
+  { name = "DESCENT", value = 5, doc = "Controlled descent toward the pad." },
+  { name = "LANDED", value = 6, doc = "Touchdown detected, engine off." },
+  { name = "ABORT", value = 7, doc = "Abort: fastest safe descent, then engine off." },
+]
+
+[[enum]]
+name = "CommandOpcode"
+repr = "u8"
+doc = "Ground command opcodes."
+variants = [
+  { name = "NOOP", value = 0, doc = "Link check. Always acked." },
+  { name = "ARM", value = 1, doc = "IDLE -> ARMED." },
+  { name = "DISARM", value = 2, doc = "ARMED -> IDLE." },
+  { name = "LAUNCH", value = 3, doc = "ARMED -> ASCENT. Uses target_altitude_m and hover_duration_s." },
+  { name = "ABORT", value = 4, doc = "Any powered mode -> ABORT." },
+]
+
+[[enum]]
+name = "NackReason"
+repr = "u8"
+doc = "Why a command was rejected."
+variants = [
+  { name = "NONE", value = 0, doc = "Not a nack." },
+  { name = "INVALID_IN_MODE", value = 1, doc = "Opcode not allowed in the current flight mode." },
+  { name = "BAD_ARGUMENT", value = 2, doc = "Argument out of range (for example target altitude)." },
+  { name = "STALE_SEQUENCE", value = 3, doc = "cmd_seq is lower than the last processed sequence number." },
+  { name = "QUEUE_FULL", value = 4, doc = "Command queue overflow; retry later." },
+]
+
+[[enum]]
+name = "CommandSource"
+repr = "u8"
+doc = "Where a command entered flight software."
+variants = [
+  { name = "UPLINK", value = 0, doc = "Received from the ground station over UDP." },
+  { name = "SEQUENCE", value = 1, doc = "Injected from the fsw command sequence file (deterministic runs)." },
+]
+
+[[enum]]
+name = "EventKind"
+repr = "u8"
+doc = "Discriminator for TelemetryEvent."
+variants = [
+  { name = "INFO", value = 0, doc = "Free-form informational event (code in `code`)." },
+  { name = "MODE_CHANGE", value = 1, doc = "Flight mode transition: mode_from -> mode_to." },
+  { name = "FAULT_RAISED", value = 2, doc = "Fault became active: fault." },
+  { name = "FAULT_CLEARED", value = 3, doc = "Fault cleared: fault." },
+  { name = "CMD_ACK", value = 4, doc = "Command accepted: cmd_seq, cmd_opcode, cmd_source." },
+  { name = "CMD_NACK", value = 5, doc = "Command rejected: cmd_seq, cmd_opcode, cmd_source, nack_reason." },
+]
+
+[[enum]]
+name = "Severity"
+repr = "u8"
+doc = "Event severity."
+variants = [
+  { name = "DEBUG", value = 0, doc = "Diagnostic detail." },
+  { name = "INFO", value = 1, doc = "Normal operation." },
+  { name = "WARNING", value = 2, doc = "Degraded but safe." },
+  { name = "ERROR", value = 3, doc = "Mission impact likely." },
+  { name = "CRITICAL", value = 4, doc = "Vehicle safety at risk." },
+]
+
+[[enum]]
+name = "FaultCode"
+repr = "u16"
+doc = "Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_faults."
+variants = [
+  { name = "NONE", value = 0, doc = "No fault." },
+  { name = "IMU_INVALID", value = 1, doc = "IMU data out of range or not finite." },
+  { name = "GNSS_LOST", value = 2, doc = "No valid GNSS fix for longer than the allowed gap." },
+  { name = "ALTIMETER_INVALID", value = 3, doc = "Altimeter invalid while below its max range." },
+  { name = "ENGINE_PRESSURE", value = 4, doc = "Chamber pressure inconsistent with the commanded throttle." },
+  { name = "ATTITUDE_LIMIT", value = 5, doc = "Tilt from vertical beyond the safety limit." },
+  { name = "LOOP_OVERRUN", value = 6, doc = "GNC cycle exceeded its time budget." },
+  { name = "LOCKSTEP_LOST", value = 7, doc = "No SensorFrame from the simulator within the timeout." },
+  { name = "PROPELLANT_LOW", value = 8, doc = "Estimated propellant below the landing reserve." },
+]
+
+[[enum]]
+name = "PacingMode"
+repr = "u8"
+doc = "How the simulator paces wall-clock time."
+variants = [
+  { name = "REALTIME", value = 0, doc = "Tick n is not simulated before wall start + n ms (live demos)." },
+  { name = "AS_FAST_AS_POSSIBLE", value = 1, doc = "No sleeping; lockstep only (CI)." },
+]
+
+[[enum]]
+name = "HandshakeStatus"
+repr = "u8"
+doc = "Result of the lockstep handshake, sent by fsw."
+variants = [
+  { name = "OK", value = 0, doc = "Accepted; the sim may send SensorFrame(start_tick)." },
+  { name = "PROTOCOL_MISMATCH", value = 1, doc = "protocol_version differs." },
+  { name = "SCHEMA_MISMATCH", value = 2, doc = "schema_hash differs (generated code out of sync)." },
+  { name = "RATE_UNSUPPORTED", value = 3, doc = "physics_rate_hz / fsw_rate_divider not supported by fsw." },
+]
+
+[[enum]]
+name = "ShutdownReason"
+repr = "u8"
+doc = "Why the simulator is ending the run."
+variants = [
+  { name = "COMPLETE", value = 0, doc = "Scenario finished normally (duration reached or landed and settled)." },
+  { name = "OPERATOR", value = 1, doc = "Stopped by the operator (Ctrl-C)." },
+  { name = "FSW_TIMEOUT", value = 2, doc = "fsw did not answer a SensorFrame within the lockstep timeout." },
+  { name = "VEHICLE_LOST", value = 3, doc = "Crash or out-of-bounds; the run is a failure." },
+  { name = "SIM_ERROR", value = 4, doc = "Internal simulator error." },
+]
+
+# ---------------------------------------------------------------------------
+# Lockstep link: sim <-> fsw  (APIDs 0x010-0x02F)
+# ---------------------------------------------------------------------------
+
+[[message]]
+name = "SimHello"
+apid = 0x010
+packet_type = "tm"
+link = "sim -> fsw (lockstep)"
+doc = "First packet of a run. Repeated every 100 ms until FswHelloAck arrives."
+fields = [
+  { name = "protocol_version", type = "u16", doc = "meta.protocol_version of the sender." },
+  { name = "schema_hash", type = "u64", doc = "msggen schema hash of the sender (SCHEMA_HASH)." },
+  { name = "physics_rate_hz", type = "u32", unit = "Hz", doc = "Physics tick rate. Stage 1: 1000." },
+  { name = "fsw_rate_divider", type = "u32", doc = "SensorFrame sent every N ticks. Stage 1: 10 (100 Hz)." },
+  { name = "pacing", type = "PacingMode", doc = "Wall-clock pacing for this run." },
+  { name = "seed", type = "u64", doc = "Scenario RNG seed (for logs and reproducibility)." },
+  { name = "start_tick", type = "u64", unit = "tick", doc = "Tick of the first SensorFrame. Stage 1: 0." },
+]
+
+[[message]]
+name = "FswHelloAck"
+apid = 0x011
+packet_type = "tm"
+link = "fsw -> sim (lockstep)"
+doc = "fsw's answer to SimHello. Only status OK starts the run."
+fields = [
+  { name = "protocol_version", type = "u16", doc = "meta.protocol_version of fsw." },
+  { name = "schema_hash", type = "u64", doc = "msggen schema hash of fsw." },
+  { name = "status", type = "HandshakeStatus", doc = "OK or the reason for refusing." },
+]
+
+[[message]]
+name = "SimShutdown"
+apid = 0x012
+packet_type = "tm"
+link = "sim -> fsw (lockstep)"
+doc = "End of run. Repeated every 100 ms (max 10) until FswShutdownAck arrives."
+fields = [
+  { name = "reason", type = "ShutdownReason", doc = "Why the run ended." },
+  { name = "final_tick", type = "u64", unit = "tick", doc = "Last tick simulated." },
+]
+
+[[message]]
+name = "FswShutdownAck"
+apid = 0x013
+packet_type = "tm"
+link = "fsw -> sim (lockstep)"
+doc = "fsw confirms shutdown and reports run statistics, then exits 0."
+fields = [
+  { name = "cycles_completed", type = "u64", doc = "GNC cycles executed this run." },
+  { name = "exec_time_max_us", type = "u32", unit = "us", doc = "Worst GNC cycle execution time." },
+  { name = "overruns", type = "u32", doc = "Cycles that exceeded the time budget." },
+]
+
+[[message]]
+name = "SensorFrame"
+apid = 0x020
+packet_type = "tm"
+link = "sim -> fsw (lockstep)"
+doc = "Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n."
+fields = [
+  { name = "imu_specific_force_mps2", type = "f64[3]", unit = "m/s^2", frame = "body", doc = "Accelerometer specific force, averaged over the last fsw period." },
+  { name = "imu_angular_rate_radps", type = "f64[3]", unit = "rad/s", frame = "body", doc = "Gyro angular rate of body w.r.t. world, averaged over the last fsw period." },
+  { name = "imu_valid", type = "bool", doc = "IMU self-test OK." },
+  { name = "gnss_position_m", type = "f64[3]", unit = "m", frame = "world", doc = "GNSS antenna position (latest fix)." },
+  { name = "gnss_velocity_mps", type = "f64[3]", unit = "m/s", frame = "world", doc = "GNSS velocity (latest fix)." },
+  { name = "gnss_valid", type = "bool", doc = "A valid fix is available." },
+  { name = "gnss_fix_count", type = "u32", doc = "Increments on every new fix; equal values mean stale data." },
+  { name = "altimeter_range_m", type = "f64", unit = "m", frame = "body", doc = "Slant range along body -z to the ground." },
+  { name = "altimeter_valid", type = "bool", doc = "Range is within the sensor's valid span." },
+  { name = "engine_chamber_pressure_pa", type = "f64", unit = "Pa", doc = "Measured chamber pressure (thrust ~ proportional)." },
+  { name = "gimbal_angle_meas_rad", type = "f64[2]", unit = "rad", frame = "body", doc = "Measured gimbal angles about body x and y (resolver)." },
+]
+
+[[message]]
+name = "ActuatorCommand"
+apid = 0x021
+packet_type = "tm"
+link = "fsw -> sim (lockstep)"
+doc = "fsw output for tick n, answering SensorFrame(n). Held by the sim until the next command."
+fields = [
+  { name = "engine_on", type = "bool", doc = "Ignition / run command. false = shut down." },
+  { name = "throttle", type = "f64", unit = "1", doc = "Fraction of max thrust, 0..1. While engine_on the sim clamps to [throttle_min, 1]." },
+  { name = "gimbal_angle_cmd_rad", type = "f64[2]", unit = "rad", frame = "body", doc = "Gimbal angles about body x and y. Sim clamps to the gimbal limit and rate limit." },
+  { name = "mode", type = "FlightMode", doc = "fsw flight mode when the command was computed (for sim logs)." },
+]
+
+[[message]]
+name = "TruthState"
+apid = 0x030
+packet_type = "tm"
+link = "sim -> ground (truth, optional)"
+doc = "Simulator ground truth at about 50 Hz, for the dashboard and post-run scoring. Never sent to fsw."
+fields = [
+  { name = "position_m", type = "f64[3]", unit = "m", frame = "world", doc = "Center-of-mass position." },
+  { name = "velocity_mps", type = "f64[3]", unit = "m/s", frame = "world", doc = "Center-of-mass velocity." },
+  { name = "attitude_q", type = "f64[4]", unit = "1", frame = "body->world", doc = "Attitude quaternion (w, x, y, z)." },
+  { name = "body_rate_radps", type = "f64[3]", unit = "rad/s", frame = "body", doc = "Angular rate." },
+  { name = "mass_kg", type = "f64", unit = "kg", doc = "Current total mass." },
+  { name = "thrust_n", type = "f64", unit = "N", doc = "Actual thrust magnitude." },
+  { name = "gimbal_angle_rad", type = "f64[2]", unit = "rad", frame = "body", doc = "Actual gimbal angles." },
+  { name = "ground_contact", type = "bool", doc = "Landing gear in contact with the ground." },
+]
+
+# ---------------------------------------------------------------------------
+# Downlink: fsw -> ground  (APIDs 0x100-0x17F)
+# ---------------------------------------------------------------------------
+
+[[message]]
+name = "TelemetryState"
+apid = 0x100
+packet_type = "tm"
+link = "fsw -> ground (downlink)"
+doc = "Periodic vehicle state at 50 Hz (every 2nd fsw cycle)."
+fields = [
+  { name = "mode", type = "FlightMode", doc = "Current flight mode." },
+  { name = "active_faults", type = "u32", doc = "Bit (code - 1) set for each active FaultCode." },
+  { name = "position_est_m", type = "f32[3]", unit = "m", frame = "world", doc = "Estimated position." },
+  { name = "velocity_est_mps", type = "f32[3]", unit = "m/s", frame = "world", doc = "Estimated velocity." },
+  { name = "attitude_est_q", type = "f32[4]", unit = "1", frame = "body->world", doc = "Estimated attitude quaternion (w, x, y, z)." },
+  { name = "body_rate_est_radps", type = "f32[3]", unit = "rad/s", frame = "body", doc = "Estimated body rates." },
+  { name = "engine_on_cmd", type = "bool", doc = "Commanded engine state." },
+  { name = "throttle_cmd", type = "f32", unit = "1", doc = "Commanded throttle." },
+  { name = "gimbal_angle_cmd_rad", type = "f32[2]", unit = "rad", frame = "body", doc = "Commanded gimbal angles about body x and y." },
+  { name = "mass_est_kg", type = "f32", unit = "kg", doc = "Estimated total mass." },
+  { name = "target_altitude_m", type = "f32", unit = "m", doc = "Guidance target altitude (0 when none)." },
+  { name = "cycle_count", type = "u32", doc = "GNC cycles since boot." },
+  { name = "exec_time_last_us", type = "u32", unit = "us", doc = "Execution time of the last GNC cycle." },
+  { name = "exec_time_max_us", type = "u32", unit = "us", doc = "Worst GNC cycle execution time since boot." },
+  { name = "overruns", type = "u32", doc = "Cycles over budget since boot." },
+  { name = "last_cmd_seq", type = "u32", doc = "Highest processed uplink cmd_seq (ack or nack)." },
+  { name = "events_dropped", type = "u16", doc = "Events lost to event-queue overflow since boot." },
+]
+
+[[message]]
+name = "TelemetryEvent"
+apid = 0x101
+packet_type = "tm"
+link = "fsw -> ground (downlink)"
+doc = "Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` are zero."
+fields = [
+  { name = "event_id", type = "u32", doc = "Monotonic event counter since boot (gap = lost event)." },
+  { name = "kind", type = "EventKind", doc = "Which of the fields below are meaningful." },
+  { name = "severity", type = "Severity", doc = "Event severity." },
+  { name = "mode_from", type = "FlightMode", doc = "MODE_CHANGE: previous mode." },
+  { name = "mode_to", type = "FlightMode", doc = "MODE_CHANGE: new mode." },
+  { name = "fault", type = "FaultCode", doc = "FAULT_RAISED / FAULT_CLEARED: fault id." },
+  { name = "cmd_seq", type = "u32", doc = "CMD_ACK / CMD_NACK: sequence number of the command." },
+  { name = "cmd_opcode", type = "CommandOpcode", doc = "CMD_ACK / CMD_NACK: opcode of the command." },
+  { name = "cmd_source", type = "CommandSource", doc = "CMD_ACK / CMD_NACK: uplink or sequence file." },
+  { name = "nack_reason", type = "NackReason", doc = "CMD_NACK: reason." },
+  { name = "code", type = "u32", doc = "INFO: event code; otherwise 0." },
+  { name = "value", type = "f32", doc = "Optional numeric detail (for example the value that tripped a fault)." },
+]
+
+# ---------------------------------------------------------------------------
+# Uplink: ground -> fsw  (APIDs 0x180-0x1FF, telecommand packets)
+# ---------------------------------------------------------------------------
+
+[[message]]
+name = "Command"
+apid = 0x180
+packet_type = "tc"
+link = "ground -> fsw (uplink)"
+doc = "Ground command. Arguments not used by the opcode must be zero."
+fields = [
+  { name = "cmd_seq", type = "u32", doc = "Command sequence number, strictly increasing per ground session (starts at last_cmd_seq + 1)." },
+  { name = "opcode", type = "CommandOpcode", doc = "What to do." },
+  { name = "target_altitude_m", type = "f32", unit = "m", doc = "LAUNCH: hover altitude above the pad (1..50)." },
+  { name = "hover_duration_s", type = "f32", unit = "s", doc = "LAUNCH: time to hold altitude before descent (0..60)." },
+]

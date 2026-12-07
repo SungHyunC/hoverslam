@@ -1,0 +1,24 @@
+[package]
+name = "hs-ground"
+description = "Ground station: telemetry, command uplink, recording and dashboard backend (placeholder)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "hs_ground"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hs-ground"
+path = "src/bin/hs-ground.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hs-msgs.workspace = true
+
+[lints]
+workspace = true

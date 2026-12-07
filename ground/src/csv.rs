@@ -1,0 +1,175 @@
+//! CSV export of a recording: one file per packet type.
+//!
+//! `export` decodes every record and writes `state.csv`, `events.csv`,
+//! `truth.csv` and `uplink.csv` into a directory. Rejected datagrams are
+//! counted, not exported.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+use hs_msgs::{decode_any, AnyPacket};
+
+use crate::recording::Record;
+use crate::vehicle::VehicleConfig;
+use crate::view::{describe_event, Attitude};
+
+/// Row counts written by [`export`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportSummary {
+    /// `TelemetryState` rows.
+    pub states: u64,
+    /// `TelemetryEvent` rows.
+    pub events: u64,
+    /// `TruthState` rows.
+    pub truths: u64,
+    /// Uplinked `Command` rows.
+    pub uplinks: u64,
+    /// Records that failed to decode.
+    pub rejected: u64,
+}
+
+const STATE_HEADER: &str =
+    "rx_s,seq,tick,met_s,mode,active_faults,altitude_m,com_x_m,com_y_m,com_z_m,\
+vel_x_mps,vel_y_mps,vel_z_mps,q_w,q_x,q_y,q_z,tilt_deg,rate_x_radps,rate_y_radps,rate_z_radps,\
+engine_on,throttle,gimbal_x_rad,gimbal_y_rad,mass_kg,target_altitude_m,cycle_count,\
+exec_time_last_us,exec_time_max_us,overruns,last_cmd_seq,events_dropped";
+const EVENT_HEADER: &str = "rx_s,seq,tick,met_s,event_id,kind,severity,mode_from,mode_to,fault,\
+cmd_seq,cmd_opcode,cmd_source,nack_reason,code,value,text";
+const TRUTH_HEADER: &str =
+    "rx_s,seq,tick,met_s,altitude_m,com_x_m,com_y_m,com_z_m,vel_x_mps,vel_y_mps,\
+vel_z_mps,q_w,q_x,q_y,q_z,rate_x_radps,rate_y_radps,rate_z_radps,mass_kg,thrust_n,\
+gimbal_x_rad,gimbal_y_rad,ground_contact";
+const UPLINK_HEADER: &str = "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s";
+
+fn join<T: std::fmt::Display>(v: &[T]) -> String {
+    v.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Quotes a field if needed (RFC 4180).
+fn quote(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Writes the four CSV files into `dir` (created if missing). Altitude is
+/// the base height above the pad (docs/icd.md section 1) using `vehicle`;
+/// `com_*` columns are the CoM position.
+pub fn export(
+    records: &[Record],
+    dir: &Path,
+    vehicle: &VehicleConfig,
+) -> io::Result<ExportSummary> {
+    std::fs::create_dir_all(dir)?;
+    let open = |name: &str, header: &str| -> io::Result<BufWriter<File>> {
+        let mut w = BufWriter::new(File::create(dir.join(name))?);
+        writeln!(w, "{header}")?;
+        Ok(w)
+    };
+    let mut state = open("state.csv", STATE_HEADER)?;
+    let mut events = open("events.csv", EVENT_HEADER)?;
+    let mut truth = open("truth.csv", TRUTH_HEADER)?;
+    let mut uplink = open("uplink.csv", UPLINK_HEADER)?;
+    let mut sum = ExportSummary::default();
+
+    for r in records {
+        let Ok((packet, m)) = decode_any(&r.bytes) else {
+            sum.rejected += 1;
+            continue;
+        };
+        let head = format!(
+            "{},{},{},{}",
+            r.rx.as_secs_f64(),
+            m.seq_count,
+            m.tick,
+            m.met_us as f64 * 1e-6
+        );
+        match packet {
+            AnyPacket::TelemetryState(s) => {
+                let tilt = Attitude::from_quaternion(s.attitude_est_q.map(f64::from)).tilt_deg;
+                writeln!(
+                    state,
+                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    s.mode,
+                    s.active_faults,
+                    vehicle.base_altitude(
+                        f64::from(s.position_est_m[2]),
+                        s.attitude_est_q.map(f64::from)
+                    ),
+                    join(&s.position_est_m),
+                    join(&s.velocity_est_mps),
+                    join(&s.attitude_est_q),
+                    tilt,
+                    join(&s.body_rate_est_radps),
+                    u8::from(s.engine_on_cmd),
+                    s.throttle_cmd,
+                    join(&s.gimbal_angle_cmd_rad),
+                    s.mass_est_kg,
+                    s.target_altitude_m,
+                    s.cycle_count,
+                    s.exec_time_last_us,
+                    s.exec_time_max_us,
+                    s.overruns,
+                    s.last_cmd_seq,
+                    s.events_dropped,
+                )?;
+                sum.states += 1;
+            }
+            AnyPacket::TelemetryEvent(e) => {
+                writeln!(
+                    events,
+                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    e.event_id,
+                    e.kind,
+                    e.severity,
+                    e.mode_from,
+                    e.mode_to,
+                    e.fault,
+                    e.cmd_seq,
+                    e.cmd_opcode,
+                    e.cmd_source,
+                    e.nack_reason,
+                    e.code,
+                    e.value,
+                    quote(&describe_event(&e)),
+                )?;
+                sum.events += 1;
+            }
+            AnyPacket::TruthState(t) => {
+                writeln!(
+                    truth,
+                    "{head},{},{},{},{},{},{},{},{},{}",
+                    vehicle.base_altitude(t.position_m[2], t.attitude_q),
+                    join(&t.position_m),
+                    join(&t.velocity_mps),
+                    join(&t.attitude_q),
+                    join(&t.body_rate_radps),
+                    t.mass_kg,
+                    t.thrust_n,
+                    join(&t.gimbal_angle_rad),
+                    u8::from(t.ground_contact),
+                )?;
+                sum.truths += 1;
+            }
+            AnyPacket::Command(c) => {
+                writeln!(
+                    uplink,
+                    "{head},{},{},{},{}",
+                    c.cmd_seq, c.opcode, c.target_altitude_m, c.hover_duration_s
+                )?;
+                sum.uplinks += 1;
+            }
+            _ => sum.rejected += 1,
+        }
+    }
+    for w in [&mut state, &mut events, &mut truth, &mut uplink] {
+        w.flush()?;
+    }
+    Ok(sum)
+}

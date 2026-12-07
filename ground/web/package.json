@@ -2,7 +2,7 @@
   "name": "hoverslam-dashboard",
   "private": true,
   "version": "0.1.0",
-  "description": "hoverslam ground-station dashboard (placeholder)",
+  "description": "hoverslam ground-station dashboard",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,5 +12,8 @@
   "devDependencies": {
     "typescript": "~5.9.3",
     "vite": "^7.2.4"
+  },
+  "dependencies": {
+    "uplot": "^1.6.32"
   }
 }

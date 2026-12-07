@@ -1,0 +1,427 @@
+//! End to end over UDP loopback: fake vehicle <-> station core <-> dashboard
+//! WebSocket. Covers ack, nack, retry after dropped uplinks and timeout.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use hs_ground::command::{CommandRequest, CommandStatus, RetryPolicy};
+use hs_ground::fake::{self, FakeVehicle, Impairments};
+use hs_ground::server;
+use hs_ground::station::{self, CoreConfig, StationHandle, StationMode};
+use hs_ground::telemetry::Source;
+use hs_msgs::CommandOpcode;
+use serde_json::Value;
+use tokio::net::UdpSocket;
+use tokio_tungstenite::tungstenite::Message;
+
+struct Setup {
+    handle: StationHandle,
+    http: SocketAddr,
+}
+
+async fn setup(drop_commands: u32, policy: RetryPolicy) -> Setup {
+    setup_with(
+        Impairments {
+            drop_commands,
+            ..Default::default()
+        },
+        policy,
+    )
+    .await
+}
+
+async fn setup_with(imp: Impairments, policy: RetryPolicy) -> Setup {
+    let telemetry = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let fake_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_sock.local_addr().unwrap();
+    let telemetry_addr = telemetry.local_addr().unwrap();
+    let uplink = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+    let mut cfg = CoreConfig::new(StationMode::Live);
+    cfg.uplink = Some((uplink, fake_addr));
+    cfg.policy = policy;
+    let (handle, _core) = station::spawn_core(cfg);
+    station::spawn_receiver(telemetry, Source::Telemetry, handle.clone());
+    station::spawn_ticker(handle.clone());
+    tokio::spawn(fake::run(
+        fake_sock,
+        telemetry_addr,
+        FakeVehicle::new(1, Vec::new()),
+        imp,
+        Some(Duration::from_secs(30)),
+    ));
+    let listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let http = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(
+        listener,
+        server::router(
+            handle.clone(),
+            None,
+            &["http://allowed.example:5173".to_owned()],
+        ),
+    ));
+    Setup { handle, http }
+}
+
+/// Waits until the vehicle is out of BOOT (IDLE) and telemetry flows.
+async fn wait_idle(h: &StationHandle) {
+    let mut rx = h.output.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let m = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("no IDLE telemetry within 5 s")
+            .unwrap();
+        if m.contains(r#""type":"state""#) && m.contains(r#""mode":"IDLE""#) {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ack_nack_and_launch() {
+    let s = setup(0, RetryPolicy::default()).await;
+    wait_idle(&s.handle).await;
+
+    let r = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Disarm), true)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandStatus::Nacked);
+    assert_eq!(r.nack_reason, Some("INVALID_IN_MODE"));
+    assert_eq!(r.cmd_seq, 1, "session starts at last_cmd_seq + 1");
+
+    let r = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Arm), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.status, r.cmd_seq, r.transmissions),
+        (CommandStatus::Acked, 2, 1)
+    );
+    assert!(r.latency_ms.unwrap() < 200.0, "{r:?}");
+
+    let r = s
+        .handle
+        .command(CommandRequest::launch(20.0, 10.0), true)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandStatus::Acked);
+
+    // Refused locally, never sent.
+    let e = s
+        .handle
+        .command(CommandRequest::launch(99.0, 10.0), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        e,
+        hs_ground::command::CommandError::BadArgument(_)
+    ));
+
+    // Telemetry shows the climb.
+    let mut rx = s.handle.output.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if m.contains(r#""type":"state""#) {
+            let v: Value = serde_json::from_str(&m).unwrap();
+            let alt = v["altitude_m"].as_f64().unwrap();
+            let com_z = v["position_m"][2].as_f64().unwrap();
+            // Base altitude, ICD section 1: CoM height minus 3 m (near upright).
+            assert!((com_z - alt - 3.0).abs() < 0.01, "alt {alt} com {com_z}");
+            if alt > 3.0 {
+                assert_eq!(v["mode"], "ASCENT");
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_recovers_dropped_uplink() {
+    let policy = RetryPolicy {
+        ack_timeout: Duration::from_millis(150),
+        max_retransmissions: 3,
+    };
+    let s = setup(2, policy).await;
+    wait_idle(&s.handle).await;
+    let r = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Arm), true)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandStatus::Acked);
+    assert_eq!(r.transmissions, 3, "two dropped, third acked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_after_all_retries() {
+    let policy = RetryPolicy {
+        ack_timeout: Duration::from_millis(100),
+        max_retransmissions: 3,
+    };
+    let s = setup(100, policy).await;
+    wait_idle(&s.handle).await;
+    let r = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Noop), true)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandStatus::TimedOut);
+    assert_eq!(r.transmissions, 4);
+    assert!(!r.confirmed_by_telemetry);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_websocket_commands() {
+    let s = setup(0, RetryPolicy::default()).await;
+    wait_idle(&s.handle).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", s.http))
+        .await
+        .unwrap();
+    ws.send(Message::text(r#"{"type":"command","opcode":"ARM"}"#))
+        .await
+        .unwrap();
+    let mut saw = (false, false, false, false); // hello, state, sent, acked
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw.0 && saw.1 && saw.2 && saw.3) {
+        let f = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        let Message::Text(t) = f else { continue };
+        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        match v["type"].as_str().unwrap() {
+            "hello" => {
+                assert_eq!(v["mode"], "live");
+                saw.0 = true;
+            }
+            "state" => saw.1 = true,
+            "command_sent" => {
+                assert_eq!(v["opcode"], "ARM");
+                saw.2 = true;
+            }
+            "command" if v["status"] == "ACKED" => saw.3 = true,
+            _ => {}
+        }
+    }
+    // A refused command comes back as command_error to this client.
+    ws.send(Message::text(
+        r#"{"type":"command","opcode":"LAUNCH","target_altitude_m":0}"#,
+    ))
+    .await
+    .unwrap();
+    loop {
+        let f = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(t) = f else { continue };
+        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        if v["type"] == "command_error" {
+            assert_eq!(v["error"], "BAD_ARGUMENT");
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_mode_refuses_uplink() {
+    let (handle, _core) = station::spawn_core(CoreConfig::new(StationMode::Replay));
+    let e = handle
+        .command(CommandRequest::simple(CommandOpcode::Arm), true)
+        .await
+        .unwrap_err();
+    assert_eq!(e, hs_ground::command::CommandError::UplinkDisabled);
+}
+
+/// fsw executes ARM but the ack is lost on the downlink: the retransmission
+/// is re-acked (same cmd_seq is fsw's last processed), so ground reports
+/// ACKED after two transmissions and the command ran once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_ack_is_recovered_by_retransmission() {
+    let policy = RetryPolicy {
+        ack_timeout: Duration::from_millis(150),
+        max_retransmissions: 3,
+    };
+    let s = setup_with(
+        Impairments {
+            drop_acks: 1,
+            ..Default::default()
+        },
+        policy,
+    )
+    .await;
+    wait_idle(&s.handle).await;
+    let arm = tokio::spawn({
+        let h = s.handle.clone();
+        async move {
+            h.command(CommandRequest::simple(CommandOpcode::Arm), true)
+                .await
+        }
+    });
+    // While ARM is outstanding, another command is refused, not queued
+    // behind it on the link.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let busy = s
+        .handle
+        .command(CommandRequest::launch(20.0, 10.0), true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(busy, hs_ground::command::CommandError::Busy(_)),
+        "{busy:?}"
+    );
+    let r = arm.await.unwrap().unwrap();
+    assert_eq!(
+        (r.status, r.transmissions),
+        (CommandStatus::Acked, 2),
+        "{r:?}"
+    );
+    // Executed exactly once: LAUNCH from ARMED is accepted now.
+    let r = s
+        .handle
+        .command(CommandRequest::launch(20.0, 10.0), true)
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandStatus::Acked);
+}
+
+/// ABORT pre-empts an outstanding command; the pre-empted one is reported
+/// SUPERSEDED (or its late answer), never STALE_SEQUENCE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_preempts_outstanding_command() {
+    // End to end: ABORT is accepted while another command may still be
+    // outstanding (the deterministic pre-emption case is unit tested in
+    // command.rs, abort_preempts_outstanding_command).
+    let policy = RetryPolicy {
+        ack_timeout: Duration::from_millis(400),
+        max_retransmissions: 3,
+    };
+    let s = setup(0, policy).await;
+    wait_idle(&s.handle).await;
+    s.handle
+        .command(CommandRequest::simple(CommandOpcode::Arm), true)
+        .await
+        .unwrap();
+    let launch = s
+        .handle
+        .command(CommandRequest::launch(20.0, 10.0), true)
+        .await
+        .unwrap();
+    assert_eq!(launch.status, CommandStatus::Acked);
+    // NOOP is outstanding for at most one fsw cycle; send ABORT right after
+    // it without waiting.
+    let noop = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Noop), false)
+        .await
+        .unwrap();
+    let abort = s
+        .handle
+        .command(CommandRequest::simple(CommandOpcode::Abort), true)
+        .await
+        .unwrap();
+    assert_eq!(abort.cmd_seq, noop.cmd_seq + 1);
+    assert_eq!(abort.status, CommandStatus::Acked, "{abort:?}");
+    let records = s.handle.shared.lock().unwrap().commands.clone();
+    let n = records.iter().find(|r| r.cmd_seq == noop.cmd_seq).unwrap();
+    assert!(
+        matches!(n.status, CommandStatus::Superseded | CommandStatus::Acked),
+        "{n:?}"
+    );
+}
+
+async fn ws_connect(http: SocketAddr, origin: Option<&str>) -> Result<(), u16> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{http}/ws").into_client_request().unwrap();
+    if let Some(o) = origin {
+        req.headers_mut().insert("Origin", o.parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok(_) => Ok(()),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Cross-site WebSocket hijacking: a page from another origin must not get
+/// a command channel to the vehicle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_checks_origin() {
+    let s = setup(0, RetryPolicy::default()).await;
+    let own = format!("http://{}", s.http);
+    assert_eq!(
+        ws_connect(s.http, Some("http://evil.example")).await,
+        Err(403)
+    );
+    assert_eq!(
+        ws_connect(s.http, Some("http://localhost:5173")).await,
+        Err(403)
+    );
+    assert_eq!(ws_connect(s.http, Some(&own)).await, Ok(()), "same origin");
+    assert_eq!(
+        ws_connect(s.http, Some("http://allowed.example:5173")).await,
+        Ok(()),
+        "--allow-origin"
+    );
+    assert_eq!(ws_connect(s.http, None).await, Ok(()), "CLI, no Origin");
+}
+
+/// Shutdown finalizes the recording while other input senders (receivers,
+/// server) are still alive, as on Ctrl-C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_flushes_recording() {
+    use hs_ground::recording::{RecordReader, RecordWriter};
+    let path = std::env::temp_dir().join(format!(
+        "hs-ground-shutdown-{}-{}.hsrec",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = CoreConfig::new(StationMode::Monitor);
+    cfg.recorder = Some(RecordWriter::create(&path).unwrap());
+    let (handle, core) = station::spawn_core(cfg);
+    let extra_sender = handle.clone(); // like a receiver task still running
+    for i in 0..50u16 {
+        let bytes = hs_msgs::TelemetryState::default()
+            .encode(&hs_msgs::PacketMeta {
+                seq_count: i,
+                ..Default::default()
+            })
+            .to_vec();
+        handle
+            .input
+            .send(station::Input::Datagram {
+                source: Source::Telemetry,
+                rx: Duration::from_millis(u64::from(i) * 20),
+                bytes,
+            })
+            .await
+            .unwrap();
+    }
+    // Nothing forces a flush yet (BufWriter, no 1 s tick).
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown acknowledged");
+    tokio::time::timeout(Duration::from_secs(2), core)
+        .await
+        .expect("core stopped although senders are alive")
+        .unwrap();
+    let records = RecordReader::open(&path).unwrap().read_all().unwrap();
+    assert_eq!(records.len(), 50);
+    drop(extra_sender);
+    std::fs::remove_file(&path).ok();
+}

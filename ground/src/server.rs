@@ -205,22 +205,36 @@ async fn send_text(socket: &mut WebSocket, text: &str) -> bool {
         .is_ok()
 }
 
+/// Every command record and the latest stats, as sent on connect. A client
+/// that lagged gets them again: telemetry it missed is only a gap in the
+/// plots, but a missed final `command` record would leave a command shown as
+/// PENDING for good.
+fn command_snapshot(h: &StationHandle) -> Vec<Arc<str>> {
+    let Ok(s) = h.shared.lock() else {
+        return Vec::new();
+    };
+    let mut v: Vec<Arc<str>> = s.stats.iter().cloned().collect();
+    v.extend(s.commands.iter().filter_map(|c| {
+        serde_json::to_string(&Outbound::Command(c))
+            .ok()
+            .map(Arc::from)
+    }));
+    v
+}
+
 async fn client(mut socket: WebSocket, h: StationHandle) {
-    // Subscribe before taking the snapshot so nothing falls in between.
+    // Subscribe before taking the snapshot so nothing falls in between. The
+    // client therefore sees some messages twice (in the snapshot and live);
+    // the dashboard expects that and drops states, events and pending
+    // command records it already has.
     let mut rx = h.output.subscribe();
     let snapshot: Vec<Arc<str>> = {
         let Ok(s) = h.shared.lock() else { return };
         let mut v: Vec<Arc<str>> = s.hello.iter().cloned().collect();
         v.extend(s.backlog.iter().map(|(_, j)| j.clone()));
-        v.extend(s.stats.iter().cloned());
-        v.extend(s.commands.iter().filter_map(|c| {
-            serde_json::to_string(&Outbound::Command(c))
-                .ok()
-                .map(Arc::from)
-        }));
         v
     };
-    for m in snapshot {
+    for m in snapshot.into_iter().chain(command_snapshot(&h)) {
         if !send_text(&mut socket, &m).await {
             return;
         }
@@ -234,7 +248,14 @@ async fn client(mut socket: WebSocket, h: StationHandle) {
                     }
                 }
                 Err(RecvError::Lagged(n)) => {
-                    tracing::warn!("dashboard client lagged, skipped {n} messages");
+                    tracing::warn!(
+                        "dashboard client lagged, skipped {n} messages; resending command state"
+                    );
+                    for m in command_snapshot(&h) {
+                        if !send_text(&mut socket, &m).await {
+                            return;
+                        }
+                    }
                 }
                 Err(RecvError::Closed) => return,
             },

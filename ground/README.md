@@ -47,18 +47,33 @@ With the real processes, replace step 3 with `hs-fsw` and `hs-sim` (see
 | `hs-ground record --out f.hsrec [--duration s]` | Headless recording, no uplink, no dashboard (CI). |
 | `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. |
 | `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`. |
-| `hs-ground cmd <noop\|arm\|disarm\|launch\|abort> [--target-altitude m] [--hover-duration s]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 2 refused before uplink. |
-| `hs-ground fake-vehicle [--script] [--loss p] [--reorder p] [--drop-commands n] [--seed n]` | Synthetic telemetry source, see below. |
+| `hs-ground cmd <noop\|arm\|disarm\|launch\|abort> [--target-altitude m] [--hover-duration s]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
+| `hs-ground fake-vehicle [--script] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |
 
 All modes take `--port-base` (default 47100); ports are the ICD offsets
 (+100 telemetry, +101 fsw commands, +110 truth, +180 dashboard).
+`--vehicle-config` (default: the `config/vehicle.toml` built in) supplies
+`com_height_above_base_m` for the altitude.
+
+Altitude everywhere (dashboard, `altitude_m` in the JSON and CSV) is the base
+height above the pad as the ICD defines it, h = p_com,z −
+com_height_above_base_m · (1 − 2(q_x² + q_y²)), so it reads 0 on the pad. The
+CoM position is kept as `position_m` (JSON) and `com_x_m`..`com_z_m` (CSV).
+
+The dashboard and `POST /api/command` only accept browser requests whose
+`Origin` is the dashboard's own (same host and port as the request); any other
+page the operator has open would otherwise be able to command the vehicle.
+`--allow-origin http://localhost:5173` (repeatable) permits another origin,
+such as the Vite dev server. Requests without an `Origin` (CLI, curl) are
+allowed.
 
 ## What the dashboard shows
 
 * **Header**: station mode (live / replay), WebSocket state, downlink AOS/LOS,
   flight mode, MET, altitude, vertical speed, throttle, tilt, mass, GNC
   execution time (last / max), active faults.
-* **Altitude** (CoM z with the guidance target) and **vertical speed**; sim
+* **Altitude** (base above the pad, with the guidance target; the header also
+  shows CoM z) and **vertical speed**; sim
   truth is overlaid when `hs-sim` sends `TruthState`.
 * **Attitude**: tilt about world x and y and total tilt from vertical, derived
   from the estimated quaternion, plus a two-view attitude indicator with the
@@ -73,7 +88,9 @@ All modes take `--port-base` (default 47100); ports are the ICD offsets
 * **Commands**: ARM, DISARM, LAUNCH (target altitude, hover duration), NOOP and
   a two-click ABORT. Buttons valid in the current flight mode are highlighted;
   the others can still be sent and fsw nacks them. The history shows each
-  `cmd_seq`, status, transmissions, round-trip latency and nack reason.
+  `cmd_seq`, status, transmissions, round-trip latency and nack reason. One
+  command is outstanding at a time (others are refused as busy); ABORT
+  pre-empts it, and the pre-empted command shows `SUPERSEDED`.
 
 The dashboard redraws at display rate (not telemetry rate) and gets the last
 120 s of telemetry on connect, so a browser opened mid-flight is complete.
@@ -96,11 +113,12 @@ The protocol logic is sans-IO and unit tested without sockets or clocks:
 | `telemetry::Processor` | Strict decode via `hs_msgs::decode_any`, port/APID check, per-APID sequence tracking, event-id gaps, link monitors. Takes `(source, rx time, bytes)`, returns updates. |
 | `seq::SequenceTracker` | 14-bit sequence accounting with wrap: gaps count as lost; a missing count that arrives later moves from lost to reordered; repeats are duplicates; a jump far backwards resyncs (sender restart). |
 | `link::LinkMonitor` | AOS on the first valid packet; LOS when nothing valid arrives for 500 ms (25 frames at 50 Hz). |
-| `command::CommandManager` | First `cmd_seq` = `last_cmd_seq + 1` from the first telemetry; ICD argument checks before uplink; matches `CMD_ACK`/`CMD_NACK` (source `UPLINK`) by `cmd_seq`; retransmits the identical bytes after 500 ms, 3 times, then reports `TIMED_OUT`; marks a timed-out command as processed if `last_cmd_seq` later covers it. Several commands may be in flight. |
+| `command::CommandManager` | First `cmd_seq` = `last_cmd_seq + 1` from the first telemetry; ICD argument checks before uplink; matches `CMD_ACK`/`CMD_NACK` (source `UPLINK`) by `cmd_seq`; retransmits the identical bytes after 500 ms, 3 times, then reports `TIMED_OUT`; marks a timed-out command as processed only if `last_cmd_seq` later equals its `cmd_seq`. One command is outstanding at a time, so a lost ack is answered by fsw's re-ack of the same `cmd_seq`; others are refused with `BUSY` until it completes, except ABORT, which pre-empts it (`SUPERSEDED`). A `STALE_SEQUENCE` answer to a retransmission means the outcome is lost (`UNKNOWN`). |
 | `recording` | `.hsrec`: 32-byte header (magic, version, schema hash, start time) and records of `rx_offset_ns u64, source u8, len u16, bytes`. Raw datagrams, valid or not, plus the uplinked commands. A truncated tail (crash) reads cleanly. |
 | `replay` | Feeds records to the same core stamped with the recorded times, so a replay reproduces the live updates exactly; speed only changes delivery time. |
-| `station` | One tokio task owns all state and consumes an input channel (datagrams, operator commands, 20 ms ticks); no locks on the hot path. |
-| `server` | axum: static dashboard, WebSocket, JSON API. |
+| `station` | One tokio task owns all state and consumes an input channel (datagrams, operator commands, 20 ms ticks, shutdown); no locks on the hot path. Shutdown (Ctrl-C included) closes the recording and command log before exit. |
+| `server` | axum: static dashboard, WebSocket, JSON API; `Origin` check. |
+| `vehicle` | `com_height_above_base_m` and mass properties from `config/vehicle.toml`; base altitude. |
 | `fake` | `FakeVehicle`, see below. |
 
 The ICD puts deterministic CI commanding in fsw (`hs-fsw --sequence`, keyed to
@@ -122,17 +140,18 @@ the profile only needs to look plausible.
 
 ## Tests
 
-`cargo test -p hs-ground` (61 tests, about 2 s):
+`cargo test -p hs-ground` (74 tests, about 3 s):
 
 | Area | Tests |
 |---|---|
 | Golden packets | Every packet in `interface/golden/vectors.toml` that ground handles decodes through the processor with the right fields; every single-bit flip of every golden packet is rejected (CRC or header), as are truncated and padded datagrams. |
 | Loss and reorder | In order, gaps, wrap at 16383, late arrivals across the wrap, duplicates, sender restart, bounded memory on huge gaps, a 2000-packet drop-and-swap permutation whose totals must add up; per-APID independence; event-id gaps. |
 | Link | AOS, LOS exactly after the timeout, re-acquisition, LOS discovered at the next packet in a replay. |
-| Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, confirmation via telemetry, argument validation, JSON parsing. |
+| Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation, JSON parsing. |
+| Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`. |
 | Recording and replay | Round trip, truncated tails, bad headers; processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
-| End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay. |
-| Fake vehicle | Scripted hover profile (mode sequence, overshoot < 1.5 m, ±0.5 m hover, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
+| End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), Ctrl-C-equivalent shutdown flushing every received record to the recording. |
+| Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
 
 The web dashboard is type-checked (`strict`) and built in CI (`npm run build`).
 
@@ -156,7 +175,7 @@ ground/
     command.rs                               uplink, ack, retry
     recording.rs replay.rs csv.rs            files
     station.rs server.rs                     runtime and dashboard server
-    fake.rs                                  synthetic vehicle
+    fake.rs vehicle.rs                       synthetic vehicle, vehicle config
   tests/               golden, replay, live (UDP end to end)
   web/                 dashboard (Vite, TypeScript strict, uPlot)
 ```

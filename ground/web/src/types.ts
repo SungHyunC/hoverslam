@@ -42,6 +42,9 @@ export interface StateMsg extends Header {
   mode: FlightMode;
   active_faults: number;
   faults: string[];
+  /** Base altitude above the pad (ICD section 1); 0 on the pad. */
+  altitude_m: number;
+  /** Estimated CoM position (not the altitude). */
   position_m: [number, number, number];
   velocity_mps: [number, number, number];
   attitude_q: [number, number, number, number];
@@ -76,6 +79,7 @@ export interface EventMsg extends Header {
 
 export interface TruthMsg extends Header {
   type: "truth";
+  altitude_m: number;
   position_m: [number, number, number];
   velocity_mps: [number, number, number];
   attitude: Attitude;
@@ -137,7 +141,7 @@ export interface StatsMsg {
   events_dropped_onboard: number;
 }
 
-export type CommandStatus = "PENDING" | "ACKED" | "NACKED" | "TIMED_OUT";
+export type CommandStatus = "PENDING" | "ACKED" | "NACKED" | "TIMED_OUT" | "SUPERSEDED" | "UNKNOWN";
 
 export interface CommandRecord {
   cmd_seq: number;

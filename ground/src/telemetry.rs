@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
 use crate::seq::{SeqStats, SequenceTracker};
+use crate::vehicle::VehicleConfig;
 use crate::view::{EventView, StateView, TruthView, UplinkView};
 
 /// Which socket a datagram came from (or went to).
@@ -187,6 +188,7 @@ pub struct Processor {
     last_event_id: Option<u32>,
     events_lost: u64,
     events_dropped_onboard: u16,
+    vehicle: VehicleConfig,
 }
 
 impl Default for Processor {
@@ -196,9 +198,16 @@ impl Default for Processor {
 }
 
 impl Processor {
-    /// New processor with the given loss-of-signal timeout for both links.
+    /// New processor with the given loss-of-signal timeout for both links
+    /// and the built-in vehicle geometry.
     pub fn new(los_timeout: Duration) -> Self {
+        Self::with_vehicle(los_timeout, VehicleConfig::builtin())
+    }
+
+    /// New processor using `vehicle` for the altitude definition.
+    pub fn with_vehicle(los_timeout: Duration, vehicle: VehicleConfig) -> Self {
         Self {
+            vehicle,
             telemetry_link: LinkMonitor::new(los_timeout),
             truth_link: LinkMonitor::new(los_timeout),
             seq: BTreeMap::new(),
@@ -266,7 +275,7 @@ impl Processor {
         match packet {
             AnyPacket::TelemetryState(s) => {
                 self.events_dropped_onboard = s.events_dropped;
-                out.push(Update::State(StateView::new(&s, &meta, rx)));
+                out.push(Update::State(StateView::new(&s, &meta, rx, &self.vehicle)));
                 Some(Decoded::State(s, meta))
             }
             AnyPacket::TelemetryEvent(e) => {
@@ -282,7 +291,7 @@ impl Processor {
                 Some(Decoded::Event(e, meta))
             }
             AnyPacket::TruthState(t) => {
-                out.push(Update::Truth(TruthView::new(&t, &meta, rx)));
+                out.push(Update::Truth(TruthView::new(&t, &meta, rx, &self.vehicle)));
                 Some(Decoded::Other)
             }
             AnyPacket::Command(c) => {

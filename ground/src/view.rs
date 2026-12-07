@@ -10,6 +10,8 @@ use hs_msgs::{
 };
 use serde::Serialize;
 
+use crate::vehicle::VehicleConfig;
+
 /// Header fields shared by every packet view.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Header {
@@ -98,7 +100,9 @@ pub struct StateView {
     pub active_faults: u32,
     /// Names of active faults.
     pub faults: Vec<&'static str>,
-    /// Estimated position, world ENU, m.
+    /// Base altitude above the pad (docs/icd.md section 1), m. Reads 0 on the pad.
+    pub altitude_m: f64,
+    /// Estimated CoM position, world ENU, m (not the altitude).
     pub position_m: [f32; 3],
     /// Estimated velocity, world ENU, m/s.
     pub velocity_mps: [f32; 3],
@@ -134,8 +138,17 @@ pub struct StateView {
 
 impl StateView {
     /// Builds the view.
-    pub fn new(s: &TelemetryState, meta: &PacketMeta, rx: Duration) -> Self {
+    pub fn new(
+        s: &TelemetryState,
+        meta: &PacketMeta,
+        rx: Duration,
+        vehicle: &VehicleConfig,
+    ) -> Self {
         Self {
+            altitude_m: vehicle.base_altitude(
+                f64::from(s.position_est_m[2]),
+                s.attitude_est_q.map(f64::from),
+            ),
             header: Header::new(meta, rx),
             mode: s.mode.name(),
             active_faults: s.active_faults,
@@ -237,7 +250,9 @@ pub struct TruthView {
     /// Header.
     #[serde(flatten)]
     pub header: Header,
-    /// Position, world ENU, m.
+    /// Base altitude above the pad (docs/icd.md section 1), m.
+    pub altitude_m: f64,
+    /// CoM position, world ENU, m (not the altitude).
     pub position_m: [f64; 3],
     /// Velocity, world ENU, m/s.
     pub velocity_mps: [f64; 3],
@@ -259,8 +274,9 @@ pub struct TruthView {
 
 impl TruthView {
     /// Builds the view.
-    pub fn new(t: &TruthState, meta: &PacketMeta, rx: Duration) -> Self {
+    pub fn new(t: &TruthState, meta: &PacketMeta, rx: Duration, vehicle: &VehicleConfig) -> Self {
         Self {
+            altitude_m: vehicle.base_altitude(t.position_m[2], t.attitude_q),
             header: Header::new(meta, rx),
             position_m: t.position_m,
             velocity_mps: t.velocity_mps,

@@ -12,6 +12,14 @@
 //! On connect the server sends `hello`, the telemetry backlog (last
 //! [`crate::station::BACKLOG_SECONDS`]), the latest stats and every command
 //! record, then live updates.
+//!
+//! Commanding endpoints (`/ws`, `POST /api/command`) check the `Origin`
+//! header: a browser page may only connect if it was served by this station
+//! (Origin host equals the Host header) or its origin was allowed explicitly
+//! (`--allow-origin`). Otherwise any web page the operator has open could
+//! send commands to `ws://localhost:47280/ws` (cross-site WebSocket
+//! hijacking). Requests without an Origin (the CLI, curl) are not browser
+//! page requests and are allowed.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,7 +27,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -47,13 +55,52 @@ struct CommandErrorMessage<'a> {
     message: String,
 }
 
-/// Builds the router. `web_dir` is the built dashboard (`ground/web/dist`).
-pub fn router(handle: StationHandle, web_dir: Option<&Path>) -> Router {
+/// Shared state of the HTTP handlers.
+#[derive(Debug, Clone)]
+struct AppState {
+    handle: StationHandle,
+    allowed_origins: Arc<[String]>,
+}
+
+/// Whether a request may command the vehicle, judged by its `Origin`.
+///
+/// Allowed: no Origin (not a browser page), an Origin whose `host[:port]`
+/// equals the `Host` header (the dashboard served by this station), or an
+/// Origin listed in `allowed` (for example the Vite dev server).
+pub fn origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let origin = origin.trim_end_matches('/');
+    if allowed
+        .iter()
+        .any(|a| a.trim_end_matches('/').eq_ignore_ascii_case(origin))
+    {
+        return true;
+    }
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
+}
+
+/// Builds the router. `web_dir` is the built dashboard (`ground/web/dist`);
+/// `allowed_origins` are extra browser origins that may send commands
+/// (exact `scheme://host[:port]`).
+pub fn router(handle: StationHandle, web_dir: Option<&Path>, allowed_origins: &[String]) -> Router {
+    let state = AppState {
+        handle,
+        allowed_origins: allowed_origins.into(),
+    };
     let api = Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/status", get(status))
         .route("/api/command", post(command))
-        .with_state(handle);
+        .with_state(state);
     match web_dir.filter(|d| d.join("index.html").is_file()) {
         Some(dir) => {
             let index = dir.join("index.html");
@@ -90,7 +137,8 @@ async fn no_dashboard() -> Html<&'static str> {
     )
 }
 
-async fn status(State(h): State<StationHandle>) -> Response {
+async fn status(State(st): State<AppState>) -> Response {
+    let h = &st.handle;
     let body = {
         let Ok(s) = h.shared.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -108,20 +156,45 @@ async fn status(State(h): State<StationHandle>) -> Response {
     Json(body).into_response()
 }
 
-async fn command(State(h): State<StationHandle>, Json(req): Json<CommandRequest>) -> Response {
-    match h.command(req, true).await {
+async fn command(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CommandRequest>,
+) -> Response {
+    if !origin_allowed(&headers, &st.allowed_origins) {
+        return forbidden(&headers);
+    }
+    match st.handle.command(req, true).await {
         Ok(record) => Json(record).into_response(),
         Err(e) => {
             let code = match e {
                 CommandError::BadArgument(_) => StatusCode::BAD_REQUEST,
-                CommandError::NoTelemetry | CommandError::UplinkDisabled => StatusCode::CONFLICT,
+                CommandError::NoTelemetry
+                | CommandError::UplinkDisabled
+                | CommandError::Busy(_) => StatusCode::CONFLICT,
             };
             (code, Json(e)).into_response()
         }
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(h): State<StationHandle>) -> Response {
+fn forbidden(headers: &HeaderMap) -> Response {
+    tracing::warn!(
+        "refused request from origin {:?} (use --allow-origin to permit it)",
+        headers.get(header::ORIGIN)
+    );
+    (StatusCode::FORBIDDEN, "origin not allowed").into_response()
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+) -> Response {
+    if !origin_allowed(&headers, &st.allowed_origins) {
+        return forbidden(&headers);
+    }
+    let h = st.handle;
     ws.on_upgrade(move |socket| client(socket, h))
 }
 
@@ -213,5 +286,54 @@ async fn handle_client_message(h: &StationHandle, text: &str) -> Option<String> 
             })
             .ok(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(origin: Option<&str>, host: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn same_origin_and_non_browser_are_allowed() {
+        assert!(origin_allowed(&headers(None, "127.0.0.1:47280"), &[]));
+        assert!(origin_allowed(
+            &headers(Some("http://localhost:47280"), "localhost:47280"),
+            &[]
+        ));
+        assert!(origin_allowed(
+            &headers(Some("http://LOCALHOST:47280"), "localhost:47280"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn cross_site_is_refused() {
+        let h = |o| headers(Some(o), "localhost:47280");
+        assert!(!origin_allowed(&h("http://evil.example"), &[]));
+        assert!(!origin_allowed(&h("http://localhost:5173"), &[]));
+        assert!(!origin_allowed(
+            &h("http://localhost:47280.evil.example"),
+            &[]
+        ));
+        assert!(!origin_allowed(&h("null"), &[]));
+        assert!(!origin_allowed(&h("file://"), &[]));
+    }
+
+    #[test]
+    fn explicit_allow_list() {
+        let allow = vec!["http://localhost:5173/".to_owned()];
+        let h = headers(Some("http://localhost:5173"), "localhost:47280");
+        assert!(origin_allowed(&h, &allow));
+        let h = headers(Some("http://localhost:5174"), "localhost:47280");
+        assert!(!origin_allowed(&h, &allow));
     }
 }

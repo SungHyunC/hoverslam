@@ -61,12 +61,12 @@ const charts = {
   alt: new LiveChart(
     $("chart-alt"),
     {
-      title: "Altitude (CoM z, world)",
+      title: "Altitude (base above pad)",
       yLabel: "m",
       lines: [
-        { label: "z est", color: "#4ea1ff", width: 2 },
+        { label: "alt est", color: "#4ea1ff", width: 2 },
         { label: "target", color: "#3fb950", dash: [6, 4] },
-        { label: "z truth", color: "#8b98a5", dash: [2, 3] },
+        { label: "alt truth", color: "#8b98a5", dash: [2, 3] },
       ],
     },
     altSeries,
@@ -74,7 +74,7 @@ const charts = {
   vz: new LiveChart(
     $("chart-vz"),
     {
-      title: "Vertical speed",
+      title: "Vertical speed (CoM)",
       yLabel: "m/s",
       lines: [
         { label: "vz est", color: "#ffb347", width: 2 },
@@ -149,7 +149,7 @@ function onState(s: StateMsg): void {
   lastStateRx = s.rx_s;
   lastState = s;
   const t = s.met_s;
-  altSeries.push([t, s.position_m[2], s.target_altitude_m > 0 ? s.target_altitude_m : NaN, truthZ]);
+  altSeries.push([t, s.altitude_m, s.target_altitude_m > 0 ? s.target_altitude_m : NaN, truthZ]);
   vzSeries.push([t, s.velocity_mps[2], truthVz]);
   attSeries.push([t, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.attitude.tilt_deg]);
   thrSeries.push([t, s.throttle, s.gimbal_deg[0], s.gimbal_deg[1]]);
@@ -164,7 +164,8 @@ function renderState(): void {
   mode.style.background = MODE_COLORS[s.mode];
   mode.style.color = "#0d1117";
   $("met").textContent = `${fmt(s.met_s, 2)} s`;
-  $("ro-alt").textContent = `${fmt(s.position_m[2])} m`;
+  $("ro-alt").textContent = `${fmt(s.altitude_m)} m`;
+  $("ro-comz").textContent = `${fmt(s.position_m[2])} m`;
   $("ro-vz").textContent = `${fmt(s.velocity_mps[2])} m/s`;
   $("ro-thr").textContent = s.engine_on ? `${fmt(s.throttle * 100, 0)} %` : "off";
   $("ro-tilt").textContent = `${fmt(s.attitude.tilt_deg)}°`;
@@ -253,6 +254,10 @@ function renderCommands(): void {
       let detail = c.nack_reason ?? "";
       if (c.status === "TIMED_OUT") {
         detail = c.confirmed_by_telemetry ? "processed per last_cmd_seq (ack lost)" : "no ack";
+      } else if (c.status === "SUPERSEDED") {
+        detail = "pre-empted by ABORT; outcome unknown";
+      } else if (c.status === "UNKNOWN") {
+        detail = "retransmission answered STALE_SEQUENCE; check mode";
       }
       return (
         `<tr><td class="num">${c.cmd_seq}</td><td>${esc(c.opcode)}</td><td>${args}</td>` +
@@ -340,7 +345,7 @@ function onMessage(m: ServerMsg): void {
       dirty = true;
       break;
     case "truth":
-      truthZ = m.position_m[2];
+      truthZ = m.altitude_m;
       truthVz = m.velocity_mps[2];
       break;
     case "event":

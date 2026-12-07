@@ -17,6 +17,7 @@ use hs_ground::recording::{RecordReader, RecordWriter};
 use hs_ground::replay::{self, Speed};
 use hs_ground::station::{self, CoreConfig, StationHandle, StationMode};
 use hs_ground::telemetry::Source;
+use hs_ground::vehicle::VehicleConfig;
 use hs_ground::{server, Ports};
 use hs_msgs::CommandOpcode;
 use tokio::net::UdpSocket;
@@ -31,6 +32,10 @@ struct Cli {
     /// Base port; the others are fixed offsets from it (docs/icd.md, section 2).
     #[arg(long, default_value_t = hs_ground::ports::DEFAULT_PORT_BASE, global = true)]
     port_base: u16,
+    /// Vehicle file for the altitude definition and the fake vehicle
+    /// (default: the config/vehicle.toml this binary was built with).
+    #[arg(long, global = true)]
+    vehicle_config: Option<PathBuf>,
     #[command(subcommand)]
     mode: Mode,
 }
@@ -106,6 +111,10 @@ enum Mode {
         /// Ignore the first N command datagrams (to see the ground retry).
         #[arg(long, default_value_t = 0)]
         drop_commands: u32,
+        /// Execute but drop the answers to the first N uplinked commands (to see
+        /// a retransmission re-acked).
+        #[arg(long, default_value_t = 0)]
+        drop_acks: u32,
         /// Seed for sensor noise and impairments.
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -133,6 +142,11 @@ struct WebArgs {
     /// Address the dashboard listens on.
     #[arg(long, default_value = "127.0.0.1")]
     http_host: IpAddr,
+    /// Extra browser origin allowed to send commands, for example the Vite
+    /// dev server `http://localhost:5173`. Repeatable. The dashboard served by
+    /// hs-ground itself is always allowed.
+    #[arg(long = "allow-origin")]
+    allow_origins: Vec<String>,
 }
 
 fn parse_opcode_arg(s: &str) -> Result<CommandOpcode, String> {
@@ -166,18 +180,22 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let Some(ports) = Ports::from_base(cli.port_base) else {
         bail!("--port-base {} too high", cli.port_base);
     };
+    let vehicle = match &cli.vehicle_config {
+        Some(p) => VehicleConfig::load(p)?,
+        None => VehicleConfig::builtin(),
+    };
     match cli.mode {
-        Mode::Live { rec, web } => live(ports, rec, web).await,
-        Mode::Record { out, duration } => record(ports, &out, secs(duration)?).await,
+        Mode::Live { rec, web } => live(ports, rec, web, vehicle).await,
+        Mode::Record { out, duration } => record(ports, &out, secs(duration)?, vehicle).await,
         Mode::Replay {
             file,
             speed,
             exit_at_end,
             web,
-        } => replay_mode(ports, &file, speed, exit_at_end, web).await,
+        } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle).await,
         Mode::ExportCsv { file, out_dir } => {
             let records = RecordReader::open(&file)?.read_all()?;
-            let s = hs_ground::csv::export(&records, &out_dir)?;
+            let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
                 "{}: {} states, {} events, {} truth, {} uplink, {} rejected -> {}",
                 file.display(),
@@ -208,6 +226,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             loss,
             reorder,
             drop_commands,
+            drop_acks,
             seed,
             duration,
         } => {
@@ -228,10 +247,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 loss,
                 reorder,
                 drop_commands,
+                drop_acks,
                 seed,
             };
             tokio::select! {
-                r = fake::run(socket, dest, FakeVehicle::new(seed, script), imp, secs(duration)?) => r?,
+                r = fake::run(socket, dest, FakeVehicle::with_vehicle(seed, script, vehicle), imp, secs(duration)?) => r?,
                 _ = tokio::signal::ctrl_c() => {}
             }
             Ok(ExitCode::SUCCESS)
@@ -259,7 +279,7 @@ async fn start_server(handle: StationHandle, web: &WebArgs, port: u16) -> anyhow
     let listener = server::bind(addr)
         .await
         .with_context(|| format!("bind dashboard {addr}"))?;
-    let app = server::router(handle, Some(&web_dir));
+    let app = server::router(handle, Some(&web_dir), &web.allow_origins);
     tracing::info!("dashboard: http://{addr}/");
     tokio::spawn(async move {
         if let Err(e) = server::serve(listener, app).await {
@@ -269,13 +289,19 @@ async fn start_server(handle: StationHandle, web: &WebArgs, port: u16) -> anyhow
     Ok(())
 }
 
-async fn live(ports: Ports, rec: RecordArgs, web: WebArgs) -> anyhow::Result<ExitCode> {
+async fn live(
+    ports: Ports,
+    rec: RecordArgs,
+    web: WebArgs,
+    vehicle: VehicleConfig,
+) -> anyhow::Result<ExitCode> {
     let telemetry = bind_udp(ports.telemetry, "telemetry").await?;
     let truth = bind_udp(ports.truth, "truth").await?;
     let uplink = Arc::new(UdpSocket::bind((LOCALHOST, 0)).await?);
     let fsw = SocketAddr::new(LOCALHOST, ports.fsw_command);
 
     let mut cfg = CoreConfig::new(StationMode::Live);
+    cfg.vehicle = vehicle;
     cfg.uplink = Some((uplink, fsw));
     if !rec.no_record {
         std::fs::create_dir_all(&rec.record_dir)
@@ -313,18 +339,24 @@ async fn shutdown(
     core: tokio::task::JoinHandle<()>,
 ) {
     ticker.abort();
-    // Receivers and the server hold clones of the input sender; closing the
-    // core's channel from here is done by dropping ours and giving the core a
-    // final tick, then waiting briefly.
-    let _ = handle.input.send(station::Input::Tick(handle.now())).await;
-    drop(handle);
-    let _ = tokio::time::timeout(Duration::from_millis(500), core).await;
+    // Receivers and the server still hold input senders, so the channel does
+    // not close by itself: ask the core to finalize its files and stop.
+    handle.shutdown().await;
+    if let Err(e) = core.await {
+        tracing::error!("station core failed: {e}");
+    }
 }
 
-async fn record(ports: Ports, out: &Path, duration: Option<Duration>) -> anyhow::Result<ExitCode> {
+async fn record(
+    ports: Ports,
+    out: &Path,
+    duration: Option<Duration>,
+    vehicle: VehicleConfig,
+) -> anyhow::Result<ExitCode> {
     let telemetry = bind_udp(ports.telemetry, "telemetry").await?;
     let truth = bind_udp(ports.truth, "truth").await?;
     let mut cfg = CoreConfig::new(StationMode::Monitor);
+    cfg.vehicle = vehicle;
     cfg.recorder = Some(RecordWriter::create(out)?);
     let (handle, core) = station::spawn_core(cfg);
     let r1 = station::spawn_receiver(telemetry, Source::Telemetry, handle.clone());
@@ -350,10 +382,7 @@ async fn record(ports: Ports, out: &Path, duration: Option<Duration>) -> anyhow:
     r2.abort();
     let _ = r1.await;
     let _ = r2.await;
-    ticker.abort();
-    let _ = ticker.await;
-    drop(handle);
-    let _ = core.await;
+    shutdown(handle, ticker, core).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -363,6 +392,7 @@ async fn replay_mode(
     speed: Speed,
     exit_at_end: bool,
     web: WebArgs,
+    vehicle: VehicleConfig,
 ) -> anyhow::Result<ExitCode> {
     let reader = RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
     if reader.header().schema_hash != hs_msgs::SCHEMA_HASH {
@@ -383,6 +413,7 @@ async fn replay_mode(
         file.display()
     );
     let mut cfg = CoreConfig::new(StationMode::Replay);
+    cfg.vehicle = vehicle;
     cfg.recording_label = Some(file.display().to_string());
     let (handle, core) = station::spawn_core(cfg);
     start_server(handle.clone(), &web, ports.dashboard).await?;
@@ -397,8 +428,8 @@ async fn replay_mode(
         }
         r = tokio::signal::ctrl_c() => r?,
     }
-    drop(handle);
-    let _ = tokio::time::timeout(Duration::from_millis(500), core).await;
+    handle.shutdown().await;
+    let _ = core.await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -472,6 +503,13 @@ async fn send_command(host: &str, port: u16, req: CommandRequest) -> anyhow::Res
                             req.opcode, v["cmd_seq"]
                         );
                         return Ok(ExitCode::from(4));
+                    }
+                    "SUPERSEDED" | "UNKNOWN" => {
+                        println!(
+                            "{status} {} #{}: outcome unknown, check the flight mode",
+                            req.opcode, v["cmd_seq"]
+                        );
+                        return Ok(ExitCode::from(5));
                     }
                     _ => {}
                 }

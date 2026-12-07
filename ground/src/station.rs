@@ -70,6 +70,9 @@ pub enum Input {
     },
     /// Clock tick.
     Tick(Duration),
+    /// Finalize files and stop the core; acknowledged once everything is
+    /// flushed and closed.
+    Shutdown(oneshot::Sender<()>),
 }
 
 /// Messages to dashboard clients (JSON, `type`-tagged).
@@ -137,6 +140,15 @@ impl StationHandle {
         }
         rx.await.unwrap_or(Err(CommandError::UplinkDisabled))
     }
+
+    /// Asks the core to flush and close its files and stop, and waits until
+    /// it has. Returns immediately if the core already stopped.
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.input.send(Input::Shutdown(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
 }
 
 /// Configuration of the core.
@@ -156,6 +168,8 @@ pub struct CoreConfig {
     pub policy: RetryPolicy,
     /// Loss-of-signal timeout.
     pub los_timeout: Duration,
+    /// Vehicle geometry for the altitude definition.
+    pub vehicle: crate::vehicle::VehicleConfig,
 }
 
 impl CoreConfig {
@@ -169,6 +183,7 @@ impl CoreConfig {
             recording_label: None,
             policy: RetryPolicy::default(),
             los_timeout: crate::link::DEFAULT_LOS_TIMEOUT,
+            vehicle: crate::vehicle::VehicleConfig::builtin(),
         }
     }
 }
@@ -223,7 +238,7 @@ impl Core {
         }
         Self {
             mode: cfg.mode,
-            processor: Processor::new(cfg.los_timeout),
+            processor: Processor::with_vehicle(cfg.los_timeout, cfg.vehicle),
             commands: CommandManager::new(cfg.policy),
             uplink: cfg.uplink,
             recorder: cfg.recorder,
@@ -239,21 +254,36 @@ impl Core {
 
     async fn run(mut self, mut input: mpsc::Receiver<Input>) {
         while let Some(i) = input.recv().await {
+            if let Input::Shutdown(done) = i {
+                self.finish();
+                let _ = done.send(());
+                return;
+            }
             self.handle(i).await;
         }
+        // Every sender dropped.
         self.finish();
     }
 
+    /// Flushes and closes the recording and the command history.
     fn finish(&mut self) {
-        if let Some(r) = self.recorder.as_mut() {
-            if let Err(e) = r.flush() {
-                tracing::error!("recording flush failed: {e}");
-            } else {
-                tracing::info!("recording closed: {} records", r.records());
+        if let Some(r) = self.recorder.take() {
+            let n = r.records();
+            match r
+                .into_inner()
+                .and_then(|w| w.into_inner().map_err(|e| e.into_error()))
+            {
+                Ok(file) => match file.sync_all() {
+                    Ok(()) => tracing::info!("recording closed: {n} records"),
+                    Err(e) => tracing::error!("recording sync failed: {e}"),
+                },
+                Err(e) => tracing::error!("recording flush failed: {e}"),
             }
         }
-        if let Some(h) = self.history.as_mut() {
-            let _ = h.flush();
+        if let Some(mut h) = self.history.take() {
+            if let Err(e) = h.flush() {
+                tracing::error!("command history flush failed: {e}");
+            }
         }
         // Answer anyone still waiting.
         for (_, w) in self.waiters.drain(..) {
@@ -388,7 +418,15 @@ impl Core {
                     return;
                 }
                 match self.commands.submit(request, now) {
-                    Ok((record, packet)) => {
+                    Ok(crate::command::Submitted {
+                        record,
+                        packet,
+                        superseded,
+                    }) => {
+                        if let Some(s) = superseded {
+                            tracing::warn!("{} #{} superseded by ABORT", s.opcode, s.cmd_seq);
+                            self.publish_command(&s);
+                        }
                         self.transmit(&packet).await;
                         self.publish_command(&record);
                         if wait {
@@ -402,6 +440,11 @@ impl Core {
                         let _ = reply.send(Err(e));
                     }
                 }
+            }
+            // Handled in `run` before dispatch.
+            Input::Shutdown(done) => {
+                self.finish();
+                let _ = done.send(());
             }
             Input::Tick(now) => {
                 self.now = self.now.max(now);

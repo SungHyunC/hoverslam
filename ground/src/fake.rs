@@ -22,6 +22,8 @@ use hs_msgs::{
 };
 use tokio::net::UdpSocket;
 
+use crate::vehicle::VehicleConfig;
+
 /// Physics ticks per fsw cycle (1 kHz physics, 100 Hz fsw).
 pub const TICKS_PER_CYCLE: u64 = 10;
 /// Cycle period.
@@ -32,13 +34,6 @@ pub const COMMAND_QUEUE_DEPTH: usize = 8;
 pub const MAX_EVENTS_PER_CYCLE: usize = 8;
 
 const G: f64 = 9.80665;
-const MAX_THRUST_N: f64 = 20_000.0;
-const THROTTLE_MIN: f64 = 0.4;
-const DRY_KG: f64 = 800.0;
-const PROPELLANT_KG: f64 = 400.0;
-const ISP_S: f64 = 250.0;
-/// Center-of-mass height on the pad (`com_height_above_base_m`).
-pub const PAD_COM_Z_M: f64 = 3.0;
 const BOOT_CYCLES: u32 = 50;
 
 /// An entry of the built-in hover script, keyed to MET like an fsw sequence
@@ -152,22 +147,30 @@ pub struct FakeVehicle {
     seq_event: u16,
     exec_max_us: u32,
     rng: Rng,
+    vehicle: VehicleConfig,
 }
 
 impl FakeVehicle {
-    /// New vehicle on the pad in BOOT, with an optional MET-keyed script.
+    /// New vehicle on the pad in BOOT, with an optional MET-keyed script,
+    /// using the built-in `config/vehicle.toml`.
     pub fn new(seed: u64, script: Vec<ScriptEntry>) -> Self {
+        Self::with_vehicle(seed, script, VehicleConfig::builtin())
+    }
+
+    /// As [`FakeVehicle::new`] with explicit vehicle parameters.
+    pub fn with_vehicle(seed: u64, script: Vec<ScriptEntry>, vehicle: VehicleConfig) -> Self {
         Self {
+            vehicle,
             cycle: 0,
             mode: FlightMode::Boot,
-            z: PAD_COM_Z_M,
+            z: vehicle.com_height_above_base_m,
             vz: 0.0,
             xy: [0.0; 2],
             vxy: [0.0; 2],
             tilt: [0.0; 2],
             tilt_rate: [0.0; 2],
             spin: 0.0,
-            propellant_kg: PROPELLANT_KG,
+            propellant_kg: vehicle.propellant_kg,
             throttle: 0.0,
             engine_on: false,
             gimbal: [0.0; 2],
@@ -193,9 +196,20 @@ impl FakeVehicle {
         self.mode
     }
 
-    /// Center-of-mass height, m.
+    /// Base altitude above the pad (docs/icd.md section 1), m. 0 on the pad.
     pub fn altitude(&self) -> f64 {
+        let q = self.quaternion().map(f64::from);
+        self.vehicle.base_altitude(self.z, q)
+    }
+
+    /// Center-of-mass height, m.
+    pub fn com_z(&self) -> f64 {
         self.z
+    }
+
+    /// CoM height when standing upright on the pad.
+    fn pad_com_z(&self) -> f64 {
+        self.vehicle.com_height_above_base_m
     }
 
     /// Current tick (header of the next packets).
@@ -409,27 +423,28 @@ impl FakeVehicle {
     }
 
     fn mass(&self) -> f64 {
-        DRY_KG + self.propellant_kg
+        self.vehicle.dry_kg + self.propellant_kg
     }
 
     fn guidance(&mut self) {
         use FlightMode as M;
-        let alt = self.z - PAD_COM_Z_M;
+        // Guidance flies the base altitude, as target_altitude_m is defined.
+        let alt = self.altitude();
         let target = self.target_alt;
         let vz_des = match self.mode {
             M::Ascent => {
-                if (self.z - target).abs() < 0.3 && self.vz.abs() < 0.3 {
+                if (alt - target).abs() < 0.3 && self.vz.abs() < 0.3 {
                     self.hover_left = self.hover_s;
                     self.set_mode(M::Hover);
                 }
-                (0.8 * (target - self.z)).clamp(-1.0, 4.0)
+                (0.8 * (target - alt)).clamp(-1.0, 4.0)
             }
             M::Hover => {
                 self.hover_left -= CYCLE.as_secs_f64();
                 if self.hover_left <= 0.0 {
                     self.set_mode(M::Descent);
                 }
-                0.8 * (target - self.z)
+                0.8 * (target - alt)
             }
             M::Descent => -(0.4 * alt).clamp(0.4, 2.5),
             M::Abort => -(0.6 * alt).clamp(0.5, 4.0),
@@ -441,8 +456,8 @@ impl FakeVehicle {
         }
         if self.engine_on {
             let accel = G + 2.0 * (vz_des - self.vz);
-            let t = self.mass() * accel / MAX_THRUST_N;
-            self.throttle = t.clamp(THROTTLE_MIN, 1.0);
+            let t = self.mass() * accel / self.vehicle.max_thrust_n;
+            self.throttle = t.clamp(self.vehicle.throttle_min, 1.0);
         } else {
             self.throttle = 0.0;
         }
@@ -459,24 +474,25 @@ impl FakeVehicle {
 
     fn dynamics(&mut self, dt: f64) {
         let thrust = if self.engine_on {
-            self.throttle * MAX_THRUST_N
+            self.throttle * self.vehicle.max_thrust_n
         } else {
             0.0
         };
         let m = self.mass();
         if thrust > 0.0 {
-            self.propellant_kg = (self.propellant_kg - thrust / (ISP_S * G) * dt).max(0.0);
+            self.propellant_kg =
+                (self.propellant_kg - thrust / (self.vehicle.isp_s * G) * dt).max(0.0);
         }
-        let on_ground = self.z <= PAD_COM_Z_M + 1e-6;
+        let on_ground = self.z <= self.pad_com_z() + 1e-6;
         let az = thrust * self.tilt[0].cos() * self.tilt[1].cos() / m - G;
         if on_ground && az <= 0.0 {
-            self.z = PAD_COM_Z_M;
+            self.z = self.pad_com_z();
             self.vz = 0.0;
         } else {
             self.vz += az * dt;
-            self.z = (self.z + self.vz * dt).max(PAD_COM_Z_M);
+            self.z = (self.z + self.vz * dt).max(self.pad_com_z());
         }
-        let airborne = self.z > PAD_COM_Z_M + 0.01;
+        let airborne = self.z > self.pad_com_z() + 0.01;
         for i in 0..2 {
             // Wind gusts excite the attitude; the gimbal damps it.
             let gust = if airborne {
@@ -571,6 +587,9 @@ pub struct Impairments {
     pub reorder: f64,
     /// Ignore this many uplinked command datagrams (exercises ground retry).
     pub drop_commands: u32,
+    /// Drop this many uplink `CMD_ACK`/`CMD_NACK` events after executing the
+    /// command (an ack lost on the downlink; exercises re-ack of retransmissions).
+    pub drop_acks: u32,
     /// Seed for the impairment draws.
     pub seed: u64,
 }
@@ -586,6 +605,7 @@ pub async fn run(
 ) -> std::io::Result<()> {
     let mut rng = Rng::new(imp.seed ^ 0xA5A5_5A5A);
     let mut drop_commands = imp.drop_commands;
+    let mut drop_acks = imp.drop_acks;
     let mut held: Option<Vec<u8>> = None;
     let mut interval = tokio::time::interval(CYCLE);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -598,6 +618,11 @@ pub async fn run(
                     return Ok(());
                 }
                 for packet in vehicle.step() {
+                    if drop_acks > 0 && is_uplink_answer(&packet) {
+                        drop_acks -= 1;
+                        tracing::info!("fake vehicle: dropping command answer ({drop_acks} more)");
+                        continue;
+                    }
                     if rng.unit() < imp.loss {
                         continue;
                     }
@@ -622,6 +647,13 @@ pub async fn run(
             }
         }
     }
+}
+
+fn is_uplink_answer(packet: &[u8]) -> bool {
+    TelemetryEvent::decode(packet).is_ok_and(|(e, _)| {
+        matches!(e.kind, EventKind::CmdAck | EventKind::CmdNack)
+            && e.cmd_source == CommandSource::Uplink
+    })
 }
 
 async fn send(socket: &UdpSocket, packet: &[u8], dest: SocketAddr) {
@@ -671,6 +703,7 @@ mod tests {
         let mut modes = vec![v.mode()];
         let mut max_alt: f64 = 0.0;
         let mut hover_alts = Vec::new();
+        let mut hover_com = Vec::new();
         for _ in 0..6000 {
             for p in v.step() {
                 let (p, _) = decode_any(&p).unwrap();
@@ -679,7 +712,13 @@ mod tests {
                         modes.push(s.mode);
                     }
                     if s.mode == FlightMode::Hover {
-                        hover_alts.push(f64::from(s.position_est_m[2]));
+                        // Base altitude from the telemetry itself, as the ground computes it.
+                        let alt = VehicleConfig::builtin().base_altitude(
+                            f64::from(s.position_est_m[2]),
+                            s.attitude_est_q.map(f64::from),
+                        );
+                        hover_alts.push(alt);
+                        hover_com.push(f64::from(s.position_est_m[2]));
                     }
                 }
             }
@@ -699,14 +738,27 @@ mod tests {
             ]
         );
         assert!(max_alt < 21.5, "overshoot {max_alt}");
-        assert!(hover_alts.iter().all(|a| (a - 20.0).abs() < 0.5));
+        assert!(
+            hover_alts.iter().all(|a| (a - 20.0).abs() < 0.5),
+            "base altitude holds 20 m"
+        );
+        // The CoM is com_height_above_base_m (3 m) higher.
+        assert!(
+            hover_com.iter().all(|z| (z - 23.0).abs() < 0.5),
+            "CoM near 23 m"
+        );
         // 10 s of hover at 50 Hz.
         assert!(
             (490..=510).contains(&hover_alts.len()),
             "{}",
             hover_alts.len()
         );
-        assert!((v.altitude() - PAD_COM_Z_M).abs() < 0.05);
+        assert!(
+            v.altitude().abs() < 0.05,
+            "landed: altitude {}",
+            v.altitude()
+        );
+        assert!((v.com_z() - 3.0).abs() < 0.05);
     }
 
     #[test]

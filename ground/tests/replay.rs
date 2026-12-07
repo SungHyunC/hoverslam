@@ -160,13 +160,18 @@ fn csv_export_has_every_packet() {
     make_recording(&path);
     let records = RecordReader::open(&path).unwrap().read_all().unwrap();
     let dir = temp_path("csv");
-    let s = hs_ground::csv::export(&records, &dir).unwrap();
+    let s = hs_ground::csv::export(
+        &records,
+        &dir,
+        &hs_ground::vehicle::VehicleConfig::builtin(),
+    )
+    .unwrap();
     assert_eq!(s.rejected, 1);
     assert_eq!(s.states + s.events + s.rejected, records.len() as u64);
     let state = std::fs::read_to_string(dir.join("state.csv")).unwrap();
     let mut lines = state.lines();
     let header_cols = lines.next().unwrap().split(',').count();
-    assert_eq!(header_cols, 32);
+    assert_eq!(header_cols, 33);
     for l in lines {
         assert_eq!(l.split(',').count(), header_cols, "{l}");
     }

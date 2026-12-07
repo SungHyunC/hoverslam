@@ -23,6 +23,7 @@ pub mod seq;
 pub mod server;
 pub mod station;
 pub mod telemetry;
+pub mod vehicle;
 pub mod view;
 
 pub use ports::Ports;

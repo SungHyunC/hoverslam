@@ -63,7 +63,7 @@ tr.sev-ERROR td, tr.sev-CRITICAL td { color: var(--bad); }
 tr.sev-DEBUG td { color: var(--muted); }
 .st-ACKED { color: var(--ok); }
 .st-NACKED, .st-TIMED_OUT { color: var(--bad); }
-.st-PENDING { color: var(--warn); }
+.st-PENDING, .st-SUPERSEDED, .st-UNKNOWN { color: var(--warn); }
 .cmd-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 button {
   font: inherit; font-weight: 600; padding: 6px 14px; border-radius: 4px;

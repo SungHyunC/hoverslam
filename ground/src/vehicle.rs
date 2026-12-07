@@ -1,0 +1,153 @@
+//! The subset of `config/vehicle.toml` the ground station needs, and the
+//! altitude definition of docs/icd.md section 1.
+//!
+//! Altitude is the height of the base center (landing-gear plane) above the
+//! pad, not the CoM height:
+//! `h = p_com.z + (R_body_to_world · (0, 0, −com_height_above_base_m)).z`.
+//! With a scalar-first quaternion, `(R · e_z).z = 1 − 2(qx² + qy²)`.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+/// `config/vehicle.toml` as built into the binary (the default).
+pub const BUILTIN_VEHICLE_TOML: &str = include_str!("../../config/vehicle.toml");
+
+/// Vehicle parameters used by the ground station and the fake vehicle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleConfig {
+    /// `geometry.com_height_above_base_m`.
+    pub com_height_above_base_m: f64,
+    /// `mass.dry_kg`.
+    pub dry_kg: f64,
+    /// `mass.propellant_kg`.
+    pub propellant_kg: f64,
+    /// `engine.max_thrust_n`.
+    pub max_thrust_n: f64,
+    /// `engine.throttle_min`.
+    pub throttle_min: f64,
+    /// `engine.isp_s`.
+    pub isp_s: f64,
+}
+
+#[derive(Deserialize)]
+struct File {
+    mass: Mass,
+    geometry: Geometry,
+    engine: Engine,
+}
+
+#[derive(Deserialize)]
+struct Mass {
+    dry_kg: f64,
+    propellant_kg: f64,
+}
+
+#[derive(Deserialize)]
+struct Geometry {
+    com_height_above_base_m: f64,
+}
+
+#[derive(Deserialize)]
+struct Engine {
+    max_thrust_n: f64,
+    throttle_min: f64,
+    isp_s: f64,
+}
+
+impl VehicleConfig {
+    /// Parses the TOML text of a vehicle file.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let f: File = toml::from_str(text)?;
+        let c = Self {
+            com_height_above_base_m: f.geometry.com_height_above_base_m,
+            dry_kg: f.mass.dry_kg,
+            propellant_kg: f.mass.propellant_kg,
+            max_thrust_n: f.engine.max_thrust_n,
+            throttle_min: f.engine.throttle_min,
+            isp_s: f.engine.isp_s,
+        };
+        anyhow::ensure!(
+            c.com_height_above_base_m.is_finite() && c.com_height_above_base_m >= 0.0,
+            "com_height_above_base_m must be finite and >= 0"
+        );
+        Ok(c)
+    }
+
+    /// Loads a vehicle file.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    /// The `config/vehicle.toml` this binary was built with.
+    pub fn builtin() -> Self {
+        // The file is part of the repository and covered by a test.
+        Self::parse(BUILTIN_VEHICLE_TOML).expect("built-in config/vehicle.toml is valid")
+    }
+
+    /// Base altitude above the pad from the CoM height and the body-to-world
+    /// attitude quaternion `(w, x, y, z)` (normalized here).
+    pub fn base_altitude(&self, com_z: f64, q: [f64; 4]) -> f64 {
+        com_z - self.com_height_above_base_m * body_z_up(q)
+    }
+}
+
+impl Default for VehicleConfig {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+/// World-z component of body +z, `1 − 2(qx² + qy²)` for a unit quaternion.
+/// A zero or non-finite quaternion is treated as upright.
+pub fn body_z_up(q: [f64; 4]) -> f64 {
+    let n2: f64 = q.iter().map(|v| v * v).sum();
+    if !(n2 > f64::EPSILON && n2.is_finite()) {
+        return 1.0;
+    }
+    1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]) / n2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_matches_repository_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/vehicle.toml");
+        let c = VehicleConfig::load(Path::new(path)).unwrap();
+        assert_eq!(c, VehicleConfig::builtin());
+        assert_eq!(c.com_height_above_base_m, 3.0);
+    }
+
+    #[test]
+    fn altitude_is_zero_on_the_pad() {
+        let c = VehicleConfig::builtin();
+        assert_eq!(c.base_altitude(3.0, [1.0, 0.0, 0.0, 0.0]), 0.0);
+        assert_eq!(c.base_altitude(23.0, [1.0, 0.0, 0.0, 0.0]), 20.0);
+        // Spin about the vehicle axis does not change it.
+        let h = 0.4f64;
+        assert!((c.base_altitude(23.0, [h.cos(), 0.0, 0.0, h.sin()]) - 20.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tilt_raises_the_base() {
+        let c = VehicleConfig::builtin();
+        // 60 deg about x: body z has world-z component cos 60 = 0.5.
+        let h = 60f64.to_radians() / 2.0;
+        let alt = c.base_altitude(23.0, [h.cos(), h.sin(), 0.0, 0.0]);
+        assert!((alt - (23.0 - 1.5)).abs() < 1e-12);
+        // Unnormalized input is normalized.
+        let alt2 = c.base_altitude(23.0, [2.0 * h.cos(), 2.0 * h.sin(), 0.0, 0.0]);
+        assert!((alt2 - alt).abs() < 1e-12);
+        assert_eq!(body_z_up([0.0; 4]), 1.0);
+    }
+
+    #[test]
+    fn rejects_bad_files() {
+        assert!(VehicleConfig::parse("[mass]\ndry_kg = 1.0").is_err());
+        assert!(VehicleConfig::load(Path::new("/nonexistent/vehicle.toml")).is_err());
+    }
+}

@@ -11,6 +11,7 @@ use std::path::Path;
 use hs_msgs::{decode_any, AnyPacket};
 
 use crate::recording::Record;
+use crate::vehicle::VehicleConfig;
 use crate::view::{describe_event, Attitude};
 
 /// Row counts written by [`export`].
@@ -28,13 +29,15 @@ pub struct ExportSummary {
     pub rejected: u64,
 }
 
-const STATE_HEADER: &str = "rx_s,seq,tick,met_s,mode,active_faults,pos_x_m,pos_y_m,pos_z_m,\
+const STATE_HEADER: &str =
+    "rx_s,seq,tick,met_s,mode,active_faults,altitude_m,com_x_m,com_y_m,com_z_m,\
 vel_x_mps,vel_y_mps,vel_z_mps,q_w,q_x,q_y,q_z,tilt_deg,rate_x_radps,rate_y_radps,rate_z_radps,\
 engine_on,throttle,gimbal_x_rad,gimbal_y_rad,mass_kg,target_altitude_m,cycle_count,\
 exec_time_last_us,exec_time_max_us,overruns,last_cmd_seq,events_dropped";
 const EVENT_HEADER: &str = "rx_s,seq,tick,met_s,event_id,kind,severity,mode_from,mode_to,fault,\
 cmd_seq,cmd_opcode,cmd_source,nack_reason,code,value,text";
-const TRUTH_HEADER: &str = "rx_s,seq,tick,met_s,pos_x_m,pos_y_m,pos_z_m,vel_x_mps,vel_y_mps,\
+const TRUTH_HEADER: &str =
+    "rx_s,seq,tick,met_s,altitude_m,com_x_m,com_y_m,com_z_m,vel_x_mps,vel_y_mps,\
 vel_z_mps,q_w,q_x,q_y,q_z,rate_x_radps,rate_y_radps,rate_z_radps,mass_kg,thrust_n,\
 gimbal_x_rad,gimbal_y_rad,ground_contact";
 const UPLINK_HEADER: &str = "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s";
@@ -55,8 +58,14 @@ fn quote(s: &str) -> String {
     }
 }
 
-/// Writes the four CSV files into `dir` (created if missing).
-pub fn export(records: &[Record], dir: &Path) -> io::Result<ExportSummary> {
+/// Writes the four CSV files into `dir` (created if missing). Altitude is
+/// the base height above the pad (docs/icd.md section 1) using `vehicle`;
+/// `com_*` columns are the CoM position.
+pub fn export(
+    records: &[Record],
+    dir: &Path,
+    vehicle: &VehicleConfig,
+) -> io::Result<ExportSummary> {
     std::fs::create_dir_all(dir)?;
     let open = |name: &str, header: &str| -> io::Result<BufWriter<File>> {
         let mut w = BufWriter::new(File::create(dir.join(name))?);
@@ -86,9 +95,13 @@ pub fn export(records: &[Record], dir: &Path) -> io::Result<ExportSummary> {
                 let tilt = Attitude::from_quaternion(s.attitude_est_q.map(f64::from)).tilt_deg;
                 writeln!(
                     state,
-                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     s.mode,
                     s.active_faults,
+                    vehicle.base_altitude(
+                        f64::from(s.position_est_m[2]),
+                        s.attitude_est_q.map(f64::from)
+                    ),
                     join(&s.position_est_m),
                     join(&s.velocity_est_mps),
                     join(&s.attitude_est_q),
@@ -131,7 +144,8 @@ pub fn export(records: &[Record], dir: &Path) -> io::Result<ExportSummary> {
             AnyPacket::TruthState(t) => {
                 writeln!(
                     truth,
-                    "{head},{},{},{},{},{},{},{},{}",
+                    "{head},{},{},{},{},{},{},{},{},{}",
+                    vehicle.base_altitude(t.position_m[2], t.attitude_q),
                     join(&t.position_m),
                     join(&t.velocity_mps),
                     join(&t.attitude_q),

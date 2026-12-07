@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <iosfwd>
 #include <span>
 #include <string_view>
@@ -7,7 +8,7 @@
 namespace hoverslam {
 
 /// Process exit codes of hs-fsw (see docs/icd.md, "Exit codes").
-enum class ExitCode : int {
+enum class ExitCode : std::uint8_t {
   kOk = 0,
   kError = 1,
   kUsage = 2,

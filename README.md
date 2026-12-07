@@ -65,17 +65,17 @@ with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
 | Touchdown tilt | 0.06° | 0.12° | 0.24° | |
 | Touchdown distance from pad center | 0.08 m | 0.11 m | 0.38 m | 2.0 m |
 | Propellant used (of 400 kg) | 154.9 kg | 154.9 kg | 155.0 kg | |
-| fsw cycle time, mean | 26 µs | 28 µs | 28 µs | 10 ms cycle |
-| fsw cycle time, p99 / p99.9 | 35 / 53 µs | 37 / 60 µs | 40 / 74 µs | |
-| fsw cycle time, max | 73 µs | 100 µs | 1.1 ms | |
+| fsw cycle time, mean | 26 µs | 27 µs | 28 µs | 10 ms cycle |
+| fsw cycle time, p99 / p99.9 | 34 / 49 µs | 37 / 60 µs | 44 / 80 µs | |
+| fsw cycle time, max | 64 µs | 109 µs | 159 µs | |
 | fsw overruns, lockstep retransmissions | 0 | 0 | 0 | |
 
 The flight metrics are deterministic per seed and identical in CI. The cycle times are
 from WSL 2 on the development PC (AMD Ryzen 7 7800X3D) with four runs in parallel; they
 are measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the
-percentiles are upper edges of 1 µs histogram bins. The single 1.1 ms maximum is host
-scheduling jitter under WSL (CI's worst case is 0.35 ms). The 10 seeds take 2.3 s of
-wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
+percentiles are upper edges of 1 µs histogram bins. They vary from run to run with host
+load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw budget is
+10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
 is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
 
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
@@ -89,7 +89,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 160 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 171 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 74, plus the dashboard's strict TypeScript build | `cargo test -p hs-ground` |
 | Message codecs and generator | 16 + 5, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |

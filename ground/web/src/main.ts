@@ -6,6 +6,7 @@ import "./style.css";
 import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
+import { MetClock } from "./metclock";
 import { Series } from "./series";
 import { isKnownMode, modeColor, severityClass } from "./names";
 import { ModeTimeline } from "./timeline";
@@ -50,7 +51,7 @@ const attSeries = new Series(4, MAX_POINTS); // met, tilt x, tilt y, tilt
 const thrSeries = new Series(4, MAX_POINTS); // met, throttle, gimbal x, gimbal y
 let truthZ = NaN;
 let truthVz = NaN;
-let lastStateRx = -Infinity;
+const metClock = new MetClock();
 let lastState: StateMsg | null = null;
 let stationMode: HelloMsg["mode"] | null = null;
 const commands = new Map<number, CommandRecord>();
@@ -124,13 +125,19 @@ function setBadge(id: string, text: string, cls: "ok" | "warn" | "bad" | "") {
   el.className = `badge ${cls}`;
 }
 
-function resetData(): void {
+function clearCharts(): void {
   [altSeries, vzSeries, attSeries, thrSeries].forEach((s) => s.clear());
-  lastStateRx = -Infinity;
+  truthZ = NaN;
+  truthVz = NaN;
+  timeline.clear();
+}
+
+function resetData(): void {
+  clearCharts();
+  metClock.clear();
   lastState = null;
   commands.clear();
   seenEvents.clear();
-  timeline.clear();
   ($("events").querySelector("tbody") as HTMLElement).innerHTML = "";
   renderCommands();
 }
@@ -145,9 +152,11 @@ function onHello(m: HelloMsg): void {
 }
 
 function onState(s: StateMsg): void {
-  // Backlog and live stream can overlap on connect: keep time monotonic.
-  if (s.rx_s <= lastStateRx) return;
-  lastStateRx = s.rx_s;
+  // Backlog and live stream overlap on connect, packets can be reordered and
+  // fsw/sim can restart under a running station: keep chart time monotonic.
+  const verdict = metClock.next(s.rx_s, s.met_s);
+  if (verdict === "skip") return;
+  if (verdict === "reset") clearCharts();
   lastState = s;
   const t = s.met_s;
   altSeries.push([t, s.altitude_m, s.target_altitude_m > 0 ? s.target_altitude_m : NaN, truthZ]);
@@ -355,6 +364,11 @@ function onMessage(m: ServerMsg): void {
       break;
     case "link":
       if (m.link === "telemetry") linkBadge(m.transition === "AOS" ? "ACQUIRED" : "LOST");
+      // No stale flat truth line after the sim stops.
+      if (m.link === "truth" && m.transition === "LOS") {
+        truthZ = NaN;
+        truthVz = NaN;
+      }
       break;
     case "stats":
       onStats(m);

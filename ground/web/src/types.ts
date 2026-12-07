@@ -75,6 +75,9 @@ export interface EventMsg extends Header {
   cmd_opcode: string;
   cmd_source: string;
   nack_reason: string;
+  /** INFO code name (docs/icd.md 7.1), "NONE" for other kinds; `text` already includes it. */
+  code: string;
+  value: number;
 }
 
 export interface TruthMsg extends Header {

@@ -12,19 +12,6 @@
 
 namespace hoverslam {
 
-/// Codes carried by EventKind::INFO events (TelemetryEvent.code). Documented in docs/fsw.
-enum class InfoCode : std::uint8_t {
-  kBootComplete = 1,       ///< Initialization finished (value: sequence entries loaded).
-  kLockstepGap = 2,        ///< SensorFrame ticks skipped (value: ticks missing).
-  kTouchdown = 3,          ///< Touchdown confirmed (value: vertical speed estimate, m/s).
-  kEngineCutoff = 4,       ///< Engine commanded off in flight (value: base height, m).
-  kStaleSensorFrame = 5,   ///< SensorFrame older than the last one dropped (value: tick).
-  kHoverStart = 6,         ///< Hover timer started (value: hover duration, s).
-  kPropellantDescent = 7,  ///< Descent started early on propellant (value: remaining kg).
-  kHardImpact = 8,   ///< Out-of-limits touchdown: engine off, not LANDED (value: sink rate, m/s).
-  kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent (value: h).
-};
-
 class EventQueue {
  public:
   static constexpr std::size_t kCapacity = 32;
@@ -47,7 +34,7 @@ class EventQueue {
   void fault(msgs::FaultCode code, bool raised, msgs::Severity severity, float value) noexcept;
   void command_result(std::uint32_t cmd_seq, msgs::CommandOpcode opcode, msgs::CommandSource source,
                       msgs::NackReason reason) noexcept;
-  void info(InfoCode code, msgs::Severity severity, float value) noexcept;
+  void info(msgs::InfoCode code, msgs::Severity severity, float value) noexcept;
 
  private:
   std::array<msgs::TelemetryEvent, kCapacity> buffer_{};

@@ -26,7 +26,7 @@
 # bumping meta.protocol_version (sim and fsw compare it in the handshake).
 
 [meta]
-protocol_version = 1
+protocol_version = 2
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -119,6 +119,23 @@ variants = [
   { name = "LOOP_OVERRUN", value = 6, doc = "GNC cycle exceeded its time budget." },
   { name = "LOCKSTEP_LOST", value = 7, doc = "No SensorFrame from the simulator within the timeout." },
   { name = "PROPELLANT_LOW", value = 8, doc = "Estimated propellant below the landing reserve." },
+]
+
+[[enum]]
+name = "InfoCode"
+repr = "u32"
+doc = "Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here."
+variants = [
+  { name = "NONE", value = 0, doc = "Not an INFO event (the code field of every other event kind)." },
+  { name = "BOOT_COMPLETE", value = 1, doc = "fsw initialization finished. value: command-sequence entries loaded." },
+  { name = "LOCKSTEP_GAP", value = 2, doc = "SensorFrame ticks were skipped. value: missing ticks." },
+  { name = "TOUCHDOWN", value = 3, doc = "Touchdown confirmed within limits. value: vertical speed estimate [m/s]." },
+  { name = "ENGINE_CUTOFF", value = 4, doc = "Engine commanded off after touchdown. value: base height [m]." },
+  { name = "STALE_SENSOR_FRAME", value = 5, doc = "Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead." },
+  { name = "HOVER_START", value = 6, doc = "Hover timer started. value: hover duration [s]." },
+  { name = "PROPELLANT_DESCENT", value = 7, doc = "Descent started early on low propellant. value: propellant remaining [kg]." },
+  { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]." },
+  { name = "IMU_DEGRADED", value = 9, doc = "IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]." },
 ]
 
 [[enum]]
@@ -305,7 +322,7 @@ fields = [
   { name = "cmd_opcode", type = "CommandOpcode", doc = "CMD_ACK / CMD_NACK: opcode of the command." },
   { name = "cmd_source", type = "CommandSource", doc = "CMD_ACK / CMD_NACK: uplink or sequence file." },
   { name = "nack_reason", type = "NackReason", doc = "CMD_NACK: reason." },
-  { name = "code", type = "u32", doc = "INFO: event code; otherwise 0." },
+  { name = "code", type = "InfoCode", doc = "INFO: event code; NONE otherwise." },
   { name = "value", type = "f32", doc = "Optional numeric detail (for example the value that tripped a fault)." },
 ]
 

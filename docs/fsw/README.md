@@ -178,11 +178,11 @@ ABORT is a controlled descent: it starts bumplessly from the measured height and
 speed, holds the horizontal position where the abort began, and descends at up to 3 m/s
 (DESCENT: 2 m/s). It slows to 0.5 m/s for the last metre and lands like a normal descent.
 
-INFO event codes (`TelemetryEvent.code`): 1 BOOT_COMPLETE (value: sequence entries),
-2 LOCKSTEP_GAP (value: missing ticks), 3 TOUCHDOWN (v_z), 4 ENGINE_CUTOFF (h),
-5 STALE_SENSOR_FRAME, 6 HOVER_START (hover duration), 7 PROPELLANT_DESCENT (remaining kg),
-8 HARD_IMPACT (critical; peak sink rate in the touchdown zone, m/s), 9 IMU_DEGRADED (critical;
-base height when IMU_INVALID was raised in flight).
+INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum, defined in
+`interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
+1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
+not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
+(critical).
 
 ### Touchdown assessment
 

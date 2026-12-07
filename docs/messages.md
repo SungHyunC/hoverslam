@@ -5,8 +5,8 @@
 Generated from `interface/messages.toml`. Framing, timing and link behavior are in
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
-- Protocol version: `1`
-- Schema hash: `0xC7B1BB89D0C1C437`
+- Protocol version: `2`
+- Schema hash: `0xC5712E91394D3E46`
 
 ## Packets
 
@@ -168,7 +168,7 @@ Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` a
 | 14 | `cmd_opcode` | `CommandOpcode` |  |  | CMD_ACK / CMD_NACK: opcode of the command. |
 | 15 | `cmd_source` | `CommandSource` |  |  | CMD_ACK / CMD_NACK: uplink or sequence file. |
 | 16 | `nack_reason` | `NackReason` |  |  | CMD_NACK: reason. |
-| 17 | `code` | `u32` |  |  | INFO: event code; otherwise 0. |
+| 17 | `code` | `InfoCode` |  |  | INFO: event code; NONE otherwise. |
 | 21 | `value` | `f32` |  |  | Optional numeric detail (for example the value that tripped a fault). |
 
 ### Command
@@ -274,6 +274,23 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
+
+### InfoCode
+
+Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here. Encoded as `u32`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | Not an INFO event (the code field of every other event kind). |
+| 1 | `BOOT_COMPLETE` | `BootComplete` | fsw initialization finished. value: command-sequence entries loaded. |
+| 2 | `LOCKSTEP_GAP` | `LockstepGap` | SensorFrame ticks were skipped. value: missing ticks. |
+| 3 | `TOUCHDOWN` | `Touchdown` | Touchdown confirmed within limits. value: vertical speed estimate [m/s]. |
+| 4 | `ENGINE_CUTOFF` | `EngineCutoff` | Engine commanded off after touchdown. value: base height [m]. |
+| 5 | `STALE_SENSOR_FRAME` | `StaleSensorFrame` | Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead. |
+| 6 | `HOVER_START` | `HoverStart` | Hover timer started. value: hover duration [s]. |
+| 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
+| 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
+| 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
 
 ### PacingMode
 

@@ -17,8 +17,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use hs_msgs::{
-    Command, CommandOpcode, CommandSource, EventKind, FaultCode, FlightMode, Message, NackReason,
-    PacketMeta, Severity, TelemetryEvent, TelemetryState,
+    Command, CommandOpcode, CommandSource, EventKind, FaultCode, FlightMode, InfoCode, Message,
+    NackReason, PacketMeta, Severity, TelemetryEvent, TelemetryState,
 };
 use tokio::net::UdpSocket;
 
@@ -383,7 +383,7 @@ impl FakeVehicle {
             self.event(TelemetryEvent {
                 kind: EventKind::Info,
                 severity: Severity::Info,
-                code: 1,
+                code: InfoCode::BootComplete,
                 ..Default::default()
             });
             self.set_mode(FlightMode::Idle);

@@ -15,9 +15,9 @@
 namespace hoverslam::msgs {
 
 /// meta.protocol_version of interface/messages.toml.
-inline constexpr std::uint16_t kProtocolVersion = 1;
+inline constexpr std::uint16_t kProtocolVersion = 2;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0xC7B1BB89D0C1C437ULL;
+inline constexpr std::uint64_t kSchemaHash = 0xC5712E91394D3E46ULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -268,6 +268,55 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLoopOverrun: return "LOOP_OVERRUN";
     case FaultCode::kLockstepLost: return "LOCKSTEP_LOST";
     case FaultCode::kPropellantLow: return "PROPELLANT_LOW";
+  }
+  return "?";
+}
+
+/// Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here.
+enum class InfoCode : std::uint32_t {
+  kNone = 0,  ///< Not an INFO event (the code field of every other event kind).
+  kBootComplete = 1,  ///< fsw initialization finished. value: command-sequence entries loaded.
+  kLockstepGap = 2,  ///< SensorFrame ticks were skipped. value: missing ticks.
+  kTouchdown = 3,  ///< Touchdown confirmed within limits. value: vertical speed estimate [m/s].
+  kEngineCutoff = 4,  ///< Engine commanded off after touchdown. value: base height [m].
+  kStaleSensorFrame = 5,  ///< Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead.
+  kHoverStart = 6,  ///< Hover timer started. value: hover duration [s].
+  kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
+  kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
+  kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+};
+
+/// True if `value` is a defined InfoCode enumerator.
+[[nodiscard]] constexpr bool is_valid(InfoCode value) noexcept {
+  switch (value) {
+    case InfoCode::kNone:
+    case InfoCode::kBootComplete:
+    case InfoCode::kLockstepGap:
+    case InfoCode::kTouchdown:
+    case InfoCode::kEngineCutoff:
+    case InfoCode::kStaleSensorFrame:
+    case InfoCode::kHoverStart:
+    case InfoCode::kPropellantDescent:
+    case InfoCode::kHardImpact:
+    case InfoCode::kImuDegraded:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(InfoCode value) noexcept {
+  switch (value) {
+    case InfoCode::kNone: return "NONE";
+    case InfoCode::kBootComplete: return "BOOT_COMPLETE";
+    case InfoCode::kLockstepGap: return "LOCKSTEP_GAP";
+    case InfoCode::kTouchdown: return "TOUCHDOWN";
+    case InfoCode::kEngineCutoff: return "ENGINE_CUTOFF";
+    case InfoCode::kStaleSensorFrame: return "STALE_SENSOR_FRAME";
+    case InfoCode::kHoverStart: return "HOVER_START";
+    case InfoCode::kPropellantDescent: return "PROPELLANT_DESCENT";
+    case InfoCode::kHardImpact: return "HARD_IMPACT";
+    case InfoCode::kImuDegraded: return "IMU_DEGRADED";
   }
   return "?";
 }
@@ -1010,8 +1059,8 @@ struct TelemetryEvent {
   CommandSource cmd_source{};
   /// CMD_NACK: reason.
   NackReason nack_reason{};
-  /// INFO: event code; otherwise 0.
-  std::uint32_t code{};
+  /// INFO: event code; NONE otherwise.
+  InfoCode code{};
   /// Optional numeric detail (for example the value that tripped a fault).
   float value{};
 
@@ -1032,7 +1081,7 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
   wire::put(out, kHeaderSize + 14, static_cast<std::uint8_t>(msg.cmd_opcode));
   wire::put(out, kHeaderSize + 15, static_cast<std::uint8_t>(msg.cmd_source));
   wire::put(out, kHeaderSize + 16, static_cast<std::uint8_t>(msg.nack_reason));
-  wire::put(out, kHeaderSize + 17, msg.code);
+  wire::put(out, kHeaderSize + 17, static_cast<std::uint32_t>(msg.code));
   wire::put(out, kHeaderSize + 21, msg.value);
   wire::write_crc(out);
 }
@@ -1085,7 +1134,10 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
   if (!is_valid(tmp.nack_reason)) {
     return DecodeError::kBadEnum;
   }
-  tmp.code = wire::get<std::uint32_t>(in, kHeaderSize + 17);
+  tmp.code = static_cast<InfoCode>(wire::get<std::uint32_t>(in, kHeaderSize + 17));
+  if (!is_valid(tmp.code)) {
+    return DecodeError::kBadEnum;
+  }
   tmp.value = wire::get<float>(in, kHeaderSize + 21);
   msg = tmp;
   meta = tmp_meta;

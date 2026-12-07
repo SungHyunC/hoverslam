@@ -186,7 +186,7 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
 /// Event and command bookkeeping for the off-nominal run, without allocating.
 struct EventTally {
   std::array<int, 6> by_kind{};      // EventKind 0..5
-  std::array<int, 16> info_codes{};  // InfoCode
+  std::array<int, 16> info_codes{};  // indexed by msgs::InfoCode
   std::array<int, 8> nack_reasons{};
 };
 
@@ -203,7 +203,7 @@ void tally_events(const FakeTransport& t, std::size_t from, EventTally& tally) {
     }
     element(tally.by_kind, static_cast<std::size_t>(e.kind) % tally.by_kind.size()) += 1;
     if (e.kind == msgs::EventKind::kInfo) {
-      element(tally.info_codes, e.code % tally.info_codes.size()) += 1;
+      element(tally.info_codes, static_cast<std::size_t>(e.code) % tally.info_codes.size()) += 1;
     }
     if (e.kind == msgs::EventKind::kCmdNack) {
       element(tally.nack_reasons, static_cast<std::size_t>(e.nack_reason) % 8U) += 1;
@@ -344,7 +344,7 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   const auto kind = [&](msgs::EventKind k) {
     return element(tally.by_kind, static_cast<std::size_t>(k));
   };
-  const auto info = [&](InfoCode c) {
+  const auto info = [&](msgs::InfoCode c) {
     return element(tally.info_codes, static_cast<std::size_t>(c));
   };
   const auto nack = [&](msgs::NackReason r) {
@@ -355,7 +355,7 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
       "imu degraded %d, hard impact %d, duplicate frames %llu, stale %llu\n",
       kCycles, allocations, kind(msgs::EventKind::kFaultRaised),
       kind(msgs::EventKind::kFaultCleared), kind(msgs::EventKind::kCmdNack),
-      info(InfoCode::kImuDegraded), info(InfoCode::kHardImpact),
+      info(msgs::InfoCode::kImuDegraded), info(msgs::InfoCode::kHardImpact),
       static_cast<unsigned long long>(exec->counters().duplicate_frames),
       static_cast<unsigned long long>(exec->counters().stale_frames));
   EXPECT_EQ(allocations, 0U);
@@ -366,9 +366,9 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   EXPECT_EQ(nack(msgs::NackReason::kInvalidInMode), 1);
   EXPECT_EQ(nack(msgs::NackReason::kStaleSequence), 1);
   EXPECT_EQ(nack(msgs::NackReason::kQueueFull), 1);
-  EXPECT_EQ(info(InfoCode::kImuDegraded), 1);
-  EXPECT_EQ(info(InfoCode::kHardImpact), 1);
-  EXPECT_GE(info(InfoCode::kTouchdown), 2);  // flight 1 (degraded) and flight 2 (abort)
+  EXPECT_EQ(info(msgs::InfoCode::kImuDegraded), 1);
+  EXPECT_EQ(info(msgs::InfoCode::kHardImpact), 1);
+  EXPECT_GE(info(msgs::InfoCode::kTouchdown), 2);  // flight 1 (degraded) and flight 2 (abort)
   EXPECT_TRUE(saw_abort);
   EXPECT_TRUE(saw_landed_after_abort);
   EXPECT_EQ(exec->counters().duplicate_frames, 1U);

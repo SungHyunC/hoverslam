@@ -80,7 +80,12 @@ allowed.
   gimbaled thrust line.
 * **Throttle and gimbal** (commanded).
 * **Flight-mode timeline** along MET.
-* **Events**: mode changes, faults, command acks and nacks, by severity.
+* **Events**: mode changes, faults, command acks and nacks, and INFO events by
+  name (`HOVER_START`, `TOUCHDOWN`, `HARD_IMPACT`, ...; the codes are the
+  `InfoCode` enum, [`docs/icd.md`](../docs/icd.md) §7.1), by severity. The JSON
+  and `events.csv` carry the name in `code`.
+
+  ![Events of a SIL flight with named INFO events](../docs/img/dashboard-event-names.jpg)
 * **Link**: AOS/LOS counts, time since the last packet, loss %, rejected
   datagrams by reason (CRC, size, header, enum/bool, unknown or misrouted
   APID), lost events (`event_id` gaps) and events fsw dropped onboard, and per
@@ -140,7 +145,7 @@ the profile only needs to look plausible.
 
 ## Tests
 
-`cargo test -p hs-ground` (74 tests, about 3 s):
+`cargo test -p hs-ground` (76 tests, about 3 s):
 
 | Area | Tests |
 |---|---|
@@ -149,6 +154,7 @@ the profile only needs to look plausible.
 | Link | AOS, LOS exactly after the timeout, re-acquisition, LOS discovered at the next packet in a replay. |
 | Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation, JSON parsing. |
 | Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`. |
+| Event names | INFO events are described by their `InfoCode` name (all nine); an undefined code (10) fails to decode. |
 | Recording and replay | Round trip, truncated tails, bad headers; processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
 | End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), Ctrl-C-equivalent shutdown flushing every received record to the recording. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |

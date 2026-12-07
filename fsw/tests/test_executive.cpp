@@ -191,7 +191,7 @@ TEST_F(ExecutiveTest, StaleFramesDroppedAndGapsReported) {
     msgs::PacketMeta m{};
     if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk &&
         e.kind == msgs::EventKind::kInfo &&
-        e.code == static_cast<std::uint32_t>(InfoCode::kLockstepGap)) {
+        e.code == msgs::InfoCode::kLockstepGap) {
       gap_event = true;
       EXPECT_FLOAT_EQ(e.value, 30.0F);
     }

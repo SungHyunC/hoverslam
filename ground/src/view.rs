@@ -201,8 +201,8 @@ pub struct EventView {
     pub cmd_source: &'static str,
     /// Nack reason name.
     pub nack_reason: &'static str,
-    /// INFO code.
-    pub code: u32,
+    /// INFO code name (`NONE` for other kinds; docs/icd.md section 7.1).
+    pub code: &'static str,
     /// Numeric detail.
     pub value: f32,
 }
@@ -210,7 +210,7 @@ pub struct EventView {
 /// Human-readable one-liner for an event.
 pub fn describe_event(e: &TelemetryEvent) -> String {
     match e.kind {
-        EventKind::Info => format!("info code {} (value {})", e.code, e.value),
+        EventKind::Info => format!("{} (value {})", e.code, e.value),
         EventKind::ModeChange => format!("mode {} -> {}", e.mode_from, e.mode_to),
         EventKind::FaultRaised => format!("fault raised: {} (value {})", e.fault, e.value),
         EventKind::FaultCleared => format!("fault cleared: {}", e.fault),
@@ -238,7 +238,7 @@ impl EventView {
             cmd_opcode: e.cmd_opcode.name(),
             cmd_source: e.cmd_source.name(),
             nack_reason: e.nack_reason.name(),
-            code: e.code,
+            code: e.code.name(),
             value: e.value,
         }
     }
@@ -363,6 +363,53 @@ mod tests {
     fn zero_quaternion_is_safe() {
         let a = Attitude::from_quaternion([0.0; 4]);
         assert_eq!(a.tilt_deg, 0.0);
+    }
+
+    #[test]
+    fn info_events_are_named() {
+        use hs_msgs::InfoCode;
+        let e = TelemetryEvent {
+            kind: EventKind::Info,
+            code: InfoCode::HardImpact,
+            value: 3.5,
+            ..Default::default()
+        };
+        assert_eq!(describe_event(&e), "HARD_IMPACT (value 3.5)");
+        let named: Vec<_> = InfoCode::ALL[1..].iter().map(|c| c.name()).collect();
+        assert_eq!(
+            named,
+            [
+                "BOOT_COMPLETE",
+                "LOCKSTEP_GAP",
+                "TOUCHDOWN",
+                "ENGINE_CUTOFF",
+                "STALE_SENSOR_FRAME",
+                "HOVER_START",
+                "PROPELLANT_DESCENT",
+                "HARD_IMPACT",
+                "IMU_DEGRADED"
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_info_code_is_rejected_on_decode() {
+        use hs_msgs::{crc16_ccitt_false, decode_any, InfoCode, PacketMeta};
+        let e = TelemetryEvent {
+            kind: EventKind::Info,
+            code: InfoCode::ImuDegraded,
+            ..Default::default()
+        };
+        let mut buf = e.encode(&PacketMeta::default());
+        let n = buf.len();
+        assert!(decode_any(&buf).is_ok());
+        // `code` is the u32 before the f32 `value` and the CRC; 9 -> 10 is undefined.
+        let at = n - 2 - 4 - 1;
+        assert_eq!(buf[at], 9);
+        buf[at] = 10;
+        let crc = crc16_ccitt_false(&buf[..n - 2]);
+        buf[n - 2..].copy_from_slice(&crc.to_be_bytes());
+        assert!(decode_any(&buf).is_err());
     }
 
     #[test]

@@ -4,9 +4,9 @@
 use crate::wire::{get_bool, put, take, DecodeError, Message, PacketMeta, PacketType};
 
 /// `meta.protocol_version` of interface/messages.toml.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0xC7B1BB89D0C1C437;
+pub const SCHEMA_HASH: u64 = 0xC5712E91394D3E46;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -415,6 +415,82 @@ impl FaultCode {
 }
 
 impl core::fmt::Display for FaultCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Code of an INFO event (TelemetryEvent.code). `value` carries the detail named here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u32)]
+pub enum InfoCode {
+    /// Not an INFO event (the code field of every other event kind).
+    #[default]
+    None = 0,
+    /// fsw initialization finished. value: command-sequence entries loaded.
+    BootComplete = 1,
+    /// SensorFrame ticks were skipped. value: missing ticks.
+    LockstepGap = 2,
+    /// Touchdown confirmed within limits. value: vertical speed estimate [m/s].
+    Touchdown = 3,
+    /// Engine commanded off after touchdown. value: base height [m].
+    EngineCutoff = 4,
+    /// Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead.
+    StaleSensorFrame = 5,
+    /// Hover timer started. value: hover duration [s].
+    HoverStart = 6,
+    /// Descent started early on low propellant. value: propellant remaining [kg].
+    PropellantDescent = 7,
+    /// Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
+    HardImpact = 8,
+    /// IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+    ImuDegraded = 9,
+}
+
+impl InfoCode {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 10] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u32 {
+        self as u32
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::BootComplete),
+            2 => Some(Self::LockstepGap),
+            3 => Some(Self::Touchdown),
+            4 => Some(Self::EngineCutoff),
+            5 => Some(Self::StaleSensorFrame),
+            6 => Some(Self::HoverStart),
+            7 => Some(Self::PropellantDescent),
+            8 => Some(Self::HardImpact),
+            9 => Some(Self::ImuDegraded),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::BootComplete => "BOOT_COMPLETE",
+            Self::LockstepGap => "LOCKSTEP_GAP",
+            Self::Touchdown => "TOUCHDOWN",
+            Self::EngineCutoff => "ENGINE_CUTOFF",
+            Self::StaleSensorFrame => "STALE_SENSOR_FRAME",
+            Self::HoverStart => "HOVER_START",
+            Self::PropellantDescent => "PROPELLANT_DESCENT",
+            Self::HardImpact => "HARD_IMPACT",
+            Self::ImuDegraded => "IMU_DEGRADED",
+        }
+    }
+}
+
+impl core::fmt::Display for InfoCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.name())
     }
@@ -1165,8 +1241,8 @@ pub struct TelemetryEvent {
     pub cmd_source: CommandSource,
     /// CMD_NACK: reason.
     pub nack_reason: NackReason,
-    /// INFO: event code; otherwise 0.
-    pub code: u32,
+    /// INFO: event code; NONE otherwise.
+    pub code: InfoCode,
     /// Optional numeric detail (for example the value that tripped a fault).
     pub value: f32,
 }
@@ -1188,7 +1264,7 @@ impl Message for TelemetryEvent {
         put(p, 14, self.cmd_opcode.to_repr().to_be_bytes());
         put(p, 15, self.cmd_source.to_repr().to_be_bytes());
         put(p, 16, self.nack_reason.to_repr().to_be_bytes());
-        put(p, 17, self.code.to_be_bytes());
+        put(p, 17, self.code.to_repr().to_be_bytes());
         put(p, 21, self.value.to_be_bytes());
     }
 
@@ -1204,7 +1280,7 @@ impl Message for TelemetryEvent {
             cmd_opcode: CommandOpcode::from_repr(u8::from_be_bytes(take(p, 14))).ok_or(DecodeError::BadEnum)?,
             cmd_source: CommandSource::from_repr(u8::from_be_bytes(take(p, 15))).ok_or(DecodeError::BadEnum)?,
             nack_reason: NackReason::from_repr(u8::from_be_bytes(take(p, 16))).ok_or(DecodeError::BadEnum)?,
-            code: u32::from_be_bytes(take(p, 17)),
+            code: InfoCode::from_repr(u32::from_be_bytes(take(p, 17))).ok_or(DecodeError::BadEnum)?,
             value: f32::from_be_bytes(take(p, 21)),
         })
     }

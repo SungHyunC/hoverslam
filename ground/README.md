@@ -36,8 +36,8 @@ cargo run --release -p hs-ground -- cmd launch --target-altitude 20 --hover-dura
 20 m / 10 s at 2 s, source `SEQUENCE`), like `hs-fsw --sequence
 config/sequences/hover_demo.toml`.
 
-With the real processes, replace step 3 with `hs-fsw` and `hs-sim` (see
-[`docs/dev-setup.md`](../docs/dev-setup.md)); `hs-ground` needs no changes.
+With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
+`hs-sim` together ([`docs/demo.md`](../docs/demo.md)); `hs-ground` needs no changes.
 
 ## Modes
 

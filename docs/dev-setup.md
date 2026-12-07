@@ -62,6 +62,8 @@ From the repository root inside WSL (or from Windows by prefixing
 | fsw release | `scripts/fsw.sh release` | RelWithDebInfo |
 | fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` |
 | fsw clang-tidy | `scripts/clang-tidy.sh` | needs `clang-tidy` (CI installs it) |
+| SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` | release hs-fsw + hs-sim in lockstep, report in `out/sil/` |
+| Live demo | `scripts/demo.sh` | hs-sim real time + hs-fsw + hs-ground, dashboard on :47280 ([demo.md](demo.md)) |
 
 Plain commands, if you prefer them:
 

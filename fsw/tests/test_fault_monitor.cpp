@@ -1,0 +1,186 @@
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/cycle_stats.hpp"
+#include "hoverslam/event_queue.hpp"
+#include "hoverslam/fault_monitor.hpp"
+#include "hoverslam/msgs/messages.hpp"
+
+namespace hoverslam {
+namespace {
+
+using msgs::FaultCode;
+
+class FaultMonitorTest : public ::testing::Test {
+ protected:
+  FaultConfig config;
+  FaultMonitor monitor{config, 0.7};
+  EventQueue events;
+
+  /// Nominal inputs: airborne in hover, everything healthy, a fresh GNSS fix each call.
+  static FaultInputs nominal() {
+    FaultInputs in;
+    in.airborne = true;
+    in.climbing_or_hovering = true;
+    in.new_gnss_fix = true;
+    in.height_m = 20.0;
+    in.engine_on_cmd = true;
+    in.engine_on_time_s = 10.0;
+    in.expected_throttle = 0.6;
+    in.measured_throttle = 0.6;
+    in.propellant_kg = 300.0;
+    in.propellant_needed_kg = 100.0;
+    return in;
+  }
+
+  void run(const FaultInputs& in, int cycles) {
+    for (int i = 0; i < cycles; ++i) {
+      monitor.update(in, events);
+    }
+  }
+
+  std::vector<msgs::TelemetryEvent> drain() {
+    std::vector<msgs::TelemetryEvent> out;
+    while (auto e = events.pop()) {
+      out.push_back(*e);
+    }
+    return out;
+  }
+};
+
+TEST_F(FaultMonitorTest, NominalRaisesNothing) {
+  run(nominal(), 1000);
+  EXPECT_EQ(monitor.active_mask(), 0U);
+  EXPECT_FALSE(monitor.abort_required());
+  EXPECT_TRUE(events.empty());
+}
+
+TEST_F(FaultMonitorTest, ImuInvalidRaisesImmediatelyAndClears) {
+  FaultInputs in = nominal();
+  in.imu_ok = false;
+  run(in, 1);
+  EXPECT_TRUE(monitor.active(FaultCode::kImuInvalid));
+  EXPECT_TRUE(monitor.abort_required());
+  EXPECT_EQ(monitor.active_mask(), 1U << 0U);
+  run(nominal(), 60);  // clears after 0.5 s healthy
+  EXPECT_FALSE(monitor.active(FaultCode::kImuInvalid));
+  const auto e = drain();
+  ASSERT_EQ(e.size(), 2U);
+  EXPECT_EQ(e[0].kind, msgs::EventKind::kFaultRaised);
+  EXPECT_EQ(e[0].severity, msgs::Severity::kCritical);
+  EXPECT_EQ(e[1].kind, msgs::EventKind::kFaultCleared);
+  EXPECT_EQ(e[1].fault, FaultCode::kImuInvalid);
+}
+
+TEST_F(FaultMonitorTest, GnssLostAfterTimeout) {
+  FaultInputs in = nominal();
+  in.new_gnss_fix = false;
+  run(in, 99);  // 0.99 s: not yet
+  EXPECT_FALSE(monitor.active(FaultCode::kGnssLost));
+  run(in, 3);
+  EXPECT_TRUE(monitor.active(FaultCode::kGnssLost));
+  EXPECT_TRUE(monitor.abort_required());
+  run(nominal(), 1);
+  EXPECT_FALSE(monitor.active(FaultCode::kGnssLost));
+}
+
+TEST_F(FaultMonitorTest, AltimeterInvalidOnlyLowAndAirborneAndPersistent) {
+  FaultInputs in = nominal();
+  in.altimeter_valid = false;
+  in.height_m = 90.0;  // above the check height: out of range is expected
+  run(in, 200);
+  EXPECT_FALSE(monitor.active(FaultCode::kAltimeterInvalid));
+  in.height_m = 10.0;
+  run(in, 49);
+  EXPECT_FALSE(monitor.active(FaultCode::kAltimeterInvalid));
+  run(in, 2);
+  EXPECT_TRUE(monitor.active(FaultCode::kAltimeterInvalid));
+  EXPECT_FALSE(monitor.abort_required());  // warning only: GNSS still covers height
+}
+
+TEST_F(FaultMonitorTest, EnginePressureMismatchAfterSettle) {
+  FaultInputs in = nominal();
+  in.measured_throttle = 0.1;
+  in.engine_on_time_s = 0.5;  // still igniting: not checked
+  run(in, 200);
+  EXPECT_FALSE(monitor.active(FaultCode::kEnginePressure));
+  in.engine_on_time_s = 5.0;
+  run(in, 51);
+  EXPECT_TRUE(monitor.active(FaultCode::kEnginePressure));
+  EXPECT_TRUE(monitor.abort_required());
+}
+
+TEST_F(FaultMonitorTest, AttitudeLimitInFlightOnly) {
+  FaultInputs in = nominal();
+  in.tilt_rad = 0.5;
+  in.airborne = false;
+  run(in, 10);
+  EXPECT_FALSE(monitor.active(FaultCode::kAttitudeLimit));
+  in.airborne = true;
+  run(in, 1);
+  EXPECT_TRUE(monitor.active(FaultCode::kAttitudeLimit));
+  EXPECT_FLOAT_EQ(drain().back().value, 0.5F);
+}
+
+TEST_F(FaultMonitorTest, OverrunWarningClearsAfterOneSecond) {
+  FaultInputs in = nominal();
+  in.overrun = true;
+  run(in, 1);
+  EXPECT_TRUE(monitor.active(FaultCode::kLoopOverrun));
+  EXPECT_FALSE(monitor.abort_required());
+  run(nominal(), 99);
+  EXPECT_TRUE(monitor.active(FaultCode::kLoopOverrun));
+  run(nominal(), 2);
+  EXPECT_FALSE(monitor.active(FaultCode::kLoopOverrun));
+}
+
+TEST_F(FaultMonitorTest, PropellantLowLatches) {
+  FaultInputs in = nominal();
+  in.propellant_kg = 90.0;
+  run(in, 1);
+  EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
+  EXPECT_FALSE(monitor.abort_required());
+  in.climbing_or_hovering = false;
+  run(in, 10000);
+  EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
+}
+
+TEST_F(FaultMonitorTest, ExternalSetAndClear) {
+  monitor.set(FaultCode::kLockstepLost, true, 2.0F, events);
+  monitor.set(FaultCode::kLockstepLost, true, 2.0F, events);  // no duplicate event
+  EXPECT_TRUE(monitor.active(FaultCode::kLockstepLost));
+  EXPECT_EQ(monitor.active_mask(), 1U << 6U);
+  monitor.set(FaultCode::kLockstepLost, false, 0.0F, events);
+  monitor.set(FaultCode::kNone, true, 0.0F, events);  // ignored
+  EXPECT_EQ(monitor.active_mask(), 0U);
+  EXPECT_EQ(drain().size(), 2U);
+}
+
+// --- CycleStats ------------------------------------------------------------------------------
+
+TEST(CycleStats, TracksLastMaxMeanOverrunsAndPercentiles) {
+  CycleStats s(10'000'000);  // 10 ms budget
+  EXPECT_EQ(s.percentile_us(0.5), 0U);
+  for (int i = 1; i <= 100; ++i) {
+    s.record(static_cast<std::uint64_t>(i) * 1000U);  // 1..100 us
+  }
+  s.record(12'000'000);  // one 12 ms overrun
+  EXPECT_EQ(s.count(), 101U);
+  EXPECT_EQ(s.last_ns(), 12'000'000U);
+  EXPECT_EQ(s.max_ns(), 12'000'000U);
+  EXPECT_EQ(s.overruns(), 1U);
+  EXPECT_EQ(s.percentile_us(0.5), 52U);  // bin upper edge
+  EXPECT_EQ(s.percentile_us(0.0), 2U);
+  EXPECT_EQ(s.percentile_us(1.0), CycleStats::kBins);
+  EXPECT_NEAR(s.mean_us(), (5050.0 + 12000.0) / 101.0, 1e-9);
+  EXPECT_EQ(CycleStats::to_us(1), 1U);
+  EXPECT_EQ(CycleStats::to_us(0), 0U);
+  EXPECT_EQ(CycleStats::to_us(1500), 2U);
+}
+
+}  // namespace
+}  // namespace hoverslam

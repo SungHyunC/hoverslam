@@ -1,13 +1,26 @@
 #include "hoverslam/app.hpp"
 
-#include <exception>
+#include <charconv>
+#include <cstdint>
+#include <iomanip>
+#include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
 
-#include <toml++/toml.hpp>
-
+#include "hoverslam/command_sequence.hpp"
+#include "hoverslam/config.hpp"
+#include "hoverslam/cycle_stats.hpp"
+#include "hoverslam/estimator.hpp"
+#include "hoverslam/executive.hpp"
+#include "hoverslam/exit_code.hpp"
+#include "hoverslam/flight_computer.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/transport.hpp"
+#include "hoverslam/udp_transport.hpp"
 
 namespace hoverslam {
 namespace {
@@ -15,48 +28,61 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: hs-fsw [options]\n"
     "\n"
-    "hoverslam flight software (placeholder: the GNC loop is not implemented yet).\n"
+    "hoverslam flight software: 100 Hz GNC loop in lockstep with hs-sim (docs/icd.md).\n"
     "\n"
     "options:\n"
-    "  --vehicle <path>    vehicle parameters (default: config/vehicle.toml)\n"
-    "  --sequence <path>   deterministic command sequence file (docs/icd.md)\n"
-    "  --port-base <port>  base UDP port (default: 47100)\n"
-    "  --dry-run           load the configuration, print a summary and exit\n"
-    "  --version           print version and interface hashes\n"
-    "  -h, --help          print this help\n";
+    "  --vehicle <path>            vehicle parameters (default: config/vehicle.toml)\n"
+    "  --config <path>             fsw tuning (default: fsw/config/fsw.toml)\n"
+    "  --sequence <path>           deterministic command sequence file (docs/icd.md 8.3)\n"
+    "  --port-base <port>          base UDP port (default: 47100)\n"
+    "  --handshake-timeout <s>     wait for SimHello this long (default: from --config)\n"
+    "  --dry-run                   load the configuration, print a summary and exit\n"
+    "  --version                   print version and interface hashes\n"
+    "  -h, --help                  print this help\n";
+
+constexpr std::uint16_t kDefaultPortBase = 47100;
+
+struct Options {
+  std::string vehicle_path = "config/vehicle.toml";
+  std::string config_path = "fsw/config/fsw.toml";
+  std::string sequence_path;
+  std::uint16_t port_base = kDefaultPortBase;
+  std::optional<double> handshake_timeout_s;
+  bool dry_run = false;
+};
 
 void print_version(std::ostream& out) {
-  out << "hs-fsw 0.1.0 protocol " << msgs::kProtocolVersion << " schema 0x" << std::hex
+  out << "hs-fsw 0.2.0 protocol " << msgs::kProtocolVersion << " schema 0x" << std::hex
       << msgs::kSchemaHash << std::dec << '\n';
 }
 
-/// Parses the vehicle file and prints a few key values. Placeholder for the
-/// real configuration loader.
-ExitCode dry_run(const std::string& vehicle_path, std::ostream& out, std::ostream& err) {
-  try {
-    const toml::table vehicle = toml::parse_file(vehicle_path);
-    const auto dry_kg = vehicle["mass"]["dry_kg"].value<double>();
-    const auto prop_kg = vehicle["mass"]["propellant_kg"].value<double>();
-    const auto thrust_n = vehicle["engine"]["max_thrust_n"].value<double>();
-    if (!dry_kg.has_value() || !prop_kg.has_value() || !thrust_n.has_value()) {
-      err << "hs-fsw: " << vehicle_path << ": missing mass or engine keys\n";
-      return ExitCode::kUsage;
-    }
-    out << "vehicle " << vehicle["vehicle"]["name"].value_or(std::string_view{"?"})
-        << ": dry " << *dry_kg << " kg, propellant " << *prop_kg << " kg, max thrust "
-        << *thrust_n << " N\n";
-    return ExitCode::kOk;
-  } catch (const std::exception& e) {
-    err << "hs-fsw: cannot load " << vehicle_path << ": " << e.what() << '\n';
-    return ExitCode::kUsage;
-  }
+template <typename T>
+bool parse_number(std::string_view text, T& out) {
+  const char* end = text.data() + text.size();
+  const auto [ptr, ec] = std::from_chars(text.data(), end, out);
+  return ec == std::errc{} && ptr == end;
+}
+
+void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode code,
+                   std::ostream& out) {
+  const CycleStats& s = exec.stats();
+  const ExecutiveCounters& c = exec.counters();
+  out << "hs-fsw: exit " << static_cast<int>(code) << ", final mode " << msgs::to_string(fc.mode())
+      << '\n'
+      << "  cycles " << s.count() << ", exec time mean " << std::fixed << std::setprecision(1)
+      << s.mean_us() << " us, p50 <= " << s.percentile_us(0.5)
+      << " us, p99 <= " << s.percentile_us(0.99) << " us, p99.9 <= " << s.percentile_us(0.999)
+      << " us, max " << CycleStats::to_us(s.max_ns()) << " us, overruns " << s.overruns() << '\n'
+      << "  telemetry " << c.telemetry_sent << ", events " << c.events_sent << ", commands "
+      << c.commands << ", decode errors " << c.decode_errors << ", duplicate frames "
+      << c.duplicate_frames << ", stale " << c.stale_frames << ", gaps " << c.lockstep_gaps
+      << ", events dropped " << fc.events().dropped() << '\n';
 }
 
 }  // namespace
 
 ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ostream& err) {
-  std::string vehicle_path = "config/vehicle.toml";
-  bool dry = false;
+  Options opt;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
     const bool has_value = i + 1 < args.size();
@@ -69,24 +95,86 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       return ExitCode::kOk;
     }
     if (arg == "--dry-run") {
-      dry = true;
-    } else if ((arg == "--vehicle" || arg == "--sequence" || arg == "--port-base") && has_value) {
-      ++i;
-      if (arg == "--vehicle") {
-        vehicle_path = std::string(args[i]);
-      }
-    } else {
+      opt.dry_run = true;
+      continue;
+    }
+    if (!has_value) {
       err << "hs-fsw: unknown or incomplete option '" << arg << "'\n" << kUsage;
+      return ExitCode::kUsage;
+    }
+    const std::string_view value = args[++i];
+    if (arg == "--vehicle") {
+      opt.vehicle_path = std::string(value);
+    } else if (arg == "--config") {
+      opt.config_path = std::string(value);
+    } else if (arg == "--sequence") {
+      opt.sequence_path = std::string(value);
+    } else if (arg == "--port-base") {
+      if (!parse_number(value, opt.port_base)) {
+        err << "hs-fsw: invalid --port-base '" << value << "'\n";
+        return ExitCode::kUsage;
+      }
+    } else if (arg == "--handshake-timeout") {
+      double seconds = 0.0;
+      if (!parse_number(value, seconds) || seconds < 0.0) {
+        err << "hs-fsw: invalid --handshake-timeout '" << value << "'\n";
+        return ExitCode::kUsage;
+      }
+      opt.handshake_timeout_s = seconds;
+    } else {
+      err << "hs-fsw: unknown option '" << arg << "'\n" << kUsage;
       return ExitCode::kUsage;
     }
   }
 
   print_version(out);
-  if (dry) {
-    return dry_run(vehicle_path, out, err);
+
+  // --- Init: everything that may allocate or throw happens here, before the loop. ---
+  VehicleConfig vehicle;
+  if (auto error = load_vehicle_config(opt.vehicle_path, vehicle); error.has_value()) {
+    err << "hs-fsw: " << *error << '\n';
+    return ExitCode::kUsage;
   }
-  out << "flight software not implemented yet; exiting\n";
-  return ExitCode::kOk;
+  FswConfig config;
+  if (auto error = load_fsw_config(opt.config_path, config); error.has_value()) {
+    err << "hs-fsw: " << *error << '\n';
+    return ExitCode::kUsage;
+  }
+  if (opt.handshake_timeout_s.has_value()) {
+    config.executive.handshake_timeout_s = *opt.handshake_timeout_s;
+  }
+  std::vector<SequenceEntry> sequence;
+  if (!opt.sequence_path.empty()) {
+    if (auto error = load_command_sequence(opt.sequence_path, sequence); error.has_value()) {
+      err << "hs-fsw: " << *error << '\n';
+      return ExitCode::kUsage;
+    }
+  }
+
+  out << "vehicle " << vehicle.name << ": dry " << vehicle.dry_mass_kg << " kg, propellant "
+      << vehicle.propellant_kg << " kg, max thrust " << vehicle.max_thrust_n << " N\n"
+      << "sequence: " << sequence.size() << " commands, port base " << opt.port_base << '\n';
+  if (opt.dry_run) {
+    return ExitCode::kOk;
+  }
+
+  std::string error;
+  const std::unique_ptr<UdpTransport> transport = UdpTransport::open(opt.port_base, error);
+  if (!transport) {
+    err << "hs-fsw: " << error << '\n';
+    return ExitCode::kError;
+  }
+  CascadedEstimator estimator(vehicle, config.estimator);
+  // Large fixed-size state lives on the heap, allocated once at init.
+  const auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  const SteadyClock clock;
+  const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
+  out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;
+
+  const ExitCode code = exec->run();  // The real-time part: no allocation from here on.
+
+  print_summary(*exec, *fc, code, out);
+  return code;
 }
 
 }  // namespace hoverslam

@@ -1,0 +1,232 @@
+#pragma once
+
+// Test plant: a compact rigid-body model of the hopper, good enough to close the loop on the
+// flight software without the Rust simulator. 1 kHz semi-implicit Euler integration with the
+// actuator models from config/vehicle.toml (ignition delay, throttle lag and limits, gimbal
+// servo lag with angle and rate limits), mass depletion, drag, a flat ground with contact,
+// and sensors per docs/icd.md (IMU averaged over the fsw period, 10 Hz GNSS with lever arm,
+// slant-range altimeter, chamber pressure), with optional seeded noise.
+//
+// No heap allocation after construction, so it can run inside the allocation-counting test.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <random>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/linalg.hpp"
+#include "hoverslam/msgs/messages.hpp"
+
+namespace hoverslam::testing {
+
+struct PlantOptions {
+  bool noise = false;
+  std::uint64_t seed = 1;
+  Vec3 wind_mps{};            ///< Constant wind (world frame) for the drag model.
+  Vec3 initial_rate_radps{};  ///< Initial body rate (disturbance tests).
+};
+
+class Plant {
+ public:
+  static constexpr int kPhysicsRateHz = 1000;
+  static constexpr int kDivider = 10;
+  static constexpr double kDt = 1.0 / kPhysicsRateHz;
+
+  Plant(const VehicleConfig& v, const PlantOptions& options)
+      : v_(v), options_(options), rng_(options.seed) {
+    position_ = {0.0, 0.0, v.com_height_above_base_m};
+    mass_ = v.wet_mass_kg();
+    omega_ = options.initial_rate_radps;
+  }
+
+  /// Applies `cmd` (zero-order hold) for one fsw period (10 physics ticks).
+  void advance(const msgs::ActuatorCommand& cmd) {
+    Vec3 f_sum{};
+    Vec3 w_sum{};
+    for (int i = 0; i < kDivider; ++i) {
+      const Vec3 v_before = velocity_;
+      step_physics(cmd);
+      const Vec3 accel = (velocity_ - v_before) * (1.0 / kDt);
+      f_sum += rotate_inverse(attitude_, accel - gravity());
+      w_sum += omega_;
+      ++tick_;
+    }
+    imu_force_ = f_sum * (1.0 / kDivider);
+    imu_rate_ = w_sum * (1.0 / kDivider);
+  }
+
+  /// SensorFrame for the current tick (call after advance(), or at t = 0).
+  [[nodiscard]] msgs::SensorFrame sense() {
+    msgs::SensorFrame f{};
+    const double avg_s = static_cast<double>(kDivider) * kDt;
+    Vec3 force = tick_ == 0 ? rotate_inverse(attitude_, -gravity()) : imu_force_;
+    Vec3 rate = imu_rate_;
+    force += noise3(v_.accel_noise_density_mps2_rthz / std::sqrt(avg_s));
+    rate += noise3(v_.gyro_noise_density_radps_rthz / std::sqrt(avg_s));
+    f.imu_specific_force_mps2 = force.to_array();
+    f.imu_angular_rate_radps = rate.to_array();
+    f.imu_valid = imu_valid_;
+
+    // GNSS at its own rate: a new fix every 1/rate_hz.
+    const auto fix_period_ticks =
+        static_cast<std::uint64_t>(std::lround(kPhysicsRateHz / v_.gnss_rate_hz));
+    if (tick_ % fix_period_ticks == 0 && gnss_enabled_) {
+      const Vec3 lever = v_.gnss_antenna_body_m;
+      const Vec3& s = v_.gnss_position_sigma_m;
+      gnss_pos_ = position_ + rotate(attitude_, lever) + Vec3{noise(s.x), noise(s.y), noise(s.z)};
+      gnss_vel_ =
+          velocity_ + rotate(attitude_, cross(omega_, lever)) + noise3(v_.gnss_velocity_sigma_mps);
+      ++fix_count_;
+    }
+    f.gnss_position_m = gnss_pos_.to_array();
+    f.gnss_velocity_mps = gnss_vel_.to_array();
+    f.gnss_valid = gnss_enabled_ && fix_count_ > 0;
+    f.gnss_fix_count = fix_count_;
+
+    const double cos_tilt = body_z_in_world(attitude_).z;
+    const double mount_z = position_.z + rotate(attitude_, v_.altimeter_mount_body_m).z;
+    const double range = cos_tilt > 0.1 ? std::max(mount_z, 0.0) / cos_tilt : 1e9;
+    f.altimeter_valid = range <= v_.altimeter_max_range_m && cos_tilt > 0.5;
+    f.altimeter_range_m = f.altimeter_valid ? range + noise(v_.altimeter_sigma_m) : 0.0;
+
+    f.engine_chamber_pressure_pa =
+        (throttle_ * v_.chamber_pressure_max_pa) + noise(v_.chamber_pressure_sigma_pa);
+    f.gimbal_angle_meas_rad = gimbal_;
+    return f;
+  }
+
+  [[nodiscard]] msgs::PacketMeta meta() const noexcept {
+    msgs::PacketMeta m;
+    m.tick = tick_;
+    m.met_us = tick_ * 1000U;
+    return m;
+  }
+
+  [[nodiscard]] double base_height() const noexcept {
+    return position_.z - (v_.com_height_above_base_m * body_z_in_world(attitude_).z);
+  }
+  [[nodiscard]] const Vec3& position() const noexcept { return position_; }
+  [[nodiscard]] const Vec3& velocity() const noexcept { return velocity_; }
+  [[nodiscard]] const Quat& attitude() const noexcept { return attitude_; }
+  [[nodiscard]] const Vec3& omega() const noexcept { return omega_; }
+  [[nodiscard]] double mass() const noexcept { return mass_; }
+  [[nodiscard]] double thrust() const noexcept { return throttle_ * v_.max_thrust_n; }
+  [[nodiscard]] std::uint64_t tick() const noexcept { return tick_; }
+  [[nodiscard]] double time_s() const noexcept { return static_cast<double>(tick_) * kDt; }
+  [[nodiscard]] bool airborne() const noexcept { return airborne_; }
+  [[nodiscard]] bool touched_down() const noexcept { return touchdowns_ > 0; }
+  /// Vertical and horizontal speed at the first contact after liftoff.
+  [[nodiscard]] double touchdown_speed() const noexcept { return touchdown_vz_; }
+  [[nodiscard]] double touchdown_lateral() const noexcept { return touchdown_lateral_; }
+  [[nodiscard]] double touchdown_tilt() const noexcept { return touchdown_tilt_; }
+
+  void set_imu_valid(bool valid) noexcept { imu_valid_ = valid; }
+  void set_gnss_enabled(bool enabled) noexcept { gnss_enabled_ = enabled; }
+  void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
+
+ private:
+  [[nodiscard]] Vec3 gravity() const noexcept { return Vec3{0.0, 0.0, -v_.g0_mps2}; }
+  double noise(double sigma) {
+    return options_.noise && sigma > 0.0 ? std::normal_distribution<double>(0.0, sigma)(rng_) : 0.0;
+  }
+  Vec3 noise3(double sigma) { return Vec3{noise(sigma), noise(sigma), noise(sigma)}; }
+
+  void step_physics(const msgs::ActuatorCommand& cmd) {
+    // Engine: ignition delay, then first-order lag toward the clamped throttle.
+    double target = 0.0;
+    if (cmd.engine_on && !engine_failed_) {
+      on_time_ += kDt;
+      if (on_time_ > v_.ignition_delay_s) {
+        target = std::clamp(cmd.throttle, v_.throttle_min, v_.throttle_max);
+      }
+    } else {
+      on_time_ = 0.0;
+    }
+    throttle_ += (target - throttle_) * (kDt / (v_.throttle_time_constant_s + kDt));
+    if (throttle_ < 1e-4 && target == 0.0) {
+      throttle_ = 0.0;
+    }
+
+    // Gimbal servo: clamp, first-order lag inside the rate limit.
+    for (std::size_t i = 0; i < 2; ++i) {
+      const double goal = clamp_abs(element(cmd.gimbal_angle_cmd_rad, i), v_.gimbal_limit_rad);
+      double& g = element(gimbal_, i);
+      const double rate = clamp_abs((goal - g) / std::max(v_.gimbal_time_constant_s, kDt),
+                                    v_.gimbal_rate_limit_radps);
+      g += rate * kDt;
+    }
+
+    // Forces and torques.
+    const double thrust = throttle_ * v_.max_thrust_n;
+    const double dx = gimbal_[0];
+    const double dy = gimbal_[1];
+    const Vec3 dir{std::sin(dy) * std::cos(dx), -std::sin(dx), std::cos(dy) * std::cos(dx)};
+    const Vec3 force_body = dir * thrust;
+    const Vec3 torque = cross(v_.gimbal_point_body_m, force_body);
+    const Vec3 air = velocity_ - options_.wind_mps;
+    const double q = 0.5 * v_.air_density_kgpm3 * v_.drag_coefficient * v_.reference_area_m2;
+    const Vec3 drag = air * (-q * norm(air));
+
+    const Vec3 accel = ((rotate(attitude_, force_body) + drag) * (1.0 / mass_)) + gravity();
+    const Vec3 inertia = v_.inertia_at(mass_);
+    const Vec3 iw{inertia.x * omega_.x, inertia.y * omega_.y, inertia.z * omega_.z};
+    const Vec3 net = torque - cross(omega_, iw);
+    const Vec3 alpha{net.x / inertia.x, net.y / inertia.y, net.z / inertia.z};
+
+    velocity_ += accel * kDt;
+    omega_ += alpha * kDt;
+    position_ += velocity_ * kDt;
+    attitude_ = normalized(attitude_ * from_rotation_vector(omega_ * kDt));
+    mass_ = std::max(v_.dry_mass_kg, mass_ - (thrust / (v_.isp_s * v_.g0_mps2) * kDt));
+
+    // Ground contact: the base cannot go below z = 0.
+    const double base = base_height();
+    if (base > 0.05) {
+      airborne_ = true;
+    }
+    if (base <= 0.0) {
+      if (airborne_ && velocity_.z < 0.0) {
+        if (touchdowns_ == 0) {
+          touchdown_vz_ = -velocity_.z;
+          touchdown_lateral_ = std::hypot(velocity_.x, velocity_.y);
+          touchdown_tilt_ = tilt_angle(attitude_);
+        }
+        ++touchdowns_;
+        airborne_ = false;
+      }
+      position_.z -= base;
+      velocity_ = Vec3{0.0, 0.0, std::max(velocity_.z, 0.0)};
+      omega_ = Vec3{};
+    }
+  }
+
+  VehicleConfig v_;
+  PlantOptions options_;
+  std::mt19937_64 rng_;
+  std::uint64_t tick_ = 0;
+  Vec3 position_;
+  Vec3 velocity_;
+  Quat attitude_;
+  Vec3 omega_;
+  double mass_ = 0.0;
+  double throttle_ = 0.0;
+  double on_time_ = 0.0;
+  std::array<double, 2> gimbal_{};
+  Vec3 imu_force_;
+  Vec3 imu_rate_;
+  Vec3 gnss_pos_;
+  Vec3 gnss_vel_;
+  std::uint32_t fix_count_ = 0;
+  bool imu_valid_ = true;
+  bool gnss_enabled_ = true;
+  bool engine_failed_ = false;
+  bool airborne_ = false;
+  int touchdowns_ = 0;
+  double touchdown_vz_ = 0.0;
+  double touchdown_lateral_ = 0.0;
+  double touchdown_tilt_ = 0.0;
+};
+
+}  // namespace hoverslam::testing

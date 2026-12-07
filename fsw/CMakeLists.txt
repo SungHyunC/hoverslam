@@ -37,7 +37,20 @@ target_compile_features(hs_msgs INTERFACE cxx_std_20)
 
 # --- Flight software core ------------------------------------------------------
 add_library(hs_fsw_core STATIC
-  src/app.cpp)
+  src/app.cpp
+  src/command_handler.cpp
+  src/command_sequence.cpp
+  src/config.cpp
+  src/controllers.cpp
+  src/cycle_stats.cpp
+  src/estimator.cpp
+  src/executive.cpp
+  src/event_queue.cpp
+  src/fault_monitor.cpp
+  src/flight_computer.cpp
+  src/flight_mode_machine.cpp
+  src/guidance.cpp
+  src/udp_transport.cpp)
 add_library(hoverslam::fsw_core ALIAS hs_fsw_core)
 target_include_directories(hs_fsw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hs_fsw_core

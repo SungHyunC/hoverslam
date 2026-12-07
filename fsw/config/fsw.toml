@@ -1,0 +1,65 @@
+# hoverslam flight-software tuning: gains, guidance profile and fault thresholds.
+#
+# Read by hs-fsw at init (--config, default fsw/config/fsw.toml). The vehicle model
+# itself (mass, engine, sensors) comes from config/vehicle.toml, shared with the sim.
+# Strict: every key below is required and unknown keys are rejected.
+# SI units; "per_s2" gains map metres or radians of error to m/s^2 or rad/s^2.
+
+[executive]
+cycle_budget_s = 0.010          # [s] GNC cycle budget (100 Hz); longer cycles count as overruns
+handshake_timeout_s = 30.0      # [s] wait for SimHello, then exit 3 (docs/icd.md 6.1)
+lockstep_timeout_s = 2.0        # [s] sim silence after the handshake, then exit 4 (6.3)
+shutdown_linger_s = 0.3         # [s] keep answering repeated SimShutdown before exiting
+
+[estimator]
+attitude_correction_tau_s = 5.0 # [s] complementary-filter time constant for the gravity tilt fix
+accel_gate_mps2 = 0.3           # [m/s^2] correct only while | |f| - g0 | is below this
+accel_process_sigma_mps2 = 0.15 # [m/s^2] Kalman process noise on world-frame acceleration
+initial_position_sigma_m = 2.0  # [m]
+initial_velocity_sigma_mps = 0.5 # [m/s]
+altimeter_min_cos_tilt = 0.8    # [-] ignore the altimeter beyond ~37 deg of tilt
+
+[attitude]
+kp_per_s2 = 6.0                 # [1/s^2] angular acceleration per rad of tilt error
+kd_per_s = 4.5                  # [1/s] angular acceleration per rad/s of body rate
+max_tilt_cmd_rad = 0.15         # [rad] ~8.6 deg: largest tilt the position loop may request
+min_thrust_n = 2000.0           # [N] thrust floor for the gimbal-authority division
+
+[vertical]
+kp_per_s2 = 1.2                 # [1/s^2] altitude error -> vertical acceleration
+ki_per_s3 = 0.25                # [1/s^3] integral of altitude error (mass/thrust model error)
+kd_per_s = 2.0                  # [1/s] vertical-speed error -> vertical acceleration
+integrator_limit_mps2 = 2.0     # [m/s^2] clamp on the integral term
+accel_limit_mps2 = 5.0          # [m/s^2] clamp on the commanded vertical acceleration
+min_cos_tilt = 0.7              # [-] floor on cos(tilt) in the thrust tilt compensation
+
+[horizontal]
+kp_per_s2 = 0.25                # [1/s^2] position error -> lateral acceleration
+kd_per_s = 0.8                  # [1/s] velocity error -> lateral acceleration
+accel_limit_mps2 = 1.5          # [m/s^2] lateral acceleration (tilt) limit
+
+[guidance]
+spool_up_s = 0.8                # [s] reference stays on the pad while thrust builds
+ascent_speed_mps = 2.5          # [m/s] climb rate
+ascent_accel_mps2 = 1.0         # [m/s^2] reference acceleration limit
+hover_capture_altitude_m = 0.3  # [m] ASCENT -> HOVER when |h - target| is below this
+hover_capture_speed_mps = 0.3   # [m/s] and |vz| is below this
+descent_speed_mps = 2.0         # [m/s] largest descent rate in DESCENT
+abort_descent_speed_mps = 3.0   # [m/s] largest descent rate in ABORT
+descent_gain_per_s = 0.5        # [1/s] descent rate per metre of height (flare)
+touchdown_speed_mps = 0.5       # [m/s] descent rate for the last metre
+descent_accel_mps2 = 1.0        # [m/s^2] rate limit on the descent-speed reference
+
+[touchdown]
+height_m = 0.15                 # [m] estimated base height below which contact is possible
+speed_mps = 0.25                # [m/s] |vz| below which the vehicle has stopped
+confirm_cycles = 5              # [-] consecutive cycles (50 ms) before engine cut-off
+landed_settle_s = 5.0           # [s] LANDED -> IDLE (safe) after this long
+
+[faults]
+max_tilt_rad = 0.35             # [rad] ~20 deg: ATTITUDE_LIMIT in flight
+gnss_timeout_s = 1.0            # [s] GNSS_LOST after this long without a new fix
+pressure_tolerance = 0.25       # [-] ENGINE_PRESSURE: |p / p_max - expected throttle| above this
+pressure_persist_s = 0.5        # [s] for this long
+altimeter_check_below_m = 80.0  # [m] ALTIMETER_INVALID is only checked below this height
+altimeter_persist_s = 0.5       # [s]

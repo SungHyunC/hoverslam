@@ -1,0 +1,368 @@
+#include "hoverslam/config.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <toml++/toml.hpp>
+
+#include "hoverslam/linalg.hpp"
+
+namespace hoverslam {
+namespace {
+
+constexpr double kInf = std::numeric_limits<double>::infinity();
+
+/// One TOML table read strictly: every key must be consumed exactly once and every
+/// consumed key must exist with the right type. The first error wins.
+class Section {
+ public:
+  Section(const toml::table* table, std::string path, std::optional<std::string>& error)
+      : table_(table), path_(std::move(path)), error_(&error) {}
+
+  void number(std::string_view key, double& out, double min = -kInf, double max = kInf) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const std::optional<double> value = node->value<double>();
+    if (!value.has_value() || !(node->is_floating_point() || node->is_integer())) {
+      fail(key, "must be a number");
+      return;
+    }
+    if (!std::isfinite(*value) || *value < min || *value > max) {
+      fail(key, "out of range");
+      return;
+    }
+    out = *value;
+  }
+
+  void integer(std::string_view key, int& out, int min, int max) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const std::optional<std::int64_t> value = node->value_exact<std::int64_t>();
+    if (!value.has_value()) {
+      fail(key, "must be an integer");
+      return;
+    }
+    if (*value < min || *value > max) {
+      fail(key, "out of range");
+      return;
+    }
+    out = static_cast<int>(*value);
+  }
+
+  void string(std::string_view key, std::string& out) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const std::optional<std::string> value = node->value_exact<std::string>();
+    if (!value.has_value()) {
+      fail(key, "must be a string");
+      return;
+    }
+    out = *value;
+  }
+
+  void vec3(std::string_view key, Vec3& out, double min = -kInf) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const toml::array* arr = node->as_array();
+    if (arr == nullptr || arr->size() != 3) {
+      fail(key, "must be an array of 3 numbers");
+      return;
+    }
+    std::array<double, 3> values{};
+    std::size_t i = 0;
+    for (const toml::node& item : *arr) {
+      const std::optional<double> value = item.value<double>();
+      if (!value.has_value() || !std::isfinite(*value) || *value < min) {
+        fail(key, "must be an array of 3 finite numbers in range");
+        return;
+      }
+      element(values, i) = *value;
+      ++i;
+    }
+    out = Vec3::from(values);
+  }
+
+  /// Nested table `key`. A missing or non-table key is an error.
+  [[nodiscard]] Section sub(std::string_view key) {
+    const toml::node* node = take(key);
+    const toml::table* table = node == nullptr ? nullptr : node->as_table();
+    if (node != nullptr && table == nullptr) {
+      fail(key, "must be a table");
+    }
+    return {table, qualified(key), *error_};
+  }
+
+  /// Reports the first key that was never consumed.
+  void finish() {
+    if (table_ == nullptr || error_->has_value()) {
+      return;
+    }
+    for (const auto& [key, value] : *table_) {
+      const std::string_view name = key.str();
+      if (std::find(seen_.begin(), seen_.end(), name) == seen_.end()) {
+        *error_ = "unknown key '" + qualified(name) + "'";
+        return;
+      }
+    }
+  }
+
+ private:
+  [[nodiscard]] std::string qualified(std::string_view key) const {
+    return path_.empty() ? std::string(key) : path_ + "." + std::string(key);
+  }
+
+  void fail(std::string_view key, std::string_view what) {
+    if (!error_->has_value()) {
+      *error_ = "'" + qualified(key) + "' " + std::string(what);
+    }
+  }
+
+  const toml::node* take(std::string_view key) {
+    if (table_ == nullptr) {
+      return nullptr;  // The parent table is missing; that error is already reported.
+    }
+    seen_.push_back(key);
+    const toml::node* node = table_->get(key);
+    if (node == nullptr) {
+      fail(key, "is missing");
+    }
+    return node;
+  }
+
+  const toml::table* table_;
+  std::string path_;
+  std::optional<std::string>* error_;
+  std::vector<std::string_view> seen_;
+};
+
+/// Parses a TOML file, converting toml++ exceptions into an error message.
+std::optional<std::string> parse(const std::string& path, toml::table& out) {
+  try {
+    out = toml::parse_file(path);
+    return std::nullopt;
+  } catch (const toml::parse_error& e) {
+    return std::string(e.description()) + " (line " + std::to_string(e.source().begin.line) + ")";
+  } catch (const std::exception& e) {
+    return std::string(e.what());
+  }
+}
+
+std::optional<std::string> prefixed(const std::string& path, std::optional<std::string> error) {
+  if (error.has_value()) {
+    return path + ": " + *error;
+  }
+  return std::nullopt;
+}
+
+void read_vehicle(Section& root, VehicleConfig& v) {
+  Section vehicle = root.sub("vehicle");
+  vehicle.string("name", v.name);
+  vehicle.integer("schema_version", v.schema_version, 1, 1);
+  vehicle.finish();
+
+  Section mass = root.sub("mass");
+  mass.number("dry_kg", v.dry_mass_kg, 1.0);
+  mass.number("propellant_kg", v.propellant_kg, 0.0);
+  mass.number("propellant_reserve_kg", v.propellant_reserve_kg, 0.0);
+  mass.finish();
+
+  Section geometry = root.sub("geometry");
+  geometry.number("diameter_m", v.diameter_m, 0.0);
+  geometry.number("length_m", v.length_m, 0.0);
+  geometry.number("com_height_above_base_m", v.com_height_above_base_m, 0.0);
+  geometry.number("leg_footprint_radius_m", v.leg_footprint_radius_m, 0.0);
+  geometry.finish();
+
+  Section inertia = root.sub("inertia");
+  inertia.vec3("dry_kg_m2", v.inertia_dry_kg_m2, 1e-6);
+  inertia.vec3("full_kg_m2", v.inertia_full_kg_m2, 1e-6);
+  inertia.finish();
+
+  Section engine = root.sub("engine");
+  engine.number("max_thrust_n", v.max_thrust_n, 1.0);
+  engine.number("throttle_min", v.throttle_min, 0.0, 1.0);
+  engine.number("throttle_max", v.throttle_max, 0.0, 1.0);
+  engine.number("isp_s", v.isp_s, 1.0);
+  engine.number("throttle_time_constant_s", v.throttle_time_constant_s, 0.0);
+  engine.number("chamber_pressure_max_pa", v.chamber_pressure_max_pa, 1.0);
+  engine.number("ignition_delay_s", v.ignition_delay_s, 0.0);
+  engine.number("gimbal_limit_rad", v.gimbal_limit_rad, 0.0, 1.0);
+  engine.number("gimbal_rate_limit_radps", v.gimbal_rate_limit_radps, 1e-6);
+  engine.number("gimbal_time_constant_s", v.gimbal_time_constant_s, 0.0);
+  engine.vec3("gimbal_point_body_m", v.gimbal_point_body_m);
+  engine.finish();
+
+  Section aero = root.sub("aero");
+  aero.number("drag_coefficient", v.drag_coefficient, 0.0);
+  aero.number("reference_area_m2", v.reference_area_m2, 0.0);
+  aero.number("air_density_kgpm3", v.air_density_kgpm3, 0.0);
+  aero.finish();
+
+  Section environment = root.sub("environment");
+  environment.number("g0_mps2", v.g0_mps2, 0.1);
+  environment.finish();
+
+  Section sensors = root.sub("sensors");
+  Section imu = sensors.sub("imu");
+  imu.number("gyro_noise_density_radps_rthz", v.gyro_noise_density_radps_rthz, 0.0);
+  imu.number("gyro_bias_instability_radps", v.gyro_bias_instability_radps, 0.0);
+  imu.number("accel_noise_density_mps2_rthz", v.accel_noise_density_mps2_rthz, 0.0);
+  imu.number("accel_bias_instability_mps2", v.accel_bias_instability_mps2, 0.0);
+  imu.finish();
+  Section gnss = sensors.sub("gnss");
+  gnss.number("rate_hz", v.gnss_rate_hz, 1e-3);
+  gnss.vec3("position_sigma_m", v.gnss_position_sigma_m, 1e-6);
+  gnss.number("velocity_sigma_mps", v.gnss_velocity_sigma_mps, 1e-6);
+  gnss.vec3("antenna_body_m", v.gnss_antenna_body_m);
+  gnss.finish();
+  Section altimeter = sensors.sub("altimeter");
+  altimeter.number("max_range_m", v.altimeter_max_range_m, 0.0);
+  altimeter.number("sigma_m", v.altimeter_sigma_m, 1e-6);
+  altimeter.vec3("mount_body_m", v.altimeter_mount_body_m);
+  altimeter.finish();
+  Section pressure = sensors.sub("chamber_pressure");
+  pressure.number("sigma_pa", v.chamber_pressure_sigma_pa, 0.0);
+  pressure.finish();
+  sensors.finish();
+
+  Section landing = root.sub("landing");
+  landing.number("max_touchdown_speed_mps", v.max_touchdown_speed_mps, 0.0);
+  landing.number("max_touchdown_lateral_mps", v.max_touchdown_lateral_mps, 0.0);
+  landing.number("max_touchdown_tilt_rad", v.max_touchdown_tilt_rad, 0.0);
+  landing.finish();
+}
+
+void read_fsw(Section& root, FswConfig& c) {
+  Section ex = root.sub("executive");
+  ex.number("cycle_budget_s", c.executive.cycle_budget_s, 1e-4, 1.0);
+  ex.number("handshake_timeout_s", c.executive.handshake_timeout_s, 0.0);
+  ex.number("lockstep_timeout_s", c.executive.lockstep_timeout_s, 0.01);
+  ex.number("shutdown_linger_s", c.executive.shutdown_linger_s, 0.0, 5.0);
+  ex.finish();
+
+  Section est = root.sub("estimator");
+  est.number("attitude_correction_tau_s", c.estimator.attitude_correction_tau_s, 0.01);
+  est.number("accel_gate_mps2", c.estimator.accel_gate_mps2, 0.0);
+  est.number("accel_process_sigma_mps2", c.estimator.accel_process_sigma_mps2, 1e-6);
+  est.number("initial_position_sigma_m", c.estimator.initial_position_sigma_m, 1e-6);
+  est.number("initial_velocity_sigma_mps", c.estimator.initial_velocity_sigma_mps, 1e-6);
+  est.number("altimeter_min_cos_tilt", c.estimator.altimeter_min_cos_tilt, 0.0, 1.0);
+  est.finish();
+
+  Section att = root.sub("attitude");
+  att.number("kp_per_s2", c.attitude.kp_per_s2, 0.0);
+  att.number("kd_per_s", c.attitude.kd_per_s, 0.0);
+  att.number("max_tilt_cmd_rad", c.attitude.max_tilt_cmd_rad, 0.0, 0.5);
+  att.number("min_thrust_n", c.attitude.min_thrust_n, 1.0);
+  att.finish();
+
+  Section vert = root.sub("vertical");
+  vert.number("kp_per_s2", c.vertical.kp_per_s2, 0.0);
+  vert.number("ki_per_s3", c.vertical.ki_per_s3, 0.0);
+  vert.number("kd_per_s", c.vertical.kd_per_s, 0.0);
+  vert.number("integrator_limit_mps2", c.vertical.integrator_limit_mps2, 0.0);
+  vert.number("accel_limit_mps2", c.vertical.accel_limit_mps2, 0.0);
+  vert.number("min_cos_tilt", c.vertical.min_cos_tilt, 0.1, 1.0);
+  vert.finish();
+
+  Section hor = root.sub("horizontal");
+  hor.number("kp_per_s2", c.horizontal.kp_per_s2, 0.0);
+  hor.number("kd_per_s", c.horizontal.kd_per_s, 0.0);
+  hor.number("accel_limit_mps2", c.horizontal.accel_limit_mps2, 0.0);
+  hor.finish();
+
+  Section gd = root.sub("guidance");
+  gd.number("spool_up_s", c.guidance.spool_up_s, 0.0);
+  gd.number("ascent_speed_mps", c.guidance.ascent_speed_mps, 0.01);
+  gd.number("ascent_accel_mps2", c.guidance.ascent_accel_mps2, 0.01);
+  gd.number("hover_capture_altitude_m", c.guidance.hover_capture_altitude_m, 0.0);
+  gd.number("hover_capture_speed_mps", c.guidance.hover_capture_speed_mps, 0.0);
+  gd.number("descent_speed_mps", c.guidance.descent_speed_mps, 0.01);
+  gd.number("abort_descent_speed_mps", c.guidance.abort_descent_speed_mps, 0.01);
+  gd.number("descent_gain_per_s", c.guidance.descent_gain_per_s, 0.0);
+  gd.number("touchdown_speed_mps", c.guidance.touchdown_speed_mps, 0.01);
+  gd.number("descent_accel_mps2", c.guidance.descent_accel_mps2, 0.01);
+  gd.finish();
+
+  Section td = root.sub("touchdown");
+  td.number("height_m", c.touchdown.height_m, 0.0);
+  td.number("speed_mps", c.touchdown.speed_mps, 0.0);
+  td.integer("confirm_cycles", c.touchdown.confirm_cycles, 1, 1000);
+  td.number("landed_settle_s", c.touchdown.landed_settle_s, 0.0);
+  td.finish();
+
+  Section f = root.sub("faults");
+  f.number("max_tilt_rad", c.faults.max_tilt_rad, 0.0, 3.2);
+  f.number("gnss_timeout_s", c.faults.gnss_timeout_s, 0.0);
+  f.number("pressure_tolerance", c.faults.pressure_tolerance, 0.0);
+  f.number("pressure_persist_s", c.faults.pressure_persist_s, 0.0);
+  f.number("altimeter_check_below_m", c.faults.altimeter_check_below_m, 0.0);
+  f.number("altimeter_persist_s", c.faults.altimeter_persist_s, 0.0);
+  f.finish();
+}
+
+}  // namespace
+
+Vec3 VehicleConfig::inertia_at(double mass_kg) const noexcept {
+  const double span = propellant_kg;
+  const double frac = span > 0.0 ? std::clamp((mass_kg - dry_mass_kg) / span, 0.0, 1.0) : 0.0;
+  return inertia_dry_kg_m2 + ((inertia_full_kg_m2 - inertia_dry_kg_m2) * frac);
+}
+
+std::optional<std::string> load_vehicle_config(const std::string& path, VehicleConfig& out) {
+  toml::table table;
+  if (auto error = parse(path, table); error.has_value()) {
+    return prefixed(path, error);
+  }
+  VehicleConfig v;
+  std::optional<std::string> error;
+  Section root(&table, "", error);
+  read_vehicle(root, v);
+  root.finish();
+  if (!error.has_value() && v.throttle_min > v.throttle_max) {
+    error = "engine.throttle_min exceeds engine.throttle_max";
+  }
+  if (!error.has_value() && v.propellant_reserve_kg > v.propellant_kg) {
+    error = "mass.propellant_reserve_kg exceeds mass.propellant_kg";
+  }
+  if (error.has_value()) {
+    return prefixed(path, error);
+  }
+  out = v;
+  return std::nullopt;
+}
+
+std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out) {
+  toml::table table;
+  if (auto error = parse(path, table); error.has_value()) {
+    return prefixed(path, error);
+  }
+  FswConfig c;
+  std::optional<std::string> error;
+  Section root(&table, "", error);
+  read_fsw(root, c);
+  root.finish();
+  if (error.has_value()) {
+    return prefixed(path, error);
+  }
+  out = c;
+  return std::nullopt;
+}
+
+}  // namespace hoverslam

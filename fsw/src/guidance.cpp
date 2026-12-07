@@ -1,0 +1,125 @@
+#include "hoverslam/guidance.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/linalg.hpp"
+#include "hoverslam/msgs/messages.hpp"
+
+namespace hoverslam {
+namespace {
+
+/// Base height above which the vehicle is considered off the pad (integrator enable).
+constexpr double kOffPadHeightM = 0.2;
+
+}  // namespace
+
+double Guidance::shape(double target, double max_speed, double max_accel, double dt, double& pos,
+                       double& vel) noexcept {
+  const double error = target - pos;
+  const double dv_max = max_accel * dt;
+  if (std::abs(error) <= dv_max * dt && std::abs(vel) <= dv_max) {
+    // Close enough to stop within one step: settle exactly on the target.
+    const double accel = -vel / dt;
+    pos = target;
+    vel = 0.0;
+    return accel;
+  }
+  // Fastest speed for this step from which the discrete reference can still stop at the
+  // target: moving m steps of dv_max after this one covers dt * dv_max * m (m + 1) / 2, so
+  // m <= (sqrt(1 + 8 |e| / (dt dv_max)) - 1) / 2. (Continuous limit: sqrt(2 a |e|).)
+  const double stop_speed =
+      dv_max * (std::sqrt(1.0 + (8.0 * std::abs(error) / (dt * dv_max))) - 1.0) / 2.0;
+  const double desired = std::copysign(std::min(max_speed, stop_speed), error);
+  const double dv = std::clamp(desired - vel, -dv_max, dv_max);
+  vel += dv;
+  pos += vel * dt;
+  return dv / dt;
+}
+
+void Guidance::descend(double max_speed, double dt) noexcept {
+  const double speed = std::clamp(config_.descent_gain_per_s * std::max(height_ref_, 0.0),
+                                  config_.touchdown_speed_mps, max_speed);
+  const double dv_max = config_.descent_accel_mps2 * dt;
+  const double dv = std::clamp(-speed - vz_ref_, -dv_max, dv_max);
+  vz_ref_ += dv;
+  az_ref_ = dv / dt;
+  height_ref_ += vz_ref_ * dt;
+}
+
+GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time_in_mode_s,
+                                double target_height_m, double height, double vz,
+                                const Vec3& position, double dt) noexcept {
+  using msgs::FlightMode;
+  GuidanceOutput out;
+  const bool airborne_mode = mode == FlightMode::kAscent || mode == FlightMode::kHover ||
+                             mode == FlightMode::kDescent || mode == FlightMode::kAbort;
+  if (!airborne_mode) {
+    // Engine off: keep the references on the measured state so the next entry is bumpless.
+    height_ref_ = height;
+    vz_ref_ = 0.0;
+    az_ref_ = 0.0;
+    hold_ = position;
+    out.height_ref_m = height_ref_;
+    out.hold_position_m = hold_;
+    return out;
+  }
+
+  if (entered && mode == FlightMode::kAscent) {
+    height_ref_ = std::max(height, 0.0);
+    vz_ref_ = 0.0;
+    hold_ = position;
+  }
+  if (entered && mode == FlightMode::kAbort) {
+    // Start the abort profile from the measured state; hold the current horizontal position.
+    height_ref_ = height;
+    vz_ref_ = vz;
+    hold_ = position;
+  }
+
+  az_ref_ = 0.0;
+  switch (mode) {
+    case FlightMode::kAscent:
+      if (time_in_mode_s >= config_.spool_up_s) {
+        az_ref_ = shape(target_height_m, config_.ascent_speed_mps, config_.ascent_accel_mps2, dt,
+                        height_ref_, vz_ref_);
+      }
+      break;
+    case FlightMode::kHover:
+      az_ref_ = shape(target_height_m, config_.ascent_speed_mps, config_.ascent_accel_mps2, dt,
+                      height_ref_, vz_ref_);
+      break;
+    case FlightMode::kDescent:
+      descend(config_.descent_speed_mps, dt);
+      break;
+    case FlightMode::kAbort:
+      descend(config_.abort_descent_speed_mps, dt);
+      break;
+    case FlightMode::kBoot:
+    case FlightMode::kIdle:
+    case FlightMode::kArmed:
+    case FlightMode::kLanded:
+      break;
+  }
+
+  out.engine_on = true;
+  out.control_active = true;
+  out.integrate = height > kOffPadHeightM;
+  out.height_ref_m = height_ref_;
+  out.vz_ref_mps = vz_ref_;
+  out.az_ref_mps2 = az_ref_;
+  out.hold_position_m = hold_;
+  return out;
+}
+
+bool TouchdownDetector::update(bool descending, double height, double vz) noexcept {
+  if (descending && height < config_.height_m && std::abs(vz) < config_.speed_mps) {
+    count_ = std::min(count_ + 1, config_.confirm_cycles);
+  } else {
+    count_ = 0;
+  }
+  return count_ >= config_.confirm_cycles;
+}
+
+}  // namespace hoverslam

@@ -1,0 +1,181 @@
+#pragma once
+
+// Configuration loaded once at init: the shared vehicle model (config/vehicle.toml) and the
+// flight-software tuning (fsw/config/fsw.toml). Both loaders are strict: a missing key, an
+// unknown key or a value of the wrong type is an error, so fsw and sim never silently diverge.
+
+#include <array>
+#include <optional>
+#include <string>
+
+#include "hoverslam/linalg.hpp"
+
+namespace hoverslam {
+
+/// Mirror of config/vehicle.toml (schema_version 1). SI units.
+struct VehicleConfig {
+  std::string name = "hopper-1";
+  int schema_version = 1;
+
+  // [mass]
+  double dry_mass_kg = 800.0;
+  double propellant_kg = 400.0;
+  double propellant_reserve_kg = 40.0;
+
+  // [geometry]
+  double diameter_m = 1.2;
+  double length_m = 6.0;
+  double com_height_above_base_m = 3.0;
+  double leg_footprint_radius_m = 1.5;
+
+  // [inertia]
+  Vec3 inertia_dry_kg_m2{2472.0, 2472.0, 144.0};
+  Vec3 inertia_full_kg_m2{3708.0, 3708.0, 216.0};
+
+  // [engine]
+  double max_thrust_n = 20000.0;
+  double throttle_min = 0.4;
+  double throttle_max = 1.0;
+  double isp_s = 250.0;
+  double throttle_time_constant_s = 0.1;
+  double chamber_pressure_max_pa = 2.0e6;
+  double ignition_delay_s = 0.2;
+  double gimbal_limit_rad = 0.12217304763960307;
+  double gimbal_rate_limit_radps = 0.3490658503988659;
+  double gimbal_time_constant_s = 0.02;
+  Vec3 gimbal_point_body_m{0.0, 0.0, -2.5};
+
+  // [aero]
+  double drag_coefficient = 0.8;
+  double reference_area_m2 = 1.1309733552923256;
+  double air_density_kgpm3 = 1.225;
+
+  // [environment]
+  double g0_mps2 = 9.80665;
+
+  // [sensors.imu]
+  double gyro_noise_density_radps_rthz = 1.0e-4;
+  double gyro_bias_instability_radps = 1.0e-5;
+  double accel_noise_density_mps2_rthz = 1.0e-3;
+  double accel_bias_instability_mps2 = 1.0e-4;
+
+  // [sensors.gnss]
+  double gnss_rate_hz = 10.0;
+  Vec3 gnss_position_sigma_m{0.5, 0.5, 1.0};
+  double gnss_velocity_sigma_mps = 0.05;
+  Vec3 gnss_antenna_body_m{0.0, 0.0, 2.8};
+
+  // [sensors.altimeter]
+  double altimeter_max_range_m = 100.0;
+  double altimeter_sigma_m = 0.02;
+  Vec3 altimeter_mount_body_m{0.0, 0.0, -3.0};
+
+  // [sensors.chamber_pressure]
+  double chamber_pressure_sigma_pa = 5000.0;
+
+  // [landing]
+  double max_touchdown_speed_mps = 2.0;
+  double max_touchdown_lateral_mps = 0.5;
+  double max_touchdown_tilt_rad = 0.17453292519943295;
+
+  /// Mass at liftoff, kg.
+  [[nodiscard]] double wet_mass_kg() const noexcept { return dry_mass_kg + propellant_kg; }
+  /// Principal inertia interpolated linearly in mass between the dry and full values.
+  [[nodiscard]] Vec3 inertia_at(double mass_kg) const noexcept;
+};
+
+/// Executive settings ([executive] in fsw.toml).
+struct ExecutiveConfig {
+  double cycle_budget_s = 0.010;      ///< GNC cycle time budget; exceeding it is an overrun.
+  double handshake_timeout_s = 30.0;  ///< Wait for SimHello before exiting with code 3.
+  double lockstep_timeout_s = 2.0;    ///< Silence from the sim after the handshake, exit code 4.
+  double shutdown_linger_s = 0.3;     ///< Keep answering duplicate SimShutdown this long.
+};
+
+/// Navigation filter tuning ([estimator]).
+struct EstimatorConfig {
+  double attitude_correction_tau_s = 5.0;   ///< Time constant of the gravity tilt correction.
+  double accel_gate_mps2 = 0.3;             ///< Correct only while | |f| - g | is below this.
+  double accel_process_sigma_mps2 = 0.15;   ///< Kalman process noise on world acceleration.
+  double initial_position_sigma_m = 2.0;    ///< Kalman initial 1-sigma position.
+  double initial_velocity_sigma_mps = 0.5;  ///< Kalman initial 1-sigma velocity.
+  double altimeter_min_cos_tilt = 0.8;      ///< Ignore the altimeter beyond this tilt.
+};
+
+/// Attitude controller ([attitude]): PD on tilt error with rate damping.
+struct AttitudeConfig {
+  double kp_per_s2 = 6.0;          ///< Angular acceleration per rad of tilt error.
+  double kd_per_s = 4.5;           ///< Angular acceleration per rad/s of rate error.
+  double max_tilt_cmd_rad = 0.15;  ///< Largest tilt the outer loop may request.
+  double min_thrust_n = 2000.0;    ///< Thrust floor used to compute the gimbal authority.
+};
+
+/// Vertical controller ([vertical]): PID on altitude with gravity and mass feedforward.
+struct VerticalConfig {
+  double kp_per_s2 = 1.2;
+  double ki_per_s3 = 0.25;
+  double kd_per_s = 2.0;
+  double integrator_limit_mps2 = 2.0;  ///< Clamp on the integral contribution.
+  double accel_limit_mps2 = 5.0;       ///< Clamp on the commanded vertical acceleration.
+  double min_cos_tilt = 0.7;           ///< Floor on cos(tilt) in the tilt compensation.
+};
+
+/// Horizontal position hold ([horizontal]): PD producing a tilt (lateral acceleration) command.
+struct HorizontalConfig {
+  double kp_per_s2 = 0.25;
+  double kd_per_s = 0.8;
+  double accel_limit_mps2 = 1.5;
+};
+
+/// Guidance profile ([guidance]).
+struct GuidanceConfig {
+  double spool_up_s = 0.8;                ///< Hold the reference on the pad while thrust builds.
+  double ascent_speed_mps = 2.5;          ///< Cruise climb rate.
+  double ascent_accel_mps2 = 1.0;         ///< Reference acceleration/deceleration limit.
+  double hover_capture_altitude_m = 0.3;  ///< |h - target| to enter HOVER...
+  double hover_capture_speed_mps = 0.3;   ///< ...together with |vz| below this.
+  double descent_speed_mps = 2.0;         ///< Largest descent rate in DESCENT.
+  double abort_descent_speed_mps = 3.0;   ///< Largest descent rate in ABORT.
+  double descent_gain_per_s = 0.5;        ///< Descent rate per metre of height (flare).
+  double touchdown_speed_mps = 0.5;       ///< Descent rate held for the last metre.
+  double descent_accel_mps2 = 1.0;        ///< Rate limit on the descent-speed reference.
+};
+
+/// Touchdown detection and post-landing safing ([touchdown]).
+struct TouchdownConfig {
+  double height_m = 0.15;        ///< Estimated base height below which contact is possible.
+  double speed_mps = 0.25;       ///< |vz| below which the vehicle is considered stopped.
+  int confirm_cycles = 5;        ///< Consecutive cycles both conditions must hold.
+  double landed_settle_s = 5.0;  ///< LANDED to IDLE after this long with the engine off.
+};
+
+/// Fault detection thresholds ([faults]).
+struct FaultConfig {
+  double max_tilt_rad = 0.35;             ///< ATTITUDE_LIMIT above this tilt in flight.
+  double gnss_timeout_s = 1.0;            ///< GNSS_LOST after this long without a new fix.
+  double pressure_tolerance = 0.25;       ///< ENGINE_PRESSURE: |p/p_max - throttle| above...
+  double pressure_persist_s = 0.5;        ///< ...for this long.
+  double altimeter_check_below_m = 80.0;  ///< ALTIMETER_INVALID only checked below this height.
+  double altimeter_persist_s = 0.5;
+};
+
+/// Mirror of fsw/config/fsw.toml.
+struct FswConfig {
+  ExecutiveConfig executive;
+  EstimatorConfig estimator;
+  AttitudeConfig attitude;
+  VerticalConfig vertical;
+  HorizontalConfig horizontal;
+  GuidanceConfig guidance;
+  TouchdownConfig touchdown;
+  FaultConfig faults;
+};
+
+/// Loads and validates config/vehicle.toml. Returns an error message on failure.
+[[nodiscard]] std::optional<std::string> load_vehicle_config(const std::string& path,
+                                                             VehicleConfig& out);
+
+/// Loads and validates fsw/config/fsw.toml. Returns an error message on failure.
+[[nodiscard]] std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out);
+
+}  // namespace hoverslam

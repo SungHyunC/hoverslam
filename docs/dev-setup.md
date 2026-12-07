@@ -10,6 +10,7 @@ GitHub Actions (`ubuntu-latest`) is the reference environment.
 | g++ | 13.3 | Ubuntu 24.04 `build-essential` |
 | CMake | 3.28 (minimum 3.25) | Ubuntu 24.04 |
 | Ninja | 1.11 | Ubuntu 24.04 `ninja-build` |
+| Python | 3.10 or newer (3.12 on Ubuntu 24.04), standard library only | Ubuntu 24.04 |
 | Rust | stable (1.100 at bootstrap), minimal profile + rustfmt + clippy; MSRV 1.85 | rustup, user space |
 | GoogleTest | 1.17.0 | CMake FetchContent |
 | toml++ | 3.4.0 | CMake FetchContent |
@@ -62,6 +63,8 @@ From the repository root inside WSL (or from Windows by prefixing
 | fsw release | `scripts/fsw.sh release` | RelWithDebInfo |
 | fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` |
 | fsw clang-tidy | `scripts/clang-tidy.sh` | needs `clang-tidy` (CI installs it) |
+| SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` | release hs-fsw + hs-sim in lockstep, report in `out/sil/` |
+| Live demo | `scripts/demo.sh` | hs-sim real time + hs-fsw + hs-ground, dashboard on :47280 ([demo.md](demo.md)) |
 
 Plain commands, if you prefer them:
 

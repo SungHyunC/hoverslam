@@ -43,12 +43,70 @@ Details: [docs/architecture.md](docs/architecture.md),
 [docs/icd.md](docs/icd.md) (interface control document),
 [docs/messages.md](docs/messages.md) (generated field tables).
 
+## Results
+
+Stage 1 works end to end: the C++ flight software flies the Rust-simulated hopper to
+20 m, hovers for 10 s and lands on the pad, the ground station shows it live, and CI
+flies it on every push.
+
+**SIL hover, seeds 1 to 10** (`scripts/sil.sh --seeds 1-10 --jobs 4`: `hs-fsw --sequence
+config/sequences/hover_demo.toml` against `hs-sim --pacing afap`, wind 2.2 m/s steady
+with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
+
+| Metric | min | median | max | Limit |
+|---|---|---|---|---|
+| Runs passed | | | **10 of 10** | |
+| Hover altitude error, after 2 s settling (max) | 0.042 m | 0.045 m | 0.051 m | 0.5 m |
+| Hover altitude error, after 2 s settling (RMS) | 0.012 m | 0.014 m | 0.017 m | |
+| Hover altitude error, whole HOVER segment (max) | 0.051 m | 0.057 m | 0.061 m | |
+| Time in HOVER | 10.00 s | 10.00 s | 10.01 s | 10 s commanded |
+| Touchdown vertical speed | 0.507 m/s | 0.511 m/s | 0.517 m/s | 2.0 m/s |
+| Touchdown lateral speed | 0.008 m/s | 0.029 m/s | 0.047 m/s | 0.5 m/s |
+| Touchdown tilt | 0.06° | 0.12° | 0.24° | 10° |
+| Touchdown distance from pad center | 0.08 m | 0.11 m | 0.38 m | 2.0 m |
+| Propellant used (of 400 kg) | 154.9 kg | 154.9 kg | 155.0 kg | |
+| fsw cycle time, mean | 26 µs | 27 µs | 28 µs | 10 ms cycle |
+| fsw cycle time, p99 / p99.9 | 34 / 49 µs | 37 / 60 µs | 44 / 80 µs | |
+| fsw cycle time, max | 64 µs | 109 µs | 159 µs | |
+| fsw overruns, lockstep retransmissions | 0 | 0 | 0 | |
+
+The flight metrics are deterministic per seed: bit-identical between runs on the same
+machine and toolchain, and equal to CI's at the precision shown (across machines they
+differ by floating-point rounding, about 1e-14 relative). The cycle times are
+from WSL 2 on the development PC (AMD Ryzen 7 7800X3D) with four runs in parallel; they
+are measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the
+percentiles are upper edges of 1 µs histogram bins. They vary from run to run with host
+load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw budget is
+10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
+is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
+
+**Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
+and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover error
+0.048 m max, touchdown 0.51 m/s, 0.07 m from the pad), commands acked in 7.2 ms and
+1.8 ms, 0 telemetry lost.
+
+![Ground station dashboard after an operator-commanded SIL flight: climb to 20 m, 10 s hover, descent and landing, with the flight-mode timeline](docs/img/dashboard-sil-flight.jpg)
+
+**Tests** (all run in CI on every push):
+
+| Component | Tests | Command |
+|---|---|---|
+| Flight software (C++) | 171 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Simulator | 78 | `cargo test -p hs-sim` |
+| Ground station | 74, plus the dashboard's strict TypeScript build | `cargo test -p hs-ground` |
+| Message codecs and generator | 16 + 5, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
+| SIL runner | 17 | `python3 -m unittest discover -s tools/sil` |
+| End to end | 10 SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` |
+
+Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
+[sim/README.md](sim/README.md), [ground/README.md](ground/README.md).
+
 ## Roadmap
 
 | Stage | Goal | Status |
 |---|---|---|
 | 0 | Repository, interface contract, code generator, CI | done |
-| 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | in progress |
+| 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind | planned |
 | 3 | Monte Carlo SIL in CI with fault injection; triple-redundant fsw with voting | planned |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
@@ -62,15 +120,18 @@ Details: [docs/architecture.md](docs/architecture.md),
 | [`ground/`](ground) | Ground station, Rust (`hs-ground`), and the web dashboard in `ground/web` |
 | [`interface/`](interface) | `messages.toml` and generated golden vectors |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
+| [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`, Python standard library) |
 | [`crates/hs-msgs/`](crates/hs-msgs) | Generated Rust packet codecs |
 | [`config/`](config) | `vehicle.toml` (shared by sim and fsw), command sequences |
-| [`scripts/`](scripts) | Build and test entry points (used by CI too) |
-| [`docs/`](docs) | Architecture, ICD, message reference, dev setup |
+| [`scripts/`](scripts) | Build, test, SIL and demo entry points (used by CI too) |
+| [`docs/`](docs) | Architecture, ICD, message reference, dev setup, demo |
 
 ## Build and test (Linux or WSL)
 
-Prerequisites: g++ ≥ 13, CMake ≥ 3.25, Ninja, Rust stable (rustup), Node 24 for
-the dashboard. Full instructions, including WSL tips: [docs/dev-setup.md](docs/dev-setup.md).
+Prerequisites: g++ ≥ 13, CMake ≥ 3.25, Ninja, Python ≥ 3.10, Rust stable (rustup), Node
+24 for the dashboard. Full instructions, including the WSL setup: [docs/dev-setup.md](docs/dev-setup.md).
+On Windows, run every command below inside WSL (`wsl -d Ubuntu-24.04`), from the
+repository root; Node can be the Windows install.
 
 ```sh
 scripts/check-all.sh          # msggen drift check, Rust fmt/clippy/test, fsw debug + ASan/UBSan
@@ -85,20 +146,29 @@ Build outputs go to `~/.cache/hoverslam/` (override with `HS_BUILD_ROOT`).
 
 ## Run
 
-Stage 1 is under construction; the binaries currently start, print their
-configuration and exit.
+**SIL flights** (what CI runs): build hs-fsw and hs-sim in release, fly each seed in
+lockstep as fast as possible, write `out/sil/report.md` and `report.json`, exit 1 if any
+run fails.
 
 ```sh
-~/.cache/hoverslam/fsw-debug/hs-fsw --help
-cargo run -p hs-sim -- --help
-cargo run -p hs-ground -- --help
+scripts/sil.sh --seeds 1-10 --jobs 4                # --no-build to skip the builds
+scripts/sil.sh --seeds 42 --out out/sil-42          # one seed; per-run logs in out/sil-42/seed-0042/
 ```
 
-The intended CI flight, once the processes are implemented:
+Two campaigns at once on one machine need different port ranges, for example
+`--port-base 43000` for the second (each parallel run uses a slot of 200 ports from the
+base). Ctrl-C stops a campaign: running flights are stopped, the rest are skipped, and a
+partial report marks them; the exit code is then 130.
+
+Every concurrent run gets its own UDP port slot, and `--sim-arg`/`--fsw-arg` pass options
+through to each run, which is the hook for stage 3 dispersions and fault injection
+(`python3 tools/sil/hs_sil.py --help`).
+
+**Live demo** with the dashboard: [docs/demo.md](docs/demo.md).
 
 ```sh
-hs-fsw --sequence config/sequences/hover_demo.toml &
-hs-sim --pacing afap
+scripts/demo.sh               # then open http://localhost:47280/, press ARM, then LAUNCH
+scripts/demo.sh --auto        # fly the hover_demo sequence without the operator
 ```
 
 ## Notice

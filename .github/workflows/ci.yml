@@ -101,3 +101,35 @@ jobs:
           cache-dependency-path: ground/web/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  sil-hover:
+    name: sil-hover (hs-fsw + hs-sim, 10 seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Runner unit tests
+        run: python3 -m unittest discover -s tools/sil -v
+      - name: Build hs-fsw and hs-sim, fly seeds 1-10
+        run: scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil
+      - name: Report in the job summary
+        if: always()
+        run: if [ -f out/sil/report.md ]; then cat out/sil/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-hover-report
+          path: |
+            out/sil/report.json
+            out/sil/report.md
+            out/sil/seed-*/sim/summary.json
+            out/sil/seed-*/*.log
+            out/sil/seed-*/commands.txt
+          if-no-files-found: warn

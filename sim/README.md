@@ -34,12 +34,12 @@ cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
 | `--nav <file>` | `config/nav.toml` | Navigation filter tuning: the scenario must fit its GNSS latency bound and, on the pad, its initial yaw (docs/nav.md §4.1, §7.5) |
 | `--record-sensors <file>` | off | Write every `SensorFrame` sent to fsw to a sensor replay log (docs/nav.md §10.1) |
 | `--duration-s <s>` | scenario's | Simulated time limit |
-| `--port-base <p>` | 47100 | UDP ports are fixed offsets from it (ICD §2) |
+| `--port-base <p>` | 47100 | UDP ports are fixed offsets from it, up to +180 (ICD §2), so 1 to 65355; anything else is a usage error (exit 2) |
 | `--out-dir <dir>` | `out/sim/<scenario>-seed<seed>` | Where `truth.csv` and `summary.json` go |
 | `--no-truth-udp` | off | Do not send `TruthState` to the ground station (port base + 110, 50 Hz) |
 | `--handshake-timeout-s <s>` | 10 | ICD §6.1 |
 
-Exit codes (ICD §6.6): 0 complete or Ctrl-C, 1 internal error, 2 usage or
+Exit codes (ICD §6.6): 0 complete or Ctrl-C (also during the handshake, within 100 ms), 1 internal error, 2 usage or
 configuration error, 3 handshake timeout, 4 fsw stopped answering, 5 interface
 mismatch, 6 vehicle lost. A run that completes but misses its pass criteria
 still exits 0; `summary.json` carries the verdict.
@@ -97,9 +97,15 @@ required; every other key has a default, and unknown keys are errors.
   as-fast-as-possible pacing give identical trajectories (both tested).
 * **No global state.** A `Simulation` owns its plant, actuators, wind,
   sensors and monitor; many can run in one process (stage-3 Monte Carlo).
-* **Portable seeded randomness.** The simulator carries its own xoshiro256++
-  generator (pinned by a reference-vector test) instead of a crate whose
-  stream could change on upgrade, and gives each noise source its own stream.
+* **Seeded randomness with a pinned stream.** The simulator carries its own
+  xoshiro256++ generator (pinned by a reference-vector test) instead of a
+  crate whose stream could change on upgrade, and gives each noise source its
+  own stream. Bit-identical replay of a seed holds on the same target and
+  toolchain family: Gaussian deviates and the physics call `ln`, `exp`,
+  `sin_cos`, `acos` and `atan2` from the platform math library, whose last
+  bit can differ on another OS, architecture or libm. `tests/golden.rs` pins
+  seed 1 of the hover scenario (final tick, truth-log hash on x86_64 Linux,
+  summary values) so an unintended change in draw order or models fails CI.
 * **Strict inputs.** `vehicle.toml` rejects unknown and missing keys (same
   rule as fsw); scenarios reject unknown keys and out-of-range values.
 * **Lockstep per the ICD.** `SimHello` every 100 ms until `FswHelloAck`

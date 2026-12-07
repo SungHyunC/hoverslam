@@ -208,4 +208,50 @@ fn bad_site_file_is_a_usage_error() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
     let _ = std::fs::remove_file(&bad);
+
+fn port_base_beyond_the_icd_range_is_a_usage_error() {
+    let dir = out_dir("portbase");
+    for p in ["65356", "65500", "0"] {
+        let status = hs_sim()
+            .args(["--port-base", p, "--handshake-timeout-s", "0.2"])
+            .arg("--out-dir")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "--port-base {p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl-C (SIGINT) during the handshake stops at once with exit 0, not
+/// after the handshake timeout with exit 3.
+#[cfg(unix)]
+#[test]
+fn sigint_during_handshake_exits_promptly() {
+    use std::time::{Duration, Instant};
+    let dir = out_dir("sigint");
+    let mut child = hs_sim()
+        .args([
+            "--port-base",
+            "53200",
+            "--handshake-timeout-s",
+            "20",
+            "--pacing",
+            "afap",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
 }

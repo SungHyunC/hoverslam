@@ -45,6 +45,21 @@ pub const PHYSICS_RATE_HZ: u32 = 1000;
 pub const FSW_RATE_DIVIDER: u32 = 10;
 /// Default base UDP port (docs/icd.md, section 2).
 pub const DEFAULT_PORT_BASE: u16 = 47100;
+/// Largest port offset from the base in docs/icd.md section 2 (the ground
+/// station's HTTP port, +180).
+pub const MAX_PORT_OFFSET: u16 = 180;
+/// Largest `--port-base` for which every ICD port fits in 16 bits.
+pub const MAX_PORT_BASE: u16 = u16::MAX - MAX_PORT_OFFSET;
+
+/// `port_base + offset`, or an `InvalidInput` error if it does not fit in a port number.
+pub fn port(port_base: u16, offset: u16) -> std::io::Result<u16> {
+    port_base.checked_add(offset).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("port base {port_base} + {offset} exceeds 65535 (largest port base {MAX_PORT_BASE})"),
+        )
+    })
+}
 
 /// Mission elapsed time in microseconds for a physics tick.
 pub const fn met_us(tick: u64) -> u64 {

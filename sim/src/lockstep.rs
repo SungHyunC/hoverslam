@@ -9,6 +9,8 @@
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hs_msgs::{
@@ -73,6 +75,10 @@ pub struct LinkConfig {
     pub shutdown_interval: Duration,
     /// SimShutdown transmissions at most.
     pub shutdown_attempts: u32,
+    /// Operator stop flag (Ctrl-C), polled during the handshake: when set,
+    /// [`LockstepLink::connect`] returns [`HandshakeError::Stopped`] within one
+    /// hello interval.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl LinkConfig {
@@ -88,14 +94,15 @@ impl LinkConfig {
             max_retransmits: 5,
             shutdown_interval: Duration::from_millis(100),
             shutdown_attempts: 10,
+            stop: None,
         }
     }
 
-    fn addr(&self, offset: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(
+    fn addr(&self, offset: u16) -> std::io::Result<SocketAddr> {
+        Ok(SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
-            self.port_base + offset,
-        ))
+            crate::port(self.port_base, offset)?,
+        )))
     }
 }
 
@@ -108,6 +115,8 @@ pub enum HandshakeError {
     Mismatch(String),
     /// Socket error (exit code 1).
     Io(std::io::Error),
+    /// The operator stopped the simulator (Ctrl-C) before fsw answered (exit code 0).
+    Stopped,
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -116,6 +125,7 @@ impl std::fmt::Display for HandshakeError {
             Self::Timeout(d) => write!(f, "handshake timeout: no FswHelloAck within {d:?}"),
             Self::Mismatch(m) => write!(f, "interface mismatch: {m}"),
             Self::Io(e) => write!(f, "lockstep socket error: {e}"),
+            Self::Stopped => write!(f, "stopped by the operator during the handshake"),
         }
     }
 }
@@ -206,9 +216,15 @@ pub struct LockstepLink {
 impl LockstepLink {
     /// Binds the sim port and performs the handshake.
     pub fn connect(cfg: LinkConfig) -> Result<Self, HandshakeError> {
-        let socket =
-            UdpSocket::bind(cfg.addr(port_offset::SIM_LOCKSTEP)).map_err(HandshakeError::Io)?;
-        let fsw = cfg.addr(port_offset::FSW_LOCKSTEP);
+        // Every ICD port of this base must exist, not only the two used here.
+        crate::port(cfg.port_base, crate::MAX_PORT_OFFSET).map_err(HandshakeError::Io)?;
+        let sim_addr = cfg
+            .addr(port_offset::SIM_LOCKSTEP)
+            .map_err(HandshakeError::Io)?;
+        let fsw = cfg
+            .addr(port_offset::FSW_LOCKSTEP)
+            .map_err(HandshakeError::Io)?;
+        let socket = UdpSocket::bind(sim_addr).map_err(HandshakeError::Io)?;
         let mut link = Self {
             cfg,
             socket,
@@ -272,6 +288,14 @@ impl LockstepLink {
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];
         loop {
             let now = Instant::now();
+            if self
+                .cfg
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
+            {
+                return Err(HandshakeError::Stopped);
+            }
             if now >= give_up {
                 return Err(HandshakeError::Timeout(self.cfg.handshake_timeout));
             }
@@ -420,7 +444,7 @@ impl TruthSender {
         let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
         let dest = SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
-            port_base + port_offset::GROUND_TRUTH,
+            crate::port(port_base, port_offset::GROUND_TRUTH)?,
         ));
         Ok(Self {
             socket,

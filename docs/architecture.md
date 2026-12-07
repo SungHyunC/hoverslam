@@ -136,7 +136,8 @@ docs/                ICD, architecture, message reference, dev setup
   exceptions inside the GNC loop after init; execution time is measured every
   cycle and reported in telemetry.
 * **Determinism**: simulated time only, seeded noise, lockstep, sequence-file
-  commanding. A CI run is reproducible bit for bit.
+  commanding. A CI run is reproducible bit for bit on the same target and
+  toolchain (the platform math library can change the last bits elsewhere).
 * **Fail loudly at the edges**: strict decoding (size, header, CRC, enum and bool
   ranges), schema hash in the handshake, explicit exit codes.
 

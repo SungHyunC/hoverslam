@@ -74,8 +74,13 @@ struct Cli {
     /// Override the scenario's simulated duration limit [s].
     #[arg(long)]
     duration_s: Option<f64>,
-    /// Base UDP port; the other ports are fixed offsets from it (docs/icd.md).
-    #[arg(long, default_value_t = hs_sim::DEFAULT_PORT_BASE)]
+    /// Base UDP port; the other ports are fixed offsets from it, up to +180
+    /// (docs/icd.md), so it must be at most 65355.
+    #[arg(
+        long,
+        default_value_t = hs_sim::DEFAULT_PORT_BASE,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(hs_sim::MAX_PORT_BASE))
+    )]
     port_base: u16,
     /// Output directory for truth.csv and summary.json
     /// (default: out/sim/<scenario>-seed<seed>).
@@ -227,7 +232,10 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
-        // A second Ctrl-C while shutting down falls through to the default handler.
+        // The handler replaces SIGINT handling for the whole process: every
+        // Ctrl-C only sets the flag. The handshake polls it every hello
+        // interval (100 ms), the run loop every fsw cycle; the run then ends
+        // as OPERATOR (exit 0) after the bounded SimShutdown exchange.
         let _ = ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed));
     }
 
@@ -258,6 +266,7 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
     } else {
         let mut cfg = LinkConfig::new(cli.port_base, su.pacing, su.seed);
         cfg.handshake_timeout = Duration::from_secs_f64(cli.handshake_timeout_s);
+        cfg.stop = Some(Arc::clone(&stop));
         if !cli.quiet {
             eprintln!(
                 "hs-sim: waiting for fsw on 127.0.0.1:{} (handshake timeout {:?})",
@@ -266,8 +275,15 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         }
         match LockstepLink::connect(cfg) {
             Ok(l) => link = Some(l),
+            Err(HandshakeError::Stopped) => {
+                if !cli.quiet {
+                    eprintln!("hs-sim: stopped by the operator before fsw answered the handshake");
+                }
+                return Ok(0);
+            }
             Err(e) => {
                 let code = match e {
+                    HandshakeError::Stopped => 0,
                     HandshakeError::Timeout(_) => 3,
                     HandshakeError::Mismatch(_) => 5,
                     HandshakeError::Io(_) => 1,

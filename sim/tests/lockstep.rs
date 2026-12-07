@@ -439,3 +439,38 @@ fn command_layout_matches_message_size() {
     let bytes = encode_command(&mock_command(0), 0, 0);
     assert_eq!(bytes.len(), ActuatorCommand::PACKET_SIZE);
 }
+
+#[test]
+fn stop_flag_ends_the_handshake_early() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut cfg = fast_link(53_000, Pacing::Afap, PATIENT);
+    cfg.handshake_timeout = Duration::from_secs(10);
+    cfg.stop = Some(Arc::clone(&stop));
+    let setter = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let t0 = Instant::now();
+    let err = LockstepLink::connect(cfg).unwrap_err();
+    setter.join().unwrap();
+    assert!(matches!(err, HandshakeError::Stopped), "{err}");
+    // One hello interval after the flag at most, far below the 10 s timeout.
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn port_base_too_high_is_an_error_not_an_overflow() {
+    let cfg = fast_link(hs_sim::MAX_PORT_BASE + 1, Pacing::Afap, PATIENT);
+    let err = LockstepLink::connect(cfg).unwrap_err();
+    assert!(
+        matches!(err, HandshakeError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "{err}"
+    );
+    assert!(hs_sim::lockstep::TruthSender::new(u16::MAX).is_err());
+    assert!(hs_sim::lockstep::TruthSender::new(hs_sim::MAX_PORT_BASE).is_ok());
+}

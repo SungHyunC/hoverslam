@@ -199,7 +199,7 @@ fn golden_truth_state() {
 pub fn telemetry_state() -> Golden<TelemetryState> {
     Golden {
         sample: TelemetryState {
-            mode: FlightMode::Idle,
+            mode: Open::Known(FlightMode::Idle),
             active_faults: 0x9E9FA09A_u32,
             position_est_m: [f32::from_bits(0xC3D7ACCD) /* -4.3135e2 */, f32::from_bits(0x43D98CCD) /* 4.351e2 */, f32::from_bits(0xC3DB6CCD) /* -4.3885e2 */],
             velocity_est_mps: [f32::from_bits(0x43DD4CCD) /* 4.426e2 */, f32::from_bits(0xC3DF2CCD) /* -4.4635e2 */, f32::from_bits(0x43E10CCD) /* 4.501e2 */],
@@ -241,16 +241,16 @@ pub fn telemetry_event() -> Golden<TelemetryEvent> {
     Golden {
         sample: TelemetryEvent {
             event_id: 0x9E9FA099_u32,
-            kind: EventKind::CmdAck,
-            severity: Severity::Info,
-            mode_from: FlightMode::Hover,
-            mode_to: FlightMode::Descent,
-            fault: FaultCode::PropellantLow,
+            kind: Open::Known(EventKind::CmdAck),
+            severity: Open::Known(Severity::Info),
+            mode_from: Open::Known(FlightMode::Hover),
+            mode_to: Open::Known(FlightMode::Descent),
+            fault: Open::Known(FaultCode::PropellantLow),
             cmd_seq: 0x50606FF_u32,
-            cmd_opcode: CommandOpcode::Arm,
-            cmd_source: CommandSource::Sequence,
-            nack_reason: NackReason::StaleSequence,
-            code: InfoCode::ImuDegraded,
+            cmd_opcode: Open::Known(CommandOpcode::Arm),
+            cmd_source: Open::Known(CommandSource::Sequence),
+            nack_reason: Open::Known(NackReason::StaleSequence),
+            code: Open::Known(InfoCode::ImuDegraded),
             value: f32::from_bits(0x44034666) /* 5.251e2 */,
         },
         meta: PacketMeta { seq_count: 0x9AD, tick: 0x102030405060F, met_us: 0xA0B0C0D0E0F1019 },

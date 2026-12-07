@@ -1,12 +1,14 @@
 //! JSON views of decoded packets for the dashboard, logs and CSV export.
 //!
 //! `hs-msgs` is `no_std` without serde, so the ground station owns these
-//! display types. Enum values are rendered by their ICD names.
+//! display types. Enum values are rendered by their ICD names; a value this
+//! build does not define (open downlink messages, docs/icd.md section 7) is
+//! rendered as `UNKNOWN(n)` with its decimal wire value.
 
 use std::time::Duration;
 
 use hs_msgs::{
-    Command, EventKind, FaultCode, PacketMeta, TelemetryEvent, TelemetryState, TruthState,
+    Command, EventKind, FaultCode, Open, PacketMeta, TelemetryEvent, TelemetryState, TruthState,
 };
 use serde::Serialize;
 
@@ -79,12 +81,14 @@ impl Attitude {
 }
 
 /// Names of the faults set in an `active_faults` bitmask (bit = code - 1).
-pub fn fault_names(mask: u32) -> Vec<&'static str> {
-    FaultCode::ALL
-        .iter()
-        .filter(|f| f.to_repr() > 0 && f.to_repr() <= 32)
-        .filter(|f| mask & (1u32 << (f.to_repr() - 1)) != 0)
-        .map(|f| f.name())
+pub fn fault_names(mask: u32) -> Vec<String> {
+    (0..32u8)
+        .filter(|bit| mask & (1u32 << bit) != 0)
+        .map(|bit| {
+            let code = bit + 1;
+            FaultCode::from_repr(u16::from(code))
+                .map_or_else(|| format!("UNKNOWN({code})"), |f| f.name().to_owned())
+        })
         .collect()
 }
 
@@ -94,12 +98,12 @@ pub struct StateView {
     /// Header.
     #[serde(flatten)]
     pub header: Header,
-    /// Flight mode name.
-    pub mode: &'static str,
+    /// Flight mode name, or `UNKNOWN(n)`.
+    pub mode: String,
     /// Raw fault bitmask.
     pub active_faults: u32,
-    /// Names of active faults.
-    pub faults: Vec<&'static str>,
+    /// Names of active faults (`UNKNOWN(code)` for a bit with no defined fault).
+    pub faults: Vec<String>,
     /// Base altitude above the pad (docs/icd.md section 1), m. Reads 0 on the pad.
     pub altitude_m: f64,
     /// Estimated CoM position, world ENU, m (not the altitude).
@@ -150,7 +154,7 @@ impl StateView {
                 s.attitude_est_q.map(f64::from),
             ),
             header: Header::new(meta, rx),
-            mode: s.mode.name(),
+            mode: s.mode.to_string(),
             active_faults: s.active_faults,
             faults: fault_names(s.active_faults),
             position_m: s.position_est_m,
@@ -173,7 +177,9 @@ impl StateView {
     }
 }
 
-/// `TelemetryEvent` for display.
+/// `TelemetryEvent` for display. Kind-specific fields are present only for
+/// the kinds they belong to (docs/icd.md section 7); for a kind this build
+/// does not define, all of them are present because their meaning is unknown.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventView {
     /// Header.
@@ -182,64 +188,119 @@ pub struct EventView {
     /// Event counter.
     pub event_id: u32,
     /// Event kind name.
-    pub kind: &'static str,
+    pub kind: String,
     /// Severity name.
-    pub severity: &'static str,
+    pub severity: String,
     /// One-line human-readable description.
     pub text: String,
     /// MODE_CHANGE: previous mode.
-    pub mode_from: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_from: Option<String>,
     /// MODE_CHANGE: new mode.
-    pub mode_to: &'static str,
-    /// Fault name.
-    pub fault: &'static str,
-    /// Command sequence number.
-    pub cmd_seq: u32,
-    /// Command opcode name.
-    pub cmd_opcode: &'static str,
-    /// Command source name.
-    pub cmd_source: &'static str,
-    /// Nack reason name.
-    pub nack_reason: &'static str,
-    /// INFO code name (`NONE` for other kinds; docs/icd.md section 7.1).
-    pub code: &'static str,
-    /// Numeric detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_to: Option<String>,
+    /// FAULT_RAISED / FAULT_CLEARED: fault name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    /// CMD_ACK / CMD_NACK: command sequence number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd_seq: Option<u32>,
+    /// CMD_ACK / CMD_NACK: opcode name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd_opcode: Option<String>,
+    /// CMD_ACK / CMD_NACK: command source name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmd_source: Option<String>,
+    /// CMD_NACK: reason name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nack_reason: Option<String>,
+    /// INFO: code name (docs/icd.md section 7.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Numeric detail (section 7.1; 0 where none is given).
     pub value: f32,
+    /// Number of enum fields holding an undefined value (shown as `UNKNOWN(n)`).
+    pub unknown_enum_values: usize,
 }
 
-/// Human-readable one-liner for an event.
+/// Which kind-specific `TelemetryEvent` fields carry meaning for an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventFields {
+    /// `mode_from`, `mode_to`.
+    pub mode: bool,
+    /// `fault`.
+    pub fault: bool,
+    /// `cmd_seq`, `cmd_opcode`, `cmd_source`.
+    pub cmd: bool,
+    /// `nack_reason`.
+    pub nack: bool,
+    /// `code`.
+    pub code: bool,
+}
+
+impl EventFields {
+    /// Fields used by `kind` (docs/icd.md section 7). All of them for a kind
+    /// this build does not define, so nothing a newer fsw sent is hidden.
+    pub fn of(kind: Open<EventKind>) -> Self {
+        let Some(kind) = kind.known() else {
+            return Self {
+                mode: true,
+                fault: true,
+                cmd: true,
+                nack: true,
+                code: true,
+            };
+        };
+        Self {
+            mode: kind == EventKind::ModeChange,
+            fault: matches!(kind, EventKind::FaultRaised | EventKind::FaultCleared),
+            cmd: matches!(kind, EventKind::CmdAck | EventKind::CmdNack),
+            nack: kind == EventKind::CmdNack,
+            code: kind == EventKind::Info,
+        }
+    }
+}
+
+/// Human-readable one-liner for an event. `value` is printed with 3 decimals.
 pub fn describe_event(e: &TelemetryEvent) -> String {
-    match e.kind {
-        EventKind::Info => format!("{} (value {})", e.code, e.value),
-        EventKind::ModeChange => format!("mode {} -> {}", e.mode_from, e.mode_to),
-        EventKind::FaultRaised => format!("fault raised: {} (value {})", e.fault, e.value),
-        EventKind::FaultCleared => format!("fault cleared: {}", e.fault),
-        EventKind::CmdAck => format!("ack {} #{} ({})", e.cmd_opcode, e.cmd_seq, e.cmd_source),
-        EventKind::CmdNack => format!(
+    let v = e.value;
+    match e.kind.known() {
+        Some(EventKind::Info) => format!("{} (value {v:.3})", e.code),
+        Some(EventKind::ModeChange) => format!("mode {} -> {}", e.mode_from, e.mode_to),
+        Some(EventKind::FaultRaised) => format!("fault raised: {} (value {v:.3})", e.fault),
+        Some(EventKind::FaultCleared) => format!("fault cleared: {} (value {v:.3})", e.fault),
+        Some(EventKind::CmdAck) => {
+            format!("ack {} #{} ({})", e.cmd_opcode, e.cmd_seq, e.cmd_source)
+        }
+        Some(EventKind::CmdNack) => format!(
             "nack {} #{} ({}): {}",
             e.cmd_opcode, e.cmd_seq, e.cmd_source, e.nack_reason
         ),
+        None => format!("event {} (value {v:.3})", e.kind),
     }
 }
 
 impl EventView {
     /// Builds the view.
     pub fn new(e: &TelemetryEvent, meta: &PacketMeta, rx: Duration) -> Self {
+        let f = EventFields::of(e.kind);
+        let when = |used: bool, v: String| used.then_some(v);
         Self {
             header: Header::new(meta, rx),
             event_id: e.event_id,
-            kind: e.kind.name(),
-            severity: e.severity.name(),
+            kind: e.kind.to_string(),
+            severity: e.severity.to_string(),
             text: describe_event(e),
-            mode_from: e.mode_from.name(),
-            mode_to: e.mode_to.name(),
-            fault: e.fault.name(),
-            cmd_seq: e.cmd_seq,
-            cmd_opcode: e.cmd_opcode.name(),
-            cmd_source: e.cmd_source.name(),
-            nack_reason: e.nack_reason.name(),
-            code: e.code.name(),
+            mode_from: when(f.mode, e.mode_from.to_string()),
+            mode_to: when(f.mode, e.mode_to.to_string()),
+            fault: when(f.fault, e.fault.to_string()),
+            cmd_seq: f.cmd.then_some(e.cmd_seq),
+            cmd_opcode: when(f.cmd, e.cmd_opcode.to_string()),
+            cmd_source: when(f.cmd, e.cmd_source.to_string()),
+            nack_reason: when(f.nack, e.nack_reason.to_string()),
+            code: when(f.code, e.code.to_string()),
             value: e.value,
+            unknown_enum_values: hs_msgs::Message::unknown_enum_values(e),
         }
     }
 }
@@ -369,12 +430,12 @@ mod tests {
     fn info_events_are_named() {
         use hs_msgs::InfoCode;
         let e = TelemetryEvent {
-            kind: EventKind::Info,
-            code: InfoCode::HardImpact,
+            kind: EventKind::Info.into(),
+            code: InfoCode::HardImpact.into(),
             value: 3.5,
             ..Default::default()
         };
-        assert_eq!(describe_event(&e), "HARD_IMPACT (value 3.5)");
+        assert_eq!(describe_event(&e), "HARD_IMPACT (value 3.500)");
         let named: Vec<_> = InfoCode::ALL[1..].iter().map(|c| c.name()).collect();
         assert_eq!(
             named,
@@ -392,24 +453,108 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_info_code_is_rejected_on_decode() {
-        use hs_msgs::{crc16_ccitt_false, decode_any, InfoCode, PacketMeta};
+    /// A valid-CRC event whose `code` is set to `raw` on the wire.
+    fn event_with_raw_code(raw: u8) -> Vec<u8> {
+        use hs_msgs::{crc16_ccitt_false, InfoCode, PacketMeta};
         let e = TelemetryEvent {
-            kind: EventKind::Info,
-            code: InfoCode::ImuDegraded,
+            kind: EventKind::Info.into(),
+            severity: hs_msgs::Severity::Info.into(),
+            code: InfoCode::ImuDegraded.into(),
+            value: 1.25,
             ..Default::default()
         };
-        let mut buf = e.encode(&PacketMeta::default());
+        let mut buf = e.encode(&PacketMeta::default()).to_vec();
         let n = buf.len();
-        assert!(decode_any(&buf).is_ok());
-        // `code` is the u32 before the f32 `value` and the CRC; 9 -> 10 is undefined.
+        // `code` is the u32 before the f32 `value` and the CRC; its low byte is 9.
         let at = n - 2 - 4 - 1;
         assert_eq!(buf[at], 9);
-        buf[at] = 10;
+        buf[at] = raw;
         let crc = crc16_ccitt_false(&buf[..n - 2]);
         buf[n - 2..].copy_from_slice(&crc.to_be_bytes());
-        assert!(decode_any(&buf).is_err());
+        buf
+    }
+
+    #[test]
+    fn unknown_info_code_is_kept_and_shown() {
+        use hs_msgs::{decode_any, AnyPacket, Message, PacketMeta};
+        for raw in [10u8, 255] {
+            let bytes = event_with_raw_code(raw);
+            let (AnyPacket::TelemetryEvent(e), _) = decode_any(&bytes).unwrap() else {
+                panic!("not an event");
+            };
+            assert_eq!(e.code, Open::Unknown(u32::from(raw)));
+            assert_eq!(e.unknown_enum_values(), 1);
+            // Re-encodes to the same bytes: the raw value is not lost.
+            assert_eq!(e.encode(&PacketMeta::default()).to_vec(), bytes);
+
+            let v = EventView::new(&e, &PacketMeta::default(), Duration::ZERO);
+            let name = format!("UNKNOWN({raw})");
+            assert_eq!(v.code.as_deref(), Some(name.as_str()));
+            assert_eq!(v.text, format!("{name} (value 1.250)"));
+            assert_eq!(v.unknown_enum_values, 1);
+            let json = serde_json::to_value(&v).unwrap();
+            assert_eq!(json["code"], name.as_str());
+            assert_eq!(json["kind"], "INFO");
+        }
+    }
+
+    #[test]
+    fn unknown_event_kind_shows_every_field() {
+        let e = TelemetryEvent {
+            kind: Open::Unknown(42),
+            cmd_seq: 7,
+            value: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(describe_event(&e), "event UNKNOWN(42) (value 2.000)");
+        let v = EventView::new(&e, &PacketMeta::default(), Duration::ZERO);
+        assert_eq!(v.kind, "UNKNOWN(42)");
+        assert_eq!(v.cmd_seq, Some(7));
+        assert_eq!(v.code.as_deref(), Some("NONE"));
+        assert_eq!(v.mode_to.as_deref(), Some("BOOT"));
+    }
+
+    #[test]
+    fn fields_appear_only_for_their_kind() {
+        use hs_msgs::{CommandOpcode, FlightMode, InfoCode};
+        let mode = TelemetryEvent {
+            kind: EventKind::ModeChange.into(),
+            mode_from: FlightMode::Idle.into(),
+            mode_to: FlightMode::Armed.into(),
+            ..Default::default()
+        };
+        let v = EventView::new(&mode, &PacketMeta::default(), Duration::ZERO);
+        assert_eq!(v.mode_to.as_deref(), Some("ARMED"));
+        assert_eq!(
+            (v.code, v.fault, v.cmd_seq, v.nack_reason),
+            (None, None, None, None)
+        );
+        let json = serde_json::to_value(EventView::new(
+            &mode,
+            &PacketMeta::default(),
+            Duration::ZERO,
+        ))
+        .unwrap();
+        assert!(json.get("code").is_none() && json.get("cmd_opcode").is_none());
+
+        let ack = TelemetryEvent {
+            kind: EventKind::CmdAck.into(),
+            cmd_opcode: CommandOpcode::Arm.into(),
+            cmd_seq: 3,
+            ..Default::default()
+        };
+        let v = EventView::new(&ack, &PacketMeta::default(), Duration::ZERO);
+        assert_eq!(v.cmd_opcode.as_deref(), Some("ARM"));
+        assert_eq!((v.code, v.nack_reason, v.mode_to), (None, None, None));
+
+        let info = TelemetryEvent {
+            kind: EventKind::Info.into(),
+            code: InfoCode::Touchdown.into(),
+            ..Default::default()
+        };
+        let v = EventView::new(&info, &PacketMeta::default(), Duration::ZERO);
+        assert_eq!(v.code.as_deref(), Some("TOUCHDOWN"));
+        assert_eq!((v.cmd_seq, v.fault, v.mode_from), (None, None, None));
     }
 
     #[test]
@@ -417,5 +562,6 @@ mod tests {
         assert!(fault_names(0).is_empty());
         assert_eq!(fault_names(0b1), vec!["IMU_INVALID"]);
         assert_eq!(fault_names(1 << 7), vec!["PROPELLANT_LOW"]);
+        assert_eq!(fault_names(1 << 31), vec!["UNKNOWN(32)"]);
     }
 }

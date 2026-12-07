@@ -141,7 +141,7 @@ pub fn messages_hpp(schema: &Schema) -> String {
                 v.name
             );
         }
-        o.push_str("  }\n  return \"?\";\n}\n\n");
+        o.push_str("  }\n  return \"UNKNOWN\";\n}\n\n");
     }
 
     for m in &schema.messages {
@@ -154,6 +154,13 @@ pub fn messages_hpp(schema: &Schema) -> String {
 fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
     let n = &m.name;
     let _ = writeln!(o, "/// {} Link: {}.", m.doc, m.link);
+    if m.is_open() {
+        o.push_str("/// Enum decode: open. decode() keeps an undefined enum value (check it with\n/// is_valid()) instead of returning kBadEnum.\n");
+    } else if m.has_enum() {
+        o.push_str(
+            "/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.\n",
+        );
+    }
     let _ = writeln!(o, "struct {n} {{");
     let _ = writeln!(o, "  static constexpr std::string_view kName = \"{n}\";");
     let _ = writeln!(
@@ -271,10 +278,12 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
                     let ty = prim_type(schema.enum_reprs[*idx]);
                     let en = &schema.enums[*idx].name;
                     let _ = writeln!(o, "  {e} = static_cast<{en}>(wire::get<{ty}>(in, {off}));");
-                    let _ = writeln!(
-                        o,
-                        "  if (!is_valid({e})) {{\n    return DecodeError::kBadEnum;\n  }}"
-                    );
+                    if !m.is_open() {
+                        let _ = writeln!(
+                            o,
+                            "  if (!is_valid({e})) {{\n    return DecodeError::kBadEnum;\n  }}"
+                        );
+                    }
                 }
             }
         }

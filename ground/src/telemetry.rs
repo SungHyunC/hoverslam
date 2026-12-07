@@ -1,5 +1,10 @@
-//! Telemetry ingest: strict decode through `hs-msgs`, per-APID sequence
-//! accounting, link status and event-gap detection.
+//! Telemetry ingest: decode through `hs-msgs`, per-APID sequence accounting,
+//! link status and event-gap detection.
+//!
+//! Framing, CRC and bools are always checked. Enum fields follow each
+//! message's `enum_decode` (docs/icd.md section 7): the downlink messages are
+//! open, so an undefined value (a newer fsw) is kept, shown as `UNKNOWN(n)`
+//! and counted in [`DecodeWarnings`] instead of dropping the packet.
 //!
 //! [`Processor`] is sans-IO: it takes raw datagrams with their receive time and
 //! returns [`Update`]s. The live station and replay feed it identically, so a
@@ -14,7 +19,7 @@ use serde::Serialize;
 use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
 use crate::seq::{SeqStats, SequenceTracker};
 use crate::vehicle::VehicleConfig;
-use crate::view::{EventView, StateView, TruthView, UplinkView};
+use crate::view::{describe_event, EventView, StateView, TruthView, UplinkView};
 
 /// Which socket a datagram came from (or went to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -103,6 +108,22 @@ impl DecodeErrorCounts {
     }
 }
 
+/// Packets that were accepted but carry something this build cannot name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DecodeWarnings {
+    /// Accepted packets with at least one undefined enum value (open messages).
+    pub unknown_enum_packets: u64,
+    /// Undefined enum values in those packets.
+    pub unknown_enum_values: u64,
+}
+
+impl DecodeWarnings {
+    /// Total packets with a warning.
+    pub fn total(&self) -> u64 {
+        self.unknown_enum_packets
+    }
+}
+
 /// Per-APID statistics.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApidStats {
@@ -132,6 +153,8 @@ pub struct LinkStats {
     pub bytes: u64,
     /// Rejections by reason.
     pub rejected: DecodeErrorCounts,
+    /// Accepted packets with decode warnings.
+    pub warnings: DecodeWarnings,
     /// Per-APID accounting.
     pub apids: Vec<ApidStats>,
     /// Gaps in `TelemetryEvent.event_id` (events lost on the link).
@@ -183,6 +206,7 @@ pub struct Processor {
     truth_link: LinkMonitor,
     seq: BTreeMap<u16, (&'static str, SequenceTracker, VecDeque<Duration>)>,
     rejected: DecodeErrorCounts,
+    warnings: DecodeWarnings,
     datagrams: u64,
     bytes: u64,
     last_event_id: Option<u32>,
@@ -212,6 +236,7 @@ impl Processor {
             truth_link: LinkMonitor::new(los_timeout),
             seq: BTreeMap::new(),
             rejected: DecodeErrorCounts::default(),
+            warnings: DecodeWarnings::default(),
             datagrams: 0,
             bytes: 0,
             last_event_id: None,
@@ -223,6 +248,11 @@ impl Processor {
     /// Rejection counters.
     pub fn rejected(&self) -> DecodeErrorCounts {
         self.rejected
+    }
+
+    /// Decode-warning counters.
+    pub fn warnings(&self) -> DecodeWarnings {
+        self.warnings
     }
 
     /// Ingests one datagram received at `rx` on `source`. Appends updates to
@@ -246,6 +276,26 @@ impl Processor {
         if !source.accepts(&packet) {
             self.rejected.unexpected_apid += 1;
             return None;
+        }
+        let unknown = packet.unknown_enum_values();
+        if unknown > 0 {
+            self.warnings.unknown_enum_packets += 1;
+            self.warnings.unknown_enum_values += unknown as u64;
+            // Every event is worth a line; a periodic packet only the first time.
+            let first = self.warnings.unknown_enum_packets == 1;
+            let detail = match &packet {
+                AnyPacket::TelemetryEvent(e) => Some(describe_event(e)),
+                AnyPacket::TelemetryState(s) => first.then(|| format!("mode {}", s.mode)),
+                _ => first.then(String::new),
+            };
+            if let Some(detail) = detail {
+                tracing::warn!(
+                    "{} seq {}: {unknown} undefined enum value(s) kept as UNKNOWN(n) \
+                     (is fsw newer than this hs-ground?): {detail}",
+                    packet.name(),
+                    meta.seq_count,
+                );
+            }
         }
         let apid = hs_msgs::peek_apid(bytes).unwrap_or_default();
         let (_, tracker, times) = self
@@ -321,6 +371,7 @@ impl Processor {
             datagrams: self.datagrams,
             bytes: self.bytes,
             rejected: self.rejected,
+            warnings: self.warnings,
             apids: self
                 .seq
                 .iter()
@@ -380,7 +431,7 @@ mod tests {
     fn event(seq: u16, id: u32) -> Vec<u8> {
         TelemetryEvent {
             event_id: id,
-            kind: EventKind::Info,
+            kind: EventKind::Info.into(),
             ..Default::default()
         }
         .encode(&PacketMeta {
@@ -502,5 +553,53 @@ mod tests {
         let st = p.stats(ms(99 * 20));
         assert_eq!(st.apids[0].rate_hz, 51.0);
         assert_eq!(st.apids[0].name, "TelemetryState");
+    }
+
+    #[test]
+    fn undefined_enum_values_are_kept_and_counted() {
+        use hs_msgs::Open;
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        let e = TelemetryEvent {
+            event_id: 1,
+            kind: EventKind::Info.into(),
+            code: Open::Unknown(10),
+            ..Default::default()
+        };
+        let s = TelemetryState {
+            mode: Open::Unknown(200),
+            ..Default::default()
+        };
+        let meta = PacketMeta::default();
+        assert!(p
+            .ingest(Source::Telemetry, ms(0), &e.encode(&meta), &mut out)
+            .is_some());
+        assert!(p
+            .ingest(Source::Telemetry, ms(1), &s.encode(&meta), &mut out)
+            .is_some());
+        let st = p.stats(ms(2));
+        assert_eq!(st.rejected.total(), 0);
+        assert_eq!(
+            st.warnings,
+            DecodeWarnings {
+                unknown_enum_packets: 2,
+                unknown_enum_values: 2
+            }
+        );
+        let views: Vec<_> = out
+            .iter()
+            .filter_map(|u| match u {
+                Update::Event(v) => Some(v.code.clone()),
+                Update::State(v) => Some(Some(v.mode.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            views,
+            [
+                Some("UNKNOWN(10)".to_owned()),
+                Some("UNKNOWN(200)".to_owned())
+            ]
+        );
     }
 }

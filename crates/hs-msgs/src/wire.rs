@@ -61,7 +61,9 @@ pub enum DecodeError {
     BadDataLength,
     /// CRC trailer mismatch.
     BadCrc,
-    /// An enum field holds an undefined value.
+    /// An enum field of a strict message (`enum_decode = "strict"`, the
+    /// default) holds an undefined value. Open messages keep the value instead
+    /// (see [`Open`]).
     BadEnum,
     /// A bool field holds a value other than 0 or 1.
     BadBool,
@@ -156,6 +158,120 @@ pub trait Message: Sized + Copy + PartialEq + fmt::Debug {
         let meta = check_packet(bytes, Self::PACKET_TYPE, Self::APID, Self::PACKET_SIZE)?;
         let msg = Self::decode_payload(&bytes[HEADER_SIZE..Self::PACKET_SIZE - CRC_SIZE])?;
         Ok((msg, meta))
+    }
+
+    /// Number of enum fields holding a value the schema does not define.
+    /// Always 0 for strict messages, which reject such packets.
+    fn unknown_enum_values(&self) -> usize {
+        0
+    }
+}
+
+/// A generated enum: wire representation and names.
+pub trait WireEnum: Sized + Copy + Eq + Default + fmt::Debug + 'static {
+    /// Unsigned wire type (`repr` in messages.toml).
+    type Repr: Copy + Eq + core::hash::Hash + Default + fmt::Debug + fmt::Display;
+    /// Wire value.
+    fn to_repr(self) -> Self::Repr;
+    /// Variant for a wire value, or `None` if undefined.
+    fn from_repr(value: Self::Repr) -> Option<Self>;
+    /// Name as written in messages.toml.
+    fn name(self) -> &'static str;
+}
+
+/// Enum field of an open message (`enum_decode = "open"` in messages.toml):
+/// a value this build does not define is kept rather than failing the packet,
+/// so a newer sender's code still reaches the operator as `UNKNOWN(n)`.
+#[derive(Clone, Copy)]
+pub enum Open<E: WireEnum> {
+    /// A variant defined in the schema.
+    Known(E),
+    /// Raw wire value that names no variant.
+    Unknown(E::Repr),
+}
+
+impl<E: WireEnum> Open<E> {
+    /// Wraps a wire value; never fails.
+    pub fn from_repr(value: E::Repr) -> Self {
+        E::from_repr(value).map_or(Self::Unknown(value), Self::Known)
+    }
+
+    /// Wire value (raw for `Unknown`), so a packet re-encodes byte for byte.
+    pub fn to_repr(self) -> E::Repr {
+        match self {
+            Self::Known(e) => e.to_repr(),
+            Self::Unknown(r) => r,
+        }
+    }
+
+    /// The variant, or `None` for an undefined value.
+    pub fn known(self) -> Option<E> {
+        match self {
+            Self::Known(e) => Some(e),
+            Self::Unknown(_) => None,
+        }
+    }
+
+    /// True for a defined value.
+    pub fn is_known(self) -> bool {
+        matches!(self, Self::Known(_))
+    }
+
+    /// Variant name, or `None` for an undefined value; `Display` gives `UNKNOWN(n)`.
+    pub fn name(self) -> Option<&'static str> {
+        self.known().map(E::name)
+    }
+}
+
+impl<E: WireEnum> Default for Open<E> {
+    fn default() -> Self {
+        Self::Known(E::default())
+    }
+}
+
+impl<E: WireEnum> From<E> for Open<E> {
+    fn from(e: E) -> Self {
+        Self::Known(e)
+    }
+}
+
+/// Compares wire values, so `Known(e) == Unknown(r)` never holds for a defined `r`.
+impl<E: WireEnum> PartialEq for Open<E> {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_repr() == other.to_repr()
+    }
+}
+
+impl<E: WireEnum> Eq for Open<E> {}
+
+impl<E: WireEnum> core::hash::Hash for Open<E> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.to_repr().hash(state);
+    }
+}
+
+impl<E: WireEnum> PartialEq<E> for Open<E> {
+    fn eq(&self, other: &E) -> bool {
+        self.known() == Some(*other)
+    }
+}
+
+impl<E: WireEnum> fmt::Debug for Open<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(e) => fmt::Debug::fmt(e, f),
+            Self::Unknown(r) => write!(f, "Unknown({r})"),
+        }
+    }
+}
+
+/// Variant name, or `UNKNOWN(n)` with the decimal wire value.
+impl<E: WireEnum> fmt::Display for Open<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(e) => f.write_str(e.name()),
+            Self::Unknown(r) => write!(f, "UNKNOWN({r})"),
+        }
     }
 }
 

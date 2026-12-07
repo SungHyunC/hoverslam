@@ -260,16 +260,17 @@ impl FakeVehicle {
         reason: NackReason,
     ) {
         self.event(TelemetryEvent {
-            kind,
+            kind: kind.into(),
             severity: if kind == EventKind::CmdAck {
                 Severity::Info
             } else {
                 Severity::Warning
-            },
+            }
+            .into(),
             cmd_seq,
-            cmd_opcode: opcode,
-            cmd_source: source,
-            nack_reason: reason,
+            cmd_opcode: opcode.into(),
+            cmd_source: source.into(),
+            nack_reason: reason.into(),
             ..Default::default()
         });
     }
@@ -281,14 +282,15 @@ impl FakeVehicle {
         let from = self.mode;
         self.mode = to;
         self.event(TelemetryEvent {
-            kind: EventKind::ModeChange,
+            kind: EventKind::ModeChange.into(),
             severity: if to == FlightMode::Abort {
                 Severity::Error
             } else {
                 Severity::Info
-            },
-            mode_from: from,
-            mode_to: to,
+            }
+            .into(),
+            mode_from: from.into(),
+            mode_to: to.into(),
             ..Default::default()
         });
     }
@@ -381,9 +383,9 @@ impl FakeVehicle {
         let met_us = self.met_us();
         if self.cycle == u64::from(BOOT_CYCLES) {
             self.event(TelemetryEvent {
-                kind: EventKind::Info,
-                severity: Severity::Info,
-                code: InfoCode::BootComplete,
+                kind: EventKind::Info.into(),
+                severity: Severity::Info.into(),
+                code: InfoCode::BootComplete.into(),
                 ..Default::default()
             });
             self.set_mode(FlightMode::Idle);
@@ -546,7 +548,7 @@ impl FakeVehicle {
             0
         };
         let s = TelemetryState {
-            mode: self.mode,
+            mode: self.mode.into(),
             active_faults: faults,
             position_est_m: [self.xy[0] as f32, self.xy[1] as f32, self.z as f32],
             velocity_est_mps: [self.vxy[0] as f32, self.vxy[1] as f32, self.vz as f32],
@@ -651,7 +653,7 @@ pub async fn run(
 
 fn is_uplink_answer(packet: &[u8]) -> bool {
     TelemetryEvent::decode(packet).is_ok_and(|(e, _)| {
-        matches!(e.kind, EventKind::CmdAck | EventKind::CmdNack)
+        matches!(e.kind.known(), Some(EventKind::CmdAck | EventKind::CmdNack))
             && e.cmd_source == CommandSource::Uplink
     })
 }
@@ -708,8 +710,9 @@ mod tests {
             for p in v.step() {
                 let (p, _) = decode_any(&p).unwrap();
                 if let AnyPacket::TelemetryState(s) = p {
-                    if modes.last() != Some(&s.mode) {
-                        modes.push(s.mode);
+                    let mode = s.mode.known().unwrap();
+                    if modes.last() != Some(&mode) {
+                        modes.push(mode);
                     }
                     if s.mode == FlightMode::Hover {
                         // Base altitude from the telemetry itself, as the ground computes it.

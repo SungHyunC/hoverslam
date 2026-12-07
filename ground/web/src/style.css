@@ -61,6 +61,7 @@ td.num, th.num { text-align: right; }
 tr.sev-WARNING td { color: var(--warn); }
 tr.sev-ERROR td, tr.sev-CRITICAL td { color: var(--bad); }
 tr.sev-DEBUG td { color: var(--muted); }
+tr.sev-UNKNOWN td { color: var(--warn); font-style: italic; }
 .st-ACKED { color: var(--ok); }
 .st-NACKED, .st-TIMED_OUT { color: var(--bad); }
 .st-PENDING, .st-SUPERSEDED, .st-UNKNOWN { color: var(--warn); }

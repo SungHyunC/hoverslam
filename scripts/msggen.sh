@@ -3,4 +3,4 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 cd "$REPO_ROOT"
-cargo run --quiet --locked -p msggen -- "$@"
+cargo run --quiet --locked -p msggen -- --root "$REPO_ROOT" "$@"

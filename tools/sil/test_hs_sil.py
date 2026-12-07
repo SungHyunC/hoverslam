@@ -29,12 +29,12 @@ REPO = Path(__file__).resolve().parents[2]
 
 # Verbatim tail of a real `hs-fsw --sequence config/sequences/hover_demo.toml` run.
 FSW_STDOUT = """\
-hs-fsw 0.2.0 protocol 1 schema 0xc7b1bb89d0c1c437
+hs-fsw 0.2.0 protocol 2 schema 0x67b3b36258197d10
 vehicle hopper-1: dry 800 kg, propellant 400 kg, max thrust 20000 N
-sequence: 2 commands, port base 48100
-waiting for SimHello on 127.0.0.1:48100
+sequence: 2 commands, port base 41000
+waiting for SimHello on 127.0.0.1:41000
 hs-fsw: exit 0, final mode LANDED
-  cycles 3919, exec time mean 28.7 us, p50 <= 28 us, p99 <= 46 us, p99.9 <= 109 us, max 215 us, overruns 0
+  cycles 3919, exec time mean 27.9 us, p50 <= 27 us, p99 <= 42 us, p99.9 <= 86 us, max 128 us, overruns 0
   telemetry 1960, events 12, commands 0, decode errors 0, duplicate frames 0, stale 0, gaps 0, events dropped 0
 """
 
@@ -89,11 +89,11 @@ class ParseFswOutput(unittest.TestCase):
                 "exit_code": 0,
                 "final_mode": "LANDED",
                 "cycles": 3919,
-                "exec_mean_us": 28.7,
-                "exec_p50_us": 28,
-                "exec_p99_us": 46,
-                "exec_p999_us": 109,
-                "exec_max_us": 215,
+                "exec_mean_us": 27.9,
+                "exec_p50_us": 27,
+                "exec_p99_us": 42,
+                "exec_p999_us": 86,
+                "exec_max_us": 128,
                 "overruns": 0,
             },
         )
@@ -114,7 +114,7 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(m["hover_error_settled_max_m"], 0.048)
         self.assertEqual(m["touchdown_vertical_mps"], 0.509)
         self.assertAlmostEqual(m["touchdown_tilt_deg"], 0.0642, places=4)
-        self.assertEqual(m["exec_p999_us"], 109)
+        self.assertEqual(m["exec_p999_us"], 86)
         self.assertEqual(m["propellant_used_kg"], 154.87)
         self.assertEqual(r["name"], "seed-0007")
 
@@ -160,7 +160,7 @@ class AggregateAndReport(unittest.TestCase):
         ]
         agg = hs_sil.aggregate(runs)
         self.assertEqual((agg["runs"], agg["passed"], agg["failed"]), (3, 2, 1))
-        self.assertEqual(agg["stats"]["exec_max_us"], {"n": 2, "min": 215, "median": 257.5, "max": 300})
+        self.assertEqual(agg["stats"]["exec_max_us"], {"n": 2, "min": 128, "median": 214, "max": 300})
         report = {
             "config": {"scenario": "s.toml", "sequence": "q.toml", "jobs": 2, "max_overruns": None},
             "wall_time_s": 1.0,
@@ -170,7 +170,7 @@ class AggregateAndReport(unittest.TestCase):
         md = hs_sil.render_markdown(report)
         self.assertIn("**2 of 3 runs passed.**", md)
         self.assertIn("| 3 | **FAIL**: hs-sim exit 6; hs-fsw exit 4;", md)
-        self.assertIn("| fsw cycle time, max | 215 µs | 258 µs | 300 µs |", md)
+        self.assertIn("| fsw cycle time, max | 128 µs | 214 µs | 300 µs |", md)
 
 
 FAKE_FSW = """\

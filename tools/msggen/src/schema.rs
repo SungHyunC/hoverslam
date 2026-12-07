@@ -57,6 +57,8 @@ pub struct RawMessage {
     pub packet_type: String,
     pub link: String,
     pub doc: String,
+    /// `"strict"` (default) or `"open"`; see [`EnumDecode`].
+    pub enum_decode: Option<String>,
     pub fields: Vec<RawField>,
 }
 
@@ -174,6 +176,26 @@ pub enum PacketType {
     Tc,
 }
 
+/// How a decoder treats an enum field whose wire value names no variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumDecode {
+    /// Reject the whole packet (`BadEnum`). Required for every message that
+    /// drives behaviour: telecommands and the sim <-> fsw lockstep.
+    Strict,
+    /// Keep the raw value and decode the rest of the packet. Only for
+    /// telemetry whose consumer displays it (ground station).
+    Open,
+}
+
+impl EnumDecode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Open => "open",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Message {
     pub name: String,
@@ -181,6 +203,7 @@ pub struct Message {
     pub packet_type: PacketType,
     pub link: String,
     pub doc: String,
+    pub enum_decode: EnumDecode,
     pub fields: Vec<Field>,
     pub payload_size: usize,
 }
@@ -188,6 +211,16 @@ pub struct Message {
 impl Message {
     pub fn packet_size(&self) -> usize {
         OVERHEAD + self.payload_size
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.enum_decode == EnumDecode::Open
+    }
+
+    pub fn has_enum(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|f| matches!(f.scalar, Scalar::Enum(_)))
     }
 }
 
@@ -326,6 +359,19 @@ impl Schema {
                 "tc" => PacketType::Tc,
                 other => bail!("{}: packet_type must be tm or tc, got `{other}`", m.name),
             };
+            let enum_decode = match m.enum_decode.as_deref() {
+                None | Some("strict") => EnumDecode::Strict,
+                Some("open") => EnumDecode::Open,
+                Some(other) => bail!(
+                    "{}: enum_decode must be strict or open, got `{other}`",
+                    m.name
+                ),
+            };
+            ensure!(
+                !(enum_decode == EnumDecode::Open && packet_type == PacketType::Tc),
+                "{}: a telecommand drives behaviour, its enums must decode strict",
+                m.name
+            );
             let mut fields = Vec::new();
             let mut offset = 0;
             let mut field_names = BTreeSet::new();
@@ -383,12 +429,19 @@ impl Schema {
                 "{}: packet larger than 1024 bytes",
                 m.name
             );
+            ensure!(
+                enum_decode == EnumDecode::Strict
+                    || fields.iter().any(|f| matches!(f.scalar, Scalar::Enum(_))),
+                "{}: enum_decode = \"open\" on a message without enum fields",
+                m.name
+            );
             messages.push(Message {
                 name: m.name,
                 apid: m.apid,
                 packet_type,
                 link: m.link,
                 doc: m.doc,
+                enum_decode,
                 fields,
                 payload_size: offset,
             });
@@ -422,6 +475,11 @@ impl Schema {
                 PacketType::Tc => "tc",
             };
             s.push_str(&format!("message {}:{:#05x}:{}", m.name, m.apid, pt));
+            // Strict is the original behaviour and adds nothing, so schemas
+            // without open messages keep their hash.
+            if m.is_open() {
+                s.push_str(":enum_decode=open");
+            }
             for f in &m.fields {
                 s.push_str(&format!(" {}:{}", f.name, self.type_name(f)));
             }
@@ -525,6 +583,37 @@ fields = [
         let dup = format!("{MINI}{}", block.replace("Ping", "Pong"));
         let err = Schema::parse(&dup).unwrap_err();
         assert!(format!("{err:#}").contains("duplicate APID"), "{err:#}");
+    }
+
+    fn with_policy(text: &str, policy: &str) -> String {
+        text.replace(
+            "link = \"x\"",
+            &format!("link = \"x\"\nenum_decode = \"{policy}\""),
+        )
+    }
+
+    #[test]
+    fn enum_decode_policy() {
+        let strict = Schema::parse(MINI).unwrap();
+        assert_eq!(strict.messages[0].enum_decode, EnumDecode::Strict);
+        let explicit = Schema::parse(&with_policy(MINI, "strict")).unwrap();
+        assert_eq!(explicit.hash, strict.hash);
+
+        let tm = MINI.replace("\"tc\"", "\"tm\"");
+        let open = Schema::parse(&with_policy(&tm, "open")).unwrap();
+        assert_eq!(open.messages[0].enum_decode, EnumDecode::Open);
+        assert_ne!(open.hash, Schema::parse(&tm).unwrap().hash);
+
+        let err = Schema::parse(&with_policy(MINI, "open")).unwrap_err();
+        assert!(format!("{err:#}").contains("telecommand"), "{err:#}");
+        let err = Schema::parse(&with_policy(MINI, "lax")).unwrap_err();
+        assert!(format!("{err:#}").contains("strict or open"), "{err:#}");
+        let no_enum = tm.replace("  { name = \"m\", type = \"Mode\", doc = \"\" },\n", "");
+        let err = Schema::parse(&with_policy(&no_enum, "open")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("without enum fields"),
+            "{err:#}"
+        );
     }
 
     #[test]

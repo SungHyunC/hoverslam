@@ -174,7 +174,8 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // IMU lost in flight: from now on the gimbal stays centred (see control()).
   const bool imu_invalid = faults_.active(msgs::FaultCode::kImuInvalid);
   if (imu_invalid && !imu_degraded_ && airborne) {
-    events_.info(msgs::InfoCode::kImuDegraded, msgs::Severity::kCritical, static_cast<float>(height));
+    events_.info(msgs::InfoCode::kImuDegraded, msgs::Severity::kCritical,
+                 static_cast<float>(height));
   }
   imu_degraded_ = imu_invalid && (airborne || imu_degraded_);
 
@@ -208,7 +209,8 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   if (entered) {
     if (mode == FlightMode::kLanded) {
       events_.info(msgs::InfoCode::kTouchdown, msgs::Severity::kInfo, static_cast<float>(vz));
-      events_.info(msgs::InfoCode::kEngineCutoff, msgs::Severity::kInfo, static_cast<float>(height));
+      events_.info(msgs::InfoCode::kEngineCutoff, msgs::Severity::kInfo,
+                   static_cast<float>(height));
     }
     if (mode == FlightMode::kHover) {
       events_.info(msgs::InfoCode::kHoverStart, msgs::Severity::kInfo,

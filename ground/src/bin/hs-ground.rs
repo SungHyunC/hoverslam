@@ -194,16 +194,22 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             web,
         } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle).await,
         Mode::ExportCsv { file, out_dir } => {
-            let records = RecordReader::open(&file)?.read_all()?;
+            let reader = RecordReader::open(&file)?;
+            if let Some(notice) = reader.schema_notice(&file) {
+                eprintln!("warning: {notice}");
+            }
+            let records = reader.read_all()?;
             let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
-                "{}: {} states, {} events, {} truth, {} uplink, {} rejected -> {}",
+                "{}: {} states, {} events, {} truth, {} uplink, {} rejected, \
+                 {} unknown enum values -> {}",
                 file.display(),
                 s.states,
                 s.events,
                 s.truths,
                 s.uplinks,
                 s.rejected,
+                s.unknown_enum_values,
                 out_dir.display()
             );
             Ok(ExitCode::SUCCESS)
@@ -395,12 +401,8 @@ async fn replay_mode(
     vehicle: VehicleConfig,
 ) -> anyhow::Result<ExitCode> {
     let reader = RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
-    if reader.header().schema_hash != hs_msgs::SCHEMA_HASH {
-        tracing::warn!(
-            "recording schema 0x{:016X} differs from this build 0x{:016X}; packets may be rejected",
-            reader.header().schema_hash,
-            hs_msgs::SCHEMA_HASH
-        );
+    if let Some(notice) = reader.schema_notice(file) {
+        tracing::warn!("{notice}");
     }
     let records = reader.read_all()?;
     let span = records

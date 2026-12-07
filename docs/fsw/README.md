@@ -82,7 +82,7 @@ lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED.
 
-**Tests**: 171 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Tests**: 174 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
 and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
 version) reports nothing with `fsw/.clang-tidy`.

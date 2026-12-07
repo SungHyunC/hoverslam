@@ -7,7 +7,8 @@ import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
 import { Series } from "./series";
-import { MODE_COLORS, ModeTimeline } from "./timeline";
+import { isKnownMode, modeColor, severityClass } from "./names";
+import { ModeTimeline } from "./timeline";
 import type {
   CommandMsg,
   CommandRecord,
@@ -161,7 +162,7 @@ function renderState(): void {
   if (!s) return;
   const mode = $("flight-mode");
   mode.textContent = s.mode;
-  mode.style.background = MODE_COLORS[s.mode];
+  mode.style.background = modeColor(s.mode);
   mode.style.color = "#0d1117";
   $("met").textContent = `${fmt(s.met_s, 2)} s`;
   $("ro-alt").textContent = `${fmt(s.altitude_m)} m`;
@@ -182,11 +183,11 @@ function onEvent(e: EventMsg): void {
   seenEvents.add(key);
   const body = $("events").querySelector("tbody") as HTMLElement;
   const tr = document.createElement("tr");
-  tr.className = `sev-${e.severity}`;
+  tr.className = `sev-${severityClass(e.severity)}`;
   tr.innerHTML = `<td class="num">${fmt(e.met_s, 2)}</td><td>${esc(e.severity)}</td><td>${esc(e.text)}</td>`;
   body.prepend(tr);
   while (body.childElementCount > MAX_EVENTS) body.lastElementChild?.remove();
-  if (e.kind === "MODE_CHANGE") timeline.add(e.mode_to, e.met_s);
+  if (e.kind === "MODE_CHANGE" && e.mode_to) timeline.add(e.mode_to, e.met_s);
 }
 
 function linkBadge(state: LinkState): void {
@@ -223,6 +224,7 @@ function onStats(s: StatsMsg): void {
       <div><span>packet loss</span><b>${lossPct.toFixed(2)} %</b></div>
       <div><span>datagrams</span><b>${s.datagrams}</b></div>
       <div><span>rejected</span><b>${rejected} (CRC ${r.bad_crc})</b></div>
+      <div><span>unknown enum values</span><b>${s.warnings.unknown_enum_values} in ${s.warnings.unknown_enum_packets} pkts</b></div>
       <div><span>events lost (link)</span><b>${s.events_lost}</b></div>
       <div><span>events dropped (fsw)</span><b>${s.events_dropped_onboard}</b></div>
       <div><span>sim truth</span><b>${s.truth.state}</b></div>
@@ -294,7 +296,7 @@ function updateButtons(): void {
     b.disabled = !uplink;
     // Highlight what the current mode accepts; others can still be sent and
     // will be nacked by fsw (INVALID_IN_MODE).
-    b.classList.toggle("valid", !!lastState && op !== "NOOP" && op !== "ABORT" && VALID_IN[op].includes(lastState.mode));
+    b.classList.toggle("valid", !!lastState && op !== "NOOP" && op !== "ABORT" && isKnownMode(lastState.mode) && VALID_IN[op].includes(lastState.mode));
   });
 }
 

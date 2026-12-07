@@ -12,6 +12,15 @@ export type FlightMode =
   | "LANDED"
   | "ABORT";
 
+export type Severity = "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+
+/**
+ * An enum name as hs-ground sends it: a defined name, or "UNKNOWN(n)" for a
+ * value this build does not define (docs/icd.md section 7; n is the decimal
+ * wire value). See names.ts for the display fallbacks.
+ */
+export type WireName<T extends string> = T | `UNKNOWN(${number})`;
+
 export const FLIGHT_MODES: readonly FlightMode[] = [
   "BOOT",
   "IDLE",
@@ -39,8 +48,9 @@ export interface Attitude {
 
 export interface StateMsg extends Header {
   type: "state";
-  mode: FlightMode;
+  mode: WireName<FlightMode>;
   active_faults: number;
+  /** Fault names; "UNKNOWN(code)" for a set bit with no defined fault. */
   faults: string[];
   /** Base altitude above the pad (ICD section 1); 0 on the pad. */
   altitude_m: number;
@@ -63,21 +73,30 @@ export interface StateMsg extends Header {
   events_dropped: number;
 }
 
+/** Kind-specific fields are present only for the kinds they belong to. */
 export interface EventMsg extends Header {
   type: "event";
   event_id: number;
   kind: string;
-  severity: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+  severity: WireName<Severity>;
   text: string;
-  mode_from: FlightMode;
-  mode_to: FlightMode;
-  cmd_seq: number;
-  cmd_opcode: string;
-  cmd_source: string;
-  nack_reason: string;
-  /** INFO code name (docs/icd.md 7.1), "NONE" for other kinds; `text` already includes it. */
-  code: string;
+  /** MODE_CHANGE only. */
+  mode_from?: WireName<FlightMode>;
+  /** MODE_CHANGE only. */
+  mode_to?: WireName<FlightMode>;
+  /** FAULT_RAISED / FAULT_CLEARED only. */
+  fault?: string;
+  /** CMD_ACK / CMD_NACK only. */
+  cmd_seq?: number;
+  cmd_opcode?: string;
+  cmd_source?: string;
+  /** CMD_NACK only. */
+  nack_reason?: string;
+  /** INFO only: code name (docs/icd.md 7.1); `text` already includes it. */
+  code?: string;
   value: number;
+  /** Enum fields holding a value hs-ground does not define. */
+  unknown_enum_values: number;
 }
 
 export interface TruthMsg extends Header {
@@ -138,6 +157,11 @@ export interface StatsMsg {
     bad_crc: number;
     bad_value: number;
     unexpected_apid: number;
+  };
+  /** Accepted packets carrying UNKNOWN(n) enum values. */
+  warnings: {
+    unknown_enum_packets: number;
+    unknown_enum_values: number;
   };
   apids: ApidStats[];
   events_lost: number;

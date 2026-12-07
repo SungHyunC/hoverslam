@@ -13,7 +13,13 @@
 #   CCSDS primary header (6 B) | time secondary header (16 B) | payload | CRC-16/CCITT-FALSE (2 B)
 #   All multi-byte fields are big-endian. Floats are IEEE-754 binary32/binary64.
 #   bool is one byte, 0 or 1; anything else is a decode error.
-#   Enums are encoded as their `repr` integer; unknown values are a decode error.
+#   Enums are encoded as their `repr` integer. What a decoder does with an
+#   undefined value is the message's `enum_decode` (docs/icd.md section 7):
+#     "strict" (default): the packet is rejected (BadEnum). Every message that
+#                drives behaviour: telecommands and the sim <-> fsw lockstep.
+#     "open":   the raw value is kept and the rest decodes; the receiver shows
+#                it as UNKNOWN(n). Only telemetry that the ground displays.
+#   msggen refuses "open" on a telecommand or on a message without enum fields.
 #
 # Field types: u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool, an enum name, or a
 # fixed array of a scalar type written as "f64[3]".
@@ -284,6 +290,7 @@ name = "TelemetryState"
 apid = 0x100
 packet_type = "tm"
 link = "fsw -> ground (downlink)"
+enum_decode = "open"
 doc = "Periodic vehicle state at 50 Hz (every 2nd fsw cycle)."
 fields = [
   { name = "mode", type = "FlightMode", doc = "Current flight mode." },
@@ -310,6 +317,7 @@ name = "TelemetryEvent"
 apid = 0x101
 packet_type = "tm"
 link = "fsw -> ground (downlink)"
+enum_decode = "open"
 doc = "Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` are zero."
 fields = [
   { name = "event_id", type = "u32", doc = "Monotonic event counter since boot (gap = lost event)." },

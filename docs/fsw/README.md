@@ -212,14 +212,15 @@ change is in the estimator, which PR #13 replaces, so it is a follow-up after #1
 
 **Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
 within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
-constraint they break, and closed-loop diverts on the test plant arriving within 0.8 m and
-0.21 m/s. Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
+constraint they break, and closed-loop diverts on the test plant arriving within 0.31 m and
+0.21 m/s (one dispersed case at 0.56 m/s, guidance.md). Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
 [guidance.md](guidance.md).
 
-**Tests**: TESTCOUNT CTest cases (GoogleTest, the allocation test binary, `--help` and
-`--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
-and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI
-version) reports nothing with the repository's `.clang-tidy`.
+**Tests**: 276 CTest cases (GoogleTest, the allocation test binary, `--help` and
+`--dry-run` smoke tests, and the UDP SIL smoke test); the two `GuidanceSearchSurvey` grids
+are disabled. They pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
+g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI version) reports nothing with the
+repository's `.clang-tidy`.
 
 ## Architecture
 
@@ -368,7 +369,7 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
 
 | Tests | File |
 |---|---|
-| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
+| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules (with the filter's own INVALID in TERMINAL_DESCENT: the fallback descent to touchdown), IMU loss by phase, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
 | `GuidanceTracking.*`: the divert alone, and why each tracker workaround is needed | `fsw/tests/test_guidance_tracking.cpp` |
 | `ModeMachineTest.*`: the command matrix with DIVERT and TERMINAL_DESCENT, the DIVERT transitions | `fsw/tests/test_flight_mode_machine.cpp` |
 | `ExecutiveTest.UnknownOpcode...`: the UNKNOWN_OPCODE nack | `fsw/tests/test_executive.cpp` |
@@ -384,12 +385,15 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   GNSS-driven observer (Estimation). That is enough to keep a descent from a hover upright
   (`ClosedLoop.ImuLoss*`), not to fly the tilt that would cancel a divert's horizontal
   velocity, so the ABORT descent reaches the ground still moving sideways (the review
-  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s). `LandAt.ImuLossMidDivertOutcomes` pins the outcomes for an IMU lost at
-  LAND_AT + 3, 6, 9 and 12 s (seed 3, wind (2, 1) m/s): HARD_IMPACT 44.7, 22.2 and 5.4 m
-  from TP-1 for the first three, while the vehicle is still fast, and LANDED 0.1 m from it
-  for the last, lost in TERMINAL_DESCENT over the pad. A redundant IMU (or an attitude
-  source independent of it) is stage-3 work; until then an IMU loss mid-divert is a hard
-  landing.
+  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s).
+  `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
+  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.8 s after LAND_AT). Lost 9, 6 and 3 s
+  before it, in DIVERT, the vehicle lands hard 47.7, 17.3 and 1.8 m from TP-1. Lost 3 and
+  5 s after it, settled over the pad, it lands 0.29 and 0.08 m from the centre. From the
+  last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
+  divert: touchdowns there measured up to 0.62 m/s lateral, and either outcome occurs. A
+  redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
+  IMU loss mid-divert is a hard landing.
 * **IMU loss with a lateral CoM offset of 7–10 mm or more does not land** (stage 1 and
   LAND_AT alike, on `main` too; see "IMU loss with a lateral CoM offset" above). The
   follow-up, after PR #13 replaces the estimator: seed the IMU-free model's
@@ -448,6 +452,15 @@ What it does is specified in docs/nav.md; in short:
   velocity to that fix), after 20 rejected altimeter samples in a row (the next fix resets),
   or after 10 frames without a usable IMU sample. A reset is confirmed by 3 accepted fixes
   and refused by a rejected fix or altimeter sample, after which the next fix resets again.
+* **Overconfident under sensor biases.** The filter has no states for GNSS or altimeter
+  biases. On the sim's `hover_dispersed` scenario, whose dispersion draw includes both, the
+  vehicle flies fine (seeds 1 to 10 all land within the limits, every frame NOMINAL, no
+  reset), but the filter is confidently wrong by the bias: `tools/nav/check_flight.py` fails
+  all 10 flights, with a pooled mean NEES of 258 (bound [5.5, 13]; 37 to 475 per flight), 73
+  to 94 % of frames above the 99.9 % chi-square bound, and an RMS position error of 0.11 to
+  0.66 m (nav.md §11.2, "Which flights the check can pass"). The 19-state filter, which adds
+  GNSS position and altimeter bias states, addresses it; until then the flight check runs on
+  the nominal hover only.
 
 How it is written (`fsw/src/nav/nav_filter.cpp`): it agrees with the Python reference and
 the Rust filter to the bit on every log tried, so it follows nav.md §8 to the letter. All
@@ -497,12 +510,15 @@ and about twice that when it fuses a GNSS fix (Measured results).
   The gates stay on through an IMU dropout shorter than the `IMU_INVALID` persistence, which
   the backup coasts through on the actuator model
   (`ClosedLoop.ABadFixInAShortImuDropoutIsGatedByTheBackup`). Once `IMU_INVALID` is active
-  they are off: there is nothing to coast on, and the IMU-loss descent takes GNSS and the
-  altimeter as stage 1 did. The thresholds are loose for nominal flight:
+  they are off: there is nothing to coast on, and the fallback descent without the IMU takes
+  GNSS and the altimeter as stage 1 did. The thresholds are loose for nominal flight:
   over the 10 SIL seeds the gates reject nothing (GNSS d² at most 21.3 over 392 fixes per
   flight, altimeter d² at most 16.2 over about 3,920 samples), and in the fault flights the
   (15, 0, 8) m receiver jump reaches d² ≈ 1,100 and the 8 m altimeter offset d² ≈ 155,000.
-  Flights with a divert do not exist yet in fsw, so the gates are not measured there.
+  In 12 LAND_AT flights to TP-1 on the test plant (seeds 1 to 10 with a (2, 1) m/s wind,
+  and two other seeds and winds) they reject nothing either: GNSS d² at most 22.5 and
+  altimeter d² at most 19.9 over the whole flight, and the backup's horizontal error during
+  DIVERT and TERMINAL_DESCENT is at most 0.43 m (the filter's 0.17 m).
 * Known limits: no gyro or accelerometer bias states (the configured instabilities are
   1e-5 rad/s and 1e-4 m/s²; the filter has them). Both estimators take the ground as the
   plane z = 0, and yaw is unobservable to both and uncontrolled (a single gimbal has no

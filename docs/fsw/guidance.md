@@ -362,25 +362,35 @@ loop that needs about 0.7 s to follow a new direction. Three settings bridge the
 test below flies two divert scenarios (50 m east with noise and a 3.6 m/s wind against the
 divert; diagonal, noise-free) with one workaround removed and compares them with the
 shipped configuration (`fsw/tests/test_guidance_tracking.cpp`, with the flight's own plan
-limits from `land_at_config`: the 0.42–0.85 plan band and the 875 kg floor):
+limits from `land_at_config`: the 0.42–0.85 plan band and the 875 kg floor), on fsw's
+navigation filter:
 
 | Configuration | Max tracking error | Arrival speed at the gate | Hold error after arrival | Max tilt |
 |---|---|---|---|---|
-| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.24 / 1.17 m | 0.13 / 0.12 m/s | 0.58 / 0.58 m | 15.3° / 14.4° |
-| No rate limit | 2.87 / 2.73 m | 0.53 / 0.50 m/s | 1.47 / 1.38 m | 16.0° / 15.9° |
-| No thrust lead | 1.25 / 1.24 m | 0.45 / 0.38 m/s | 1.29 / 1.30 m | 15.5° / 14.6° |
-| Plan tilt 12° | 1.56 / 1.52 m | 0.20 / 0.17 m/s | 1.13 / 1.17 m | 15.6° / 14.9° |
-| Plan tilt 16° (no margin) | 2.85 / 2.63 m | 0.67 / 0.59 m/s | 1.56 / 1.04 m | 18.5° / 17.8° |
+| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.28 / 1.17 m | 0.18 / 0.21 m/s | 0.27 / 0.23 m | 15.3° / 14.4° |
+| No rate limit | 2.95 / 2.73 m | 0.44 / 0.45 m/s | 0.41 / 0.40 m | 15.9° / 15.9° |
+| No thrust lead | 1.29 / 1.24 m | 0.41 / 0.39 m/s | 0.68 / 0.72 m | 15.5° / 14.6° |
+| Plan tilt 12° | 1.62 / 1.52 m | 0.22 / 0.50 m/s | 0.80 / 1.01 m | 15.6° / 14.9° |
+| Plan tilt 16° (no margin) | 2.79 / 2.63 m | 0.92 / 0.67 m/s | 0.42 / 0.30 m | 16.3° / 16.0° |
 
 * **Thrust-direction rate limit, 2 m/s³** (`WithoutTheJerkLimitThePlanCannotBeFollowed`):
   without it the optimum swings the thrust faster than the vehicle can turn; the tracking
-  error more than doubles and the vehicle reaches the gate at the gate's capture speed.
+  error more than doubles and the vehicle reaches the gate 2.1–2.4 times as fast.
 * **0.7 s horizontal thrust lead** (`WithoutTheThrustLeadTheVehicleOvershootsTheGate`):
-  without it the braking tilt comes late; the arrival speed is about three times higher and
-  the vehicle overshoots the gate by twice as much.
+  without it the braking tilt comes late; the arrival speed is about twice as high and the
+  vehicle overshoots the gate by 2.5–3 times as much.
 * **10° plan tilt under a 16° tracker tilt** (`ThePlanNeedsTiltMarginBelowTheTracker`): with
-  less margin the tracker has no tilt left to correct the lag; at 16° the vehicle tilts to
-  17.8–18.5°, 2° from the ATTITUDE_LIMIT fault, and one re-plan per flight is rejected.
+  less margin the tracker has no tilt left to correct the lag; at 16° the tracking error
+  more than doubles and one re-plan per flight is rejected.
+
+**What the filter changed.** These numbers were first measured on the stage-1 estimator,
+which flew stage 2 until the navigation filter replaced it (docs/fsw/README.md,
+Estimation). On the filter the shipped configuration holds the gate better (hold error
+0.23–0.27 m, was 0.58 m) and arrives slightly faster (0.18–0.21 m/s, was 0.12–0.13 m/s).
+The workarounds still matter, but less: without the rate limit or the lead the arrival is
+about twice as fast rather than three to four times (the tests now require 1.5 times), and
+the 16° plan peaks at 16.0–16.3° instead of 17.8–18.5°, so that test checks the rejected
+re-plan instead of the tilt beyond 17°.
 
 ## LAND_AT in the flight computer
 
@@ -558,27 +568,33 @@ which constraint the target breaks, so the reason carries both bits.
 velocities to 20 m/s, 820–1200 kg so some start below the reserve, random initial thrust):
 no NaN, every plan within the work bound, and every feasible plan meets every constraint.
 
-**Closed loop** (`GuidanceTracking.*`, `fsw/tests/test_guidance_tracking.cpp`). The stage-1
-flight computer flies ARM, LAUNCH to 20 m and 3 s of HOVER on the 6-DOF test plant. Then a
-divert to a gate 8 m above a pad 50 m away runs with fsw's estimator, mass model and attitude
-controller, `DivertGuidance` and `PlanTracker`:
+**Closed loop** (`GuidanceTracking.*`, `fsw/tests/test_guidance_tracking.cpp`). The flight
+computer flies ARM, LAUNCH to 20 m and 3 s of HOVER on the 6-DOF test plant. Then a divert to
+a gate 8 m above a pad 50 m away runs with fsw's estimator (the navigation filter, a copy
+stepped on the same frames), mass model and attitude controller, `DivertGuidance` and
+`PlanTracker`:
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) | Throttle-saturated cycles |
 |---|---|---|---|---|---|---|---|---|
-| Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.59 m / 0.09 m | 0.13 m/s | 15.2° | 0.60 m | 4 (0) | 159 |
-| Sensor noise, 3.6 m/s wind | 11.09 s / 49.8 kg | 54.8 kg | 0.57 m / 0.10 m | 0.13 m/s | 15.3° | 0.58 m | 4 (0) | 150 |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.00 s / 49.3 kg | 55.5 kg | 0.49 m / 0.09 m | 0.15 m/s | 14.2° | 0.51 m | 4 (0) | 37 |
-| 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.42 s / 42.7 kg | 47.0 kg | 0.75 m / 0.04 m | 0.20 m/s | 15.9° | 0.75 m | 4 (0) | 21 |
-| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.66 m / 0.04 m | 0.21 m/s | 15.3° | 0.66 m | 4 (0) | 21 |
+| Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.19 m / 0.08 m | 0.21 m/s | 15.2° | 0.25 m | 4 (0) | 163 |
+| Sensor noise, 3.6 m/s wind | 11.09 s / 49.8 kg | 54.9 kg | 0.22 m / 0.10 m | 0.18 m/s | 15.3° | 0.27 m | 4 (0) | 155 |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.01 s / 49.3 kg | 58.7 kg | 0.03 m / 0.30 m | 0.56 m/s | 14.2° | 0.34 m | 4 (0) | 79 |
+| 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.43 s / 42.7 kg | 47.0 kg | 0.31 m / 0.02 m | 0.19 m/s | 15.6° | 0.32 m | 4 (0) | 17 |
+| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.24 m / 0.02 m | 0.17 m/s | 15.1° | 0.25 m | 4 (0) | 17 |
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
-within −10 %/+15 % of the first plan. These flights run with the gimbal trim off
-(docs/fsw/README.md, "Gimbal trim"): which re-plan sequence a flight takes is sensitive to
-differences far below anything the trim learns without a CoM offset (a 0.003 mrad trim at
-the handoff moved the diagonal flight from 55.5 to 57.5 kg, and with the trim running the
-noise-free divert arrived 1.9 s late at 58.0 kg). The trim through a divert is covered by
-`LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` and the SIL campaigns. **The throttle saturates**, every cycle of it at the
+within −10 %/+15 % of the first plan; the diagonal case is bounded at 0.6 m/s and +20 %
+(below). These flights run with the gimbal trim off (docs/fsw/README.md, "Gimbal trim"):
+which re-plan sequence a flight takes is sensitive to differences far below anything the
+trim learns without a CoM offset (on the stage-1 estimator, a 0.003 mrad trim at the handoff
+moved the diagonal flight from 55.5 to 57.5 kg, and with the trim running the noise-free
+divert arrived 1.9 s late at 58.0 kg). The trim through a divert is covered by
+`LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` and the SIL campaigns. On the stage-1
+estimator, which these tests flew before the navigation filter replaced it, the horizontal
+arrival miss was 0.49–0.75 m and the arrival speed 0.13–0.21 m/s; on the filter the miss is
+0.03–0.31 m and the hold error after arrival 0.25–0.34 m (was 0.51–0.75 m). **The throttle
+saturates**, every cycle of it at the
 engine's 0.40 minimum and none at the top: the plan's 0.42 floor leaves only 0.02 (400 N)
 for the tracker, so when the plan sits at its floor (the start of the plan, braking the
 climb) a small correction downward reaches the engine's. The tracker freezes its vertical
@@ -586,30 +602,44 @@ integrator while the throttle is at a limit (conditional integration), so it doe
 up; the gate is captured in every flight (`GuidanceTracking.LightVehicleDivertsCountTheThrottleFloor`
 flies the light cases).
 
+**The diagonal case and re-plan sensitivity.** The arrival-time search of a re-plan (four
+solves over a 2 s window, above) is sensitive to its start state. In the diagonal case the
+first three re-plans each move the arrival 0.29 s later, as every re-plan of the LAND_AT
+flights below does (+1.17 s over four). At the fourth, 4.5 s before the gate, the start state differs from the one the stage-1 estimator
+flew by 0.15 m and 0.19 m/s horizontally (5 cm and 0.02 m/s vertically), and the search
+settles on an arrival 1.06 s later instead of 0.29 s: a plan that brakes, coasts at the
+throttle floor and brakes again. The vehicle reaches the gate at 0.56 m/s, 0.30 m low, and
+flies 58.7 kg against the first plan's 49.3 kg (+19 %; on the stage-1 estimator 0.24 m/s
+and 55.6 kg in the same harness). The test bounds this case at 0.6 m/s and +20 %; the
+bound returns to 0.5 m/s and +15 % once re-plans are made less sensitive.
+
 **LAND_AT through the flight computer** (`LandAt.*`, `fsw/tests/test_land_at.cpp`): the
 complete flight computer on the test plant, ARM, LAUNCH to 20 m, 3 s of HOVER, LAND_AT TP-1
-(50 m away at E 40, N 30) until IDLE on the pad. Truth miss is the base centre to the pad
-centre at touchdown.
+(50 m away at E 40, N 30) until IDLE on the pad, on the navigation filter. Truth miss is the
+base centre to the pad centre at touchdown.
 
 | Flight | Miss | Gate miss | Touchdown down / lateral | Propellant (LAND_AT to touchdown) | First plan | Hover drift meanwhile | LAND_AT to touchdown | Max tilt | Gate arrival moved (re-plans) |
 |---|---|---|---|---|---|---|---|---|---|
-| Noise-free | 0.02 m | 0.56 m | 0.51 / 0.05 m/s | 91.0 kg | 0.52 s | 0.00 m | 20.8 s | 14.5° | +1.17 s (4) |
-| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.06 m | 0.70 m | 0.51 / 0.14 m/s | 92.1 kg | 0.53 s | 0.03 m | 20.7 s | 14.3° | +1.17 s (4) |
-| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.11 m | 0.68 m | 0.53 / 0.07 m/s | 89.5 kg | 0.52 s | 0.01 m | 20.8 s | 14.6° | +1.17 s (4) |
-| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.12 m | 0.57 m | 0.50 / 0.10 m/s | 92.1 kg | 0.52 s | 0.00 m | 20.6 s | 14.4° | +1.17 s (4) |
-| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.01 m | 0.52 m | 0.54 / 0.10 m/s | 90.1 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
-| TP-1 back to LP-1, noise-free | 0.04 m | 1.03 m | 0.52 / 0.13 m/s | 80.0 kg | 0.52 s | 0.00 m | 21.0 s | 14.2° | +1.17 s (4) |
+| Noise-free | 0.03 m | 0.18 m | 0.51 / 0.04 m/s | 91.2 kg | 0.52 s | 0.00 m | 20.9 s | 14.5° | +1.17 s (4) |
+| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.12 m | 0.22 m | 0.50 / 0.05 m/s | 92.4 kg | 0.52 s | 0.02 m | 20.7 s | 14.2° | +1.17 s (4) |
+| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.05 m | 0.25 m | 0.53 / 0.06 m/s | 90.3 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
+| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.10 m | 0.14 m | 0.50 / 0.06 m/s | 92.2 kg | 0.52 s | 0.01 m | 20.7 s | 14.4° | +1.17 s (4) |
+| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.04 m | 0.20 m | 0.53 / 0.06 m/s | 90.3 kg | 0.52 s | 0.01 m | 21.0 s | 14.7° | +1.17 s (4) |
+| TP-1 back to LP-1, noise-free | 0.03 m | 0.38 m | 0.51 / 0.05 m/s | 80.4 kg | 0.52 s | 0.00 m | 21.1 s | 14.3° | +1.17 s (4) |
 
 The tests require a landing on the pad without HARD_IMPACT through DIVERT and
 TERMINAL_DESCENT, miss < 1 m each and median < 0.3 m, touchdown within the `vehicle.toml`
-limits, tilt < 17°, the first plan within 0.6 s and less than 0.3 m of drift meanwhile.
+limits, tilt < 17°, the first plan within 0.6 s and less than 0.3 m of drift meanwhile. On
+the filter the gate miss is 0.14–0.38 m (on the stage-1 estimator 0.52–1.03 m) and the
+touchdown miss 0.03–0.12 m (0.01–0.12 m), and the touchdown's lateral speed 0.04–0.06 m/s
+(0.05–0.14 m/s); propellant, duration and tilt move by at most 0.8 kg, 0.2 s and 0.1°.
 
 **GNSS position bias.** A constant GNSS bias is invisible to the filter (docs/nav.md §7.4).
 Guidance puts the *estimate* on the pad, so the vehicle lands off the pad by the bias. Two
 numbers are therefore reported: the **guidance-relative miss** (truth base position plus the
 GNSS bias, minus the pad: guidance's own error) and the **truth miss** (from the pad
 centre), which navigation limits. `LandAt.GnssBiasMovesTheTouchdownAndNothingElse` flies
-four biases of 0.6–0.7 m: truth miss 0.64–0.87 m, guidance-relative miss 0.03–0.18 m. It
+four biases of 0.61–0.72 m: truth miss 0.61–0.82 m, guidance-relative miss 0.01–0.13 m. It
 bounds the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the truth miss
 at 1.2 m. A pad-survey correction of the GNSS fixes belongs to navigation and is not part
 of guidance.
@@ -620,37 +650,46 @@ bias and misalignment, throttle lag, sensor biases, **GNSS position bias 0.3 m p
 1σ**), afap pacing, 3 runs in parallel on the development host. Truth miss is the base
 centre at touchdown to the TP-1 centre (from the sim's truth, matching `summary.json`
 `landing.miss_distance_m` within 0.03 m); guidance-relative miss is |touchdown + GNSS bias −
-pad|, the part guidance controls.
+pad|, the part guidance controls. The rows on the filter were flown on this branch; the rows
+marked *stage-1 estimator* were flown on `main` before the filter replaced it and have not
+been re-flown on the filter.
 
 | Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
 |---|---|---|---|---|---|
-| **After** the trim: `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
-| **Before** the trim: the same | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
-| **Before** the trim: the same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.36 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–95.6 kg |
-| **After** the trim: the same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
-| **Before** the trim: the same crosswind | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
-| **Before** the trim: `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
-| **Before** the trim: late divert, `precision_landing` with a 60 s hover and LAND_AT at T+55 s (958–979 kg), seeds 1–3 | 3/3 | 0.20 / 0.50 m | 0.10 / 0.13 m | 0.53 / 0.14 m/s | 77.2–80.8 kg (80–98 kg left) |
-| **Before** the trim: the same, LAND_AT at T+60 s (939–960 kg) | 3/3 | 0.35 / 0.53 m | 0.10 / 0.19 m | 0.60 / 0.19 m/s | 75.1–80.6 kg (64–79 kg left) |
-| **Before** the trim: the same, LAND_AT at T+63 s (927–948 kg) | 3/3 | 0.37 / 0.56 m | 0.12 / 0.20 m | 0.69 / 0.14 m/s | 74.2–77.6 kg (53–71 kg left) |
+| **Before** the trim, on the filter: `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.28 / 0.83 m | 0.09 / 0.27 m | 0.52 / 0.11 m/s | 90.5–94.8 kg |
+| *Stage-1 estimator*, **after** the trim: the same | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
+| *Stage-1 estimator*, **before** the trim: the same | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
+| *Stage-1 estimator*, **before** the trim: the same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.36 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–95.6 kg |
+| *Stage-1 estimator*, **after** the trim: the same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
+| *Stage-1 estimator*, **before** the trim: the same crosswind | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
+| **Before** the trim, on the filter: `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.30 / 0.80 m | 0.14 / 0.24 m | 0.52 / 0.06 m/s | 89.8–91.3 kg |
+| *Stage-1 estimator*, **before** the trim: the same | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
+| *Stage-1 estimator*, **before** the trim: late divert, `precision_landing` with a 60 s hover and LAND_AT at T+55 s (958–979 kg), seeds 1–3 | 3/3 | 0.20 / 0.50 m | 0.10 / 0.13 m | 0.53 / 0.14 m/s | 77.2–80.8 kg (80–98 kg left) |
+| *Stage-1 estimator*, **before** the trim: the same, LAND_AT at T+60 s (939–960 kg) | 3/3 | 0.35 / 0.53 m | 0.10 / 0.19 m | 0.60 / 0.19 m/s | 75.1–80.6 kg (64–79 kg left) |
+| *Stage-1 estimator*, **before** the trim: the same, LAND_AT at T+63 s (927–948 kg) | 3/3 | 0.37 / 0.56 m | 0.12 / 0.20 m | 0.69 / 0.14 m/s | 74.2–77.6 kg (53–71 kg left) |
 
-Each row says whether it was flown before or after the gimbal trim (docs/fsw/README.md
-"Gimbal trim", PR #14). The **after** rows are the angle-bias trim as merged; the **before**
-rows are `main` at `2d43dc9`. The headwind, `divert_demo` and late-divert rows were not
-re-flown with the trim. `LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` checks the
-trim through a divert's throttle range on the test plant (4.0 mrad needed, 3.5–4.1 mrad
-held at 8–18 kN). Every run flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and lands on TP-1 within the
-`vehicle.toml` touchdown limits (2.0 / 0.5 m/s); the divert's apex is 29.6–30.7 m (the
+Each row says which estimator flew it and whether the gimbal trim was in (docs/fsw/README.md,
+"Gimbal trim", PR #14). The *stage-1 estimator* rows are `main` before the navigation
+filter: **after** the trim at `3aefc69`, **before** it at `2d43dc9`. The rows on the filter
+are this branch before its rebase onto the trim. The headwind, `divert_demo` and late-divert
+rows were not re-flown with the trim. `LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert`
+checks the trim through a divert's throttle range on the test plant (4.0 mrad needed,
+3.5–4.1 mrad held at 8–18 kN). Every run flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and
+lands on TP-1 within the `vehicle.toml` touchdown limits (2.0 / 0.5 m/s); the divert's apex
+is 29.5–30.7 m (the
 53 m ceiling is not reached). The truth miss follows the GNSS bias seed by seed.
 (`hover_dispersed.toml` scores a landing on the launch pad, so the sim marks the
 `divert_demo` runs FAIL; they are scored here from truth.) The late diverts reach the
-reserve-intact landing without PROPELLANT_LOW; two of them touch down harder (Limits). On
-an idle development host no run had an overrun and the slowest cycle of every divert run
-was the first-plan cycle right after LAND_AT (DIVERT, 12 planner units), 2.1–3.7 ms. The
-runs in the table above were flown on the same host under a load average of about 21 from
-other work: 34 of 59 divert runs had 1–31 overruns, with slowest cycles of 4.8–34.5 ms in
-HOVER, IDLE and LANDED as well as DIVERT, so these timings measure the host, not fsw
-(overruns are reported, not scored, in afap SIL). The stage-1 `sil-hover`
+reserve-intact landing without PROPELLANT_LOW; two of them touch down harder (Limits). In
+the 30 runs re-flown on the filter (host load average 7–14) no run had an overrun; the
+slowest cycle was the first-plan cycle right after LAND_AT (DIVERT, 12 planner units) in
+28 of them, 2.2–5.0 ms, and a LANDED cycle in the other two (2.9 and 6.2 ms), which
+measures the host. On the stage-1 estimator, on an idle development host, no run had an
+overrun and the slowest cycle of every divert run was that first-plan cycle, 2.1–3.7 ms;
+the table was first flown under a load average of about 21 from other work, and 34 of its
+59 runs had 1–31 overruns, with slowest cycles of 4.8–34.5 ms in HOVER, IDLE and LANDED as
+well as DIVERT, so these timings measure the host, not fsw (overruns are reported, not
+scored, in afap SIL). The stage-1 `sil-hover`
 campaign (`hover.toml` + `hover_demo`, seeds 1–10) passes 10/10 with the flight metrics of
 docs/fsw/README.md.
 
@@ -668,13 +707,19 @@ docs/fsw/README.md.
   limits LAND_AT to pads within about 68 m.
 * **Re-plans arrive later.** A re-plan's time of flight is never shorter than the active
   plan's time left, so the predicted arrival only moves later (+1.17 s over a divert, above).
+* **Re-plans are sensitive to their start state.** The window search can settle on a much
+  later arrival for a small change of state: in the diagonal closed-loop case 0.15 m and
+  0.19 m/s move the last re-plan's arrival 1.06 s later instead of 0.29 s, to a
+  brake-coast-brake plan that reaches the gate at 0.56 m/s and costs 19 % over the first
+  plan (Closed loop, above). That test is bounded at 0.6 m/s and +20 % until the search is
+  made less sensitive.
 * **A light terminal descent lags its profile at the throttle floor.** From a gate near the
   875 kg floor the engine's 0.40 minimum gives only about 0.5–0.7 m/s² downward against the
   profile's 1 m/s² ramp, so the tracker sits at the floor for 2–4 s at the start of
   TERMINAL_DESCENT, lags, and catches up near the ground. Late diverts on main's sim
-  (LAND_AT at T+55/60/63 s, seeds 1–3, below) touch down at 0.51–0.53 m/s in 7 of 9 runs and
-  at 0.60 and 0.69 m/s in 2, against 0.51–0.54 m/s in every nominal run; the limit is
-  2 m/s. Capping the profile's downward acceleration at what the floor allows at the current
+  (LAND_AT at T+55/60/63 s, seeds 1–3, below, flown on the stage-1 estimator) touch down at
+  0.51–0.53 m/s in 7 of 9 runs and at 0.60 and 0.69 m/s in 2, against 0.51–0.54 m/s in
+  every nominal run; the limit is 2 m/s. Capping the profile's downward acceleration at what the floor allows at the current
   mass was tried and not kept: with a 0.1 m/s² margin it gave 0.56 and 0.60 m/s; with
   0.3 m/s², 0.53 and 0.55 m/s, but the slower descent costs about 5 kg, so the final-mass
   floor would rise to about 880 kg and LAND_AT at 925 kg would no longer reach TP-1 with
@@ -689,7 +734,8 @@ docs/fsw/README.md.
   offset moves the touchdown by the offset. The truth miss in the SIL is the dispersion's
   0.3 m per axis, not guidance.
 * **Re-plans cost propellant.** A re-plan that has to arrive later than the plan it replaces
-  flies longer: the flown propellant is 10–12 % above the first plan in the closed-loop tests.
+  flies longer: the flown propellant is 10 % above the first plan in the closed-loop tests,
+  and 19 % in the diagonal case above.
 * **The lead and gains are tuned** to this vehicle's attitude loop (inertia, gimbal limits
   and rates). A different vehicle needs them re-tuned.
 * **Timing is measured on a non-real-time host** (WSL2 on a 16-core desktop); the bound per

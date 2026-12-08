@@ -579,7 +579,8 @@ TEST_F(ClosedLoop, ABadFixInAShortImuDropoutIsGatedByTheBackup) {
   options.noise = true;
   options.seed = 5;
   Plant plant(vehicle, options);
-  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence);
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   // From 2 s into HOVER, every second: the receiver is off by (15, 0, 8) m for the fixes
   // measured in the first 0.2 s (cycles 0 and 10, carried from cycles 5 and 15), and the IMU
   // drops out for cycles 11 to 19 (9 samples, below the 10-sample persistence), so the fix of

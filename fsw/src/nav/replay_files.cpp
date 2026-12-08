@@ -188,7 +188,8 @@ std::array<std::uint8_t, kNavRecordSize> encode_record(const Record& r) noexcept
   }
   if (put.written() != kNavRecordSize) {
     // The fields above and kNavRecordSize disagree: a bug in this file, never a valid record.
-    std::fputs("encode_record: the record fields do not fill kNavRecordSize bytes\n", stderr);
+    static_cast<void>(
+        std::fputs("encode_record: the record fields do not fill kNavRecordSize bytes\n", stderr));
     std::abort();
   }
   return b;

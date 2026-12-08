@@ -97,18 +97,20 @@ TEST_F(FaultMonitorTest, ImuInvalidRaisesAtThePersistenceThresholdAndClears) {
 }
 
 // ICD 7.1: raised in the cycle nav_status becomes INVALID, cleared in the cycle it leaves it;
-// airborne it aborts (ICD 9.1).
+// airborne it aborts (ICD 9.1), and it refuses LAUNCH and LAND_AT (ICD 8.1).
 TEST_F(FaultMonitorTest, NavInvalidFollowsTheFilterStatusAndAborts) {
   FaultInputs in = nominal();
   in.nav_invalid = true;
   run(in, 1);
   EXPECT_TRUE(monitor.active(FaultCode::kNavInvalid));
   EXPECT_TRUE(monitor.abort_required());
+  EXPECT_TRUE(monitor.blocks_flight_commands());
   EXPECT_EQ(monitor.active_mask(), 1U << 8U);
   run(in, 4);
   run(nominal(), 1);
   EXPECT_FALSE(monitor.active(FaultCode::kNavInvalid));
   EXPECT_FALSE(monitor.abort_required());
+  EXPECT_FALSE(monitor.blocks_flight_commands());
   run(in, 3);  // a second episode raises again
   EXPECT_TRUE(monitor.active(FaultCode::kNavInvalid));
   const auto e = drain();

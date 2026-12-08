@@ -404,7 +404,10 @@ mod tests {
             "gnss_outage_degraded_s = 3600.0 ",
         ))
         .unwrap();
-        assert_eq!(seconds_to_us(hour.fusion.gnss_outage_degraded_s), 3_600_000_000);
+        assert_eq!(
+            seconds_to_us(hour.fusion.gnss_outage_degraded_s),
+            3_600_000_000
+        );
     }
 
     #[test]

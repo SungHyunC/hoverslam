@@ -434,8 +434,10 @@ jobs:
         run: |
           cmake -S fsw -B "$HS_BUILD_ROOT/fsw-nav-replay" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHS_BUILD_TESTS=OFF
           cmake --build "$HS_BUILD_ROOT/fsw-nav-replay" --target hs_fsw_nav_replay
-      - name: Cross-check end-to-end tests (exit codes, refusals, implementation codes)
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.pass == 'default' && matrix.logs == 'hover' }}
+      - name: Cross-check end-to-end tests (exit codes, refusals, implementation codes; Rust and fsw C++)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.build-cpp.outcome == 'success' && matrix.pass == 'default' && matrix.logs == 'hover' }}
+        env:
+          HS_FSW_NAV_REPLAY: ${{ env.HS_BUILD_ROOT }}/fsw-nav-replay/hs-fsw-nav-replay
         run: HS_NAV_BIN="$HS_BUILD_ROOT/target/release" python3 -m unittest discover -s tools/nav -p test_replay_tools.py -k CrosscheckEndToEndTest -v
       - name: Replay the ${{ matrix.logs }} logs with each filter (${{ matrix.pass }} config), compare
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.build-cpp.outcome == 'success' }}

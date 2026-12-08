@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
@@ -505,9 +506,9 @@ template <std::size_t M>
 /// Params built another way with a lag the buffer cannot hold stop the program: shortening the
 /// lag would quietly run another filter than the reference.
 [[nodiscard]] std::size_t checked_lag(int lag_frames) noexcept {
-  if (lag_frames < 1 || static_cast<std::size_t>(lag_frames) > kMaxLagFrames) {
-    std::fputs("NavFilter: fusion.lag_frames is outside [1, kMaxLagFrames] (docs/nav.md 9.2)\n",
-               stderr);
+  if (lag_frames < 1 || std::cmp_greater(lag_frames, kMaxLagFrames)) {
+    static_cast<void>(std::fputs(
+        "NavFilter: fusion.lag_frames is outside [1, kMaxLagFrames] (docs/nav.md 9.2)\n", stderr));
     std::abort();
   }
   return static_cast<std::size_t>(lag_frames);

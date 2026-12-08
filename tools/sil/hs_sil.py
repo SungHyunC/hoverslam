@@ -370,7 +370,11 @@ class ProcessGroups:
             return proc
 
     def stop(self, proc: subprocess.Popen[bytes], grace_s: float = 3.0) -> None:
-        """SIGINT to the group, SIGKILL after grace_s; also reaps leftover group members."""
+        """SIGINT to the group, SIGKILL after grace_s; also kills leftover group members.
+
+        Returns once the whole group is gone (or after GROUP_EXIT_TIMEOUT_S), so
+        an orphan cannot hold the UDP ports of the next run.
+        """
         if proc.poll() is None:
             _signal_group(proc, signal.SIGINT)
             try:
@@ -380,6 +384,10 @@ class ProcessGroups:
                 proc.wait()
         # The leader may be gone while children it spawned still run.
         _signal_group(proc, signal.SIGKILL)
+        # SIGKILL takes effect asynchronously: wait until the group is empty.
+        if not _wait_group_gone(proc.pid, GROUP_EXIT_TIMEOUT_S):
+            print(f"hs_sil: process group {proc.pid} still alive {GROUP_EXIT_TIMEOUT_S:g} s after SIGKILL",
+                  file=sys.stderr)
         with self._lock:
             self._live.discard(proc)
 
@@ -400,6 +408,42 @@ def _signal_group(proc: subprocess.Popen[bytes], sig: int) -> None:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+GROUP_EXIT_TIMEOUT_S = 10.0
+
+
+def _group_alive(pgid: int) -> bool:
+    """True while a process of the group still runs; zombies do not count."""
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue  # exited meanwhile
+        # pid (comm) state ppid pgrp ...; comm may contain spaces and parentheses.
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) > 2 and int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+            return True
+    return False
+
+
+def _wait_group_gone(pgid: int, timeout_s: float) -> bool:
+    """Wait until no process of the group runs; False on timeout."""
+    deadline = time.monotonic() + timeout_s
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def _wait(proc: subprocess.Popen[bytes], timeout_s: float, stopping: threading.Event) -> int | None:

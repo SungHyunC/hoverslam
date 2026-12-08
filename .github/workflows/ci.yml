@@ -20,11 +20,12 @@ env:
 # One job per component, so later PRs only touch the job for their directory.
 #
 # Every job runs on the same pinned runner image, ubuntu-26.04, and a new job must
-# use it too. The SIL flights are bit-identical per host but not across hosts
-# (docs/sil.md, "Determinism"): a silent bump of ubuntu-latest could move the
-# flown numbers against the regression bounds, and mixed images would compare
-# logs recorded on one image with replays on another. Bump the image for all
-# jobs at once, in a PR that re-runs the bounds campaigns.
+# use it too. The SIL flights are bit-identical between this image and the
+# development host (docs/sil.md, "Determinism"), but a new compiler or glibc can
+# change that: a silent bump of ubuntu-latest could move the flown numbers
+# against the regression bounds, and mixed images would compare logs recorded on
+# one image with replays on another. Bump the image for all jobs at once, in a PR
+# that compares its flights with the development host's (truth-* artifacts).
 jobs:
   fsw:
     name: fsw (${{ matrix.config }})

@@ -41,18 +41,14 @@
 #     miss was dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
 #     navigation did not estimate then. precision_crosswind's truth-miss bound
 #     sits at that cap, so it adds nothing beyond precision_landing_ok.
-# On one host the simulator is deterministic per seed (bit-identical summaries
-# across reruns and host loads). Across hosts it is not: CI (ubuntu-26.04, pinned
-# in ci.yml, glibc 2.43) and the development host (glibc 2.39) agree frame by
-# frame until liftoff, where the IMU specific force differs by 1 ULP, and a
-# discrete re-plan (41 plans against 40) amplifies that to 22 mm of truth miss
-# (calm seed 6, before the gimbal trim: 0.816 m on CI, 0.838 m locally). The
-# ULP is glibc's hypot, the only libm function that differs between glibc 2.39
-# and 2.43: every other one the sim and fsw call fingerprints bit-identical,
-# and the CI seeds flown on CI's runner inside ubuntu:24.04 (glibc 2.39) are
-# byte-identical to the development host's (docs/sil.md, "Determinism"). The
-# toolchain, the CPU and libm's ifunc dispatch are not the cause. Replacing hypot
-# (integration part B) should make the hosts agree and close the argument. A perturbed seed redraws its guidance error, not its GNSS
+# The simulator is deterministic per seed, and CI (ubuntu-26.04, pinned in
+# ci.yml, glibc 2.43) and the development host (glibc 2.39) fly the CI seeds
+# byte-identically (docs/sil.md, "Determinism"). They used to differ: glibc's
+# hypot, the only libm function that differed between the two versions, put
+# 1 ULP into the IMU specific force at liftoff, and a discrete re-plan (41 plans
+# against 40) amplified it to 22 mm of truth miss (calm seed 6, before the
+# gimbal trim: 0.816 m on CI, 0.838 m locally). The simulator and fsw now use a
+# correctly rounded sqrt(x*x + y*y) instead. A perturbed seed redraws its guidance error, not its GNSS
 # bias, and 450 perturbed CI runs (up to 100 ULP) stayed inside these margins:
 # the bounds catch regressions, not noise. Re-derive them after a change that
 # moves the numbers on purpose, with the commands in docs/sil.md.

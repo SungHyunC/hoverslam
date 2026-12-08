@@ -1,21 +1,24 @@
 #pragma once
 
-// Configuration loaded once at init: the shared vehicle model (config/vehicle.toml) and the
-// flight-software tuning (fsw/config/fsw.toml). Both loaders are strict: a missing key, an
-// unknown key or a value of the wrong type is an error, so fsw and sim never silently diverge.
+// Configuration loaded once at init: the shared vehicle model (config/vehicle.toml), the test
+// site (config/site.toml) and the flight-software tuning (fsw/config/fsw.toml). All loaders are
+// strict: a missing key, an unknown key or a value of the wrong type is an error, so fsw and sim
+// never silently diverge.
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "hoverslam/linalg.hpp"
 
 namespace hoverslam {
 
-/// Mirror of config/vehicle.toml (schema_version 1). SI units.
+/// Mirror of config/vehicle.toml (schema_version 2). SI units.
 struct VehicleConfig {
   std::string name = "hopper-1";
-  int schema_version = 1;
+  int schema_version = 2;
 
   // [mass]
   double dry_mass_kg = 800.0;
@@ -66,8 +69,11 @@ struct VehicleConfig {
   Vec3 gnss_antenna_body_m{0.0, 0.0, 2.8};
 
   // [sensors.altimeter]
+  double altimeter_rate_hz = 100.0;
   double altimeter_max_range_m = 100.0;
+  double altimeter_max_incidence_rad = 0.5235987755982988;
   double altimeter_sigma_m = 0.02;
+  double altimeter_dropout_probability = 0.0;
   Vec3 altimeter_mount_body_m{0.0, 0.0, -3.0};
 
   // [sensors.chamber_pressure]
@@ -173,6 +179,30 @@ struct FswConfig {
   TouchdownConfig touchdown;
   FaultConfig faults;
 };
+
+/// One landing pad of config/site.toml (docs/icd.md section 11).
+struct Pad {
+  std::uint8_t id = 0;
+  std::string name;
+  Vec3 position_m;  ///< ENU pad center, z = 0.
+  double landing_zone_radius_m = 0.0;
+};
+
+/// Mirror of config/site.toml (schema_version 1).
+struct SiteConfig {
+  std::string name;
+  int schema_version = 1;
+  std::uint8_t launch_pad_id = 0;
+  std::vector<Pad> pads;  ///< Filled at init only; never resized in flight.
+
+  /// The pad with this id, or nullptr.
+  [[nodiscard]] const Pad* pad(std::uint8_t id) const noexcept;
+};
+
+/// Loads and validates config/site.toml with the same checks as crates/hs-site
+/// (docs/icd.md section 11.2). Returns an error message on failure.
+[[nodiscard]] std::optional<std::string> load_site_config(const std::string& path,
+                                                          SiteConfig& out);
 
 /// Loads and validates config/vehicle.toml. Returns an error message on failure.
 [[nodiscard]] std::optional<std::string> load_vehicle_config(const std::string& path,

@@ -19,6 +19,11 @@ namespace hoverslam {
 namespace {
 
 constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kHalfPi = 1.5707963267948966;
+constexpr double kFrameRateHz = 100.0;  ///< SensorFrame rate (docs/icd.md section 5).
+constexpr std::size_t kMaxPads = 16;
+constexpr double kMaxPadDistanceM = 1000.0;
+constexpr double kMaxZoneRadiusM = 50.0;
 
 /// One TOML table read strictly: every key must be consumed exactly once and every
 /// consumed key must exist with the right type. The first error wins.
@@ -98,6 +103,17 @@ class Section {
     out = Vec3::from(values);
   }
 
+  /// Array of tables `key` (`[[key]]`). A missing or non-array key is an error.
+  [[nodiscard]] const toml::array* table_array(std::string_view key) {
+    const toml::node* node = take(key);
+    const toml::array* arr = node == nullptr ? nullptr : node->as_array();
+    if (node != nullptr && (arr == nullptr || !arr->is_array_of_tables())) {
+      fail(key, "must be an array of tables");
+      return nullptr;
+    }
+    return arr;
+  }
+
   /// Nested table `key`. A missing or non-table key is an error.
   [[nodiscard]] Section sub(std::string_view key) {
     const toml::node* node = take(key);
@@ -173,7 +189,7 @@ std::optional<std::string> prefixed(const std::string& path, std::optional<std::
 void read_vehicle(Section& root, VehicleConfig& v) {
   Section vehicle = root.sub("vehicle");
   vehicle.string("name", v.name);
-  vehicle.integer("schema_version", v.schema_version, 1, 1);
+  vehicle.integer("schema_version", v.schema_version, 2, 2);
   vehicle.finish();
 
   Section mass = root.sub("mass");
@@ -232,8 +248,11 @@ void read_vehicle(Section& root, VehicleConfig& v) {
   gnss.vec3("antenna_body_m", v.gnss_antenna_body_m);
   gnss.finish();
   Section altimeter = sensors.sub("altimeter");
+  altimeter.number("rate_hz", v.altimeter_rate_hz, 1e-3, kFrameRateHz);
   altimeter.number("max_range_m", v.altimeter_max_range_m, 0.0);
+  altimeter.number("max_incidence_rad", v.altimeter_max_incidence_rad, 0.0, kHalfPi);
   altimeter.number("sigma_m", v.altimeter_sigma_m, 1e-6);
+  altimeter.number("dropout_probability", v.altimeter_dropout_probability, 0.0, 1.0);
   altimeter.vec3("mount_body_m", v.altimeter_mount_body_m);
   altimeter.finish();
   Section pressure = sensors.sub("chamber_pressure");
@@ -339,6 +358,17 @@ std::optional<std::string> load_vehicle_config(const std::string& path, VehicleC
   if (!error.has_value() && v.throttle_min > v.throttle_max) {
     error = "engine.throttle_min exceeds engine.throttle_max";
   }
+  if (!error.has_value() && v.altimeter_rate_hz > 0.0) {
+    const double frames = kFrameRateHz / v.altimeter_rate_hz;
+    if (std::abs(frames - std::round(frames)) > 1e-9) {
+      error = "sensors.altimeter.rate_hz must divide the 100 Hz frame rate";
+    }
+  }
+  // Values are finite here (Section::number rejects NaN and infinities).
+  if (!error.has_value() &&
+      (v.altimeter_max_incidence_rad <= 0.0 || v.altimeter_max_incidence_rad >= kHalfPi)) {
+    error = "sensors.altimeter.max_incidence_rad must be in (0, pi/2)";
+  }
   if (!error.has_value() && v.propellant_reserve_kg > v.propellant_kg) {
     error = "mass.propellant_reserve_kg exceeds mass.propellant_kg";
   }
@@ -346,6 +376,115 @@ std::optional<std::string> load_vehicle_config(const std::string& path, VehicleC
     return prefixed(path, error);
   }
   out = std::move(v);
+  return std::nullopt;
+}
+
+const Pad* SiteConfig::pad(std::uint8_t id) const noexcept {
+  const auto it = std::ranges::find_if(pads, [id](const Pad& p) { return p.id == id; });
+  return it == pads.end() ? nullptr : &*it;
+}
+
+namespace {
+
+std::optional<std::string> validate_site(const SiteConfig& s) {
+  const auto blank = [](const std::string& t) {
+    return t.find_first_not_of(" \t\r\n") == std::string::npos;
+  };
+  if (blank(s.name)) {
+    return "site.name is empty";
+  }
+  if (s.pads.empty()) {
+    return "no [[pad]]";
+  }
+  if (s.pads.size() > kMaxPads) {
+    return std::to_string(s.pads.size()) + " pads, at most " + std::to_string(kMaxPads) +
+           " allowed";
+  }
+  for (std::size_t i = 0; i < s.pads.size(); ++i) {
+    const Pad& p = s.pads.at(i);
+    const std::string which = "pad " + std::to_string(i + 1) + ": ";
+    if (p.id == 0) {
+      return which + "id 0 is reserved for \"no pad\"";
+    }
+    if (blank(p.name)) {
+      return which + "name is empty";
+    }
+    if (std::abs(p.position_m.x) > kMaxPadDistanceM ||
+        std::abs(p.position_m.y) > kMaxPadDistanceM) {
+      return which + "position_m east and north must be within +/-1000 m";
+    }
+    if (p.position_m.z != 0.0) {
+      return which + "position_m[2] must be 0 (flat ground plane z = 0)";
+    }
+    if (p.landing_zone_radius_m <= 0.0 || p.landing_zone_radius_m > kMaxZoneRadiusM) {
+      return which + "landing_zone_radius_m must be in (0, 50]";
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      const Pad& o = s.pads.at(j);
+      if (o.id == p.id) {
+        return "duplicate pad id " + std::to_string(p.id);
+      }
+      if (o.name == p.name) {
+        return "duplicate pad name '" + p.name + "'";
+      }
+      const double d = std::hypot(p.position_m.x - o.position_m.x, p.position_m.y - o.position_m.y);
+      if (!(d > o.landing_zone_radius_m + p.landing_zone_radius_m)) {
+        return "landing zones of pads " + std::to_string(o.id) + " and " + std::to_string(p.id) +
+               " overlap";
+      }
+    }
+  }
+  const Pad* launch = s.pad(s.launch_pad_id);
+  if (launch == nullptr) {
+    return "site.launch_pad_id " + std::to_string(s.launch_pad_id) + " names no [[pad]]";
+  }
+  if (launch->position_m.x != 0.0 || launch->position_m.y != 0.0 || launch->position_m.z != 0.0) {
+    return "launch pad " + std::to_string(launch->id) + " must be at the origin [0, 0, 0]";
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<std::string> load_site_config(const std::string& path, SiteConfig& out) {
+  toml::table table;
+  if (const auto error = parse(path, table); error.has_value()) {
+    return prefixed(path, error);
+  }
+  SiteConfig s;
+  std::optional<std::string> error;
+  Section root(&table, "", error);
+  Section site = root.sub("site");
+  site.string("name", s.name);
+  site.integer("schema_version", s.schema_version, 1, 1);
+  int launch_pad_id = 0;
+  site.integer("launch_pad_id", launch_pad_id, 1, 255);
+  s.launch_pad_id = static_cast<std::uint8_t>(launch_pad_id);
+  site.finish();
+  if (const toml::array* pads = root.table_array("pad"); pads != nullptr) {
+    std::size_t i = 0;
+    for (const toml::node& node : *pads) {
+      Section ps(node.as_table(), "pad[" + std::to_string(i) + "]", error);
+      Pad p;
+      int id = 0;
+      ps.integer("id", id, 1, 255);
+      p.id = static_cast<std::uint8_t>(id);
+      ps.string("name", p.name);
+      ps.vec3("position_m", p.position_m);
+      ps.number("landing_zone_radius_m", p.landing_zone_radius_m);
+      ps.finish();
+      s.pads.push_back(std::move(p));
+      ++i;
+    }
+  }
+  root.finish();
+  if (!error.has_value()) {
+    error = validate_site(s);
+  }
+  if (error.has_value()) {
+    return prefixed(path, error);
+  }
+  out = std::move(s);
   return std::nullopt;
 }
 

@@ -177,7 +177,7 @@ fn gnss_noise_rate_and_latency() {
 fn altimeter_noise_range_limit_and_slant_geometry() {
     let v = VehicleConfig::baseline();
     let p = SensorParams::default();
-    let mut alt = Altimeter::new(&v, &p, 3);
+    let mut alt = Altimeter::new(&v, &p, 3, 1000);
     let mount = v.sensors.altimeter.mount_body_m[2];
     let s = hover_state(20.0);
     let mut e = Stats::new();
@@ -190,15 +190,21 @@ fn altimeter_noise_range_limit_and_slant_geometry() {
     assert!((e.sd() / sigma - 1.0).abs() < 0.02, "sd {}", e.sd());
     assert!(e.mean().abs() < 4.0 * sigma / e.n.sqrt());
 
-    // Tilted 30 deg: slant range h / cos(30 deg).
+    // Tilted 25 deg: slant range h / cos(25 deg).
     let tilted = State {
-        q: Quat::from_axis_angle(Vec3::X, 30f64.to_radians()),
+        q: Quat::from_axis_angle(Vec3::X, 25f64.to_radians()),
         ..hover_state(20.0)
     };
     let mount_world_z =
         Plant::point_world(&tilted, Vec3::from_array(v.sensors.altimeter.mount_body_m)).z;
     let r = alt.true_range(&tilted).unwrap();
-    assert!((r - mount_world_z / 30f64.to_radians().cos()).abs() < 1e-12);
+    assert!((r - mount_world_z / 25f64.to_radians().cos()).abs() < 1e-12);
+    // Beyond the 30 deg incidence limit: no return.
+    let steep = State {
+        q: Quat::from_axis_angle(Vec3::X, 35f64.to_radians()),
+        ..hover_state(20.0)
+    };
+    assert!(alt.true_range(&steep).is_none());
 
     // Beyond max range: invalid.
     let (_, ok) = alt.sample(&hover_state(150.0));
@@ -276,4 +282,61 @@ fn sensor_streams_are_seeded() {
     let c = frames(2, "", 30);
     assert_eq!(a, b);
     assert_ne!(a, c);
+}
+
+#[test]
+fn altimeter_rate_and_dropouts_follow_the_vehicle_file() {
+    let mut v = VehicleConfig::baseline();
+    v.sensors.altimeter.rate_hz = 20.0;
+    v.sensors.altimeter.dropout_probability = 0.25;
+    let p = SensorParams::default();
+    let s = hover_state(20.0);
+    let mut alt = Altimeter::new(&v, &p, 9, 1000);
+    let mut dropouts = 0u32;
+    // Frames every 10 ticks; a 20 Hz sensor samples every 50 ticks.
+    for frame in 0..20_000u64 {
+        let tick = frame * 10;
+        let sample = alt.update(tick, &s);
+        assert_eq!(sample.tick, tick - tick % 50);
+        assert_eq!(u64::from(alt.count), frame / 5 + 1);
+        if tick % 50 == 0 && !sample.valid {
+            dropouts += 1;
+        }
+    }
+    let rate = f64::from(dropouts) / 4000.0;
+    assert!((rate - 0.25).abs() < 0.03, "dropout rate {rate}");
+
+    // Dropouts come from their own stream: the noise of the samples that
+    // return is the same as without dropouts.
+    let mut clean = Altimeter::new(&VehicleConfig::baseline(), &p, 9, 1000);
+    let mut lossy = Altimeter::new(&v, &p, 9, 1000);
+    for _ in 0..1000 {
+        let (a, _) = clean.sample(&s);
+        let (b, ok) = lossy.sample(&s);
+        if ok {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+fn vehicle_file_rejects_bad_altimeter_specs() {
+    let base = include_str!("../../config/vehicle.toml");
+    for (from, to) in [
+        ("rate_hz = 100.0", "rate_hz = 30.0"),
+        ("rate_hz = 100.0", "rate_hz = 200.0"),
+        ("dropout_probability = 0.0", "dropout_probability = 1.5"),
+        (
+            "max_incidence_rad = 0.5235987755982988",
+            "max_incidence_rad = 2.0",
+        ),
+        ("schema_version = 2", "schema_version = 1"),
+    ] {
+        assert!(base.contains(from), "{from}");
+        assert!(
+            VehicleConfig::parse(&base.replace(from, to)).is_err(),
+            "{to} accepted"
+        );
+    }
+    assert!(VehicleConfig::parse(&base.replace("rate_hz = 100.0", "rate_hz = 25.0")).is_ok());
 }

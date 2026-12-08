@@ -166,10 +166,21 @@ struct SeqCounters {
     shutdown: u16,
 }
 
-fn next(c: &mut u16) -> u16 {
+/// Returns the counter value and advances it (14-bit CCSDS sequence count).
+pub fn next(c: &mut u16) -> u16 {
     let v = *c;
     *c = (*c + 1) & hs_msgs::wire::SEQ_COUNT_MASK;
     v
+}
+
+/// Encodes `SensorFrame(tick)` with sequence count `seq`: the bytes the link
+/// sends, and the bytes `hs-sim --record-sensors` logs.
+pub fn encode_sensor_frame(
+    seq: u16,
+    tick: u64,
+    frame: &SensorFrame,
+) -> [u8; SensorFrame::PACKET_SIZE] {
+    frame.encode(&meta(seq, tick))
 }
 
 fn meta(seq: u16, tick: u64) -> PacketMeta {
@@ -317,7 +328,7 @@ impl LockstepLink {
         frame: &SensorFrame,
     ) -> Result<ActuatorCommand, CycleError> {
         let due = self.pace(tick);
-        let bytes = frame.encode(&meta(next(&mut self.seq.frame), tick));
+        let bytes = encode_sensor_frame(next(&mut self.seq.frame), tick, frame);
         let sent_at = Instant::now();
         self.stats.frames_sent += 1;
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];

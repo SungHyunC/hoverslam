@@ -379,6 +379,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hs-msgs",
+ "hs-site",
  "serde",
  "serde_json",
  "tokio",
@@ -394,6 +395,13 @@ name = "hs-msgs"
 version = "0.1.0"
 
 [[package]]
+name = "hs-sensorlog"
+version = "0.1.0"
+dependencies = [
+ "hs-msgs",
+]
+
+[[package]]
 name = "hs-sim"
 version = "0.1.0"
 dependencies = [
@@ -401,8 +409,19 @@ dependencies = [
  "clap",
  "ctrlc",
  "hs-msgs",
+ "hs-sensorlog",
+ "hs-site",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "hs-site"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
  "toml",
 ]
 

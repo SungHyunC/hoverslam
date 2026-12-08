@@ -18,10 +18,11 @@ use hs_msgs::{
     HandshakeStatus, Message, PacingMode, PacketMeta, ShutdownReason, MAX_DATAGRAM_SIZE,
     PROTOCOL_VERSION, SCHEMA_HASH,
 };
+use hs_sensorlog::{SensorLogHeader, SensorLogReader, SensorLogWriter};
 use hs_sim::config::VehicleConfig;
 use hs_sim::control::ScriptedProfile;
 use hs_sim::lockstep::{encode_command, HandshakeError, LinkConfig, LockstepLink, Pacing};
-use hs_sim::runner::{run, EndReason, RunOptions};
+use hs_sim::runner::{run, EndReason, RunOptions, SensorSink};
 use hs_sim::scenario::{Scenario, ScriptStep};
 
 /// How the mock fsw misbehaves.
@@ -45,6 +46,8 @@ struct MockLog {
     hello_pacing: Option<PacingMode>,
     hello_seed: u64,
     frames: Vec<(u64, u16)>,
+    /// Bytes of every SensorFrame answered, as received.
+    frame_bytes: Vec<Vec<u8>>,
     retransmit_identical: Option<bool>,
     shutdown: Option<(ShutdownReason, u64)>,
 }
@@ -137,6 +140,7 @@ fn spawn_mock(port_base: u16, b: MockBehavior) -> JoinHandle<MockLog> {
                         log.retransmit_identical = Some(first == bytes);
                     }
                     log.frames.push((tick, meta.seq_count));
+                    log.frame_bytes.push(bytes.to_vec());
                     if b.noise_at == Some(tick) {
                         let wrong = encode_command(&mock_command(tick), seq, tick + 10);
                         sock.send_to(&wrong, sim).unwrap();
@@ -208,6 +212,7 @@ fn lockstep_run(
             truth_log: Some(&mut csv),
             truth_udp: None,
             stop: None,
+            sensor_log: None,
         },
     );
     let report = link.shutdown(out.end.shutdown_reason(), out.sim.tick());
@@ -258,12 +263,58 @@ fn lockstep_run_is_bit_identical_to_the_same_commands_standalone() {
             truth_log: Some(&mut csv),
             truth_udp: None,
             stop: None,
+            sensor_log: None,
         },
     );
     // The mode column differs (the script reports ASCENT/IDLE the same way), so compare all of it.
     assert!(
         lockstep_csv == csv,
         "lockstep and standalone trajectories differ"
+    );
+}
+
+#[test]
+fn sensor_log_holds_exactly_the_bytes_fsw_received() {
+    let port_base = 52_250;
+    let mock = spawn_mock(port_base, MockBehavior::default());
+    let mut link =
+        LockstepLink::connect(fast_link(port_base, Pacing::Afap, PATIENT)).expect("handshake");
+    let header = SensorLogHeader {
+        protocol_version: PROTOCOL_VERSION,
+        schema_hash: SCHEMA_HASH,
+        vehicle_hash: 1,
+        site_hash: 2,
+        seed: 77,
+        physics_rate_hz: 1000,
+        fsw_rate_divider: 10,
+    };
+    let mut writer = SensorLogWriter::new(Vec::new(), &header).unwrap();
+    let out = run(
+        &VehicleConfig::baseline(),
+        &short_scenario(1.0),
+        &mut link,
+        RunOptions {
+            seed: 77,
+            pacing: Pacing::Afap,
+            truth_log: None,
+            truth_udp: None,
+            stop: None,
+            sensor_log: Some(&mut writer as &mut dyn SensorSink),
+        },
+    );
+    link.shutdown(out.end.shutdown_reason(), out.sim.tick());
+    let log = mock.join().unwrap();
+    let bytes = writer.finish().unwrap();
+    let mut reader = SensorLogReader::new(&bytes[..]).unwrap();
+    assert_eq!(reader.header(), header);
+    let mut recorded = Vec::new();
+    while let Some(p) = reader.next_packet().unwrap() {
+        recorded.push(p);
+    }
+    assert_eq!(recorded.len(), 100);
+    assert!(
+        recorded == log.frame_bytes,
+        "logged frames differ from the sent ones"
     );
 }
 

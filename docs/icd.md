@@ -2,9 +2,10 @@
 
 | | |
 |---|---|
-| Status | Baseline for stage 1 (hover demo) |
-| Protocol version | 2 (`meta.protocol_version` in `interface/messages.toml`); 2 made `TelemetryEvent.code` the `InfoCode` enum and the downlink messages decode enums open (section 7) |
+| Status | Baseline for stage 2 (navigation filter and divert to a target pad); the stage-2 behaviour behind `LAND_AT` is not implemented yet (section 8.1) |
+| Protocol version | 3 (`meta.protocol_version` in `interface/messages.toml`). 3 added the altimeter and GNSS timing fields to `SensorFrame`, `Command.pad_id` and `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes, the navigation and guidance fields of `TelemetryState` and the `GuidancePlan` message. 2 made `TelemetryEvent.code` the `InfoCode` enum and the downlink messages decode enums open (section 7) |
 | Packet definitions | [`interface/messages.toml`](../interface/messages.toml) (normative), [messages.md](messages.md) (generated field tables) |
+| Related | [nav.md](nav.md): navigation filter, sensor replay log and nav output formats; [`config/site.toml`](../config/site.toml): landing pads (section 11) |
 | Parties | `hs-sim` (simulator, Rust), `hs-fsw` (flight software, C++), `hs-ground` (ground station, Rust + web dashboard) |
 
 This document fixes how the three processes talk to each other: transport,
@@ -25,13 +26,16 @@ The key words MUST, SHOULD and MAY are used as in RFC 2119.
 | Angular rate | Body rate of the body frame relative to the world frame, expressed in body axes. |
 | Gimbal | Two angles `(δx, δy)` in rad: rotation of the thrust line about body +x, then about body +y. Thrust direction in body axes: `d = (sin δy · cos δx, −sin δx, cos δy · cos δx)`. Zero gimbal: thrust along +z (pushes the vehicle up). The force acts at the gimbal point `engine.gimbal_point_body_m` (2.5 m below the CoM), so torque `τ = r_gimbal × F`. |
 | Specific force | Accelerometer output `f = a − g` in body axes; at rest on the pad it reads about `(0, 0, +9.81)`. |
-| Altimeter | Slant range along body −z from the sensor mount to the ground plane. |
+| Altimeter | Slant range along body −z from the sensor mount `sensors.altimeter.mount_body_m` to the ground plane z = 0. The beam has no return (`altimeter_valid` false) when the range exceeds `max_range_m` or the beam is more than `max_incidence_rad` from vertical, and on a random dropout (`dropout_probability`). Samples are taken at `rate_hz`, which divides the 100 Hz frame rate. |
+| Pads | Landing pads are fixed points on the ground plane listed in [`config/site.toml`](../config/site.toml) (section 11). The launch pad is at the world origin; stage 2 adds a target pad about 50 m away at (40, 30, 0). A pad is named on the wire by its `id` (1..255, 0 = no pad). |
 | Altitude | Height of the base center (center of the landing-gear plane) above the pad, **not** the CoM height: `h = p_com.z + (R_body_to_world · (0, 0, −com_height_above_base_m)).z`, with `geometry.com_height_above_base_m` from `config/vehicle.toml` (3.0 m). It reads 0 when the vehicle sits on the pad. This definition applies to `Command.target_altitude_m`, `TelemetryState.target_altitude_m`, every altitude shown to an operator, and run-summary altitude statistics. Position and velocity fields (`position_m`, `position_est_m`, `gnss_position_m`, velocities) remain CoM (or antenna) quantities. |
 | Throttle | Fraction of `engine.max_thrust_n`, 0..1. While the engine runs, the plant clamps it to `[throttle_min, throttle_max]` = [0.4, 1.0]. |
 
 Vehicle parameters (mass, inertia, engine, sensors, limits) come from
 [`config/vehicle.toml`](../config/vehicle.toml), the single source read by both
-sim and fsw.
+sim and fsw. The site (pads) comes from [`config/site.toml`](../config/site.toml),
+read by sim, fsw and ground (section 11). Both are read strictly: an unknown,
+missing or mistyped key is a configuration error (exit code 2).
 
 ## 2. Transport and ports
 
@@ -48,7 +52,7 @@ Carlo) by giving each run its own base.
 |---|---|---|---|---|
 | 47100 | +0 | fsw | `SimHello`, `SensorFrame`, `SimShutdown` | sim |
 | 47101 | +1 | sim | `FswHelloAck`, `ActuatorCommand`, `FswShutdownAck` | fsw |
-| 47200 | +100 | ground | `TelemetryState`, `TelemetryEvent` | fsw |
+| 47200 | +100 | ground | `TelemetryState`, `TelemetryEvent`, `GuidancePlan` | fsw |
 | 47201 | +101 | fsw | `Command` | ground |
 | 47210 | +110 | ground | `TruthState` (optional) | sim |
 | 47280 (TCP) | +180 | ground | HTTP + WebSocket for the web dashboard | browser |
@@ -122,6 +126,7 @@ buffers with no allocation.
 | `0x030` | `TruthState` | TM | sim → ground | 50 Hz |
 | `0x100` | `TelemetryState` | TM | fsw → ground | 50 Hz |
 | `0x101` | `TelemetryEvent` | TM | fsw → ground | on event |
+| `0x102` | `GuidancePlan` | TM | fsw → ground | 2 Hz while a plan exists |
 | `0x180` | `Command` | TC | ground → fsw | on operator action |
 
 APID ranges: `0x010–0x02F` lockstep, `0x030–0x0FF` simulator outputs,
@@ -181,7 +186,7 @@ For each tick `n` with `n % 10 == 0`:
 1. sim samples the sensors from the state at tick `n` and sends
    `SensorFrame` with header `tick = n`. IMU values are averages over the
    preceding 10 ms. GNSS updates at 10 Hz; `gnss_fix_count` tells fresh from
-   stale data.
+   stale data. See "Sensor timing" below for when each measurement is valid.
 2. fsw runs exactly one GNC cycle on it and answers `ActuatorCommand` with
    header `tick = n`, then sends any telemetry due in this cycle (section 7).
 3. sim MUST NOT integrate past tick `n` until `ActuatorCommand(n)` arrives.
@@ -192,9 +197,28 @@ For each tick `n` with `n % 10 == 0`:
 4. The sim clamps out-of-range commands (throttle, gimbal) to the physical
    limits and counts them; it never rejects a command.
 
-This makes a run a pure function of (`messages.toml`, `vehicle.toml`, scenario,
-seed, command sequence): the same inputs give bit-identical trajectories in
-both pacing modes.
+This makes a run a pure function of (`messages.toml`, `vehicle.toml`,
+`site.toml`, scenario, seed, command sequence): the same inputs give
+bit-identical trajectories in both pacing modes.
+
+**Sensor timing.** The navigation filter (nav.md) needs to know when each
+measurement in a `SensorFrame` was taken. With `t_n = met_us` of the frame:
+
+| Sensor | Valid at | New sample when |
+|---|---|---|
+| IMU | mean over the interval `(t_n − 10 ms, t_n]` | every frame (`imu_valid`) |
+| GNSS position and velocity | `gnss_time_met_us`: the epoch of the fix, `gnss_latency` (scenario, default 50 ms) before the frame that first carries it | `gnss_fix_count` changes |
+| Altimeter | `altimeter_time_met_us` (= `t_n` at the stage-2 rate of 100 Hz) | `altimeter_count` changes; `altimeter_valid` tells whether that sample has a return |
+
+A receiver MUST use these fields, not the frame time, as the measurement time.
+GNSS fixes are measured at multiples of 100 ms of MET, so with the default
+latency a fix measured at `t` first appears in the frame at `t + 50 ms`.
+`gnss_time_met_us` and `altimeter_time_met_us` are 0 before the first sample.
+
+**Sensor replay log.** `hs-sim --record-sensors <path>` writes every
+`SensorFrame` packet the sim sends, byte for byte, with a header holding the
+vehicle and site config hashes (section 11.3). The format, and the nav output
+format the replay tools write, are specified in nav.md section 10.
 
 ### 6.3 Timeouts and loss handling
 
@@ -247,6 +271,12 @@ both modes.
 
 * `TelemetryState` is sent on every second fsw cycle, i.e. when
   `(tick / 10) % 2 == 0`, giving **50 Hz** of simulated time.
+* `GuidancePlan` is sent while a plan exists (`TelemetryState.guidance_plan_id`
+  not 0) on cycles with `(tick / 10) % 50 == 25`, giving **2 Hz**, offset from
+  the cycles that carry `TelemetryState` at 1 Hz boundaries. It carries up to
+  20 points of the trajectory being flown, for the dashboard map; a new
+  `plan_id` replaces the previous plan. fsw keeps no plan, and sends none,
+  outside `DIVERT` and `TERMINAL_DESCENT` and after landing.
 * `TelemetryEvent` is sent in the cycle the event occurs. fsw keeps a bounded
   event queue (32 entries) and sends at most 8 events per cycle; on overflow
   the oldest event is dropped and `TelemetryState.events_dropped` increments.
@@ -257,8 +287,8 @@ both modes.
   `messages.toml` (section 7.1), so the ground can name each event.
 * **Undefined enum values.** Every message declares `enum_decode` in
   `messages.toml`, and msggen generates the matching Rust and C++ decoders:
-  * `open`: `TelemetryState` and `TelemetryEvent`, the downlink the ground
-    only displays. A decoder keeps an enum value the schema does not define
+  * `open`: `TelemetryState`, `TelemetryEvent` and `GuidancePlan`, the
+    downlink the ground only displays. A decoder keeps an enum value the schema does not define
     (for example an `InfoCode` added by a newer fsw), decodes the rest of the
     packet and re-encodes it unchanged; framing, CRC and bool checks still
     apply. hs-ground shows the value as `UNKNOWN(n)`, with `n` the decimal
@@ -274,6 +304,19 @@ both modes.
 
   `TruthState` has no enum fields. Changing a message's `enum_decode`
   changes the schema hash.
+* **Navigation and guidance fields** of `TelemetryState` (protocol 3):
+
+  | Fields | Meaning | Before the stage-2 filter and guidance exist |
+  |---|---|---|
+  | `nav_status` | `NavStatus`: `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`, or fsw's IMU-loss mode) | `UNINITIALIZED` in BOOT, then `NOMINAL`, or `DEGRADED` once fsw's IMU-loss mode is active |
+  | `position_sigma_m`, `velocity_sigma_mps`, `attitude_sigma_rad` | 1-sigma of the filter's position (E N U), velocity (E N U) and attitude error (body x y z), the square roots of the covariance diagonal (nav.md section 2) | 0: the stage-1 estimator has no covariance. 0 means "not provided" |
+  | `accel_bias_est_mps2`, `gyro_bias_est_radps` | estimated accelerometer and gyro biases, body axes | 0 |
+  | `gnss_pos_accepted` … `altimeter_rejected` | measurements the filter fused or rejected per sensor since boot (nav.md section 6.4) | 0 |
+  | `target_pad_id` | pad of the active `LAND_AT`; 0 when none | 0 |
+  | `guidance_status` | `GuidanceStatus` of the latest divert solve; `NONE` outside `DIVERT` and `TERMINAL_DESCENT` | `NONE` |
+  | `guidance_plan_id`, `time_to_go_s` | plan being flown (matches `GuidancePlan.plan_id`), time to touchdown | 0 |
+  | `predicted_touchdown_valid`, `predicted_touchdown_m` | predicted touchdown of the base center, E N | false, 0 |
+
 * In as-fast-as-possible mode telemetry still carries simulated-time stamps;
   the ground records everything and can replay it at real speed.
 * `TruthState` (sim → ground, 50 Hz, optional) is ground truth for the dashboard
@@ -297,6 +340,29 @@ both modes.
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
 | 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: sink rate or lateral speed in the last metre, or tilt at touchdown, over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Engine off, the mode stays ABORT and never becomes LANDED | peak sink rate in the last metre [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model | base height when IMU_INVALID was raised [m] |
+| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad: guidance has had no valid plan for longer than fsw's limit, so fsw descends vertically where it is (DIVERT → DESCENT) | horizontal distance to the target pad [m] |
+
+**NACK reasons** (`NackReason`, field `nack_reason` of `CMD_NACK`):
+
+| Code | Name | Sent when |
+|---|---|---|
+| 0 | `NONE` | the event is not `CMD_NACK` |
+| 1 | `INVALID_IN_MODE` | the opcode is not valid in the current mode (section 8.1) |
+| 2 | `BAD_ARGUMENT` | an argument is out of range, or an argument the opcode does not use is not zero |
+| 3 | `STALE_SEQUENCE` | `cmd_seq` is lower than the last processed one (section 8.2) |
+| 4 | `QUEUE_FULL` | the command queue is full |
+| 5 | `UNKNOWN_OPCODE` | the opcode is not defined in this fsw build (section 8.2); `cmd_opcode` echoes the raw value |
+| 6 | `NOT_IMPLEMENTED` | the command is valid but this fsw build cannot carry it out (stage-2 `LAND_AT` until guidance exists) |
+| 7 | `UNKNOWN_PAD` | `LAND_AT`: `pad_id` is not a pad of `config/site.toml` |
+| 8 | `TARGET_UNREACHABLE` | `LAND_AT`: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits) |
+| 9 | `NAV_NOT_READY` | `LAND_AT`: `nav_status` is not `NOMINAL` |
+
+fsw checks in this order and nacks with the first failure: `QUEUE_FULL` (on
+arrival), `UNKNOWN_OPCODE` (on arrival, see section 8.2), `STALE_SEQUENCE`,
+`BAD_ARGUMENT`, `INVALID_IN_MODE`, then for `LAND_AT` `UNKNOWN_PAD`,
+`NAV_NOT_READY` and `TARGET_UNREACHABLE`. A duplicate `cmd_seq` re-emits the
+original outcome before any check (section 8.2). The stage-2 stub answers
+`NOT_IMPLEMENTED` in place of the three `LAND_AT` checks.
 
 **Fault codes** (`FaultCode`, field `fault` of `FAULT_RAISED` and
 `FAULT_CLEARED`; bit `code − 1` of `TelemetryState.active_faults`). Detection
@@ -329,10 +395,24 @@ the schema hash.
 | `ARM` | `IDLE` | → `ARMED` | — |
 | `DISARM` | `ARMED` | → `IDLE` | — |
 | `LAUNCH` | `ARMED` | → `ASCENT` | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
-| `ABORT` | `ASCENT`, `HOVER`, `DESCENT` | → `ABORT` | — |
+| `ABORT` | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | → `ABORT` | — |
+| `LAND_AT` | `ASCENT`, `HOVER` | → `DIVERT`: fly to pad `pad_id` and land on it (section 9) | `pad_id` in [1, 255], a pad of `config/site.toml` |
 
-Arguments an opcode does not use MUST be zero. A command outside its valid modes
-is nacked with `INVALID_IN_MODE`, never silently ignored.
+Arguments an opcode does not use MUST be zero; `pad_id` is used only by
+`LAND_AT`. A command outside its valid modes is nacked with
+`INVALID_IN_MODE`, never silently ignored. `LAND_AT` in `DIVERT` or
+`TERMINAL_DESCENT` is `INVALID_IN_MODE`: a divert cannot be retargeted.
+
+`LAND_AT` is accepted (`CMD_ACK`, mode → `DIVERT` in the same cycle) only if
+the pad exists (`UNKNOWN_PAD`), `nav_status` is `NOMINAL` (`NAV_NOT_READY`)
+and guidance finds a feasible trajectory to it in that cycle
+(`TARGET_UNREACHABLE`); otherwise it is nacked and the vehicle carries on in its
+current mode. LAND_AT names the launch pad too: returning to it is a divert
+like any other.
+
+**Stage-2 status:** until the divert guidance is implemented, fsw validates the
+arguments and the mode as above and then nacks `LAND_AT` with
+`NOT_IMPLEMENTED`; the vehicle carries on in its current mode.
 
 ### 8.2 Sequence numbers, acks and retries
 
@@ -353,6 +433,16 @@ is nacked with `INVALID_IN_MODE`, never silently ignored.
   the operator confirm the outcome if an event was lost.
 * Commands that fail decoding (bad CRC etc.) are dropped without a nack, since
   their sequence number cannot be trusted; the ground's retry covers them.
+* **Unknown opcode.** A `Command` from a newer ground station may carry an
+  opcode this fsw does not define. `Command` decodes strictly (section 7), so
+  the packet fails with `BadEnum`. If framing and CRC are good and the opcode
+  is the only undefined enum value, fsw SHOULD nack it with `UNKNOWN_OPCODE`,
+  echoing `cmd_seq`, the raw opcode in `cmd_opcode` and `cmd_source`, without
+  executing anything or recording `cmd_seq` as processed. Until fsw implements
+  this (with the stage-2 guidance work), it drops the packet and counts it as a
+  decode error, as in stage 1; the ground's timeout then reports the command
+  as unanswered. The ground MUST NOT send an opcode it does not know fsw
+  supports, so this is a version-skew diagnostic, not a feature.
 
 ### 8.3 Deterministic command injection (CI)
 
@@ -377,8 +467,14 @@ target_altitude_m = 20.0
 hover_duration_s = 10.0
 ```
 
+* Keys: `met_us`, `cmd_seq`, `opcode` (required), `target_altitude_m`,
+  `hover_duration_s` (`LAUNCH`) and `pad_id` (`LAND_AT`, an integer). Absent
+  arguments are 0. For example a divert to the target pad:
+  `opcode = "LAND_AT"`, `pad_id = 2`.
 * fsw loads and validates the file at init (sorted by `met_us`, `cmd_seq`
   strictly increasing, opcodes and arguments valid); any error is exit code 2.
+  Whether a `LAND_AT` pad exists is checked when the command runs
+  (`UNKNOWN_PAD`), as for an uplinked command.
 * At the start of each GNC cycle, every entry with `met_us <=` the cycle's MET
   that has not run yet is pushed into the *same* command handler as uplinked
   commands, with `cmd_source = SEQUENCE`. Validation, mode checks, acks and
@@ -398,14 +494,62 @@ live demos; CI does not depend on it.
 ## 9. Flight modes
 
 ```
-BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT → LANDED
-                         └────────┴───────┴──→ ABORT → LANDED
+BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ─────────────→ LANDED → IDLE
+                         │        │       ↑                     ↑
+                         └─LAND_AT┴→ DIVERT → TERMINAL_DESCENT ─┘
+             ASCENT, HOVER, DESCENT, DIVERT, TERMINAL_DESCENT ──→ ABORT → LANDED
 ```
 
-`BOOT → IDLE` happens once initialization completes. The guidance and
-fault-response logic behind each transition belongs to fsw and is documented
-in `fsw/README.md`; only the mode values and the command rules above are part
-of this interface.
+| Mode | Value | Meaning |
+|---|---|---|
+| `BOOT` | 0 | initializing |
+| `IDLE` | 1 | on the ground, engine off |
+| `ARMED` | 2 | ready to launch |
+| `ASCENT` | 3 | climbing to `target_altitude_m` over the launch pad |
+| `HOVER` | 4 | holding altitude for `hover_duration_s` |
+| `DESCENT` | 5 | vertical descent to land where the vehicle is |
+| `LANDED` | 6 | touchdown confirmed, engine off; → `IDLE` after settling |
+| `ABORT` | 7 | fast vertical descent after an abort command or fault |
+| `DIVERT` | 8 | flying the guidance plan toward the target pad of `LAND_AT` (stage 2) |
+| `TERMINAL_DESCENT` | 9 | final, near-vertical descent onto the target pad (stage 2) |
+
+| From | To | When |
+|---|---|---|
+| `BOOT` | `IDLE` | initialization completes |
+| `IDLE` | `ARMED` | `ARM` |
+| `ARMED` | `IDLE` | `DISARM` |
+| `ARMED` | `ASCENT` | `LAUNCH` |
+| `ASCENT` | `HOVER` | at `target_altitude_m` (fsw capture thresholds); `HOVER_START` event, the hover timer starts |
+| `HOVER` | `DESCENT` | the hover timer (`hover_duration_s`) expires |
+| `ASCENT`, `HOVER` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event) |
+| `ASCENT`, `HOVER` | `DIVERT` | `LAND_AT` accepted (section 8.1) |
+| `DIVERT` | `TERMINAL_DESCENT` | the vehicle reaches the terminal gate above the target pad (gate thresholds belong to fsw) |
+| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event), or no valid plan for longer than fsw's limit (`DIVERT_ABANDONED` event); the vehicle lands where it is |
+| `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
+| `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort |
+| `LANDED` | `IDLE` | settled for fsw's `landed_settle_s` |
+
+**LAND_AT and LAUNCH's hover timer.** `LAUNCH` sets `target_altitude_m` and
+`hover_duration_s`. An accepted `LAND_AT` ends that profile:
+
+* in `HOVER`, the hover timer is cancelled. No `HOVER → DESCENT` transition
+  follows, whatever time was left.
+* in `ASCENT`, the climb is abandoned where it is: `HOVER` is never entered,
+  no `HOVER_START` event is sent and the hover timer never starts. The divert
+  guidance decides the altitude profile from the current state.
+* `TelemetryState.target_altitude_m` keeps the `LAUNCH` value for display;
+  it no longer drives guidance.
+* A nacked `LAND_AT` (any reason, including `NOT_IMPLEMENTED`) changes
+  nothing: the climb or hover and its timer carry on.
+
+After landing on the target pad, `LANDED → IDLE` as usual and
+`target_pad_id` stays set until the next `LAUNCH`. The vehicle can be armed
+and launched again from the target pad; `LAUNCH` always climbs above the
+current position.
+
+The guidance and fault-response logic behind each transition belongs to fsw
+and is documented in `fsw/README.md`; only the mode values, the transitions
+above and the command rules are part of this interface.
 
 ## 10. Compatibility and change control
 
@@ -420,3 +564,74 @@ of this interface.
 4. Golden vectors (`interface/golden/vectors.toml`) are produced by msggen's
    independent reference encoder and checked byte-for-byte by both the C++
    GoogleTest and the Rust tests, so both codecs provably agree.
+5. A change to the keys of `config/vehicle.toml` or `config/site.toml` bumps
+   its `schema_version`, and every reader (crates/hs-site, sim/src/config.rs,
+   fsw/src/config.cpp) is updated in the same change. `vehicle.toml` is at
+   schema 2 (stage 2 added the altimeter's `rate_hz`, `max_incidence_rad` and
+   `dropout_probability`).
+
+## 11. Site configuration
+
+### 11.1 File
+
+[`config/site.toml`](../config/site.toml) lists the landing pads:
+
+```toml
+[site]
+name = "range-a"
+schema_version = 1
+launch_pad_id = 1
+
+[[pad]]
+id = 1
+name = "LP-1"
+position_m = [0.0, 0.0, 0.0]
+landing_zone_radius_m = 3.0
+
+[[pad]]
+id = 2
+name = "TP-1"
+position_m = [40.0, 30.0, 0.0]
+landing_zone_radius_m = 3.0
+```
+
+| Key | Meaning |
+|---|---|
+| `site.name` | Site name, shown by the ground station. |
+| `site.schema_version` | 1. |
+| `site.launch_pad_id` | The pad the vehicle starts on. |
+| `pad.id` | 1..255, the value of `Command.pad_id`, `TelemetryState.target_pad_id` and `GuidancePlan.target_pad_id`. 0 means "no pad" on the wire and is not a valid id. |
+| `pad.name` | Display name. |
+| `pad.position_m` | ENU position of the pad center [m]. |
+| `pad.landing_zone_radius_m` | A touchdown of the base center within this horizontal distance of the pad center lands on the pad [m]. |
+
+Readers: hs-sim (`--site`, default `config/site.toml`), hs-fsw (`--site`,
+default `site.toml` in the directory of `--vehicle`) and hs-ground
+(`--site-config`, default the built-in copy of `config/site.toml`). All three
+print the site and refuse to start on an invalid file (exit code 2).
+
+### 11.2 Checks
+
+Every reader applies all of these, so they can never disagree on a pad:
+
+1. Every key above is present with the right type, and there are no others.
+2. `schema_version` is 1; `name` is not blank.
+3. 1 to 16 pads. Pad ids are in 1..255 and unique; pad names are not blank and
+   unique.
+4. `position_m` is finite, east and north within ±1000 m, and up exactly 0
+   (the flat ground plane).
+5. `landing_zone_radius_m` is in (0, 50].
+6. Landing zones do not overlap: the horizontal distance between any two pad
+   centers is greater than the sum of their radii.
+7. `launch_pad_id` names a pad, and that pad is at exactly `[0, 0, 0]` (the
+   world origin, section 1).
+
+### 11.3 Configuration hash
+
+Sensor replay logs and nav output files (nav.md section 10) identify the
+configuration they were made with by a **configuration hash**: FNV-1a 64
+(offset basis `0xCBF29CE484222325`, prime `0x100000001B3`) over the file's
+bytes after replacing every CR LF with LF. Comments and formatting are part of
+the hash, so any edit to the file changes it; a reader that finds a different
+hash warns that the file is not the one the log was made with.
+`hs_sensorlog::config_hash` implements it.

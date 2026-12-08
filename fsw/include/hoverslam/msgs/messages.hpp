@@ -15,9 +15,9 @@
 namespace hoverslam::msgs {
 
 /// meta.protocol_version of interface/messages.toml.
-inline constexpr std::uint16_t kProtocolVersion = 2;
+inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0x67B3B36258197D10ULL;
+inline constexpr std::uint64_t kSchemaHash = 0x03CB9CB327DF8D6AULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -29,6 +29,8 @@ enum class FlightMode : std::uint8_t {
   kDescent = 5,  ///< Controlled descent toward the pad.
   kLanded = 6,  ///< Touchdown detected, engine off.
   kAbort = 7,  ///< Abort: fastest safe descent, then engine off.
+  kDivert = 8,  ///< Powered divert: flying the guidance plan toward the LAND_AT pad, down to the terminal gate above it.
+  kTerminalDescent = 9,  ///< Final vertical descent over the LAND_AT pad to touchdown.
 };
 
 /// True if `value` is a defined FlightMode enumerator.
@@ -42,6 +44,8 @@ enum class FlightMode : std::uint8_t {
     case FlightMode::kDescent:
     case FlightMode::kLanded:
     case FlightMode::kAbort:
+    case FlightMode::kDivert:
+    case FlightMode::kTerminalDescent:
       return true;
   }
   return false;
@@ -58,6 +62,8 @@ enum class FlightMode : std::uint8_t {
     case FlightMode::kDescent: return "DESCENT";
     case FlightMode::kLanded: return "LANDED";
     case FlightMode::kAbort: return "ABORT";
+    case FlightMode::kDivert: return "DIVERT";
+    case FlightMode::kTerminalDescent: return "TERMINAL_DESCENT";
   }
   return "UNKNOWN";
 }
@@ -69,6 +75,7 @@ enum class CommandOpcode : std::uint8_t {
   kDisarm = 2,  ///< ARMED -> IDLE.
   kLaunch = 3,  ///< ARMED -> ASCENT. Uses target_altitude_m and hover_duration_s.
   kAbort = 4,  ///< Any powered mode -> ABORT.
+  kLandAt = 5,  ///< ASCENT or HOVER -> DIVERT: fly to the pad pad_id and land on it.
 };
 
 /// True if `value` is a defined CommandOpcode enumerator.
@@ -79,6 +86,7 @@ enum class CommandOpcode : std::uint8_t {
     case CommandOpcode::kDisarm:
     case CommandOpcode::kLaunch:
     case CommandOpcode::kAbort:
+    case CommandOpcode::kLandAt:
       return true;
   }
   return false;
@@ -92,6 +100,7 @@ enum class CommandOpcode : std::uint8_t {
     case CommandOpcode::kDisarm: return "DISARM";
     case CommandOpcode::kLaunch: return "LAUNCH";
     case CommandOpcode::kAbort: return "ABORT";
+    case CommandOpcode::kLandAt: return "LAND_AT";
   }
   return "UNKNOWN";
 }
@@ -103,6 +112,11 @@ enum class NackReason : std::uint8_t {
   kBadArgument = 2,  ///< Argument out of range (for example target altitude).
   kStaleSequence = 3,  ///< cmd_seq is lower than the last processed sequence number.
   kQueueFull = 4,  ///< Command queue overflow; retry later.
+  kUnknownOpcode = 5,  ///< opcode is not a CommandOpcode this fsw knows (the event echoes the raw value).
+  kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it yet.
+  kUnknownPad = 7,  ///< LAND_AT: pad_id is not a pad of config/site.toml.
+  kTargetUnreachable = 8,  ///< LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
+  kNavNotReady = 9,  ///< LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode).
 };
 
 /// True if `value` is a defined NackReason enumerator.
@@ -113,6 +127,11 @@ enum class NackReason : std::uint8_t {
     case NackReason::kBadArgument:
     case NackReason::kStaleSequence:
     case NackReason::kQueueFull:
+    case NackReason::kUnknownOpcode:
+    case NackReason::kNotImplemented:
+    case NackReason::kUnknownPad:
+    case NackReason::kTargetUnreachable:
+    case NackReason::kNavNotReady:
       return true;
   }
   return false;
@@ -126,6 +145,11 @@ enum class NackReason : std::uint8_t {
     case NackReason::kBadArgument: return "BAD_ARGUMENT";
     case NackReason::kStaleSequence: return "STALE_SEQUENCE";
     case NackReason::kQueueFull: return "QUEUE_FULL";
+    case NackReason::kUnknownOpcode: return "UNKNOWN_OPCODE";
+    case NackReason::kNotImplemented: return "NOT_IMPLEMENTED";
+    case NackReason::kUnknownPad: return "UNKNOWN_PAD";
+    case NackReason::kTargetUnreachable: return "TARGET_UNREACHABLE";
+    case NackReason::kNavNotReady: return "NAV_NOT_READY";
   }
   return "UNKNOWN";
 }
@@ -284,6 +308,7 @@ enum class InfoCode : std::uint32_t {
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
   kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
   kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
 };
 
 /// True if `value` is a defined InfoCode enumerator.
@@ -299,6 +324,7 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kPropellantDescent:
     case InfoCode::kHardImpact:
     case InfoCode::kImuDegraded:
+    case InfoCode::kDivertAbandoned:
       return true;
   }
   return false;
@@ -317,6 +343,72 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kPropellantDescent: return "PROPELLANT_DESCENT";
     case InfoCode::kHardImpact: return "HARD_IMPACT";
     case InfoCode::kImuDegraded: return "IMU_DEGRADED";
+    case InfoCode::kDivertAbandoned: return "DIVERT_ABANDONED";
+  }
+  return "UNKNOWN";
+}
+
+/// Navigation filter state (docs/nav.md section 8).
+enum class NavStatus : std::uint8_t {
+  kUninitialized = 0,  ///< No valid IMU sample yet; the state is not meaningful.
+  kAligning = 1,  ///< Averaging IMU samples on the pad; the state is not meaningful yet.
+  kNominal = 2,  ///< Filter running with recent GNSS position updates accepted.
+  kDegraded = 3,  ///< Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active.
+};
+
+/// True if `value` is a defined NavStatus enumerator.
+[[nodiscard]] constexpr bool is_valid(NavStatus value) noexcept {
+  switch (value) {
+    case NavStatus::kUninitialized:
+    case NavStatus::kAligning:
+    case NavStatus::kNominal:
+    case NavStatus::kDegraded:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(NavStatus value) noexcept {
+  switch (value) {
+    case NavStatus::kUninitialized: return "UNINITIALIZED";
+    case NavStatus::kAligning: return "ALIGNING";
+    case NavStatus::kNominal: return "NOMINAL";
+    case NavStatus::kDegraded: return "DEGRADED";
+  }
+  return "UNKNOWN";
+}
+
+/// Outcome of the latest powered-divert guidance solve.
+enum class GuidanceStatus : std::uint8_t {
+  kNone = 0,  ///< No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan.
+  kSolved = 1,  ///< The latest solve converged; its plan is flown.
+  kSuboptimal = 2,  ///< The latest solve stopped at its iteration or time limit with a feasible plan, which is flown.
+  kInfeasible = 3,  ///< The latest solve found no feasible trajectory; the previous plan, if any, is still flown.
+  kFailed = 4,  ///< The latest solve failed numerically; the previous plan, if any, is still flown.
+};
+
+/// True if `value` is a defined GuidanceStatus enumerator.
+[[nodiscard]] constexpr bool is_valid(GuidanceStatus value) noexcept {
+  switch (value) {
+    case GuidanceStatus::kNone:
+    case GuidanceStatus::kSolved:
+    case GuidanceStatus::kSuboptimal:
+    case GuidanceStatus::kInfeasible:
+    case GuidanceStatus::kFailed:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(GuidanceStatus value) noexcept {
+  switch (value) {
+    case GuidanceStatus::kNone: return "NONE";
+    case GuidanceStatus::kSolved: return "SOLVED";
+    case GuidanceStatus::kSuboptimal: return "SUBOPTIMAL";
+    case GuidanceStatus::kInfeasible: return "INFEASIBLE";
+    case GuidanceStatus::kFailed: return "FAILED";
   }
   return "UNKNOWN";
 }
@@ -644,7 +736,7 @@ struct SensorFrame {
   static constexpr std::string_view kName = "SensorFrame";
   static constexpr std::uint16_t kApid = 0x020;
   static constexpr PacketType kPacketType = PacketType::kTelemetry;
-  static constexpr std::size_t kPayloadSize = 135;
+  static constexpr std::size_t kPayloadSize = 155;
   static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
   using Buffer = std::array<std::uint8_t, kPacketSize>;
 
@@ -662,10 +754,16 @@ struct SensorFrame {
   bool gnss_valid{};
   /// Increments on every new fix; equal values mean stale data.
   std::uint32_t gnss_fix_count{};
-  /// Slant range along body -z to the ground. [unit: m, frame: body]
+  /// MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. [unit: us]
+  std::uint64_t gnss_time_met_us{};
+  /// Laser slant range along body -z from the sensor mount to the ground plane (latest sample). [unit: m, frame: body]
   double altimeter_range_m{};
-  /// Range is within the sensor's valid span.
+  /// The latest sample has a return within the sensor's range and incidence limits (no dropout).
   bool altimeter_valid{};
+  /// Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame.
+  std::uint32_t altimeter_count{};
+  /// MET at which the latest altimeter sample was taken. 0 before the first sample. [unit: us]
+  std::uint64_t altimeter_time_met_us{};
   /// Measured chamber pressure (thrust ~ proportional). [unit: Pa]
   double engine_chamber_pressure_pa{};
   /// Measured gimbal angles about body x and y (resolver). [unit: rad, frame: body]
@@ -673,7 +771,7 @@ struct SensorFrame {
 
   friend constexpr bool operator==(const SensorFrame&, const SensorFrame&) = default;
 };
-static_assert(SensorFrame::kPacketSize == 159);
+static_assert(SensorFrame::kPacketSize == 179);
 
 /// Encodes `msg` with header metadata `meta` into exactly SensorFrame::kPacketSize bytes.
 constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::span<std::uint8_t, SensorFrame::kPacketSize> out) noexcept {
@@ -693,11 +791,14 @@ constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::
   wire::put(out, kHeaderSize + 89, msg.gnss_velocity_mps[2]);
   wire::put_bool(out, kHeaderSize + 97, msg.gnss_valid);
   wire::put(out, kHeaderSize + 98, msg.gnss_fix_count);
-  wire::put(out, kHeaderSize + 102, msg.altimeter_range_m);
-  wire::put_bool(out, kHeaderSize + 110, msg.altimeter_valid);
-  wire::put(out, kHeaderSize + 111, msg.engine_chamber_pressure_pa);
-  wire::put(out, kHeaderSize + 119, msg.gimbal_angle_meas_rad[0]);
-  wire::put(out, kHeaderSize + 127, msg.gimbal_angle_meas_rad[1]);
+  wire::put(out, kHeaderSize + 102, msg.gnss_time_met_us);
+  wire::put(out, kHeaderSize + 110, msg.altimeter_range_m);
+  wire::put_bool(out, kHeaderSize + 118, msg.altimeter_valid);
+  wire::put(out, kHeaderSize + 119, msg.altimeter_count);
+  wire::put(out, kHeaderSize + 123, msg.altimeter_time_met_us);
+  wire::put(out, kHeaderSize + 131, msg.engine_chamber_pressure_pa);
+  wire::put(out, kHeaderSize + 139, msg.gimbal_angle_meas_rad[0]);
+  wire::put(out, kHeaderSize + 147, msg.gimbal_angle_meas_rad[1]);
   wire::write_crc(out);
 }
 
@@ -734,13 +835,16 @@ constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::
     return DecodeError::kBadBool;
   }
   tmp.gnss_fix_count = wire::get<std::uint32_t>(in, kHeaderSize + 98);
-  tmp.altimeter_range_m = wire::get<double>(in, kHeaderSize + 102);
-  if (!wire::get_bool(in, kHeaderSize + 110, tmp.altimeter_valid)) {
+  tmp.gnss_time_met_us = wire::get<std::uint64_t>(in, kHeaderSize + 102);
+  tmp.altimeter_range_m = wire::get<double>(in, kHeaderSize + 110);
+  if (!wire::get_bool(in, kHeaderSize + 118, tmp.altimeter_valid)) {
     return DecodeError::kBadBool;
   }
-  tmp.engine_chamber_pressure_pa = wire::get<double>(in, kHeaderSize + 111);
-  tmp.gimbal_angle_meas_rad[0] = wire::get<double>(in, kHeaderSize + 119);
-  tmp.gimbal_angle_meas_rad[1] = wire::get<double>(in, kHeaderSize + 127);
+  tmp.altimeter_count = wire::get<std::uint32_t>(in, kHeaderSize + 119);
+  tmp.altimeter_time_met_us = wire::get<std::uint64_t>(in, kHeaderSize + 123);
+  tmp.engine_chamber_pressure_pa = wire::get<double>(in, kHeaderSize + 131);
+  tmp.gimbal_angle_meas_rad[0] = wire::get<double>(in, kHeaderSize + 139);
+  tmp.gimbal_angle_meas_rad[1] = wire::get<double>(in, kHeaderSize + 147);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;
@@ -909,7 +1013,7 @@ struct TelemetryState {
   static constexpr std::string_view kName = "TelemetryState";
   static constexpr std::uint16_t kApid = 0x100;
   static constexpr PacketType kPacketType = PacketType::kTelemetry;
-  static constexpr std::size_t kPayloadSize = 100;
+  static constexpr std::size_t kPayloadSize = 204;
   static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
   using Buffer = std::array<std::uint8_t, kPacketSize>;
 
@@ -947,10 +1051,46 @@ struct TelemetryState {
   std::uint32_t last_cmd_seq{};
   /// Events lost to event-queue overflow since boot.
   std::uint16_t events_dropped{};
+  /// Navigation filter state (docs/nav.md section 8).
+  NavStatus nav_status{};
+  /// 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). [unit: m, frame: world]
+  std::array<float, 3> position_sigma_m{};
+  /// 1-sigma of the estimated velocity, E N U. [unit: m/s, frame: world]
+  std::array<float, 3> velocity_sigma_mps{};
+  /// 1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md). [unit: rad, frame: body]
+  std::array<float, 3> attitude_sigma_rad{};
+  /// Estimated accelerometer bias. [unit: m/s^2, frame: body]
+  std::array<float, 3> accel_bias_est_mps2{};
+  /// Estimated gyro bias. [unit: rad/s, frame: body]
+  std::array<float, 3> gyro_bias_est_radps{};
+  /// GNSS position updates fused since alignment (docs/nav.md section 6).
+  std::uint32_t gnss_pos_accepted{};
+  /// GNSS position updates rejected by the innovation gate or too late to fuse.
+  std::uint32_t gnss_pos_rejected{};
+  /// GNSS velocity updates fused since alignment.
+  std::uint32_t gnss_vel_accepted{};
+  /// GNSS velocity updates rejected by the innovation gate or too late to fuse.
+  std::uint32_t gnss_vel_rejected{};
+  /// Altimeter updates fused since alignment.
+  std::uint32_t altimeter_accepted{};
+  /// Altimeter updates rejected by the innovation gate or too late to fuse.
+  std::uint32_t altimeter_rejected{};
+  /// Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none.
+  std::uint8_t target_pad_id{};
+  /// Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT.
+  GuidanceStatus guidance_status{};
+  /// Id of the plan being flown (GuidancePlan.plan_id); 0 when none.
+  std::uint32_t guidance_plan_id{};
+  /// Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE. [unit: s]
+  float time_to_go_s{};
+  /// predicted_touchdown_m holds a prediction.
+  bool predicted_touchdown_valid{};
+  /// Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown). [unit: m, frame: world]
+  std::array<float, 2> predicted_touchdown_m{};
 
   friend constexpr bool operator==(const TelemetryState&, const TelemetryState&) = default;
 };
-static_assert(TelemetryState::kPacketSize == 124);
+static_assert(TelemetryState::kPacketSize == 228);
 
 /// Encodes `msg` with header metadata `meta` into exactly TelemetryState::kPacketSize bytes.
 constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, std::span<std::uint8_t, TelemetryState::kPacketSize> out) noexcept {
@@ -982,6 +1122,35 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
   wire::put(out, kHeaderSize + 90, msg.overruns);
   wire::put(out, kHeaderSize + 94, msg.last_cmd_seq);
   wire::put(out, kHeaderSize + 98, msg.events_dropped);
+  wire::put(out, kHeaderSize + 100, static_cast<std::uint8_t>(msg.nav_status));
+  wire::put(out, kHeaderSize + 101, msg.position_sigma_m[0]);
+  wire::put(out, kHeaderSize + 105, msg.position_sigma_m[1]);
+  wire::put(out, kHeaderSize + 109, msg.position_sigma_m[2]);
+  wire::put(out, kHeaderSize + 113, msg.velocity_sigma_mps[0]);
+  wire::put(out, kHeaderSize + 117, msg.velocity_sigma_mps[1]);
+  wire::put(out, kHeaderSize + 121, msg.velocity_sigma_mps[2]);
+  wire::put(out, kHeaderSize + 125, msg.attitude_sigma_rad[0]);
+  wire::put(out, kHeaderSize + 129, msg.attitude_sigma_rad[1]);
+  wire::put(out, kHeaderSize + 133, msg.attitude_sigma_rad[2]);
+  wire::put(out, kHeaderSize + 137, msg.accel_bias_est_mps2[0]);
+  wire::put(out, kHeaderSize + 141, msg.accel_bias_est_mps2[1]);
+  wire::put(out, kHeaderSize + 145, msg.accel_bias_est_mps2[2]);
+  wire::put(out, kHeaderSize + 149, msg.gyro_bias_est_radps[0]);
+  wire::put(out, kHeaderSize + 153, msg.gyro_bias_est_radps[1]);
+  wire::put(out, kHeaderSize + 157, msg.gyro_bias_est_radps[2]);
+  wire::put(out, kHeaderSize + 161, msg.gnss_pos_accepted);
+  wire::put(out, kHeaderSize + 165, msg.gnss_pos_rejected);
+  wire::put(out, kHeaderSize + 169, msg.gnss_vel_accepted);
+  wire::put(out, kHeaderSize + 173, msg.gnss_vel_rejected);
+  wire::put(out, kHeaderSize + 177, msg.altimeter_accepted);
+  wire::put(out, kHeaderSize + 181, msg.altimeter_rejected);
+  wire::put(out, kHeaderSize + 185, msg.target_pad_id);
+  wire::put(out, kHeaderSize + 186, static_cast<std::uint8_t>(msg.guidance_status));
+  wire::put(out, kHeaderSize + 187, msg.guidance_plan_id);
+  wire::put(out, kHeaderSize + 191, msg.time_to_go_s);
+  wire::put_bool(out, kHeaderSize + 195, msg.predicted_touchdown_valid);
+  wire::put(out, kHeaderSize + 196, msg.predicted_touchdown_m[0]);
+  wire::put(out, kHeaderSize + 200, msg.predicted_touchdown_m[1]);
   wire::write_crc(out);
 }
 
@@ -1028,6 +1197,37 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
   tmp.overruns = wire::get<std::uint32_t>(in, kHeaderSize + 90);
   tmp.last_cmd_seq = wire::get<std::uint32_t>(in, kHeaderSize + 94);
   tmp.events_dropped = wire::get<std::uint16_t>(in, kHeaderSize + 98);
+  tmp.nav_status = static_cast<NavStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 100));
+  tmp.position_sigma_m[0] = wire::get<float>(in, kHeaderSize + 101);
+  tmp.position_sigma_m[1] = wire::get<float>(in, kHeaderSize + 105);
+  tmp.position_sigma_m[2] = wire::get<float>(in, kHeaderSize + 109);
+  tmp.velocity_sigma_mps[0] = wire::get<float>(in, kHeaderSize + 113);
+  tmp.velocity_sigma_mps[1] = wire::get<float>(in, kHeaderSize + 117);
+  tmp.velocity_sigma_mps[2] = wire::get<float>(in, kHeaderSize + 121);
+  tmp.attitude_sigma_rad[0] = wire::get<float>(in, kHeaderSize + 125);
+  tmp.attitude_sigma_rad[1] = wire::get<float>(in, kHeaderSize + 129);
+  tmp.attitude_sigma_rad[2] = wire::get<float>(in, kHeaderSize + 133);
+  tmp.accel_bias_est_mps2[0] = wire::get<float>(in, kHeaderSize + 137);
+  tmp.accel_bias_est_mps2[1] = wire::get<float>(in, kHeaderSize + 141);
+  tmp.accel_bias_est_mps2[2] = wire::get<float>(in, kHeaderSize + 145);
+  tmp.gyro_bias_est_radps[0] = wire::get<float>(in, kHeaderSize + 149);
+  tmp.gyro_bias_est_radps[1] = wire::get<float>(in, kHeaderSize + 153);
+  tmp.gyro_bias_est_radps[2] = wire::get<float>(in, kHeaderSize + 157);
+  tmp.gnss_pos_accepted = wire::get<std::uint32_t>(in, kHeaderSize + 161);
+  tmp.gnss_pos_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 165);
+  tmp.gnss_vel_accepted = wire::get<std::uint32_t>(in, kHeaderSize + 169);
+  tmp.gnss_vel_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 173);
+  tmp.altimeter_accepted = wire::get<std::uint32_t>(in, kHeaderSize + 177);
+  tmp.altimeter_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 181);
+  tmp.target_pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 185);
+  tmp.guidance_status = static_cast<GuidanceStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 186));
+  tmp.guidance_plan_id = wire::get<std::uint32_t>(in, kHeaderSize + 187);
+  tmp.time_to_go_s = wire::get<float>(in, kHeaderSize + 191);
+  if (!wire::get_bool(in, kHeaderSize + 195, tmp.predicted_touchdown_valid)) {
+    return DecodeError::kBadBool;
+  }
+  tmp.predicted_touchdown_m[0] = wire::get<float>(in, kHeaderSize + 196);
+  tmp.predicted_touchdown_m[1] = wire::get<float>(in, kHeaderSize + 200);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;
@@ -1122,13 +1322,242 @@ constexpr void encode_into(const TelemetryEvent& msg, const PacketMeta& meta, st
   return DecodeError::kOk;
 }
 
+/// The divert trajectory being flown, for the dashboard map: up to 20 points from the plan start to the planned touchdown. Sent at 2 Hz while guidance_plan_id is not 0. Link: fsw -> ground (downlink).
+/// Enum decode: open. decode() keeps an undefined enum value (check it with
+/// is_valid()) instead of returning kBadEnum.
+struct GuidancePlan {
+  static constexpr std::string_view kName = "GuidancePlan";
+  static constexpr std::uint16_t kApid = 0x102;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 335;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// Increments for every new plan adopted since boot; matches TelemetryState.guidance_plan_id.
+  std::uint32_t plan_id{};
+  /// Pad the plan lands on.
+  std::uint8_t target_pad_id{};
+  /// Status of the solve that produced this plan (SOLVED or SUBOPTIMAL).
+  GuidanceStatus status{};
+  /// MET of the plan's time origin (the GNC cycle that solved it). [unit: us]
+  std::uint64_t plan_met_us{};
+  /// Number of valid points, 2..20; entries from point_count on are zero.
+  std::uint8_t point_count{};
+  /// Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. [unit: s]
+  std::array<float, 20> time_s{};
+  /// Planned CoM position, east. [unit: m, frame: world]
+  std::array<float, 20> position_e_m{};
+  /// Planned CoM position, north. [unit: m, frame: world]
+  std::array<float, 20> position_n_m{};
+  /// Planned CoM position, up. [unit: m, frame: world]
+  std::array<float, 20> position_u_m{};
+
+  friend constexpr bool operator==(const GuidancePlan&, const GuidancePlan&) = default;
+};
+static_assert(GuidancePlan::kPacketSize == 359);
+
+/// Encodes `msg` with header metadata `meta` into exactly GuidancePlan::kPacketSize bytes.
+constexpr void encode_into(const GuidancePlan& msg, const PacketMeta& meta, std::span<std::uint8_t, GuidancePlan::kPacketSize> out) noexcept {
+  wire::write_header(out, GuidancePlan::kPacketType, GuidancePlan::kApid, meta, GuidancePlan::kPacketSize);
+  wire::put(out, kHeaderSize + 0, msg.plan_id);
+  wire::put(out, kHeaderSize + 4, msg.target_pad_id);
+  wire::put(out, kHeaderSize + 5, static_cast<std::uint8_t>(msg.status));
+  wire::put(out, kHeaderSize + 6, msg.plan_met_us);
+  wire::put(out, kHeaderSize + 14, msg.point_count);
+  wire::put(out, kHeaderSize + 15, msg.time_s[0]);
+  wire::put(out, kHeaderSize + 19, msg.time_s[1]);
+  wire::put(out, kHeaderSize + 23, msg.time_s[2]);
+  wire::put(out, kHeaderSize + 27, msg.time_s[3]);
+  wire::put(out, kHeaderSize + 31, msg.time_s[4]);
+  wire::put(out, kHeaderSize + 35, msg.time_s[5]);
+  wire::put(out, kHeaderSize + 39, msg.time_s[6]);
+  wire::put(out, kHeaderSize + 43, msg.time_s[7]);
+  wire::put(out, kHeaderSize + 47, msg.time_s[8]);
+  wire::put(out, kHeaderSize + 51, msg.time_s[9]);
+  wire::put(out, kHeaderSize + 55, msg.time_s[10]);
+  wire::put(out, kHeaderSize + 59, msg.time_s[11]);
+  wire::put(out, kHeaderSize + 63, msg.time_s[12]);
+  wire::put(out, kHeaderSize + 67, msg.time_s[13]);
+  wire::put(out, kHeaderSize + 71, msg.time_s[14]);
+  wire::put(out, kHeaderSize + 75, msg.time_s[15]);
+  wire::put(out, kHeaderSize + 79, msg.time_s[16]);
+  wire::put(out, kHeaderSize + 83, msg.time_s[17]);
+  wire::put(out, kHeaderSize + 87, msg.time_s[18]);
+  wire::put(out, kHeaderSize + 91, msg.time_s[19]);
+  wire::put(out, kHeaderSize + 95, msg.position_e_m[0]);
+  wire::put(out, kHeaderSize + 99, msg.position_e_m[1]);
+  wire::put(out, kHeaderSize + 103, msg.position_e_m[2]);
+  wire::put(out, kHeaderSize + 107, msg.position_e_m[3]);
+  wire::put(out, kHeaderSize + 111, msg.position_e_m[4]);
+  wire::put(out, kHeaderSize + 115, msg.position_e_m[5]);
+  wire::put(out, kHeaderSize + 119, msg.position_e_m[6]);
+  wire::put(out, kHeaderSize + 123, msg.position_e_m[7]);
+  wire::put(out, kHeaderSize + 127, msg.position_e_m[8]);
+  wire::put(out, kHeaderSize + 131, msg.position_e_m[9]);
+  wire::put(out, kHeaderSize + 135, msg.position_e_m[10]);
+  wire::put(out, kHeaderSize + 139, msg.position_e_m[11]);
+  wire::put(out, kHeaderSize + 143, msg.position_e_m[12]);
+  wire::put(out, kHeaderSize + 147, msg.position_e_m[13]);
+  wire::put(out, kHeaderSize + 151, msg.position_e_m[14]);
+  wire::put(out, kHeaderSize + 155, msg.position_e_m[15]);
+  wire::put(out, kHeaderSize + 159, msg.position_e_m[16]);
+  wire::put(out, kHeaderSize + 163, msg.position_e_m[17]);
+  wire::put(out, kHeaderSize + 167, msg.position_e_m[18]);
+  wire::put(out, kHeaderSize + 171, msg.position_e_m[19]);
+  wire::put(out, kHeaderSize + 175, msg.position_n_m[0]);
+  wire::put(out, kHeaderSize + 179, msg.position_n_m[1]);
+  wire::put(out, kHeaderSize + 183, msg.position_n_m[2]);
+  wire::put(out, kHeaderSize + 187, msg.position_n_m[3]);
+  wire::put(out, kHeaderSize + 191, msg.position_n_m[4]);
+  wire::put(out, kHeaderSize + 195, msg.position_n_m[5]);
+  wire::put(out, kHeaderSize + 199, msg.position_n_m[6]);
+  wire::put(out, kHeaderSize + 203, msg.position_n_m[7]);
+  wire::put(out, kHeaderSize + 207, msg.position_n_m[8]);
+  wire::put(out, kHeaderSize + 211, msg.position_n_m[9]);
+  wire::put(out, kHeaderSize + 215, msg.position_n_m[10]);
+  wire::put(out, kHeaderSize + 219, msg.position_n_m[11]);
+  wire::put(out, kHeaderSize + 223, msg.position_n_m[12]);
+  wire::put(out, kHeaderSize + 227, msg.position_n_m[13]);
+  wire::put(out, kHeaderSize + 231, msg.position_n_m[14]);
+  wire::put(out, kHeaderSize + 235, msg.position_n_m[15]);
+  wire::put(out, kHeaderSize + 239, msg.position_n_m[16]);
+  wire::put(out, kHeaderSize + 243, msg.position_n_m[17]);
+  wire::put(out, kHeaderSize + 247, msg.position_n_m[18]);
+  wire::put(out, kHeaderSize + 251, msg.position_n_m[19]);
+  wire::put(out, kHeaderSize + 255, msg.position_u_m[0]);
+  wire::put(out, kHeaderSize + 259, msg.position_u_m[1]);
+  wire::put(out, kHeaderSize + 263, msg.position_u_m[2]);
+  wire::put(out, kHeaderSize + 267, msg.position_u_m[3]);
+  wire::put(out, kHeaderSize + 271, msg.position_u_m[4]);
+  wire::put(out, kHeaderSize + 275, msg.position_u_m[5]);
+  wire::put(out, kHeaderSize + 279, msg.position_u_m[6]);
+  wire::put(out, kHeaderSize + 283, msg.position_u_m[7]);
+  wire::put(out, kHeaderSize + 287, msg.position_u_m[8]);
+  wire::put(out, kHeaderSize + 291, msg.position_u_m[9]);
+  wire::put(out, kHeaderSize + 295, msg.position_u_m[10]);
+  wire::put(out, kHeaderSize + 299, msg.position_u_m[11]);
+  wire::put(out, kHeaderSize + 303, msg.position_u_m[12]);
+  wire::put(out, kHeaderSize + 307, msg.position_u_m[13]);
+  wire::put(out, kHeaderSize + 311, msg.position_u_m[14]);
+  wire::put(out, kHeaderSize + 315, msg.position_u_m[15]);
+  wire::put(out, kHeaderSize + 319, msg.position_u_m[16]);
+  wire::put(out, kHeaderSize + 323, msg.position_u_m[17]);
+  wire::put(out, kHeaderSize + 327, msg.position_u_m[18]);
+  wire::put(out, kHeaderSize + 331, msg.position_u_m[19]);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr GuidancePlan::Buffer encode(const GuidancePlan& msg, const PacketMeta& meta) noexcept {
+  GuidancePlan::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a GuidancePlan packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, GuidancePlan& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, GuidancePlan::kPacketType, GuidancePlan::kApid, GuidancePlan::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  GuidancePlan tmp{};
+  tmp.plan_id = wire::get<std::uint32_t>(in, kHeaderSize + 0);
+  tmp.target_pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 4);
+  tmp.status = static_cast<GuidanceStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 5));
+  tmp.plan_met_us = wire::get<std::uint64_t>(in, kHeaderSize + 6);
+  tmp.point_count = wire::get<std::uint8_t>(in, kHeaderSize + 14);
+  tmp.time_s[0] = wire::get<float>(in, kHeaderSize + 15);
+  tmp.time_s[1] = wire::get<float>(in, kHeaderSize + 19);
+  tmp.time_s[2] = wire::get<float>(in, kHeaderSize + 23);
+  tmp.time_s[3] = wire::get<float>(in, kHeaderSize + 27);
+  tmp.time_s[4] = wire::get<float>(in, kHeaderSize + 31);
+  tmp.time_s[5] = wire::get<float>(in, kHeaderSize + 35);
+  tmp.time_s[6] = wire::get<float>(in, kHeaderSize + 39);
+  tmp.time_s[7] = wire::get<float>(in, kHeaderSize + 43);
+  tmp.time_s[8] = wire::get<float>(in, kHeaderSize + 47);
+  tmp.time_s[9] = wire::get<float>(in, kHeaderSize + 51);
+  tmp.time_s[10] = wire::get<float>(in, kHeaderSize + 55);
+  tmp.time_s[11] = wire::get<float>(in, kHeaderSize + 59);
+  tmp.time_s[12] = wire::get<float>(in, kHeaderSize + 63);
+  tmp.time_s[13] = wire::get<float>(in, kHeaderSize + 67);
+  tmp.time_s[14] = wire::get<float>(in, kHeaderSize + 71);
+  tmp.time_s[15] = wire::get<float>(in, kHeaderSize + 75);
+  tmp.time_s[16] = wire::get<float>(in, kHeaderSize + 79);
+  tmp.time_s[17] = wire::get<float>(in, kHeaderSize + 83);
+  tmp.time_s[18] = wire::get<float>(in, kHeaderSize + 87);
+  tmp.time_s[19] = wire::get<float>(in, kHeaderSize + 91);
+  tmp.position_e_m[0] = wire::get<float>(in, kHeaderSize + 95);
+  tmp.position_e_m[1] = wire::get<float>(in, kHeaderSize + 99);
+  tmp.position_e_m[2] = wire::get<float>(in, kHeaderSize + 103);
+  tmp.position_e_m[3] = wire::get<float>(in, kHeaderSize + 107);
+  tmp.position_e_m[4] = wire::get<float>(in, kHeaderSize + 111);
+  tmp.position_e_m[5] = wire::get<float>(in, kHeaderSize + 115);
+  tmp.position_e_m[6] = wire::get<float>(in, kHeaderSize + 119);
+  tmp.position_e_m[7] = wire::get<float>(in, kHeaderSize + 123);
+  tmp.position_e_m[8] = wire::get<float>(in, kHeaderSize + 127);
+  tmp.position_e_m[9] = wire::get<float>(in, kHeaderSize + 131);
+  tmp.position_e_m[10] = wire::get<float>(in, kHeaderSize + 135);
+  tmp.position_e_m[11] = wire::get<float>(in, kHeaderSize + 139);
+  tmp.position_e_m[12] = wire::get<float>(in, kHeaderSize + 143);
+  tmp.position_e_m[13] = wire::get<float>(in, kHeaderSize + 147);
+  tmp.position_e_m[14] = wire::get<float>(in, kHeaderSize + 151);
+  tmp.position_e_m[15] = wire::get<float>(in, kHeaderSize + 155);
+  tmp.position_e_m[16] = wire::get<float>(in, kHeaderSize + 159);
+  tmp.position_e_m[17] = wire::get<float>(in, kHeaderSize + 163);
+  tmp.position_e_m[18] = wire::get<float>(in, kHeaderSize + 167);
+  tmp.position_e_m[19] = wire::get<float>(in, kHeaderSize + 171);
+  tmp.position_n_m[0] = wire::get<float>(in, kHeaderSize + 175);
+  tmp.position_n_m[1] = wire::get<float>(in, kHeaderSize + 179);
+  tmp.position_n_m[2] = wire::get<float>(in, kHeaderSize + 183);
+  tmp.position_n_m[3] = wire::get<float>(in, kHeaderSize + 187);
+  tmp.position_n_m[4] = wire::get<float>(in, kHeaderSize + 191);
+  tmp.position_n_m[5] = wire::get<float>(in, kHeaderSize + 195);
+  tmp.position_n_m[6] = wire::get<float>(in, kHeaderSize + 199);
+  tmp.position_n_m[7] = wire::get<float>(in, kHeaderSize + 203);
+  tmp.position_n_m[8] = wire::get<float>(in, kHeaderSize + 207);
+  tmp.position_n_m[9] = wire::get<float>(in, kHeaderSize + 211);
+  tmp.position_n_m[10] = wire::get<float>(in, kHeaderSize + 215);
+  tmp.position_n_m[11] = wire::get<float>(in, kHeaderSize + 219);
+  tmp.position_n_m[12] = wire::get<float>(in, kHeaderSize + 223);
+  tmp.position_n_m[13] = wire::get<float>(in, kHeaderSize + 227);
+  tmp.position_n_m[14] = wire::get<float>(in, kHeaderSize + 231);
+  tmp.position_n_m[15] = wire::get<float>(in, kHeaderSize + 235);
+  tmp.position_n_m[16] = wire::get<float>(in, kHeaderSize + 239);
+  tmp.position_n_m[17] = wire::get<float>(in, kHeaderSize + 243);
+  tmp.position_n_m[18] = wire::get<float>(in, kHeaderSize + 247);
+  tmp.position_n_m[19] = wire::get<float>(in, kHeaderSize + 251);
+  tmp.position_u_m[0] = wire::get<float>(in, kHeaderSize + 255);
+  tmp.position_u_m[1] = wire::get<float>(in, kHeaderSize + 259);
+  tmp.position_u_m[2] = wire::get<float>(in, kHeaderSize + 263);
+  tmp.position_u_m[3] = wire::get<float>(in, kHeaderSize + 267);
+  tmp.position_u_m[4] = wire::get<float>(in, kHeaderSize + 271);
+  tmp.position_u_m[5] = wire::get<float>(in, kHeaderSize + 275);
+  tmp.position_u_m[6] = wire::get<float>(in, kHeaderSize + 279);
+  tmp.position_u_m[7] = wire::get<float>(in, kHeaderSize + 283);
+  tmp.position_u_m[8] = wire::get<float>(in, kHeaderSize + 287);
+  tmp.position_u_m[9] = wire::get<float>(in, kHeaderSize + 291);
+  tmp.position_u_m[10] = wire::get<float>(in, kHeaderSize + 295);
+  tmp.position_u_m[11] = wire::get<float>(in, kHeaderSize + 299);
+  tmp.position_u_m[12] = wire::get<float>(in, kHeaderSize + 303);
+  tmp.position_u_m[13] = wire::get<float>(in, kHeaderSize + 307);
+  tmp.position_u_m[14] = wire::get<float>(in, kHeaderSize + 311);
+  tmp.position_u_m[15] = wire::get<float>(in, kHeaderSize + 315);
+  tmp.position_u_m[16] = wire::get<float>(in, kHeaderSize + 319);
+  tmp.position_u_m[17] = wire::get<float>(in, kHeaderSize + 323);
+  tmp.position_u_m[18] = wire::get<float>(in, kHeaderSize + 327);
+  tmp.position_u_m[19] = wire::get<float>(in, kHeaderSize + 331);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
 /// Ground command. Arguments not used by the opcode must be zero. Link: ground -> fsw (uplink).
 /// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
 struct Command {
   static constexpr std::string_view kName = "Command";
   static constexpr std::uint16_t kApid = 0x180;
   static constexpr PacketType kPacketType = PacketType::kTelecommand;
-  static constexpr std::size_t kPayloadSize = 13;
+  static constexpr std::size_t kPayloadSize = 14;
   static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
   using Buffer = std::array<std::uint8_t, kPacketSize>;
 
@@ -1140,10 +1569,12 @@ struct Command {
   float target_altitude_m{};
   /// LAUNCH: time to hold altitude before descent (0..60). [unit: s]
   float hover_duration_s{};
+  /// LAND_AT: id of the target pad in config/site.toml (1..255).
+  std::uint8_t pad_id{};
 
   friend constexpr bool operator==(const Command&, const Command&) = default;
 };
-static_assert(Command::kPacketSize == 37);
+static_assert(Command::kPacketSize == 38);
 
 /// Encodes `msg` with header metadata `meta` into exactly Command::kPacketSize bytes.
 constexpr void encode_into(const Command& msg, const PacketMeta& meta, std::span<std::uint8_t, Command::kPacketSize> out) noexcept {
@@ -1152,6 +1583,7 @@ constexpr void encode_into(const Command& msg, const PacketMeta& meta, std::span
   wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.opcode));
   wire::put(out, kHeaderSize + 5, msg.target_altitude_m);
   wire::put(out, kHeaderSize + 9, msg.hover_duration_s);
+  wire::put(out, kHeaderSize + 13, msg.pad_id);
   wire::write_crc(out);
 }
 
@@ -1176,6 +1608,7 @@ constexpr void encode_into(const Command& msg, const PacketMeta& meta, std::span
   }
   tmp.target_altitude_m = wire::get<float>(in, kHeaderSize + 5);
   tmp.hover_duration_s = wire::get<float>(in, kHeaderSize + 9);
+  tmp.pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 13);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;

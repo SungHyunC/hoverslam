@@ -273,11 +273,11 @@ function renderCommands(): void {
 // ---------------------------------------------------------------- commands
 
 const VALID_IN: Record<CommandRequest["opcode"], FlightMode[]> = {
-  NOOP: [...(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DESCENT", "LANDED", "ABORT"] as const)],
+  NOOP: [...(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DESCENT", "LANDED", "ABORT", "DIVERT", "TERMINAL_DESCENT"] as const)],
   ARM: ["IDLE"],
   DISARM: ["ARMED"],
   LAUNCH: ["ARMED"],
-  ABORT: ["ASCENT", "HOVER", "DESCENT"],
+  ABORT: ["ASCENT", "HOVER", "DESCENT", "DIVERT", "TERMINAL_DESCENT"],
 };
 
 let conn: Connection;
@@ -367,6 +367,7 @@ function onMessage(m: ServerMsg): void {
       setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
       break;
     case "uplink":
+    case "plan":
       break;
   }
 }

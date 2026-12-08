@@ -10,6 +10,9 @@ use serde::Deserialize;
 
 use crate::math::Vec3;
 
+/// `[vehicle] schema_version` this reader understands.
+pub const VEHICLE_SCHEMA_VERSION: u32 = 2;
+
 /// The whole vehicle file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +43,7 @@ pub struct VehicleConfig {
 pub struct VehicleSection {
     /// Vehicle name.
     pub name: String,
-    /// File schema version; this reader understands 1.
+    /// File schema version; this reader understands [`VEHICLE_SCHEMA_VERSION`].
     pub schema_version: u32,
 }
 
@@ -170,14 +173,20 @@ pub struct GnssSection {
     pub antenna_body_m: [f64; 3],
 }
 
-/// `[sensors.altimeter]`
+/// `[sensors.altimeter]`: downward laser rangefinder, beam along body -z.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AltimeterSection {
+    /// Sample rate [Hz]; divides the 100 Hz frame rate.
+    pub rate_hz: f64,
     /// Maximum valid range [m].
     pub max_range_m: f64,
+    /// Largest beam angle from vertical that still returns [rad].
+    pub max_incidence_rad: f64,
     /// 1-sigma noise [m].
     pub sigma_m: f64,
+    /// Probability that an in-range sample returns nothing [-].
+    pub dropout_probability: f64,
     /// Sensor position relative to the CoM, body frame [m].
     pub mount_body_m: [f64; 3],
 }
@@ -225,7 +234,7 @@ impl VehicleConfig {
 
     /// Range and consistency checks.
     pub fn validate(&self) -> Result<()> {
-        if self.vehicle.schema_version != 1 {
+        if self.vehicle.schema_version != VEHICLE_SCHEMA_VERSION {
             bail!(
                 "unsupported vehicle schema_version {}",
                 self.vehicle.schema_version
@@ -266,6 +275,25 @@ impl VehicleConfig {
         }
         ensure!(self.environment.g0_mps2 > 0.0, "g0 must be > 0");
         ensure!(self.sensors.gnss.rate_hz > 0.0, "gnss rate must be > 0");
+        let a = &self.sensors.altimeter;
+        let frame_rate = f64::from(crate::PHYSICS_RATE_HZ / crate::FSW_RATE_DIVIDER);
+        let frames_per_sample = frame_rate / a.rate_hz;
+        ensure!(
+            a.rate_hz > 0.0
+                && frames_per_sample >= 1.0
+                && (frames_per_sample - frames_per_sample.round()).abs() < 1e-9,
+            "sensors.altimeter.rate_hz must divide the {frame_rate} Hz frame rate"
+        );
+        ensure!(a.max_range_m > 0.0, "altimeter max range must be > 0");
+        ensure!(
+            a.max_incidence_rad > 0.0 && a.max_incidence_rad < std::f64::consts::FRAC_PI_2,
+            "altimeter max incidence must be in (0, pi/2)"
+        );
+        ensure!(a.sigma_m >= 0.0, "altimeter sigma must be >= 0");
+        ensure!(
+            (0.0..=1.0).contains(&a.dropout_probability),
+            "altimeter dropout probability must be in [0, 1]"
+        );
         ensure!(
             self.geometry.com_height_above_base_m > 0.0,
             "CoM height must be > 0"

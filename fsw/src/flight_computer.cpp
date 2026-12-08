@@ -168,7 +168,8 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 
   // 4. Mode transitions.
   const FlightMode before = modes_.mode();
-  const bool descending = before == FlightMode::kDescent || before == FlightMode::kAbort;
+  const bool descending = before == FlightMode::kDescent || before == FlightMode::kAbort ||
+                          before == FlightMode::kTerminalDescent;
   const bool airborne = FlightModeMachine::is_airborne(before);
 
   // IMU lost in flight: from now on the gimbal stays centred (see control()).
@@ -352,6 +353,17 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   t.overruns = timing_.overruns;
   t.last_cmd_seq = commands_.last_uplink_seq();
   t.events_dropped = events_.dropped();
+  // Stage-2 navigation and guidance fields (docs/icd.md section 7). The stage-1 estimator has
+  // no covariance, bias states or measurement gating, so the sigmas, biases and counts stay at
+  // their "not provided" value of zero and no plan exists (guidance_status NONE, pad 0).
+  if (modes_.mode() == FlightMode::kBoot) {
+    t.nav_status = msgs::NavStatus::kUninitialized;
+  } else {
+    t.nav_status = imu_degraded_ ? msgs::NavStatus::kDegraded : msgs::NavStatus::kNominal;
+  }
+  t.target_pad_id = 0;
+  t.guidance_status = msgs::GuidanceStatus::kNone;
+  t.predicted_touchdown_valid = false;
   return t;
 }
 

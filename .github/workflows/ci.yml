@@ -86,6 +86,17 @@ jobs:
             echo "untracked generated files:"; echo "$untracked"; exit 1
           fi
 
+  nav-reference:
+    name: nav reference (docs/nav.md vector)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reference filter, Jacobians and the committed vector
+        run: python3 -m unittest discover -s tools/nav -v
+
   web:
     name: web (build)
     runs-on: ubuntu-latest

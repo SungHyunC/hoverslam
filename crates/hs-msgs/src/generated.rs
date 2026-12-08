@@ -6,9 +6,9 @@ use crate::wire::{
 };
 
 /// `meta.protocol_version` of interface/messages.toml.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0x67B3B36258197D10;
+pub const SCHEMA_HASH: u64 = 0x03CB9CB327DF8D6A;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -31,11 +31,15 @@ pub enum FlightMode {
     Landed = 6,
     /// Abort: fastest safe descent, then engine off.
     Abort = 7,
+    /// Powered divert: flying the guidance plan toward the LAND_AT pad, down to the terminal gate above it.
+    Divert = 8,
+    /// Final vertical descent over the LAND_AT pad to touchdown.
+    TerminalDescent = 9,
 }
 
 impl FlightMode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 8] = [Self::Boot, Self::Idle, Self::Armed, Self::Ascent, Self::Hover, Self::Descent, Self::Landed, Self::Abort];
+    pub const ALL: [Self; 10] = [Self::Boot, Self::Idle, Self::Armed, Self::Ascent, Self::Hover, Self::Descent, Self::Landed, Self::Abort, Self::Divert, Self::TerminalDescent];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -53,6 +57,8 @@ impl FlightMode {
             5 => Some(Self::Descent),
             6 => Some(Self::Landed),
             7 => Some(Self::Abort),
+            8 => Some(Self::Divert),
+            9 => Some(Self::TerminalDescent),
             _ => None,
         }
     }
@@ -68,6 +74,8 @@ impl FlightMode {
             Self::Descent => "DESCENT",
             Self::Landed => "LANDED",
             Self::Abort => "ABORT",
+            Self::Divert => "DIVERT",
+            Self::TerminalDescent => "TERMINAL_DESCENT",
         }
     }
 }
@@ -109,11 +117,13 @@ pub enum CommandOpcode {
     Launch = 3,
     /// Any powered mode -> ABORT.
     Abort = 4,
+    /// ASCENT or HOVER -> DIVERT: fly to the pad pad_id and land on it.
+    LandAt = 5,
 }
 
 impl CommandOpcode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 5] = [Self::Noop, Self::Arm, Self::Disarm, Self::Launch, Self::Abort];
+    pub const ALL: [Self; 6] = [Self::Noop, Self::Arm, Self::Disarm, Self::Launch, Self::Abort, Self::LandAt];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -128,6 +138,7 @@ impl CommandOpcode {
             2 => Some(Self::Disarm),
             3 => Some(Self::Launch),
             4 => Some(Self::Abort),
+            5 => Some(Self::LandAt),
             _ => None,
         }
     }
@@ -140,6 +151,7 @@ impl CommandOpcode {
             Self::Disarm => "DISARM",
             Self::Launch => "LAUNCH",
             Self::Abort => "ABORT",
+            Self::LandAt => "LAND_AT",
         }
     }
 }
@@ -181,11 +193,21 @@ pub enum NackReason {
     StaleSequence = 3,
     /// Command queue overflow; retry later.
     QueueFull = 4,
+    /// opcode is not a CommandOpcode this fsw knows (the event echoes the raw value).
+    UnknownOpcode = 5,
+    /// The opcode is defined but this fsw build does not execute it yet.
+    NotImplemented = 6,
+    /// LAND_AT: pad_id is not a pad of config/site.toml.
+    UnknownPad = 7,
+    /// LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
+    TargetUnreachable = 8,
+    /// LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode).
+    NavNotReady = 9,
 }
 
 impl NackReason {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 5] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull];
+    pub const ALL: [Self; 10] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull, Self::UnknownOpcode, Self::NotImplemented, Self::UnknownPad, Self::TargetUnreachable, Self::NavNotReady];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -200,6 +222,11 @@ impl NackReason {
             2 => Some(Self::BadArgument),
             3 => Some(Self::StaleSequence),
             4 => Some(Self::QueueFull),
+            5 => Some(Self::UnknownOpcode),
+            6 => Some(Self::NotImplemented),
+            7 => Some(Self::UnknownPad),
+            8 => Some(Self::TargetUnreachable),
+            9 => Some(Self::NavNotReady),
             _ => None,
         }
     }
@@ -212,6 +239,11 @@ impl NackReason {
             Self::BadArgument => "BAD_ARGUMENT",
             Self::StaleSequence => "STALE_SEQUENCE",
             Self::QueueFull => "QUEUE_FULL",
+            Self::UnknownOpcode => "UNKNOWN_OPCODE",
+            Self::NotImplemented => "NOT_IMPLEMENTED",
+            Self::UnknownPad => "UNKNOWN_PAD",
+            Self::TargetUnreachable => "TARGET_UNREACHABLE",
+            Self::NavNotReady => "NAV_NOT_READY",
         }
     }
 }
@@ -559,11 +591,13 @@ pub enum InfoCode {
     HardImpact = 8,
     /// IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
+    /// DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+    DivertAbandoned = 10,
 }
 
 impl InfoCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 10] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded];
+    pub const ALL: [Self; 11] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned];
 
     /// Wire value.
     pub const fn to_repr(self) -> u32 {
@@ -583,6 +617,7 @@ impl InfoCode {
             7 => Some(Self::PropellantDescent),
             8 => Some(Self::HardImpact),
             9 => Some(Self::ImuDegraded),
+            10 => Some(Self::DivertAbandoned),
             _ => None,
         }
     }
@@ -600,6 +635,7 @@ impl InfoCode {
             Self::PropellantDescent => "PROPELLANT_DESCENT",
             Self::HardImpact => "HARD_IMPACT",
             Self::ImuDegraded => "IMU_DEGRADED",
+            Self::DivertAbandoned => "DIVERT_ABANDONED",
         }
     }
 }
@@ -618,6 +654,146 @@ impl WireEnum for InfoCode {
     }
 
     fn from_repr(value: u32) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Navigation filter state (docs/nav.md section 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum NavStatus {
+    /// No valid IMU sample yet; the state is not meaningful.
+    #[default]
+    Uninitialized = 0,
+    /// Averaging IMU samples on the pad; the state is not meaningful yet.
+    Aligning = 1,
+    /// Filter running with recent GNSS position updates accepted.
+    Nominal = 2,
+    /// Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active.
+    Degraded = 3,
+}
+
+impl NavStatus {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 4] = [Self::Uninitialized, Self::Aligning, Self::Nominal, Self::Degraded];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Uninitialized),
+            1 => Some(Self::Aligning),
+            2 => Some(Self::Nominal),
+            3 => Some(Self::Degraded),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Uninitialized => "UNINITIALIZED",
+            Self::Aligning => "ALIGNING",
+            Self::Nominal => "NOMINAL",
+            Self::Degraded => "DEGRADED",
+        }
+    }
+}
+
+impl core::fmt::Display for NavStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for NavStatus {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Outcome of the latest powered-divert guidance solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum GuidanceStatus {
+    /// No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan.
+    #[default]
+    None = 0,
+    /// The latest solve converged; its plan is flown.
+    Solved = 1,
+    /// The latest solve stopped at its iteration or time limit with a feasible plan, which is flown.
+    Suboptimal = 2,
+    /// The latest solve found no feasible trajectory; the previous plan, if any, is still flown.
+    Infeasible = 3,
+    /// The latest solve failed numerically; the previous plan, if any, is still flown.
+    Failed = 4,
+}
+
+impl GuidanceStatus {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 5] = [Self::None, Self::Solved, Self::Suboptimal, Self::Infeasible, Self::Failed];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Solved),
+            2 => Some(Self::Suboptimal),
+            3 => Some(Self::Infeasible),
+            4 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Solved => "SOLVED",
+            Self::Suboptimal => "SUBOPTIMAL",
+            Self::Infeasible => "INFEASIBLE",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+impl core::fmt::Display for GuidanceStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for GuidanceStatus {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
         Self::from_repr(value)
     }
 
@@ -1016,7 +1192,7 @@ impl FswShutdownAck {
 
 /// Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n.
 ///
-/// Link: sim -> fsw (lockstep). APID 0x020, 159 bytes. Enum decode: strict.
+/// Link: sim -> fsw (lockstep). APID 0x020, 179 bytes. Enum decode: strict.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SensorFrame {
     /// Accelerometer specific force, averaged over the last fsw period. [unit: `m/s^2`, frame: body]
@@ -1033,10 +1209,16 @@ pub struct SensorFrame {
     pub gnss_valid: bool,
     /// Increments on every new fix; equal values mean stale data.
     pub gnss_fix_count: u32,
-    /// Slant range along body -z to the ground. [unit: `m`, frame: body]
+    /// MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. [unit: `us`]
+    pub gnss_time_met_us: u64,
+    /// Laser slant range along body -z from the sensor mount to the ground plane (latest sample). [unit: `m`, frame: body]
     pub altimeter_range_m: f64,
-    /// Range is within the sensor's valid span.
+    /// The latest sample has a return within the sensor's range and incidence limits (no dropout).
     pub altimeter_valid: bool,
+    /// Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame.
+    pub altimeter_count: u32,
+    /// MET at which the latest altimeter sample was taken. 0 before the first sample. [unit: `us`]
+    pub altimeter_time_met_us: u64,
     /// Measured chamber pressure (thrust ~ proportional). [unit: `Pa`]
     pub engine_chamber_pressure_pa: f64,
     /// Measured gimbal angles about body x and y (resolver). [unit: `rad`, frame: body]
@@ -1047,7 +1229,7 @@ impl Message for SensorFrame {
     const NAME: &'static str = "SensorFrame";
     const APID: u16 = 0x020;
     const PACKET_TYPE: PacketType = PacketType::Telemetry;
-    const PAYLOAD_SIZE: usize = 135;
+    const PAYLOAD_SIZE: usize = 155;
 
     fn encode_payload(&self, p: &mut [u8]) {
         put(p, 0, self.imu_specific_force_mps2[0].to_be_bytes());
@@ -1065,11 +1247,14 @@ impl Message for SensorFrame {
         put(p, 89, self.gnss_velocity_mps[2].to_be_bytes());
         put(p, 97, [u8::from(self.gnss_valid)]);
         put(p, 98, self.gnss_fix_count.to_be_bytes());
-        put(p, 102, self.altimeter_range_m.to_be_bytes());
-        put(p, 110, [u8::from(self.altimeter_valid)]);
-        put(p, 111, self.engine_chamber_pressure_pa.to_be_bytes());
-        put(p, 119, self.gimbal_angle_meas_rad[0].to_be_bytes());
-        put(p, 127, self.gimbal_angle_meas_rad[1].to_be_bytes());
+        put(p, 102, self.gnss_time_met_us.to_be_bytes());
+        put(p, 110, self.altimeter_range_m.to_be_bytes());
+        put(p, 118, [u8::from(self.altimeter_valid)]);
+        put(p, 119, self.altimeter_count.to_be_bytes());
+        put(p, 123, self.altimeter_time_met_us.to_be_bytes());
+        put(p, 131, self.engine_chamber_pressure_pa.to_be_bytes());
+        put(p, 139, self.gimbal_angle_meas_rad[0].to_be_bytes());
+        put(p, 147, self.gimbal_angle_meas_rad[1].to_be_bytes());
     }
 
     fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
@@ -1097,12 +1282,15 @@ impl Message for SensorFrame {
             ],
             gnss_valid: get_bool(p, 97)?,
             gnss_fix_count: u32::from_be_bytes(take(p, 98)),
-            altimeter_range_m: f64::from_be_bytes(take(p, 102)),
-            altimeter_valid: get_bool(p, 110)?,
-            engine_chamber_pressure_pa: f64::from_be_bytes(take(p, 111)),
+            gnss_time_met_us: u64::from_be_bytes(take(p, 102)),
+            altimeter_range_m: f64::from_be_bytes(take(p, 110)),
+            altimeter_valid: get_bool(p, 118)?,
+            altimeter_count: u32::from_be_bytes(take(p, 119)),
+            altimeter_time_met_us: u64::from_be_bytes(take(p, 123)),
+            engine_chamber_pressure_pa: f64::from_be_bytes(take(p, 131)),
             gimbal_angle_meas_rad: [
-                f64::from_be_bytes(take(p, 119)),
-                f64::from_be_bytes(take(p, 127)),
+                f64::from_be_bytes(take(p, 139)),
+                f64::from_be_bytes(take(p, 147)),
             ],
         })
     }
@@ -1110,8 +1298,8 @@ impl Message for SensorFrame {
 
 impl SensorFrame {
     /// Encodes into a fixed-size packet buffer.
-    pub fn encode(&self, meta: &PacketMeta) -> [u8; 159] {
-        let mut buf = [0u8; 159];
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 179] {
+        let mut buf = [0u8; 179];
         // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
         let _ = self.encode_into(meta, &mut buf);
         buf
@@ -1266,7 +1454,7 @@ impl TruthState {
 
 /// Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 ///
-/// Link: fsw -> ground (downlink). APID 0x100, 124 bytes. Enum decode: open.
+/// Link: fsw -> ground (downlink). APID 0x100, 228 bytes. Enum decode: open.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TelemetryState {
     /// Current flight mode.
@@ -1303,13 +1491,49 @@ pub struct TelemetryState {
     pub last_cmd_seq: u32,
     /// Events lost to event-queue overflow since boot.
     pub events_dropped: u16,
+    /// Navigation filter state (docs/nav.md section 8).
+    pub nav_status: Open<NavStatus>,
+    /// 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). [unit: `m`, frame: world]
+    pub position_sigma_m: [f32; 3],
+    /// 1-sigma of the estimated velocity, E N U. [unit: `m/s`, frame: world]
+    pub velocity_sigma_mps: [f32; 3],
+    /// 1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md). [unit: `rad`, frame: body]
+    pub attitude_sigma_rad: [f32; 3],
+    /// Estimated accelerometer bias. [unit: `m/s^2`, frame: body]
+    pub accel_bias_est_mps2: [f32; 3],
+    /// Estimated gyro bias. [unit: `rad/s`, frame: body]
+    pub gyro_bias_est_radps: [f32; 3],
+    /// GNSS position updates fused since alignment (docs/nav.md section 6).
+    pub gnss_pos_accepted: u32,
+    /// GNSS position updates rejected by the innovation gate or too late to fuse.
+    pub gnss_pos_rejected: u32,
+    /// GNSS velocity updates fused since alignment.
+    pub gnss_vel_accepted: u32,
+    /// GNSS velocity updates rejected by the innovation gate or too late to fuse.
+    pub gnss_vel_rejected: u32,
+    /// Altimeter updates fused since alignment.
+    pub altimeter_accepted: u32,
+    /// Altimeter updates rejected by the innovation gate or too late to fuse.
+    pub altimeter_rejected: u32,
+    /// Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none.
+    pub target_pad_id: u8,
+    /// Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT.
+    pub guidance_status: Open<GuidanceStatus>,
+    /// Id of the plan being flown (GuidancePlan.plan_id); 0 when none.
+    pub guidance_plan_id: u32,
+    /// Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE. [unit: `s`]
+    pub time_to_go_s: f32,
+    /// predicted_touchdown_m holds a prediction.
+    pub predicted_touchdown_valid: bool,
+    /// Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown). [unit: `m`, frame: world]
+    pub predicted_touchdown_m: [f32; 2],
 }
 
 impl Message for TelemetryState {
     const NAME: &'static str = "TelemetryState";
     const APID: u16 = 0x100;
     const PACKET_TYPE: PacketType = PacketType::Telemetry;
-    const PAYLOAD_SIZE: usize = 100;
+    const PAYLOAD_SIZE: usize = 204;
 
     fn encode_payload(&self, p: &mut [u8]) {
         put(p, 0, self.mode.to_repr().to_be_bytes());
@@ -1339,6 +1563,35 @@ impl Message for TelemetryState {
         put(p, 90, self.overruns.to_be_bytes());
         put(p, 94, self.last_cmd_seq.to_be_bytes());
         put(p, 98, self.events_dropped.to_be_bytes());
+        put(p, 100, self.nav_status.to_repr().to_be_bytes());
+        put(p, 101, self.position_sigma_m[0].to_be_bytes());
+        put(p, 105, self.position_sigma_m[1].to_be_bytes());
+        put(p, 109, self.position_sigma_m[2].to_be_bytes());
+        put(p, 113, self.velocity_sigma_mps[0].to_be_bytes());
+        put(p, 117, self.velocity_sigma_mps[1].to_be_bytes());
+        put(p, 121, self.velocity_sigma_mps[2].to_be_bytes());
+        put(p, 125, self.attitude_sigma_rad[0].to_be_bytes());
+        put(p, 129, self.attitude_sigma_rad[1].to_be_bytes());
+        put(p, 133, self.attitude_sigma_rad[2].to_be_bytes());
+        put(p, 137, self.accel_bias_est_mps2[0].to_be_bytes());
+        put(p, 141, self.accel_bias_est_mps2[1].to_be_bytes());
+        put(p, 145, self.accel_bias_est_mps2[2].to_be_bytes());
+        put(p, 149, self.gyro_bias_est_radps[0].to_be_bytes());
+        put(p, 153, self.gyro_bias_est_radps[1].to_be_bytes());
+        put(p, 157, self.gyro_bias_est_radps[2].to_be_bytes());
+        put(p, 161, self.gnss_pos_accepted.to_be_bytes());
+        put(p, 165, self.gnss_pos_rejected.to_be_bytes());
+        put(p, 169, self.gnss_vel_accepted.to_be_bytes());
+        put(p, 173, self.gnss_vel_rejected.to_be_bytes());
+        put(p, 177, self.altimeter_accepted.to_be_bytes());
+        put(p, 181, self.altimeter_rejected.to_be_bytes());
+        put(p, 185, self.target_pad_id.to_be_bytes());
+        put(p, 186, self.guidance_status.to_repr().to_be_bytes());
+        put(p, 187, self.guidance_plan_id.to_be_bytes());
+        put(p, 191, self.time_to_go_s.to_be_bytes());
+        put(p, 195, [u8::from(self.predicted_touchdown_valid)]);
+        put(p, 196, self.predicted_touchdown_m[0].to_be_bytes());
+        put(p, 200, self.predicted_touchdown_m[1].to_be_bytes());
     }
 
     fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
@@ -1380,20 +1633,63 @@ impl Message for TelemetryState {
             overruns: u32::from_be_bytes(take(p, 90)),
             last_cmd_seq: u32::from_be_bytes(take(p, 94)),
             events_dropped: u16::from_be_bytes(take(p, 98)),
+            nav_status: Open::from_repr(u8::from_be_bytes(take(p, 100))),
+            position_sigma_m: [
+                f32::from_be_bytes(take(p, 101)),
+                f32::from_be_bytes(take(p, 105)),
+                f32::from_be_bytes(take(p, 109)),
+            ],
+            velocity_sigma_mps: [
+                f32::from_be_bytes(take(p, 113)),
+                f32::from_be_bytes(take(p, 117)),
+                f32::from_be_bytes(take(p, 121)),
+            ],
+            attitude_sigma_rad: [
+                f32::from_be_bytes(take(p, 125)),
+                f32::from_be_bytes(take(p, 129)),
+                f32::from_be_bytes(take(p, 133)),
+            ],
+            accel_bias_est_mps2: [
+                f32::from_be_bytes(take(p, 137)),
+                f32::from_be_bytes(take(p, 141)),
+                f32::from_be_bytes(take(p, 145)),
+            ],
+            gyro_bias_est_radps: [
+                f32::from_be_bytes(take(p, 149)),
+                f32::from_be_bytes(take(p, 153)),
+                f32::from_be_bytes(take(p, 157)),
+            ],
+            gnss_pos_accepted: u32::from_be_bytes(take(p, 161)),
+            gnss_pos_rejected: u32::from_be_bytes(take(p, 165)),
+            gnss_vel_accepted: u32::from_be_bytes(take(p, 169)),
+            gnss_vel_rejected: u32::from_be_bytes(take(p, 173)),
+            altimeter_accepted: u32::from_be_bytes(take(p, 177)),
+            altimeter_rejected: u32::from_be_bytes(take(p, 181)),
+            target_pad_id: u8::from_be_bytes(take(p, 185)),
+            guidance_status: Open::from_repr(u8::from_be_bytes(take(p, 186))),
+            guidance_plan_id: u32::from_be_bytes(take(p, 187)),
+            time_to_go_s: f32::from_be_bytes(take(p, 191)),
+            predicted_touchdown_valid: get_bool(p, 195)?,
+            predicted_touchdown_m: [
+                f32::from_be_bytes(take(p, 196)),
+                f32::from_be_bytes(take(p, 200)),
+            ],
         })
     }
 
     fn unknown_enum_values(&self) -> usize {
         let mut n = 0;
         n += usize::from(!self.mode.is_known());
+        n += usize::from(!self.nav_status.is_known());
+        n += usize::from(!self.guidance_status.is_known());
         n
     }
 }
 
 impl TelemetryState {
     /// Encodes into a fixed-size packet buffer.
-    pub fn encode(&self, meta: &PacketMeta) -> [u8; 124] {
-        let mut buf = [0u8; 124];
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 228] {
+        let mut buf = [0u8; 228];
         // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
         let _ = self.encode_into(meta, &mut buf);
         buf
@@ -1494,9 +1790,243 @@ impl TelemetryEvent {
     }
 }
 
+/// The divert trajectory being flown, for the dashboard map: up to 20 points from the plan start to the planned touchdown. Sent at 2 Hz while guidance_plan_id is not 0.
+///
+/// Link: fsw -> ground (downlink). APID 0x102, 359 bytes. Enum decode: open.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GuidancePlan {
+    /// Increments for every new plan adopted since boot; matches TelemetryState.guidance_plan_id.
+    pub plan_id: u32,
+    /// Pad the plan lands on.
+    pub target_pad_id: u8,
+    /// Status of the solve that produced this plan (SOLVED or SUBOPTIMAL).
+    pub status: Open<GuidanceStatus>,
+    /// MET of the plan's time origin (the GNC cycle that solved it). [unit: `us`]
+    pub plan_met_us: u64,
+    /// Number of valid points, 2..20; entries from point_count on are zero.
+    pub point_count: u8,
+    /// Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. [unit: `s`]
+    pub time_s: [f32; 20],
+    /// Planned CoM position, east. [unit: `m`, frame: world]
+    pub position_e_m: [f32; 20],
+    /// Planned CoM position, north. [unit: `m`, frame: world]
+    pub position_n_m: [f32; 20],
+    /// Planned CoM position, up. [unit: `m`, frame: world]
+    pub position_u_m: [f32; 20],
+}
+
+impl Message for GuidancePlan {
+    const NAME: &'static str = "GuidancePlan";
+    const APID: u16 = 0x102;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 335;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.plan_id.to_be_bytes());
+        put(p, 4, self.target_pad_id.to_be_bytes());
+        put(p, 5, self.status.to_repr().to_be_bytes());
+        put(p, 6, self.plan_met_us.to_be_bytes());
+        put(p, 14, self.point_count.to_be_bytes());
+        put(p, 15, self.time_s[0].to_be_bytes());
+        put(p, 19, self.time_s[1].to_be_bytes());
+        put(p, 23, self.time_s[2].to_be_bytes());
+        put(p, 27, self.time_s[3].to_be_bytes());
+        put(p, 31, self.time_s[4].to_be_bytes());
+        put(p, 35, self.time_s[5].to_be_bytes());
+        put(p, 39, self.time_s[6].to_be_bytes());
+        put(p, 43, self.time_s[7].to_be_bytes());
+        put(p, 47, self.time_s[8].to_be_bytes());
+        put(p, 51, self.time_s[9].to_be_bytes());
+        put(p, 55, self.time_s[10].to_be_bytes());
+        put(p, 59, self.time_s[11].to_be_bytes());
+        put(p, 63, self.time_s[12].to_be_bytes());
+        put(p, 67, self.time_s[13].to_be_bytes());
+        put(p, 71, self.time_s[14].to_be_bytes());
+        put(p, 75, self.time_s[15].to_be_bytes());
+        put(p, 79, self.time_s[16].to_be_bytes());
+        put(p, 83, self.time_s[17].to_be_bytes());
+        put(p, 87, self.time_s[18].to_be_bytes());
+        put(p, 91, self.time_s[19].to_be_bytes());
+        put(p, 95, self.position_e_m[0].to_be_bytes());
+        put(p, 99, self.position_e_m[1].to_be_bytes());
+        put(p, 103, self.position_e_m[2].to_be_bytes());
+        put(p, 107, self.position_e_m[3].to_be_bytes());
+        put(p, 111, self.position_e_m[4].to_be_bytes());
+        put(p, 115, self.position_e_m[5].to_be_bytes());
+        put(p, 119, self.position_e_m[6].to_be_bytes());
+        put(p, 123, self.position_e_m[7].to_be_bytes());
+        put(p, 127, self.position_e_m[8].to_be_bytes());
+        put(p, 131, self.position_e_m[9].to_be_bytes());
+        put(p, 135, self.position_e_m[10].to_be_bytes());
+        put(p, 139, self.position_e_m[11].to_be_bytes());
+        put(p, 143, self.position_e_m[12].to_be_bytes());
+        put(p, 147, self.position_e_m[13].to_be_bytes());
+        put(p, 151, self.position_e_m[14].to_be_bytes());
+        put(p, 155, self.position_e_m[15].to_be_bytes());
+        put(p, 159, self.position_e_m[16].to_be_bytes());
+        put(p, 163, self.position_e_m[17].to_be_bytes());
+        put(p, 167, self.position_e_m[18].to_be_bytes());
+        put(p, 171, self.position_e_m[19].to_be_bytes());
+        put(p, 175, self.position_n_m[0].to_be_bytes());
+        put(p, 179, self.position_n_m[1].to_be_bytes());
+        put(p, 183, self.position_n_m[2].to_be_bytes());
+        put(p, 187, self.position_n_m[3].to_be_bytes());
+        put(p, 191, self.position_n_m[4].to_be_bytes());
+        put(p, 195, self.position_n_m[5].to_be_bytes());
+        put(p, 199, self.position_n_m[6].to_be_bytes());
+        put(p, 203, self.position_n_m[7].to_be_bytes());
+        put(p, 207, self.position_n_m[8].to_be_bytes());
+        put(p, 211, self.position_n_m[9].to_be_bytes());
+        put(p, 215, self.position_n_m[10].to_be_bytes());
+        put(p, 219, self.position_n_m[11].to_be_bytes());
+        put(p, 223, self.position_n_m[12].to_be_bytes());
+        put(p, 227, self.position_n_m[13].to_be_bytes());
+        put(p, 231, self.position_n_m[14].to_be_bytes());
+        put(p, 235, self.position_n_m[15].to_be_bytes());
+        put(p, 239, self.position_n_m[16].to_be_bytes());
+        put(p, 243, self.position_n_m[17].to_be_bytes());
+        put(p, 247, self.position_n_m[18].to_be_bytes());
+        put(p, 251, self.position_n_m[19].to_be_bytes());
+        put(p, 255, self.position_u_m[0].to_be_bytes());
+        put(p, 259, self.position_u_m[1].to_be_bytes());
+        put(p, 263, self.position_u_m[2].to_be_bytes());
+        put(p, 267, self.position_u_m[3].to_be_bytes());
+        put(p, 271, self.position_u_m[4].to_be_bytes());
+        put(p, 275, self.position_u_m[5].to_be_bytes());
+        put(p, 279, self.position_u_m[6].to_be_bytes());
+        put(p, 283, self.position_u_m[7].to_be_bytes());
+        put(p, 287, self.position_u_m[8].to_be_bytes());
+        put(p, 291, self.position_u_m[9].to_be_bytes());
+        put(p, 295, self.position_u_m[10].to_be_bytes());
+        put(p, 299, self.position_u_m[11].to_be_bytes());
+        put(p, 303, self.position_u_m[12].to_be_bytes());
+        put(p, 307, self.position_u_m[13].to_be_bytes());
+        put(p, 311, self.position_u_m[14].to_be_bytes());
+        put(p, 315, self.position_u_m[15].to_be_bytes());
+        put(p, 319, self.position_u_m[16].to_be_bytes());
+        put(p, 323, self.position_u_m[17].to_be_bytes());
+        put(p, 327, self.position_u_m[18].to_be_bytes());
+        put(p, 331, self.position_u_m[19].to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            plan_id: u32::from_be_bytes(take(p, 0)),
+            target_pad_id: u8::from_be_bytes(take(p, 4)),
+            status: Open::from_repr(u8::from_be_bytes(take(p, 5))),
+            plan_met_us: u64::from_be_bytes(take(p, 6)),
+            point_count: u8::from_be_bytes(take(p, 14)),
+            time_s: [
+                f32::from_be_bytes(take(p, 15)),
+                f32::from_be_bytes(take(p, 19)),
+                f32::from_be_bytes(take(p, 23)),
+                f32::from_be_bytes(take(p, 27)),
+                f32::from_be_bytes(take(p, 31)),
+                f32::from_be_bytes(take(p, 35)),
+                f32::from_be_bytes(take(p, 39)),
+                f32::from_be_bytes(take(p, 43)),
+                f32::from_be_bytes(take(p, 47)),
+                f32::from_be_bytes(take(p, 51)),
+                f32::from_be_bytes(take(p, 55)),
+                f32::from_be_bytes(take(p, 59)),
+                f32::from_be_bytes(take(p, 63)),
+                f32::from_be_bytes(take(p, 67)),
+                f32::from_be_bytes(take(p, 71)),
+                f32::from_be_bytes(take(p, 75)),
+                f32::from_be_bytes(take(p, 79)),
+                f32::from_be_bytes(take(p, 83)),
+                f32::from_be_bytes(take(p, 87)),
+                f32::from_be_bytes(take(p, 91)),
+            ],
+            position_e_m: [
+                f32::from_be_bytes(take(p, 95)),
+                f32::from_be_bytes(take(p, 99)),
+                f32::from_be_bytes(take(p, 103)),
+                f32::from_be_bytes(take(p, 107)),
+                f32::from_be_bytes(take(p, 111)),
+                f32::from_be_bytes(take(p, 115)),
+                f32::from_be_bytes(take(p, 119)),
+                f32::from_be_bytes(take(p, 123)),
+                f32::from_be_bytes(take(p, 127)),
+                f32::from_be_bytes(take(p, 131)),
+                f32::from_be_bytes(take(p, 135)),
+                f32::from_be_bytes(take(p, 139)),
+                f32::from_be_bytes(take(p, 143)),
+                f32::from_be_bytes(take(p, 147)),
+                f32::from_be_bytes(take(p, 151)),
+                f32::from_be_bytes(take(p, 155)),
+                f32::from_be_bytes(take(p, 159)),
+                f32::from_be_bytes(take(p, 163)),
+                f32::from_be_bytes(take(p, 167)),
+                f32::from_be_bytes(take(p, 171)),
+            ],
+            position_n_m: [
+                f32::from_be_bytes(take(p, 175)),
+                f32::from_be_bytes(take(p, 179)),
+                f32::from_be_bytes(take(p, 183)),
+                f32::from_be_bytes(take(p, 187)),
+                f32::from_be_bytes(take(p, 191)),
+                f32::from_be_bytes(take(p, 195)),
+                f32::from_be_bytes(take(p, 199)),
+                f32::from_be_bytes(take(p, 203)),
+                f32::from_be_bytes(take(p, 207)),
+                f32::from_be_bytes(take(p, 211)),
+                f32::from_be_bytes(take(p, 215)),
+                f32::from_be_bytes(take(p, 219)),
+                f32::from_be_bytes(take(p, 223)),
+                f32::from_be_bytes(take(p, 227)),
+                f32::from_be_bytes(take(p, 231)),
+                f32::from_be_bytes(take(p, 235)),
+                f32::from_be_bytes(take(p, 239)),
+                f32::from_be_bytes(take(p, 243)),
+                f32::from_be_bytes(take(p, 247)),
+                f32::from_be_bytes(take(p, 251)),
+            ],
+            position_u_m: [
+                f32::from_be_bytes(take(p, 255)),
+                f32::from_be_bytes(take(p, 259)),
+                f32::from_be_bytes(take(p, 263)),
+                f32::from_be_bytes(take(p, 267)),
+                f32::from_be_bytes(take(p, 271)),
+                f32::from_be_bytes(take(p, 275)),
+                f32::from_be_bytes(take(p, 279)),
+                f32::from_be_bytes(take(p, 283)),
+                f32::from_be_bytes(take(p, 287)),
+                f32::from_be_bytes(take(p, 291)),
+                f32::from_be_bytes(take(p, 295)),
+                f32::from_be_bytes(take(p, 299)),
+                f32::from_be_bytes(take(p, 303)),
+                f32::from_be_bytes(take(p, 307)),
+                f32::from_be_bytes(take(p, 311)),
+                f32::from_be_bytes(take(p, 315)),
+                f32::from_be_bytes(take(p, 319)),
+                f32::from_be_bytes(take(p, 323)),
+                f32::from_be_bytes(take(p, 327)),
+                f32::from_be_bytes(take(p, 331)),
+            ],
+        })
+    }
+
+    fn unknown_enum_values(&self) -> usize {
+        let mut n = 0;
+        n += usize::from(!self.status.is_known());
+        n
+    }
+}
+
+impl GuidancePlan {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 359] {
+        let mut buf = [0u8; 359];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
 /// Ground command. Arguments not used by the opcode must be zero.
 ///
-/// Link: ground -> fsw (uplink). APID 0x180, 37 bytes. Enum decode: strict.
+/// Link: ground -> fsw (uplink). APID 0x180, 38 bytes. Enum decode: strict.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Command {
     /// Command sequence number, strictly increasing per ground session (starts at last_cmd_seq + 1).
@@ -1507,19 +2037,22 @@ pub struct Command {
     pub target_altitude_m: f32,
     /// LAUNCH: time to hold altitude before descent (0..60). [unit: `s`]
     pub hover_duration_s: f32,
+    /// LAND_AT: id of the target pad in config/site.toml (1..255).
+    pub pad_id: u8,
 }
 
 impl Message for Command {
     const NAME: &'static str = "Command";
     const APID: u16 = 0x180;
     const PACKET_TYPE: PacketType = PacketType::Telecommand;
-    const PAYLOAD_SIZE: usize = 13;
+    const PAYLOAD_SIZE: usize = 14;
 
     fn encode_payload(&self, p: &mut [u8]) {
         put(p, 0, self.cmd_seq.to_be_bytes());
         put(p, 4, self.opcode.to_repr().to_be_bytes());
         put(p, 5, self.target_altitude_m.to_be_bytes());
         put(p, 9, self.hover_duration_s.to_be_bytes());
+        put(p, 13, self.pad_id.to_be_bytes());
     }
 
     fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
@@ -1528,14 +2061,15 @@ impl Message for Command {
             opcode: CommandOpcode::from_repr(u8::from_be_bytes(take(p, 4))).ok_or(DecodeError::BadEnum)?,
             target_altitude_m: f32::from_be_bytes(take(p, 5)),
             hover_duration_s: f32::from_be_bytes(take(p, 9)),
+            pad_id: u8::from_be_bytes(take(p, 13)),
         })
     }
 }
 
 impl Command {
     /// Encodes into a fixed-size packet buffer.
-    pub fn encode(&self, meta: &PacketMeta) -> [u8; 37] {
-        let mut buf = [0u8; 37];
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 38] {
+        let mut buf = [0u8; 38];
         // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
         let _ = self.encode_into(meta, &mut buf);
         buf
@@ -1564,6 +2098,8 @@ pub enum AnyPacket {
     TelemetryState(TelemetryState),
     /// APID 0x101.
     TelemetryEvent(TelemetryEvent),
+    /// APID 0x102.
+    GuidancePlan(GuidancePlan),
     /// APID 0x180.
     Command(Command),
 }
@@ -1581,6 +2117,7 @@ impl AnyPacket {
             Self::TruthState(_) => <TruthState as Message>::NAME,
             Self::TelemetryState(_) => <TelemetryState as Message>::NAME,
             Self::TelemetryEvent(_) => <TelemetryEvent as Message>::NAME,
+            Self::GuidancePlan(_) => <GuidancePlan as Message>::NAME,
             Self::Command(_) => <Command as Message>::NAME,
         }
     }
@@ -1597,6 +2134,7 @@ impl AnyPacket {
             Self::TruthState(m) => m.unknown_enum_values(),
             Self::TelemetryState(m) => m.unknown_enum_values(),
             Self::TelemetryEvent(m) => m.unknown_enum_values(),
+            Self::GuidancePlan(m) => m.unknown_enum_values(),
             Self::Command(m) => m.unknown_enum_values(),
         }
     }
@@ -1614,6 +2152,7 @@ pub fn decode_any(bytes: &[u8]) -> Result<(AnyPacket, PacketMeta), DecodeError> 
         0x030 => TruthState::decode(bytes).map(|(m, h)| (AnyPacket::TruthState(m), h)),
         0x100 => TelemetryState::decode(bytes).map(|(m, h)| (AnyPacket::TelemetryState(m), h)),
         0x101 => TelemetryEvent::decode(bytes).map(|(m, h)| (AnyPacket::TelemetryEvent(m), h)),
+        0x102 => GuidancePlan::decode(bytes).map(|(m, h)| (AnyPacket::GuidancePlan(m), h)),
         0x180 => Command::decode(bytes).map(|(m, h)| (AnyPacket::Command(m), h)),
         _ => Err(DecodeError::WrongApid),
     }

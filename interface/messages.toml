@@ -32,7 +32,7 @@
 # bumping meta.protocol_version (sim and fsw compare it in the handshake).
 
 [meta]
-protocol_version = 2
+protocol_version = 3
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -51,6 +51,8 @@ variants = [
   { name = "DESCENT", value = 5, doc = "Controlled descent toward the pad." },
   { name = "LANDED", value = 6, doc = "Touchdown detected, engine off." },
   { name = "ABORT", value = 7, doc = "Abort: fastest safe descent, then engine off." },
+  { name = "DIVERT", value = 8, doc = "Powered divert: flying the guidance plan toward the LAND_AT pad, down to the terminal gate above it." },
+  { name = "TERMINAL_DESCENT", value = 9, doc = "Final vertical descent over the LAND_AT pad to touchdown." },
 ]
 
 [[enum]]
@@ -63,6 +65,7 @@ variants = [
   { name = "DISARM", value = 2, doc = "ARMED -> IDLE." },
   { name = "LAUNCH", value = 3, doc = "ARMED -> ASCENT. Uses target_altitude_m and hover_duration_s." },
   { name = "ABORT", value = 4, doc = "Any powered mode -> ABORT." },
+  { name = "LAND_AT", value = 5, doc = "ASCENT or HOVER -> DIVERT: fly to the pad pad_id and land on it." },
 ]
 
 [[enum]]
@@ -75,6 +78,11 @@ variants = [
   { name = "BAD_ARGUMENT", value = 2, doc = "Argument out of range (for example target altitude)." },
   { name = "STALE_SEQUENCE", value = 3, doc = "cmd_seq is lower than the last processed sequence number." },
   { name = "QUEUE_FULL", value = 4, doc = "Command queue overflow; retry later." },
+  { name = "UNKNOWN_OPCODE", value = 5, doc = "opcode is not a CommandOpcode this fsw knows (the event echoes the raw value)." },
+  { name = "NOT_IMPLEMENTED", value = 6, doc = "The opcode is defined but this fsw build does not execute it yet." },
+  { name = "UNKNOWN_PAD", value = 7, doc = "LAND_AT: pad_id is not a pad of config/site.toml." },
+  { name = "TARGET_UNREACHABLE", value = 8, doc = "LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits)." },
+  { name = "NAV_NOT_READY", value = 9, doc = "LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode)." },
 ]
 
 [[enum]]
@@ -142,6 +150,30 @@ variants = [
   { name = "PROPELLANT_DESCENT", value = 7, doc = "Descent started early on low propellant. value: propellant remaining [kg]." },
   { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]." },
   { name = "IMU_DEGRADED", value = 9, doc = "IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]." },
+  { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]." },
+]
+
+[[enum]]
+name = "NavStatus"
+repr = "u8"
+doc = "Navigation filter state (docs/nav.md section 8)."
+variants = [
+  { name = "UNINITIALIZED", value = 0, doc = "No valid IMU sample yet; the state is not meaningful." },
+  { name = "ALIGNING", value = 1, doc = "Averaging IMU samples on the pad; the state is not meaningful yet." },
+  { name = "NOMINAL", value = 2, doc = "Filter running with recent GNSS position updates accepted." },
+  { name = "DEGRADED", value = 3, doc = "Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active." },
+]
+
+[[enum]]
+name = "GuidanceStatus"
+repr = "u8"
+doc = "Outcome of the latest powered-divert guidance solve."
+variants = [
+  { name = "NONE", value = 0, doc = "No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan." },
+  { name = "SOLVED", value = 1, doc = "The latest solve converged; its plan is flown." },
+  { name = "SUBOPTIMAL", value = 2, doc = "The latest solve stopped at its iteration or time limit with a feasible plan, which is flown." },
+  { name = "INFEASIBLE", value = 3, doc = "The latest solve found no feasible trajectory; the previous plan, if any, is still flown." },
+  { name = "FAILED", value = 4, doc = "The latest solve failed numerically; the previous plan, if any, is still flown." },
 ]
 
 [[enum]]
@@ -245,8 +277,11 @@ fields = [
   { name = "gnss_velocity_mps", type = "f64[3]", unit = "m/s", frame = "world", doc = "GNSS velocity (latest fix)." },
   { name = "gnss_valid", type = "bool", doc = "A valid fix is available." },
   { name = "gnss_fix_count", type = "u32", doc = "Increments on every new fix; equal values mean stale data." },
-  { name = "altimeter_range_m", type = "f64", unit = "m", frame = "body", doc = "Slant range along body -z to the ground." },
-  { name = "altimeter_valid", type = "bool", doc = "Range is within the sensor's valid span." },
+  { name = "gnss_time_met_us", type = "u64", unit = "us", doc = "MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false." },
+  { name = "altimeter_range_m", type = "f64", unit = "m", frame = "body", doc = "Laser slant range along body -z from the sensor mount to the ground plane (latest sample)." },
+  { name = "altimeter_valid", type = "bool", doc = "The latest sample has a return within the sensor's range and incidence limits (no dropout)." },
+  { name = "altimeter_count", type = "u32", doc = "Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame." },
+  { name = "altimeter_time_met_us", type = "u64", unit = "us", doc = "MET at which the latest altimeter sample was taken. 0 before the first sample." },
   { name = "engine_chamber_pressure_pa", type = "f64", unit = "Pa", doc = "Measured chamber pressure (thrust ~ proportional)." },
   { name = "gimbal_angle_meas_rad", type = "f64[2]", unit = "rad", frame = "body", doc = "Measured gimbal angles about body x and y (resolver)." },
 ]
@@ -310,6 +345,24 @@ fields = [
   { name = "overruns", type = "u32", doc = "Cycles over budget since boot." },
   { name = "last_cmd_seq", type = "u32", doc = "Highest processed uplink cmd_seq (ack or nack)." },
   { name = "events_dropped", type = "u16", doc = "Events lost to event-queue overflow since boot." },
+  { name = "nav_status", type = "NavStatus", doc = "Navigation filter state (docs/nav.md section 8)." },
+  { name = "position_sigma_m", type = "f32[3]", unit = "m", frame = "world", doc = "1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal)." },
+  { name = "velocity_sigma_mps", type = "f32[3]", unit = "m/s", frame = "world", doc = "1-sigma of the estimated velocity, E N U." },
+  { name = "attitude_sigma_rad", type = "f32[3]", unit = "rad", frame = "body", doc = "1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md)." },
+  { name = "accel_bias_est_mps2", type = "f32[3]", unit = "m/s^2", frame = "body", doc = "Estimated accelerometer bias." },
+  { name = "gyro_bias_est_radps", type = "f32[3]", unit = "rad/s", frame = "body", doc = "Estimated gyro bias." },
+  { name = "gnss_pos_accepted", type = "u32", doc = "GNSS position updates fused since alignment (docs/nav.md section 6)." },
+  { name = "gnss_pos_rejected", type = "u32", doc = "GNSS position updates rejected by the innovation gate or too late to fuse." },
+  { name = "gnss_vel_accepted", type = "u32", doc = "GNSS velocity updates fused since alignment." },
+  { name = "gnss_vel_rejected", type = "u32", doc = "GNSS velocity updates rejected by the innovation gate or too late to fuse." },
+  { name = "altimeter_accepted", type = "u32", doc = "Altimeter updates fused since alignment." },
+  { name = "altimeter_rejected", type = "u32", doc = "Altimeter updates rejected by the innovation gate or too late to fuse." },
+  { name = "target_pad_id", type = "u8", doc = "Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none." },
+  { name = "guidance_status", type = "GuidanceStatus", doc = "Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT." },
+  { name = "guidance_plan_id", type = "u32", doc = "Id of the plan being flown (GuidancePlan.plan_id); 0 when none." },
+  { name = "time_to_go_s", type = "f32", unit = "s", doc = "Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE." },
+  { name = "predicted_touchdown_valid", type = "bool", doc = "predicted_touchdown_m holds a prediction." },
+  { name = "predicted_touchdown_m", type = "f32[2]", unit = "m", frame = "world", doc = "Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown)." },
 ]
 
 [[message]]
@@ -334,6 +387,25 @@ fields = [
   { name = "value", type = "f32", doc = "Optional numeric detail (for example the value that tripped a fault)." },
 ]
 
+[[message]]
+name = "GuidancePlan"
+apid = 0x102
+packet_type = "tm"
+link = "fsw -> ground (downlink)"
+enum_decode = "open"
+doc = "The divert trajectory being flown, for the dashboard map: up to 20 points from the plan start to the planned touchdown. Sent at 2 Hz while guidance_plan_id is not 0."
+fields = [
+  { name = "plan_id", type = "u32", doc = "Increments for every new plan adopted since boot; matches TelemetryState.guidance_plan_id." },
+  { name = "target_pad_id", type = "u8", doc = "Pad the plan lands on." },
+  { name = "status", type = "GuidanceStatus", doc = "Status of the solve that produced this plan (SOLVED or SUBOPTIMAL)." },
+  { name = "plan_met_us", type = "u64", unit = "us", doc = "MET of the plan's time origin (the GNC cycle that solved it)." },
+  { name = "point_count", type = "u8", doc = "Number of valid points, 2..20; entries from point_count on are zero." },
+  { name = "time_s", type = "f32[20]", unit = "s", doc = "Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown." },
+  { name = "position_e_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, east." },
+  { name = "position_n_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, north." },
+  { name = "position_u_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, up." },
+]
+
 # ---------------------------------------------------------------------------
 # Uplink: ground -> fsw  (APIDs 0x180-0x1FF, telecommand packets)
 # ---------------------------------------------------------------------------
@@ -349,4 +421,5 @@ fields = [
   { name = "opcode", type = "CommandOpcode", doc = "What to do." },
   { name = "target_altitude_m", type = "f32", unit = "m", doc = "LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50." },
   { name = "hover_duration_s", type = "f32", unit = "s", doc = "LAUNCH: time to hold altitude before descent (0..60)." },
+  { name = "pad_id", type = "u8", doc = "LAND_AT: id of the target pad in config/site.toml (1..255)." },
 ]

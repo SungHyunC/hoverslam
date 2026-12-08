@@ -30,6 +30,8 @@ cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
 | `--standalone` | off | Fly with the scenario's `[standalone]` controller instead of fsw |
 | `--pacing realtime\|afap`, `--realtime` | realtime with fsw (ICD §6.5), afap standalone | Wall-clock pacing |
 | `--vehicle <file>` | `config/vehicle.toml` | Vehicle parameters (shared with fsw) |
+| `--site <file>` | `config/site.toml` | Landing pads (ICD §11), validated at start |
+| `--record-sensors <file>` | off | Write every `SensorFrame` sent to fsw to a sensor replay log (docs/nav.md §10.1) |
 | `--duration-s <s>` | scenario's | Simulated time limit |
 | `--port-base <p>` | 47100 | UDP ports are fixed offsets from it (ICD §2) |
 | `--out-dir <dir>` | `out/sim/<scenario>-seed<seed>` | Where `truth.csv` and `summary.json` go |

@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::config::VehicleConfig;
 use crate::control::{CycleError, FlightComputer};
-use crate::lockstep::{FswReport, LinkStats, Pacing, TruthSender};
+use crate::lockstep::{encode_sensor_frame, next, FswReport, LinkStats, Pacing, TruthSender};
 use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown};
 use crate::scenario::Scenario;
 use crate::sim::{Simulation, Truth, DT};
@@ -81,6 +81,18 @@ impl EndReason {
     }
 }
 
+/// Receives every `SensorFrame` packet of a run (`--record-sensors`).
+pub trait SensorSink {
+    /// Records one encoded packet, the bytes of its first transmission.
+    fn record(&mut self, packet: &[u8]) -> std::io::Result<()>;
+}
+
+impl<W: Write> SensorSink for hs_sensorlog::SensorLogWriter<W> {
+    fn record(&mut self, packet: &[u8]) -> std::io::Result<()> {
+        self.write_packet(packet)
+    }
+}
+
 /// Run options that are not part of the scenario.
 pub struct RunOptions<'a> {
     /// Seed for this run.
@@ -93,6 +105,8 @@ pub struct RunOptions<'a> {
     pub truth_udp: Option<&'a mut TruthSender>,
     /// Set from a Ctrl-C handler to stop the run.
     pub stop: Option<&'a AtomicBool>,
+    /// Sensor replay log, if any (docs/nav.md section 10.1).
+    pub sensor_log: Option<&'a mut dyn SensorSink>,
 }
 
 impl std::fmt::Debug for RunOptions<'_> {
@@ -103,6 +117,7 @@ impl std::fmt::Debug for RunOptions<'_> {
             .field("truth_log", &self.truth_log.is_some())
             .field("truth_udp", &self.truth_udp.is_some())
             .field("stop", &self.stop)
+            .field("sensor_log", &self.sensor_log.is_some())
             .finish()
     }
 }
@@ -191,6 +206,8 @@ pub fn run(
     }
 
     let divider = u64::from(FSW_RATE_DIVIDER);
+    // Same counter as the lockstep link's, so logged frames match the sent bytes.
+    let mut frame_seq: u16 = 0;
     let start = Instant::now();
     let emit = |sim: &Simulation, opts: &mut RunOptions<'_>| -> std::io::Result<()> {
         let tick = sim.tick();
@@ -232,6 +249,14 @@ pub fn run(
                 }
             }
             let frame = sim.sensor_frame();
+            let seq = next(&mut frame_seq);
+            if let Some(log) = opts.sensor_log.as_deref_mut() {
+                if let Err(e) = log.record(&encode_sensor_frame(seq, sim.tick(), &frame)) {
+                    break 'run EndReason::SimError {
+                        detail: format!("writing sensor log: {e}"),
+                    };
+                }
+            }
             let truth = sim.truth();
             match fc.cycle(&frame, &truth) {
                 Ok(cmd) => sim.command(cmd),

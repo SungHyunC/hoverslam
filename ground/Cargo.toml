@@ -19,6 +19,7 @@ path = "src/bin/hs-ground.rs"
 anyhow.workspace = true
 clap.workspace = true
 hs-msgs.workspace = true
+hs-site.workspace = true
 serde.workspace = true
 serde_json = "1"
 toml.workspace = true

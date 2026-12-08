@@ -21,6 +21,11 @@ option(HS_WERROR "Treat compiler warnings as errors" ON)
 include(cmake/Warnings.cmake)
 include(cmake/Dependencies.cmake)
 
+# No fused multiply-add contraction: the navigation filter must agree with the Rust and
+# Python implementations to about 1e-9 (docs/nav.md section 8), which needs every product
+# and sum rounded separately.
+add_compile_options(-ffp-contract=off)
+
 if(HS_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)

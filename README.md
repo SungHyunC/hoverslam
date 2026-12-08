@@ -41,7 +41,8 @@ flowchart LR
 
 Details: [docs/architecture.md](docs/architecture.md),
 [docs/icd.md](docs/icd.md) (interface control document),
-[docs/messages.md](docs/messages.md) (generated field tables).
+[docs/messages.md](docs/messages.md) (generated field tables),
+[docs/nav.md](docs/nav.md) (stage-2 navigation filter specification).
 
 ## Results
 
@@ -118,11 +119,13 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | [`fsw/`](fsw) | Flight software, C++20, CMake, GoogleTest |
 | [`sim/`](sim) | Vehicle simulator, Rust (`hs-sim`) |
 | [`ground/`](ground) | Ground station, Rust (`hs-ground`), and the web dashboard in `ground/web` |
-| [`interface/`](interface) | `messages.toml` and generated golden vectors |
+| [`interface/`](interface) | `messages.toml`, generated golden vectors, the navigation reference vector |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
 | [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`, Python standard library) |
+| [`tools/nav/`](tools/nav) | Python reference of the navigation filter and its reference vector generator |
+| [`crates/hs-site/`](crates/hs-site), [`crates/hs-sensorlog/`](crates/hs-sensorlog) | Site config reader; sensor replay log and nav output formats |
 | [`crates/hs-msgs/`](crates/hs-msgs) | Generated Rust packet codecs |
-| [`config/`](config) | `vehicle.toml` (shared by sim and fsw), command sequences |
+| [`config/`](config) | `vehicle.toml` (shared by sim and fsw), `site.toml` (landing pads, read by all three), `nav.toml` (navigation filter tuning), command sequences |
 | [`scripts/`](scripts) | Build, test, SIL and demo entry points (used by CI too) |
 | [`docs/`](docs) | Architecture, ICD, message reference, dev setup, demo |
 

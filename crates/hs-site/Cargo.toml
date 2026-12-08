@@ -1,0 +1,16 @@
+[package]
+name = "hs-site"
+description = "Loader and checks for config/site.toml (landing pads), shared by hs-sim and hs-ground"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

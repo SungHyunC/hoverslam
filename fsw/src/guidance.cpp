@@ -54,7 +54,8 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
   using msgs::FlightMode;
   GuidanceOutput out;
   const bool airborne_mode = mode == FlightMode::kAscent || mode == FlightMode::kHover ||
-                             mode == FlightMode::kDescent || mode == FlightMode::kAbort;
+                             mode == FlightMode::kDescent || mode == FlightMode::kAbort ||
+                             mode == FlightMode::kDivert || mode == FlightMode::kTerminalDescent;
   if (!airborne_mode) {
     // Engine off: keep the references on the measured state so the next entry is bumpless.
     height_ref_ = height;
@@ -91,6 +92,10 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
                       height_ref_, vz_ref_);
       break;
     case FlightMode::kDescent:
+    // Stage 2 does not enter DIVERT or TERMINAL_DESCENT yet (LAND_AT is NACKed); until the
+    // powered-descent guidance lands, both fall back to a vertical descent.
+    case FlightMode::kDivert:
+    case FlightMode::kTerminalDescent:
       descend(config_.descent_speed_mps, dt);
       break;
     case FlightMode::kAbort:

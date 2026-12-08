@@ -8,7 +8,8 @@
 use std::time::Duration;
 
 use hs_msgs::{
-    Command, EventKind, FaultCode, Open, PacketMeta, TelemetryEvent, TelemetryState, TruthState,
+    Command, EventKind, FaultCode, GuidancePlan, Open, PacketMeta, TelemetryEvent, TelemetryState,
+    TruthState,
 };
 use serde::Serialize;
 
@@ -138,6 +139,49 @@ pub struct StateView {
     pub last_cmd_seq: u32,
     /// Events lost to fsw queue overflow.
     pub events_dropped: u16,
+    /// Navigation filter health and uncertainty.
+    pub nav: NavView,
+    /// Divert guidance.
+    pub guidance: GuidanceView,
+}
+
+/// Navigation fields of `TelemetryState` (docs/nav.md).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NavView {
+    /// `NavStatus` name, or `UNKNOWN(n)`.
+    pub status: String,
+    /// 1-sigma CoM position, E N U, m.
+    pub position_sigma_m: [f32; 3],
+    /// 1-sigma velocity, E N U, m/s.
+    pub velocity_sigma_mps: [f32; 3],
+    /// 1-sigma attitude error about body x, y, z, rad.
+    pub attitude_sigma_rad: [f32; 3],
+    /// Accelerometer bias estimate, body, m/s^2.
+    pub accel_bias_mps2: [f32; 3],
+    /// Gyro bias estimate, body, rad/s.
+    pub gyro_bias_radps: [f32; 3],
+    /// GNSS position updates accepted / rejected.
+    pub gnss_pos: [u32; 2],
+    /// GNSS velocity updates accepted / rejected.
+    pub gnss_vel: [u32; 2],
+    /// Altimeter updates accepted / rejected.
+    pub altimeter: [u32; 2],
+}
+
+/// Guidance fields of `TelemetryState`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GuidanceView {
+    /// LAND_AT pad, 0 when none.
+    pub target_pad_id: u8,
+    /// `GuidanceStatus` name, or `UNKNOWN(n)`.
+    pub status: String,
+    /// Plan being flown, 0 when none.
+    pub plan_id: u32,
+    /// Planned time to touchdown, s.
+    pub time_to_go_s: f32,
+    /// Predicted touchdown point of the base center, E N, m; absent when not valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_touchdown_m: Option<[f32; 2]>,
 }
 
 impl StateView {
@@ -173,6 +217,76 @@ impl StateView {
             overruns: s.overruns,
             last_cmd_seq: s.last_cmd_seq,
             events_dropped: s.events_dropped,
+            nav: NavView {
+                status: s.nav_status.to_string(),
+                position_sigma_m: s.position_sigma_m,
+                velocity_sigma_mps: s.velocity_sigma_mps,
+                attitude_sigma_rad: s.attitude_sigma_rad,
+                accel_bias_mps2: s.accel_bias_est_mps2,
+                gyro_bias_radps: s.gyro_bias_est_radps,
+                gnss_pos: [s.gnss_pos_accepted, s.gnss_pos_rejected],
+                gnss_vel: [s.gnss_vel_accepted, s.gnss_vel_rejected],
+                altimeter: [s.altimeter_accepted, s.altimeter_rejected],
+            },
+            guidance: GuidanceView {
+                target_pad_id: s.target_pad_id,
+                status: s.guidance_status.to_string(),
+                plan_id: s.guidance_plan_id,
+                time_to_go_s: s.time_to_go_s,
+                predicted_touchdown_m: s
+                    .predicted_touchdown_valid
+                    .then_some(s.predicted_touchdown_m),
+            },
+        }
+    }
+}
+
+/// One point of a [`PlanView`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PlanPoint {
+    /// Time after the plan start, s.
+    pub t_s: f32,
+    /// Planned CoM position, E N U, m.
+    pub position_m: [f32; 3],
+}
+
+/// `GuidancePlan` for display: the valid points only.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlanView {
+    /// Header.
+    #[serde(flatten)]
+    pub header: Header,
+    /// Plan id.
+    pub plan_id: u32,
+    /// Target pad.
+    pub target_pad_id: u8,
+    /// `GuidanceStatus` name, or `UNKNOWN(n)`.
+    pub status: String,
+    /// MET of the plan's time origin, s.
+    pub plan_met_s: f64,
+    /// `point_count` as received (points beyond 20 do not exist).
+    pub point_count: u8,
+    /// The first `min(point_count, 20)` points.
+    pub points: Vec<PlanPoint>,
+}
+
+impl PlanView {
+    /// Builds the view.
+    pub fn new(p: &GuidancePlan, meta: &PacketMeta, rx: Duration) -> Self {
+        let n = usize::from(p.point_count).min(p.time_s.len());
+        Self {
+            header: Header::new(meta, rx),
+            plan_id: p.plan_id,
+            target_pad_id: p.target_pad_id,
+            status: p.status.to_string(),
+            plan_met_s: p.plan_met_us as f64 * 1e-6,
+            point_count: p.point_count,
+            points: (0..n)
+                .map(|i| PlanPoint {
+                    t_s: p.time_s[i],
+                    position_m: [p.position_e_m[i], p.position_n_m[i], p.position_u_m[i]],
+                })
+                .collect(),
         }
     }
 }
@@ -366,6 +480,8 @@ pub struct UplinkView {
     pub target_altitude_m: f32,
     /// LAUNCH hover duration, s.
     pub hover_duration_s: f32,
+    /// LAND_AT pad id.
+    pub pad_id: u8,
 }
 
 impl UplinkView {
@@ -377,6 +493,7 @@ impl UplinkView {
             opcode: c.opcode.name(),
             target_altitude_m: c.target_altitude_m,
             hover_duration_s: c.hover_duration_s,
+            pad_id: c.pad_id,
         }
     }
 }
@@ -448,7 +565,8 @@ mod tests {
                 "HOVER_START",
                 "PROPELLANT_DESCENT",
                 "HARD_IMPACT",
-                "IMU_DEGRADED"
+                "IMU_DEGRADED",
+                "DIVERT_ABANDONED"
             ]
         );
     }
@@ -477,7 +595,7 @@ mod tests {
     #[test]
     fn unknown_info_code_is_kept_and_shown() {
         use hs_msgs::{decode_any, AnyPacket, Message, PacketMeta};
-        for raw in [10u8, 255] {
+        for raw in [11u8, 255] {
             let bytes = event_with_raw_code(raw);
             let (AnyPacket::TelemetryEvent(e), _) = decode_any(&bytes).unwrap() else {
                 panic!("not an event");

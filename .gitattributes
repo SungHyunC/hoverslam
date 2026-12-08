@@ -21,3 +21,4 @@ docs/messages.md linguist-generated=true
 *.png binary
 *.jpg binary
 *.ico binary
+interface/nav/reference_vector.json linguist-generated=true

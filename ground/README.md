@@ -47,13 +47,15 @@ With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 | `hs-ground record --out f.hsrec [--duration s]` | Headless recording, no uplink, no dashboard (CI). |
 | `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. |
 | `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`. Warns if the recording's schema hash differs from this build's, with the command that finds the matching build. |
-| `hs-ground cmd <noop\|arm\|disarm\|launch\|abort> [--target-altitude m] [--hover-duration s]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
+| `hs-ground cmd <noop\|arm\|disarm\|launch\|abort\|land_at> [--target-altitude m] [--hover-duration s] [--pad id]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
 | `hs-ground fake-vehicle [--script] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |
 
 All modes take `--port-base` (default 47100); ports are the ICD offsets
 (+100 telemetry, +101 fsw commands, +110 truth, +180 dashboard).
 `--vehicle-config` (default: the `config/vehicle.toml` built in) supplies
-`com_height_above_base_m` for the altitude.
+`com_height_above_base_m` for the altitude. `--site-config` (default: the
+`config/site.toml` built in) supplies the landing pads (ICD §11); the
+station validates it like the sim and fsw do and logs the pads at start.
 
 Altitude everywhere (dashboard, `altitude_m` in the JSON and CSV) is the base
 height above the pad as the ICD defines it, h = p_com,z −
@@ -150,6 +152,17 @@ the profile only needs to look plausible.
 
 ## Format changes
 
+* Protocol 3 (stage 2): `state.csv` gains 29 columns after `events_dropped`
+  (`nav_status`, the navigation sigmas and bias estimates, the six
+  accept/reject counters, `target_pad_id`, `guidance_status`,
+  `guidance_plan_id`, `time_to_go_s` and the predicted touchdown point);
+  `uplink.csv` gains `pad_id`; the new `plans.csv` has one row per point of
+  each `GuidancePlan`. The JSON `state` message carries the same values in
+  `nav` and `guidance` objects, and a `plan` message carries each new plan;
+  the dashboard does not show them yet. `LAND_AT` can be sent with
+  `hs-ground cmd land_at --pad 2`; fsw nacks it `NOT_IMPLEMENTED` until the
+  stage-2 guidance exists, and the fake vehicle does the same.
+
 * Protocol 2 (`InfoCode`): the `events.csv` `code` column holds names
   (`BOOT_COMPLETE`, `HARD_IMPACT`, ...) instead of the integers protocol 1
   wrote, and is empty for events other than INFO; the other kind-specific
@@ -169,7 +182,7 @@ the profile only needs to look plausible.
 | Link | AOS, LOS exactly after the timeout, re-acquisition, LOS discovered at the next packet in a replay. |
 | Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation, JSON parsing. |
 | Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`. |
-| Event names | INFO events are described by their `InfoCode` name (all nine); an undefined code (10, 255) with a valid CRC is kept, shown as `UNKNOWN(n)` in the JSON, text and CSV, re-encodes to the same bytes and counts as a decode warning, not a rejection; an undefined event kind shows every field; each kind-specific field appears only for its kind; undefined fault bits are named `UNKNOWN(code)`; the recording schema-mismatch notice names both hashes and how to find the matching build. |
+| Event names | INFO events are described by their `InfoCode` name (all ten); an undefined code (11, 255) with a valid CRC is kept, shown as `UNKNOWN(n)` in the JSON, text and CSV, re-encodes to the same bytes and counts as a decode warning, not a rejection; an undefined event kind shows every field; each kind-specific field appears only for its kind; undefined fault bits are named `UNKNOWN(code)`; the recording schema-mismatch notice names both hashes and how to find the matching build. |
 | Recording and replay | Round trip, truncated tails, bad headers; processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
 | End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), Ctrl-C-equivalent shutdown flushing every received record to the recording. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |

@@ -263,8 +263,8 @@ void PdgPlanner::finish_solve() noexcept {
     // The iterate is kept as long as it is close to optimal.
     const double pc = solver_.primal_cost();
     const double rel_gap = solver_.gap() / std::max(std::abs(pc), 1e-9);
-    if (solver_.primal_residual() < kAcceptResidual && solver_.dual_residual() < kAcceptDualResidual &&
-        rel_gap < kAcceptRelGap) {
+    if (solver_.primal_residual() < kAcceptResidual &&
+        solver_.dual_residual() < kAcceptDualResidual && rel_gap < kAcceptRelGap) {
       cost = pc;
     }
   }

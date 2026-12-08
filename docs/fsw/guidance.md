@@ -144,8 +144,15 @@ method of the CVXOPT cone solvers (Vandenberghe 2010) without equality constrain
 * rows are equilibrated (each linear row, and each cone as a whole, to unit norm);
 * stopping: primal and dual residuals ≤ 1e-8 relative, gap ≤ 1e-8 absolute or relative;
   at most 40 iterations per solve. The planner also accepts an iterate that hit the
-  iteration limit or a numerical error with residuals < 1e-6 and a relative gap < 1e-4.
-  On a numerical error the last finite iterate is kept.
+  iteration limit or a numerical error with a primal residual < 1e-6, a dual residual
+  < 1e-5 and a relative gap < 1e-4. The dual residual only measures optimality (every plan's
+  constraints are checked on the trajectory itself), and next to the optimum it can stall
+  just above 1e-6 while the primal residual and the gap are at 1e-11 and below;
+* a step that multiplies the primal or dual residual by more than 1000 has lost accuracy (in
+  exact arithmetic a step never increases them): it is undone and the solve stops with a
+  numerical error, so the last accurate iterate is kept. Before this, such a step next to
+  the optimum left an iterate with a primal residual of 1e123, and a solve that had
+  converged was thrown away (Re-plan sensitivity, below).
 
 The solver is a state machine: `start()` and each `iterate()` are one unit of work each.
 The cost of a unit depends only on the dimensions and the sparsity pattern, not on the
@@ -216,8 +223,15 @@ which removes preemption by the host OS; the raw maximum is printed too.
 
 The raw unit maximum, with preemption, was 2.3 ms in this run and up to 4.7 ms in others;
 that is the host, not the code (the same unit's fastest of three runs is never above
-0.25 ms). The test asserts the per-cycle maximum stays under 5 ms in release builds; it is
-a regression check on this host, not a bound.
+0.25 ms). The test asserts the work, which does not depend on the host: a `step(n)` does at
+most n units (unit by unit and in cycles of 4), a plan at most 615, and the unit sequence is
+the same on every repeat. The time is bounded only through the **median** fastest-of-three
+unit, in release builds, against the 400 µs unit the config check assumes
+(`kPlannerUnitBoundUs`, below): a unit's work depends only on the problem's dimensions, so
+the median is its compute time (168 µs here, 2.4 times below), and a shared runner that
+preempts a few units does not move it. The slowest 4-unit cycle, which was the bound
+before (under 5 ms) and once read 5.08 ms on a loaded host, is the host's scheduling: it is
+printed, not asserted.
 
 Planning latency follows from the work bound, not from how fast a given solve converges:
 the first plan starts ⌈615/12⌉ + 1 = 53 cycles (**0.53 s**) after the divert begins, and a
@@ -270,8 +284,43 @@ law while the first plan is computed.
    one: a vehicle that lags its plan cannot always arrive on the original schedule, and a
    fixed-tf re-plan was rejected as unreachable in most flights. An infeasible re-plan is
    reported and the active plan is kept. The predicted gate arrival therefore only moves
-   later: over the closed-loop flights below it moves **+1.17 s over 4 re-plans** in five of
-   six, and +1.93 s in the sixth (`LandAt.*`, "gate arrival moved").
+   later: over the closed-loop flights below it moves **+1.17 s over 4 re-plans** in every
+   one (`LandAt.*`, "gate arrival moved").
+
+   *The rule for a failed solve.* In the window search a solve that fails (no iterate
+   accurate enough to use) at the shorter of the two interior points keeps the bracket on
+   the shorter side: the failure is no evidence that arriving later is cheaper. Before, the
+   search read it as an infinite cost and moved to later arrivals (in the study below, one
+   draw arrived 0.47 s later for that alone).
+
+   *Re-plan sensitivity.* On `main` the arrival a re-plan chose could flip with a few cm/s
+   of start state: in the diagonal case (`GuidanceTracking.DiagonalDivert…`, below) 3 cm/s
+   moved the last re-plan's arrival 1.06 s later instead of 0.29 s, to a brake-coast-brake
+   plan, at 0.56 m/s and 58.7 kg against a 49.3 kg first plan. The cost is not the cause:
+   over a re-plan's window it grows smoothly with the arrival time (about 10 m/s of Δv per
+   second), so the search walks to the window's short end every time. The cause is a solve
+   that fails one step from convergence: the interior-point step lost accuracy and left a
+   blown-up iterate (above, Solver), or the dual residual stalled at 1.0–1.2e-6, just over
+   the old 1e-6 acceptance. The failed solve was then treated as infinitely expensive, and
+   the search either took a longer point (+0.18 s) or moved its bracket to later arrivals
+   (+0.47 to +0.76 s). Whether a solve fails at that knife edge is what a few cm/s changes.
+   The three fixes (the undone step, the 1e-5 dual acceptance and the failed-solve rule)
+   remove it. The study (`GuidanceTracking.DISABLED_ReplanPerturbationStudy`) flies the
+   diagonal case 100 times with an independent N(0, 3 cm/s) error per axis on the velocity
+   the divert manager sees, every cycle, so every re-plan starts from a different state:
+
+   | Diagonal case, 100 draws, 3 cm/s per axis | Gate arrival moved over 4 re-plans | Flown propellant | Arrival speed |
+   |---|---|---|---|
+   | `main` | +1.17 s in 92, +1.35 s in 5, +1.64 s in 1, +1.93 s in 2 | 55.5–59.0 kg | 0.15–0.57 m/s |
+   | This change | +1.17 s in 100 | 55.5–55.6 kg | 0.15–0.31 m/s |
+
+   Seeds 2000–2099 at 3 cm/s and 3000–3099 at 5 cm/s give the same single family (55.5–55.6 kg,
+   0.11–0.36 m/s). The undone step alone leaves 2 of the 100 draws outside the family, with
+   the failed-solve rule 1, and with the 1e-5 dual acceptance none (also without the rule,
+   which stays as the defence for a solve that fails for another reason). A tf hysteresis (keep the earlier arrival unless a later
+   one saves more than 0.5 kg) was tried first and changed nothing: the flips were never a
+   near-tie of two costs. `GuidanceTracking.ReplanChoiceIgnoresCmPerSecondStateErrors` flies
+   the first ten draws in CI (two of which left the family on `main`).
 
    *Evaluating tf = T itself* (`replan_solve_at_time_left`: the first solve at T, the
    search over the rest) and a window reaching below T ([T − 0.5, T + 1.5 s],
@@ -285,7 +334,9 @@ law while the first plan is computed.
    | First solve at T | 93.4 (89.9–95.5) kg | 21.12 (20.22–21.72) s | 0.27 m/s | 0.88 (1.70) m | 0.42 m |
    | [T − 0.5, T + 1.5 s] | 92.1 (85.6–111.7) kg, median 88.8 | 20.80 (19.36–25.36) s | 0.29 m/s | 0.79 (1.35) m | 0.33 m |
 
-   Solving at T costs about 1.4 kg and 0.3 s on average. The window below T saves about
+   These three rows were flown before the re-plan fix below; with it the shipped window flies
+   90.5–92.6 kg (median 91.4 kg) from LAND_AT to touchdown on the same seeds and today's sim
+   (`sil-precision`). Solving at T costs about 1.4 kg and 0.3 s on average. The window below T saves about
    3 kg at the median, but an earlier tf asks a lagging vehicle to catch up harder, and in
    2 of 10 seeds the tracker cannot: those flights take 23.0 and 25.4 s and burn 101.8 and
    111.7 kg.
@@ -576,31 +627,29 @@ no NaN, every plan within the work bound, and every feasible plan meets every co
 **Closed loop** (`GuidanceTracking.*`, `fsw/tests/test_guidance_tracking.cpp`). The flight
 computer flies ARM, LAUNCH to 20 m and 3 s of HOVER on the 6-DOF test plant. Then a divert to
 a gate 8 m above a pad 50 m away runs with fsw's estimator (the 19-state navigation filter, a
-copy stepped on the same frames), mass model and attitude controller, `DivertGuidance` and
-`PlanTracker`:
+copy stepped on the same frames), mass model and attitude controller (the flight computer's,
+carried on with the gimbal trim it learned in stage 1 and its observer running),
+`DivertGuidance` and `PlanTracker`:
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) | Throttle-saturated cycles |
 |---|---|---|---|---|---|---|---|---|
 | Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.18 m / 0.08 m | 0.21 m/s | 15.2° | 0.25 m | 4 (0) | 163 |
 | Sensor noise, 3.6 m/s wind | 11.08 s / 49.7 kg | 54.8 kg | 0.18 m / 0.09 m | 0.18 m/s | 15.3° | 0.24 m | 4 (0) | 157 |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.01 s / 49.3 kg | 55.6 kg | 0.03 m / 0.08 m | 0.24 m/s | 14.2° | 0.17 m | 4 (0) | 49 |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.01 s / 49.3 kg | 55.6 kg | 0.03 m / 0.08 m | 0.24 m/s | 14.3° | 0.16 m | 4 (0) | 49 |
 | 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.44 s / 42.7 kg | 47.0 kg | 0.32 m / 0.02 m | 0.17 m/s | 15.6° | 0.33 m | 4 (0) | 17 |
-| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.25 m / 0.02 m | 0.16 m/s | 15.1° | 0.26 m | 4 (0) | 17 |
+| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.25 m / 0.02 m | 0.16 m/s | 15.1° | 0.25 m | 4 (0) | 17 |
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
-within −10 %/+15 % of the first plan; the diagonal case is bounded at 0.6 m/s and +20 %
-(below). These flights run with the gimbal trim off (docs/fsw/README.md, "Gimbal trim"):
-which re-plan sequence a flight takes is sensitive to differences far below anything the
-trim learns without a CoM offset (on the stage-1 estimator, a 0.003 mrad trim at the handoff
-moved the diagonal flight from 55.5 to 57.5 kg, and with the trim running the noise-free
-divert arrived 1.9 s late at 58.0 kg; on the 15-state filter the trim moved the diagonal
-flight the other way, from 58.7 to 55.6 kg, and every flight here passed with it). The trim
-through a divert is covered by
-`LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` and the SIL campaigns. On the stage-1
-estimator, which these tests flew before the navigation filter replaced it, the horizontal
+within −10 %/+15 % of the first plan, the diagonal case included. Every flight moves its
+gate arrival +1.17 s over four re-plans. The gimbal trim runs through these flights (up to
+0.4–0.8 mrad learned from noise and wind; there is no CoM offset). On `main` it was off
+here: which re-plan sequence a flight took was sensitive to differences far below anything
+the trim learns (a 0.003 mrad trim moved the diagonal flight from 55.5 to 57.5 kg), the
+re-plan sensitivity described under Re-plan. With that fixed the trim changes no number in
+the table by more than 0.01 m or 0.1°. On the stage-1 estimator, which these tests flew before the navigation filter replaced it, the horizontal
 arrival miss was 0.49–0.75 m and the arrival speed 0.13–0.21 m/s; on the 19-state filter the
-miss is 0.03–0.32 m and the hold error after arrival 0.17–0.33 m (was 0.51–0.75 m). **The throttle
+miss is 0.03–0.32 m and the hold error after arrival 0.16–0.33 m (was 0.51–0.75 m). **The throttle
 saturates**, every cycle of it at the
 engine's 0.40 minimum and none at the top: the plan's 0.42 floor leaves only 0.02 (400 N)
 for the tracker, so when the plan sits at its floor (the start of the plan, braking the
@@ -609,20 +658,15 @@ integrator while the throttle is at a limit (conditional integration), so it doe
 up; the gate is captured in every flight (`GuidanceTracking.LightVehicleDivertsCountTheThrottleFloor`
 flies the light cases).
 
-**The diagonal case and re-plan sensitivity.** The arrival-time search of a re-plan (four
-solves over a 2 s window, above) is sensitive to its start state. On the 15-state filter,
-in the diagonal case the first three re-plans each moved the arrival 0.29 s later, as the
-re-plans of five of the six LAND_AT flights below do (+1.17 s over four). At the fourth,
-4.5 s before the gate, the start state differed from the one the stage-1 estimator flew by
-0.15 m and 0.19 m/s horizontally (5 cm and 0.02 m/s vertically), and the search settled on
-an arrival 1.06 s later instead of 0.29 s: a plan that brakes, coasts at the throttle floor
-and brakes again. The vehicle reached the gate at 0.56 m/s, 0.30 m low, and flew 58.7 kg
-against the first plan's 49.3 kg (+19 %; on the stage-1 estimator 0.24 m/s and 55.6 kg in
-the same harness, and on the 15-state filter with the gimbal trim running 0.25 m/s, 0.08 m
-low and 55.6 kg). On the 19-state filter the flight arrives at 0.24 m/s, 0.08 m low, with
-55.6 kg (+13 %). The search is as sensitive as before, so the test still bounds this case
-at 0.6 m/s and +20 %; the bound returns to 0.5 m/s and +15 % once re-plans are made less
-sensitive.
+**The diagonal case and re-plan sensitivity.** On `main`, with the 15-state filter, the
+fourth re-plan of the diagonal case settled on an arrival 1.06 s later instead of 0.29 s
+(a plan that brakes, coasts at the throttle floor and brakes again) for a start state
+0.15 m and 0.19 m/s off the one the stage-1 estimator flew; the vehicle reached the gate at
+0.56 m/s and flew 58.7 kg against the first plan's 49.3 kg (+19 %), and the test was bounded
+at 0.6 m/s and +20 %. The cause was a solve failing at a knife edge, not the cost (Re-plan,
+"Re-plan sensitivity", with the 100-draw study). The diagonal case is now bounded like the
+others, at 0.5 m/s and +15 %: it arrives at 0.24 m/s with 55.6 kg (+13 %), and so do all
+100 of its perturbed draws within 0.15–0.31 m/s and 55.5–55.6 kg.
 
 **LAND_AT through the flight computer** (`LandAt.*`, `fsw/tests/test_land_at.cpp`): the
 complete flight computer on the test plant, ARM, LAUNCH to 20 m, 3 s of HOVER, LAND_AT TP-1
@@ -633,7 +677,7 @@ base centre to the pad centre at touchdown.
 |---|---|---|---|---|---|---|---|---|---|
 | Noise-free | 0.04 m | 0.18 m | 0.51 / 0.04 m/s | 91.2 kg | 0.52 s | 0.00 m | 20.9 s | 14.5° | +1.17 s (4) |
 | Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.16 m | 0.21 m | 0.50 / 0.05 m/s | 92.4 kg | 0.52 s | 0.02 m | 20.7 s | 14.3° | +1.17 s (4) |
-| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.10 m | 0.38 m | 0.51 / 0.09 m/s | 91.1 kg | 0.52 s | 0.01 m | 21.2 s | 14.6° | +1.93 s (4) |
+| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.03 m | 0.24 m | 0.53 / 0.06 m/s | 90.3 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
 | Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.07 m | 0.15 m | 0.50 / 0.05 m/s | 92.2 kg | 0.52 s | 0.01 m | 20.7 s | 14.5° | +1.17 s (4) |
 | Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.15 m | 0.18 m | 0.53 / 0.04 m/s | 90.4 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
 | TP-1 back to LP-1, noise-free | 0.03 m | 0.37 m | 0.51 / 0.05 m/s | 80.4 kg | 0.52 s | 0.00 m | 21.1 s | 14.3° | +1.17 s (4) |
@@ -642,14 +686,13 @@ The tests require a landing on the pad without HARD_IMPACT through DIVERT and
 TERMINAL_DESCENT, miss < 1 m each and median < 0.3 m, touchdown within the `vehicle.toml`
 limits, tilt < 17°, the first plan within 0.6 s and less than 0.3 m of drift meanwhile.
 These flights run with the gimbal trim on, on the 19-state filter. The gate miss is
-0.15–0.38 m (on the stage-1 estimator 0.52–1.03 m), the touchdown miss 0.03–0.16 m
-(0.01–0.12 m) and the touchdown's lateral speed 0.04–0.09 m/s (0.05–0.14 m/s). In one
-flight the re-plans settle on a later arrival (+1.93 s over four instead of +1.17 s;
-Re-plan, above): on this filter the 3.6 m/s flight, on the 15-state filter the 3.0 m/s one
-(0.17 m, 93.5 kg, 21.0 s; before the trim it took the +1.17 s sequence there too, 0.12 m,
-92.4 kg, 20.7 s). Against the same flight on the +1.17 s sequence that costs 0.8–1.1 kg
-and 0.2–0.3 s. On the 15-state filter the gate miss was 0.14–0.38 m, the touchdown miss
-0.03–0.17 m and the lateral speed 0.03–0.15 m/s.
+0.15–0.37 m (on the stage-1 estimator 0.52–1.03 m), the touchdown miss 0.03–0.16 m
+(0.01–0.12 m) and the touchdown's lateral speed 0.04–0.06 m/s (0.05–0.14 m/s). Every
+flight's re-plans move the arrival +1.17 s over four. On `main` the 3.6 m/s flight settled
+on a later arrival (+1.93 s; Re-plan, "Re-plan sensitivity"): 0.10 m, gate 0.38 m,
+0.09 m/s lateral, 91.1 kg and 21.2 s against 0.03 m, 0.24 m, 0.06 m/s, 90.3 kg and 21.0 s
+now. On the 15-state filter the gate miss was 0.14–0.38 m, the touchdown miss 0.03–0.17 m
+and the lateral speed 0.03–0.15 m/s.
 
 **GNSS position bias.** The filter estimates a constant GNSS bias `b_p` on the launch pad
 (docs/nav.md §7.5): before launch the pad prior and the ZUPTs hold the position, so the fixes
@@ -755,15 +798,12 @@ docs/fsw/README.md.
   not attempted, even where a steep climb could reach the gate: from a 20 m hover the cone
   limits LAND_AT to pads within about 68 m.
 * **Re-plans arrive later.** A re-plan's time of flight is never shorter than the active
-  plan's time left, so the predicted arrival only moves later (+1.17 to +1.93 s over a
-  divert, above).
-* **Re-plans are sensitive to their start state.** The window search can settle on a much
-  later arrival for a small change of state: in the diagonal closed-loop case on the
-  15-state filter, 0.15 m and 0.19 m/s moved the last re-plan's arrival 1.06 s later instead
-  of 0.29 s, to a brake-coast-brake plan that reached the gate at 0.56 m/s and cost 19 % over
-  the first plan (Closed loop, above; on the 19-state filter that flight arrives at
-  0.24 m/s). That test is bounded at 0.6 m/s and +20 % until the search is made less
-  sensitive.
+  plan's time left, so the predicted arrival only moves later (+1.17 s over a divert in
+  every closed-loop flight, above).
+* **A re-plan solve can still fail.** The sensitivity to the start state came from solves
+  failing next to the optimum (Re-plan); those are now kept, and a failure no longer moves
+  the search to later arrivals. A solve that fails for another reason at the window's short
+  end still makes the re-plan take its next-shortest valid point (0.18 s later).
 * **A light terminal descent lags its profile at the throttle floor.** From a gate near the
   875 kg floor the engine's 0.40 minimum gives only about 0.5–0.7 m/s² downward against the
   profile's 1 m/s² ramp, so the tracker sits at the floor for 2–4 s at the start of

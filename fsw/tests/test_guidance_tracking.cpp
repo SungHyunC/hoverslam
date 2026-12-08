@@ -68,10 +68,10 @@ struct DivertRun {
   int throttle_floor_cycles = 0;  ///< Of which at the engine's minimum (0.40).
   int replans = 0;
   int replans_rejected = 0;
-  double trim_max_mrad = 0.0;  ///< Largest gimbal trim during the divert.
-  double gate_arrival_moved_s = 0.0;  ///< Last plan's arrival time minus the first plan's.
+  double trim_max_mrad = 0.0;          ///< Largest gimbal trim during the divert.
+  double gate_arrival_moved_s = 0.0;   ///< Last plan's arrival time minus the first plan's.
   std::vector<double> plan_arrival_s;  ///< Arrival time of each plan that took over.
-  std::vector<double> cycle_us;  ///< Guidance time per cycle (divert + tracker).
+  std::vector<double> cycle_us;        ///< Guidance time per cycle (divert + tracker).
 };
 
 /// Adds an independent N(0, sigma) error per axis to the velocity the divert manager sees,
@@ -249,7 +249,8 @@ void print(const char* name, const DivertRun& r) {
   std::printf(
       "[%s] plan tf %.2f s, plan propellant %.1f kg, flown %.1f kg; arrival %.2f m horizontal "
       "%.2f m vertical %.2f m/s; hold error max %.2f m; tracking error max %.2f m; max tilt %.1f "
-      "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected), gate arrival "
+      "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected), gate "
+      "arrival "
       "moved %+.2f s; gimbal trim max %.3f mrad; guidance per cycle mean %.1f us p99 %.1f us "
       "max %.1f us\n",
       name, r.plan_tf_s, r.plan_propellant_kg, r.propellant_kg, r.arrival_horizontal_m,
@@ -335,8 +336,7 @@ struct Spread {
   int failed = 0;
 };
 
-Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps,
-                     const DivertConfig& c) {
+Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps, const DivertConfig& c) {
   VehicleConfig v = testing::repo_vehicle();
   v.max_thrust_n *= 0.97;
   v.isp_s *= 0.98;
@@ -366,9 +366,9 @@ Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps,
     std::printf(
         "[perturbed, %zu flights, %d failed] gate arrival moved %+.2f / %+.2f / %+.2f s, flown "
         "%.1f / %.1f / %.1f kg, arrival speed %.2f / %.2f / %.2f m/s (min / median / max)\n",
-        n, s.failed, s.moved_s.front(), s.moved_s[n / 2], s.moved_s.back(),
-        s.propellant_kg.front(), s.propellant_kg[n / 2], s.propellant_kg.back(),
-        s.speed_mps.front(), s.speed_mps[n / 2], s.speed_mps.back());
+        n, s.failed, s.moved_s.front(), s.moved_s[n / 2], s.moved_s.back(), s.propellant_kg.front(),
+        s.propellant_kg[n / 2], s.propellant_kg.back(), s.speed_mps.front(), s.speed_mps[n / 2],
+        s.speed_mps.back());
   }
   return s;
 }

@@ -151,10 +151,10 @@ class CascadedEstimator final : public StateEstimator {
   AxisKalman axis_z_;
   Vec3 ref_accel_world_;  ///< Low-passed GNSS-derived kinematic acceleration.
   Vec3 last_gnss_velocity_;
-  double thrust_n_ = 0.0;    ///< Thrust estimate for the IMU-free model.
-  double mass_kg_ = 0.0;     ///< Mass estimate for the IMU-free model (0: unknown).
-  Vec3 model_force_;         ///< Body specific force from the model, last outage cycle.
-  Vec3 model_alpha_bias_;    ///< Estimated unmodelled angular acceleration (body).
+  double thrust_n_ = 0.0;  ///< Thrust estimate for the IMU-free model.
+  double mass_kg_ = 0.0;   ///< Mass estimate for the IMU-free model (0: unknown).
+  Vec3 model_force_;       ///< Body specific force from the model, last outage cycle.
+  Vec3 model_alpha_bias_;  ///< Estimated unmodelled angular acceleration (body).
   std::array<double, 2> gimbal_bias_rad_{};  ///< set_gimbal_bias().
   double recovery_s_ = 0.0;  ///< Remaining fast-correction time after a long IMU outage.
   double since_last_fix_s_ = 0.0;

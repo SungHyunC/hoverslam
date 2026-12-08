@@ -144,12 +144,11 @@ The first five rows are `report.md`; the airborne tilt is the largest `tilt_rad`
 run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover (seeds 1 to 10, no CoM
 offset, on the 15-state filter) the trim changes the flight metrics by at most 0.0015 in their units: at
 the precision shown, only seed 6's touchdown lateral speed, from 0.009 to 0.010 m/s (on the
-stage-1 estimator none changed). A known limit,
-with and without the trim: after an IMU loss with a lateral CoM offset of 10 mm or more the
-vehicle does not land on the test plant, and at 5–7 mm only some flights land
-(docs/fsw/README.md, "IMU loss with a lateral CoM offset"). The held trim is never worse
-than a centred gimbal there; the fix belongs to the backup estimator, which flies the
-descent without the IMU.
+stage-1 estimator none changed). After an IMU loss with a lateral CoM offset, the backup
+estimator's IMU-free model starts from the torque of the learned trim: on the test plant a
+loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands with offsets up to 15 mm, where
+before it landed hard from 5 mm on; at 20 mm 3 of 9 flights still end in HARD_IMPACT
+(docs/fsw/README.md, "IMU loss with a lateral CoM offset").
 
 **Stage-2 precision landing** (LAUNCH from LP-1, LAND_AT TP-1 50 m away, in turbulence
 with every dispersion): `scripts/sil.sh --seeds 1-20 --scenario

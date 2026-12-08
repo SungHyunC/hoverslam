@@ -167,9 +167,8 @@ struct Mechanization {
   return m;
 }
 
-/// One row of F: its structurally non-zero elements in ascending column order. Section 8.1
-/// allows skipping the structural zeros of F; for finite values that changes at most the sign
-/// of a zero result.
+/// One row of F: its structurally non-zero elements in ascending column order. Every other
+/// element of the row is a structural zero (section 3.3).
 struct SparseRow {
   static constexpr std::size_t kMaxEntries = 7;
   std::array<std::size_t, kMaxEntries> col{};
@@ -217,14 +216,31 @@ using Transition = std::array<SparseRow, kErrorStates>;
   return f;
 }
 
-/// F X: (FX)_ij = sum over the non-zero F_ik of F_ik X_kj, from 0.0 in ascending k.
+/// Whether every element of `x` is finite.
+[[nodiscard]] bool all_finite(const Covariance& x) noexcept {
+  return std::ranges::all_of(x.data, [](double v) { return std::isfinite(v); });
+}
+
+/// F X: (FX)_ij = sum over k of F_ik X_kj, from 0.0 in ascending k (section 8.1). Section 8.1
+/// allows skipping a term whose F_ik is a structural zero only when the other factor X_kj is
+/// finite: the term is then ±0, and adding ±0 to a sum that starts at 0.0 changes nothing.
+/// Next to an infinity or a NaN the term is NaN, and skipping it could leave a finite value
+/// where the full sum is NaN. So the structural zeros are skipped only if all of X is finite,
+/// and either way the result is the full sum bit for bit.
 [[nodiscard]] Covariance multiply(const Transition& f, const Covariance& x) noexcept {
   Covariance out;
+  const bool skip_zeros = all_finite(x);
   for (std::size_t i = 0; i < kErrorStates; ++i) {
     const SparseRow& row = element(f, i);
-    for (std::size_t e = 0; e < row.size; ++e) {
-      const std::size_t k = element(row.col, e);
-      const double fik = element(row.value, e);
+    std::size_t e = 0;  // the next non-zero element of the row
+    for (std::size_t k = 0; k < kErrorStates; ++k) {
+      double fik = 0.0;  // a structural zero of F
+      if (e < row.size && element(row.col, e) == k) {
+        fik = element(row.value, e);
+        ++e;
+      } else if (skip_zeros) {
+        continue;
+      }
       for (std::size_t j = 0; j < kErrorStates; ++j) {
         out(i, j) += fik * x(k, j);
       }

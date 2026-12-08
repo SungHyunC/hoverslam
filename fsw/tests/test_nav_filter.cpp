@@ -639,6 +639,47 @@ TEST(NavFilter, HeldImuMakesTheFilterInvalid) {
   }
 }
 
+// Section 8.1: a term with a structural zero of F may be skipped only next to a finite value.
+// These are the extreme-input runs of tools/nav/test_nav_ref.py: from the third frame after the
+// alignment, the IMU reads a specific force of 1e300 m/s², which overflows F P Fᵀ to
+// infinities, or a rotation rate of 1e300 rad/s, which makes the attitude NaN, then F and P.
+// From the next step on, every element of F P Fᵀ has a term 0 · inf or 0 · NaN, so the full
+// sums, which the reference computes, are NaN everywhere. Skipping those terms left finite
+// values in 25 records of each run.
+TEST(NavFilter, AStructuralZeroOfFNextToAnInfinityOrANaNIsAdded) {
+  const Configs c = load_configs();
+  const auto start = static_cast<std::uint64_t>(c.params.alignment_frames) + 2;
+  const auto frames = static_cast<std::uint64_t>(c.params.alignment_frames) +
+                      (4 * static_cast<std::uint64_t>(c.params.lag_frames));
+  const auto all_nan = [](const nav::Covariance& m) {
+    return std::ranges::all_of(m.data, [](double v) { return std::isnan(v); });
+  };
+  const auto all_finite = [](const nav::Covariance& m) {
+    return std::ranges::all_of(m.data, [](double v) { return std::isfinite(v); });
+  };
+  for (const bool gyro : {false, true}) {
+    const char* const run = gyro ? "rotation rate" : "specific force";
+    nav::NavFilter filter(c.params);
+    std::optional<std::uint64_t> first;  // the first frame whose covariance is not finite
+    for (std::uint64_t n = 0; n < frames; ++n) {
+      nav::Frame f = resting(c.params, n * 10'000);
+      if (n >= start && gyro) {
+        f.imu_angular_rate_radps = {1e300, 0.0, 0.0};
+      } else if (n >= start) {
+        f.imu_specific_force_mps2 = {1e300, 0.0, 0.0};
+      }
+      const nav::Record& r = filter.step(f);
+      if (first.has_value()) {
+        EXPECT_TRUE(all_nan(r.covariance)) << run << ", frame " << n;
+      } else if (!all_finite(r.covariance)) {
+        first = n;
+      }
+    }
+    ASSERT_TRUE(first.has_value()) << run;
+    EXPECT_EQ(*first, start) << run;
+  }
+}
+
 /// At rest on the pad, as in tools/nav/synthetic_logs.py: frame k is measured at (k + 1) * 10 ms,
 /// a GNSS fix is measured every 10 frames (epochs 9, 19, ...) and carried from 2 frames later.
 /// The frames in `dropped` have no usable IMU sample; the fixes of the epochs in `jumped` are 30 m

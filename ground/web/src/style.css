@@ -45,6 +45,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   padding: 8px; min-width: 0;
 }
 .panel.wide { grid-column: 1 / -1; }
+.nocaps { text-transform: none; }
 .panel h2 {
   margin: 0 0 6px; font-size: 11px; text-transform: uppercase;
   color: var(--muted); letter-spacing: 0.05em;
@@ -87,8 +88,9 @@ input { width: 64px; font: inherit; background: #0f151c; color: var(--text); bor
 @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
 /* ---- stage 2: navigation status, map, error view ---- */
 .muted { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+/* Last item of the sticky header, on a line of its own. */
 .nav-banner {
-  position: sticky; top: 49px; z-index: 4; margin: 0; padding: 10px 16px;
+  flex: 0 0 100%; order: 99; box-sizing: border-box; margin: 0; padding: 8px 16px; border-radius: 4px;
   background: var(--bad); color: #fff; font-weight: 700; font-size: 16px;
   text-align: center; letter-spacing: 0.02em; animation: navpulse 1s ease-in-out infinite alternate;
 }

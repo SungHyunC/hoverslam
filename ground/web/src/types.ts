@@ -272,6 +272,25 @@ export interface HelloMsg {
   protocol_version: number;
   recording: string | null;
   site: SiteInfo;
+  /** NAV_INVALID episodes not yet acknowledged (and the ongoing one). */
+  nav_episodes: NavEpisode[];
+}
+
+/** A NAV_INVALID episode, latched in the station until acknowledged. */
+export interface NavEpisode {
+  id: number;
+  start_met_s: number;
+  /** null while it lasts. */
+  end_met_s: number | null;
+  start_rx_s: number;
+  /** Ended because fsw restarted (MET went back), not because nav recovered. */
+  ended_by_restart: boolean;
+}
+
+/** The episode list changed (started, ended, acknowledged). */
+export interface NavEpisodesMsg {
+  type: "nav_episodes";
+  episodes: NavEpisode[];
 }
 
 export interface PadInfo {
@@ -298,7 +317,8 @@ export type ServerMsg =
   | LinkMsg
   | StatsMsg
   | CommandMsg
-  | CommandErrorMsg;
+  | CommandErrorMsg
+  | NavEpisodesMsg;
 
 export interface CommandRequest {
   type: "command";

@@ -19,6 +19,9 @@ export interface ChartSpec {
   yLabel: string;
   y2Label?: string;
   yRange?: [number, number];
+  /** Auto y range, but always covering at least ±yMinHalf around zero (so a
+   * constant error does not get a meaningless axis). */
+  yMinHalf?: number;
   y2Range?: [number, number];
   /** Plot height, px (default 210). */
   height?: number;
@@ -34,6 +37,15 @@ const AXIS = {
   labelFont: "11px system-ui, sans-serif",
 };
 
+function minHalfRange(h: number): uPlot.Range.Function {
+  return (_u, min, max) => {
+    const lo = Math.min(Number.isFinite(min) ? min : 0, -h);
+    const hi = Math.max(Number.isFinite(max) ? max : 0, h);
+    const pad = 0.05 * (hi - lo);
+    return [lo - pad, hi + pad];
+  };
+}
+
 export class LiveChart {
   readonly plot: uPlot;
   private readonly el: HTMLElement;
@@ -48,7 +60,11 @@ export class LiveChart {
       height: this.height,
       scales: {
         x: { time: false },
-        y: spec.yRange ? { range: spec.yRange } : { auto: true },
+        y: spec.yRange
+          ? { range: spec.yRange }
+          : spec.yMinHalf != null
+            ? { range: minHalfRange(spec.yMinHalf) }
+            : { auto: true },
         y2: spec.y2Range ? { range: spec.y2Range } : { auto: true },
       },
       axes: [

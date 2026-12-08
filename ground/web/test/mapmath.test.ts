@@ -51,8 +51,8 @@ test("fit has a minimum span and handles an empty box", () => {
 
 test("tracks extend the box including their newest point", () => {
   const t = new Track(1);
-  t.push(0, 0);
-  t.push(0.5, 0); // not kept, but the head
+  assert.equal(t.push(0, 0), true);
+  assert.equal(t.push(0.5, 0), false); // not kept (no redraw needed), but the head
   const b = emptyBox();
   addTrack(b, t);
   assert.equal(b.maxE, 0.5);

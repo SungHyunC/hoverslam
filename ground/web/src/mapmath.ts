@@ -25,11 +25,13 @@ export class Track {
     return this.e.length;
   }
 
-  push(e: number, n: number): void {
-    if (!Number.isFinite(e) || !Number.isFinite(n)) return;
+  /** Adds a point; true if it was kept (moved at least minStep), so the
+   * map needs a redraw. */
+  push(e: number, n: number): boolean {
+    if (!Number.isFinite(e) || !Number.isFinite(n)) return false;
     this.head = [e, n];
     const k = this.e.length - 1;
-    if (k >= 0 && Math.hypot(e - this.e[k], n - this.n[k]) < this.minStep) return;
+    if (k >= 0 && Math.hypot(e - this.e[k], n - this.n[k]) < this.minStep) return false;
     this.e.push(e);
     this.n.push(n);
     if (this.e.length > this.maxPoints) {
@@ -37,6 +39,7 @@ export class Track {
       this.e.splice(0, drop);
       this.n.splice(0, drop);
     }
+    return true;
   }
 
   clear(): void {

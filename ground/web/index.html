@@ -24,8 +24,9 @@
       <div class="kv"><span>target</span><b id="ro-target">-</b></div>
       <div class="kv"><span>t<sub>go</sub></span><b id="ro-tgo">-</b></div>
       <div class="faults" id="faults"></div>
+      <!-- Inside the sticky header, full width: never hidden under it. -->
+      <div id="nav-banner" class="nav-banner" hidden role="alert"></div>
     </header>
-    <div id="nav-banner" class="nav-banner" hidden role="alert"></div>
     <main class="grid">
       <section class="panel"><div id="chart-alt"></div></section>
       <section class="panel"><div id="chart-vz"></div></section>
@@ -52,7 +53,7 @@
         <div id="chart-gbias"></div>
       </section>
       <section class="panel wide">
-        <h2>Navigation error: estimate − truth, against the filter's ±3σ <span id="naverr-info" class="muted"></span></h2>
+        <h2>Navigation error: estimate − truth, against the filter's <span class="nocaps">±3σ</span> <span id="naverr-info" class="muted"></span></h2>
         <div class="errgrid" id="errgrid"></div>
       </section>
       <section class="panel">

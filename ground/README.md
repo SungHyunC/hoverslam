@@ -81,6 +81,19 @@ page the operator has open would otherwise be able to command the vehicle.
 such as the Vite dev server. Requests without an `Origin` (CLI, curl) are
 allowed.
 
+The `Origin` check alone does not stop DNS rebinding: a hostile page whose
+name later resolves to 127.0.0.1 is then same-origin with the station. So
+every request (WebSocket, API including `/api/status`, static files) must
+also carry a `Host` the station knows, or it gets 403 before any routing:
+`localhost`, `127.0.0.1` and `[::1]` on any port; the `--http-host`
+address unless it is `0.0.0.0` or `::`; the hosts of `--allow-origin`;
+and `--allow-host name` (repeatable), for a name or address the station is
+reached by on a network (needed with `--http-host 0.0.0.0`).
+
+`index.html` and the single-page fallback are served `Cache-Control:
+no-cache` (a browser always revalidates, so a new build is picked up);
+the content-hashed files under `assets/` are `immutable`.
+
 ## What the dashboard shows
 
 * **Header**: station mode (live / replay), WebSocket state, downlink AOS/LOS,
@@ -104,22 +117,42 @@ allowed.
   only after 5 cm of motion (bounded at 20 000 points) and redraws only when
   something changed.
 
-  ![Divert map during a LAND_AT to pad 2, with the navigation filter panel](../docs/img/dashboard-stage2-divert.jpg)
+  ![Fake vehicle: divert map during a LAND_AT to pad 2, with the navigation filter panel](../docs/img/dashboard-stage2-divert.jpg)
 * **Navigation filter**: status, GNSS resets, the filter's sigmas, the
   accelerometer and gyro bias estimates, and per sensor (GNSS position, GNSS
   velocity, altimeter, ZUPT) the accepted count, the innovation-gate
   rejections and the late (timing) drops in separate columns, each with its
   increase over the last 10 s. `INVALID` turns the badge red and puts a
-  pulsing banner over the page; because an episode can last only one GNSS
-  reset, the banner stays up after it ends (with its MET span) until an
-  operator presses **acknowledge**. `DEGRADED` shows an amber banner.
+  pulsing banner, the last line of the sticky header, over the page. An
+  episode can last only one GNSS reset, so the station latches it: the
+  episode list (MET span, and whether an fsw restart ended it) is kept by
+  `hs-ground`, sent in `hello` and in a `nav_episodes` message whenever it
+  changes, and survives a reload, a reconnect long after the 120 s backlog,
+  a second browser and an fsw restart (MET reset). Only **acknowledge**
+  (`POST /api/nav-ack`, same `Origin` and `Host` checks as commands) clears
+  the ended episodes, and writes a `nav_ack` line to `commands.jsonl`. A
+  restart of the station itself forgets them; the recording keeps every
+  `NAV_INVALID` event. `DEGRADED` shows an amber banner.
 
-  ![A NAV_INVALID episode on the pad, latched after it ended](../docs/img/dashboard-stage2-nav-invalid-latched.jpg)
+  ![Fake vehicle: a NAV_INVALID episode on the pad, latched after it ended](../docs/img/dashboard-stage2-nav-invalid-latched.jpg)
 * **Navigation error** (needs sim truth): estimate − truth for position,
-  velocity and attitude (nine charts) against the filter's ±3σ, and per
-  component the share of the last 30 s inside ±3σ: consistent (≥ 97 %),
-  marginal (≥ 90 %) or inconsistent. Yaw is drawn grey with its sigma but not
-  judged and not counted in the overall verdict: it is unobservable
+  velocity and attitude (nine charts) against the filter's ±3σ; every sample
+  is plotted. Each card shows the share of the last 30 s inside ±3σ and the
+  mean (error/σ)². The verdict is the NEES pooled over the eight judged
+  components: the mean (error/σ)² over the last 30 s of samples taken while
+  nav was `NOMINAL` or `DEGRADED` (≈ 1 for a consistent filter):
+  consistent up to 1.6, marginal up to 3, inconsistent above; it needs 10 s of
+  samples, a worse verdict shows only after it has held 2.5 s, and leaving
+  `INVALID` or a `NAV_RESET` starts it over. Telemetry carries per-axis
+  sigmas only, so this is the diagonal NEES: it ignores the cross-correlations
+  the full-covariance NEES of `tools/nav/check_flight.py` uses. Per-component
+  "share inside ±3σ" verdicts were dropped: the errors are correlated over
+  seconds, and the worst of eight such verdicts flagged a consistent filter
+  much of the time. On the ten healthy SIL runs (seeds 1-10) this verdict
+  never leaves consistent; with every sigma 0.7x too small it flags 35 % of
+  the samples (47 % of those with a verdict; most of the rest are the first
+  10 s). Yaw is drawn grey with its sigma but not
+  judged and not counted in the verdict: it is unobservable
   ([`docs/nav.md`](../docs/nav.md) §7.5), so its sigma stays at the
   alignment prior. Sigmas fsw does not provide (0, as stage-1 fsw sends) show
   "not provided" and no bound, and nothing is judged.
@@ -139,14 +172,15 @@ allowed.
   APID), decode warnings (accepted packets with `UNKNOWN(n)` enum values), lost events (`event_id` gaps) and events fsw dropped onboard, and per
   APID the rate, received, lost, reordered and duplicate counts.
 * **Commands**: ARM, DISARM, LAUNCH (target altitude, hover duration), LAND AT
-  (a pad from the site file, launch pad last), NOOP and a two-click ABORT. Buttons valid in the current flight mode are highlighted;
+  (a pad from the site file, launch pad last; two clicks, the first naming the pad), NOOP and a two-click ABORT. Buttons valid in the current flight mode are highlighted;
   the others can still be sent and fsw nacks them. The history shows each
   `cmd_seq`, status, transmissions, round-trip latency and nack reason. One
   command is outstanding at a time (others are refused as busy); ABORT
   pre-empts it, and the pre-empted command shows `SUPERSEDED`. LAND_AT rows
-  name the pad; fsw answers an unknown pad with `UNKNOWN_PAD`.
+  name the pad. A pad not in the site file is refused by the station before
+  uplink (`BadArgument`); fsw answers one it does not know with `UNKNOWN_PAD`.
 
-  ![Navigation error charts with yaw not judged, events of a NAV_INVALID episode, and LAND_AT in the command history](../docs/img/dashboard-stage2-errors-commands.jpg)
+  ![Fake vehicle: navigation error charts with yaw not judged, events of a NAV_INVALID episode, and LAND_AT in the command history](../docs/img/dashboard-stage2-errors-commands.jpg)
 
 The dashboard redraws at display rate (not telemetry rate) and gets the last
 120 s of telemetry on connect, so a browser opened mid-flight is complete.
@@ -170,11 +204,11 @@ The protocol logic is sans-IO and unit tested without sockets or clocks:
 | `seq::SequenceTracker` | 14-bit sequence accounting with wrap: gaps count as lost; a missing count that arrives later moves from lost to reordered; repeats are duplicates; a jump far backwards resyncs (sender restart). |
 | `link::LinkMonitor` | AOS on the first valid packet; LOS when nothing valid arrives for 500 ms (25 frames at 50 Hz). |
 | `command::CommandManager` | First `cmd_seq` = `last_cmd_seq + 1` from the first telemetry; ICD argument checks before uplink; matches `CMD_ACK`/`CMD_NACK` (source `UPLINK`) by `cmd_seq`; retransmits the identical bytes after 500 ms, 3 times, then reports `TIMED_OUT`; marks a timed-out command as processed only if `last_cmd_seq` later equals its `cmd_seq`. One command is outstanding at a time, so a lost ack is answered by fsw's re-ack of the same `cmd_seq`; others are refused with `BUSY` until it completes, except ABORT, which pre-empts it (`SUPERSEDED`). A `STALE_SEQUENCE` answer to a retransmission means the outcome is lost (`UNKNOWN`). |
-| `recording` | `.hsrec` format 2: 32-byte header (magic, version, schema hash, start time) and records of `sync u32 (0x1ACFFC1D), rx_offset_ns u64, source u8, len u16, bytes, crc u16`. Raw datagrams, valid or not, plus the uplinked commands. A damaged record (bad sync, source, length or CRC) is skipped: the reader resyncs on the next sync marker that starts a record with a valid CRC, and `replay`/`export-csv` warn with the number of stretches and bytes skipped. A truncated tail (crash) reads cleanly. Format 1 files (no sync, no CRC) still read; damage there ends the readable part with a warning instead of an error. Reading streams through a 64 KiB buffer. |
+| `recording` | `.hsrec` format 2: 32-byte header (magic, version, schema hash, start time) and records of `sync u32 (0x1ACFFC1D), rx_offset_ns u64, source u8, len u16, bytes, crc u16`. Raw datagrams, valid or not, plus the uplinked commands. A damaged record (bad sync, source, length or CRC) is skipped: the reader resyncs on the next sync marker that starts a record with a valid CRC, and `replay`/`export-csv` warn with the number of stretches and bytes skipped. A truncated tail (crash: a record that starts with the sync marker and whose declared length runs past the end of the file) reads cleanly; anything else at the end (a bad CRC on the last record, garbage, a lost sync marker) is reported as damage. Format 1 files (no sync, no CRC) still read; damage there ends the readable part with a warning instead of an error. Reading streams through a 64 KiB buffer. |
 | `replay` | Feeds records to the same core stamped with the recorded times, so a replay reproduces the live updates exactly; speed only changes delivery time. |
 | `station` | One tokio task owns all state and consumes an input channel (datagrams, operator commands, 20 ms ticks, shutdown); no locks on the hot path. Shutdown (Ctrl-C included) closes the recording and command log before exit. |
-| `filesink` | The recording and the command log are written by a dedicated thread fed over a bounded queue (65 536 writes, minutes of telemetry), flushed once a second and synced at shutdown, so a slow disk never stalls ingest or the retry timers. If the queue fills, writes are dropped and counted (logged, and reported at shutdown) rather than blocking. |
-| `server` | axum: static dashboard, WebSocket, JSON API; `Origin` check. A client that falls behind the broadcast channel (`Lagged`) gets every command record and the latest stats again, so a missed final `command` message cannot leave a command PENDING on its screen; telemetry it missed is only a gap in the plots. |
+| `filesink` | The recording and the command log are written by two threads, flushed once a second and synced at shutdown, so a slow disk never stalls ingest or the retry timers. The recording goes over a bounded queue (65 536 writes, minutes of telemetry): if it fills, records are dropped and counted. The command history goes over its own unbounded queue and is never dropped. The close-out log reports records written and dropped and history lines written and lost separately. |
+| `server` | axum: static dashboard, WebSocket, JSON API; `Host` allow-list on every route, `Origin` check on the WebSocket and `POST`s, `Cache-Control`. A client that falls behind the broadcast channel (`Lagged`) gets every command record and the latest stats again, so a missed final `command` message cannot leave a command PENDING on its screen; telemetry it missed is only a gap in the plots. |
 | `vehicle` | `com_height_above_base_m` and mass properties from `config/vehicle.toml`; base altitude and base-center position. |
 | `naverr` | Pairs each `TelemetryState` with `TruthState` at the same tick (interpolated when the exact tick was lost, never across more than 100 ms) and computes estimate − truth; attitude error is Log(q_true⁻¹ ⊗ q_est) in body axes. Sigmas of 0 are "not provided". Bounded buffers; a truth restart clears them. |
 | `fake` | `FakeVehicle`, see below. |
@@ -206,7 +240,9 @@ divert to a gate 5 m above the pad (`DIVERT`), then 1 m/s down
 current state and the predicted touchdown. Unknown pads are nacked
 `UNKNOWN_PAD`. `--nav-invalid-at s` injects a 3 s `INVALID` episode
 (`NAV_INVALID` raised and cleared, `NAV_RESET`, ABORT if airborne). Without
-`--stage2` it behaves as before: no truth, sigmas 0, no plans.
+`--stage2` it behaves as before: no truth, sigmas 0, no plans. Its
+`BOOT_COMPLETE` event says it is the fake (value −1), so the events panel
+and every recording of it read "FAKE VEHICLE".
 
 ## Format changes
 
@@ -225,7 +261,9 @@ current state and the predicted touchdown. Unknown pads are nacked
   `state` and `truth` messages gain `base_position_m`, a new `nav_error`
   message carries estimate − truth with the sigmas (null when not provided),
   and `hello` carries the site (pads). The new `nav_error.csv` has one row
-  per paired state (`err_*`, `sigma_*` empty when not provided,
+  per paired state (`err_*` = estimate − truth, the opposite sign of the δx in
+  `docs/nav.md` §2 that `check_flight.py` uses; `pos_sigma_*_m`,
+  `vel_sigma_*_mps`, `att_sigma_*_rad` empty when not provided,
   `truth_offset_ticks`). `LAND_AT` can be sent with
   `hs-ground cmd land_at --pad 2` or the dashboard; the command record and
   `commands.jsonl` carry `pad_id`.
@@ -240,23 +278,23 @@ current state and the predicted touchdown. Unknown pads are nacked
 
 ## Tests
 
-`cargo test -p hs-ground` (104 tests, about 3 s):
+`cargo test -p hs-ground` (116 tests, about 8 s):
 
 | Area | Tests |
 |---|---|
 | Golden packets | Every packet in `interface/golden/vectors.toml` that ground handles decodes through the processor with the right fields; every single-bit flip of every golden packet is rejected (CRC or header), as are truncated and padded datagrams. |
 | Loss and reorder | In order, gaps, wrap at 16383, late arrivals across the wrap, duplicates, sender restart, bounded memory on huge gaps, a 2000-packet drop-and-swap permutation whose totals must add up; per-APID independence; event-id gaps, a reordered event pair (10, 12, 11, 13) counts nothing lost, late ids across the u32 wrap, fsw restart detected by the event tick going back. |
 | Link | AOS, LOS exactly after the timeout, re-acquisition, LOS discovered at the next packet in a replay. |
-| Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation, JSON parsing. |
-| Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`. |
+| Commands | Session start from `last_cmd_seq`, increasing `cmd_seq` and CCSDS count, ack with latency, nack reason, duplicate acks ignored, `SEQUENCE` acks ignored, 3 retransmissions of identical bytes at 500/1000/1500 ms then timeout at 2000 ms, ack after a retry, re-ack of a retransmission after a lost ack, `STALE_SEQUENCE` to a retransmission is `UNKNOWN`, ABORT pre-empts an outstanding command (late answers update the superseded record), confirmation via telemetry only on an exact `last_cmd_seq`, argument validation (a LAND_AT pad outside the site is refused before uplink), JSON parsing (unknown fields named), a NACK with an undefined reason shown as `UNKNOWN(n)`. |
+| Altitude and origin | Base altitude 0 on the pad and raised by tilt; built-in vehicle config matches the repository file; Origin allowed for same origin, no Origin and the allow list, refused for other sites, other ports, `null` and `file://`; the `Host` allow-list (loopback names on any port, `--http-host` unless unspecified, `--allow-origin` hosts, `--allow-host`). |
 | Event names | INFO events are described by their `InfoCode` name (all ten); an undefined code (11, 255) with a valid CRC is kept, shown as `UNKNOWN(n)` in the JSON, text and CSV, re-encodes to the same bytes and counts as a decode warning, not a rejection; an undefined event kind shows every field; each kind-specific field appears only for its kind; undefined fault bits are named `UNKNOWN(code)`; the recording schema-mismatch notice names both hashes and how to find the matching build. |
-| Recording and replay | Round trip, truncated tails, bad headers; a damaged source tag, length, payload byte or sync marker skips exactly that record and reading resumes; garbage with a false sync marker between records; a bad CRC on the last record becomes the tail; format 1 files read, and damage in one keeps the records before it; a 5000-record file through several buffer refills; a stalled disk never blocks the core (records beyond the queue are dropped and counted, the rest written in order); processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
-| End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), Ctrl-C-equivalent shutdown flushing every received record to the recording; a WebSocket client that lags behind a burst still receives the final state of a command. |
+| Recording and replay | Round trip, truncated tails, bad headers; a damaged source tag, length, payload byte or sync marker skips exactly that record and reading resumes; garbage with a false sync marker between records; a bad CRC on the last record, a lost sync marker on the last records, garbage after the file and a cut record after the file are reported as damage, not taken for a crash tail; format 1 files read, and damage in one keeps the records before it; a 5000-record file through several buffer refills; a stalled disk never blocks the core (records beyond the queue are dropped and counted, the rest written in order) and never drops a history line; processing a 30 s recording with loss, reordering, a corrupt packet and a 1.5 s outage twice gives identical updates; replaying it through the station core unpaced and at 20x gives the same updates as offline processing; CSV export row and column counts. |
+| End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), DNS rebinding (`Host: evil.test:48580` with a matching `Origin` gets 403 on `/api/command`, `/api/nav-ack`, `/api/status`, static files and `/ws`, and nothing is uplinked), `Cache-Control` on `index.html`, the SPA fallback and hashed assets, a NAV_INVALID episode still in `hello` after a reconnect more than 120 s later and after an fsw restart, cleared only by a same-origin `POST /api/nav-ack` (which writes a `nav_ack` history line), Ctrl-C-equivalent shutdown flushing every received record to the recording; a WebSocket client that lags behind a burst still receives the final state of a command. |
 | Navigation error | Error zero when estimate equals truth; pairing in either arrival order; interpolation across a lost truth sample (and none across a long gap); attitude error sign and axes (nav − truth, body frame); sigmas of 0 become null in the JSON and empty in `nav_error.csv`; bounded buffers; base-center position under tilt. |
 | Stage-2 fake | A LAND_AT divert lands within 1 m of pad 2 (40, 30) through `DIVERT` and `TERMINAL_DESCENT`; plans have increasing ids and end on the pad; every state pairs with truth and ≥ 98 % of the nine error components fall inside ±3σ; unknown pads are nacked `UNKNOWN_PAD`; an injected INVALID raises and clears `NAV_INVALID`, emits `NAV_RESET`, aborts when airborne and recovers; without `--stage2` nothing new is sent. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
 
-The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (consistency verdicts, "no sigma" for stage-1 fsw, yaw never judged, the 30 s window, 10 s counter deltas across an fsw restart, INVALID episodes latched until acknowledged); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them.
+The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points, report whether a redraw is needed and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (a consistent Gauss-Markov filter never flagged in 20 min and a 0.7x optimistic one flagged most of the time; "no data" before 10 s and "no sigma" for stage-1 fsw; yaw never judged; INVALID samples not counted and leaving INVALID starts over; a worse verdict only after 2.5 s; the 30 s window; 10 s counter deltas across an fsw restart); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them.
 
 ## Measured (WSL 2, Ubuntu 24.04, release build, loopback)
 

@@ -1,9 +1,24 @@
-// Is the navigation filter consistent? For each error component (estimate
-// minus truth, from hs-ground's nav_error messages) the share of recent
-// samples inside the filter's own ±3 sigma. A consistent filter keeps about
-// 99.7 % inside; far fewer means the covariance is too optimistic. Yaw is
-// not observable (docs/nav.md section 7.5): it is plotted against its sigma
-// but never judged. No DOM access (test/navcheck.test.ts).
+// Is the navigation filter consistent? hs-ground pairs each state with sim
+// truth (nav_error messages: estimate minus truth and the filter's sigmas).
+// The verdict is a normalized estimation error squared (NEES) pooled over the
+// eight observable components: the mean of (error / sigma)^2 over the last
+// 30 s of samples taken while nav was NOMINAL or DEGRADED. A consistent
+// filter gives about 1; a covariance that is too optimistic gives more (1.43x
+// too small a sigma gives about 2).
+//
+// Telemetry carries per-axis sigmas only, so this is the diagonal NEES: it
+// ignores the cross-correlations that docs/nav.md's full-covariance NEES
+// (tools/nav/check_flight.py) uses. Yaw is not observable (docs/nav.md
+// section 7.5): it is plotted against its sigma but never judged.
+//
+// Why pooled and not "worst of eight": the errors are correlated over
+// seconds, so a 30 s window holds only a few independent samples per
+// component, and taking the worst of eight channels flagged a perfectly
+// consistent filter much of the time (review of PR #10). Pooling the eight
+// components gives the window enough independent samples to judge, and a
+// downgrade is shown only after it has held for HOLD_S.
+//
+// No DOM access (test/navcheck.test.ts).
 
 export type Verdict = "consistent" | "marginal" | "inconsistent" | "no sigma" | "no data" | "not judged";
 
@@ -45,30 +60,48 @@ export const COMPONENTS: Component[] = [
   ...vec("attitude_rad", "attitude_sigma_rad", ["x (tilt)", "y (tilt)", "z (yaw)"], "mrad", 1000, "attitude"),
 ];
 
-/** Samples judged: 30 s at 50 Hz. */
+/** Judged samples kept: 30 s at 50 Hz. */
 export const WINDOW = 1500;
-/** Fewer judged samples than this give "no data". */
-export const MIN_SAMPLES = 50;
+/** Fewer judged samples than this (10 s) give "no data". */
+export const MIN_SAMPLES = 500;
+/** A worse verdict is shown only after it has held this long, s of MET. */
+export const HOLD_S = 2.5;
+/** Pooled NEES per component at or below this: consistent. On the ten
+ * healthy SIL runs the window never went above 1.30; a sigma 0.7x too small
+ * gives about 2. */
+export const CONSISTENT_MAX = 1.6;
+/** Above CONSISTENT_MAX and at or below this: marginal; above: inconsistent. */
+export const MARGINAL_MAX = 3.0;
 
-/** Inside-3-sigma bookkeeping for one component over the last WINDOW samples. */
-export class Consistency {
-  private readonly ring: (boolean | null)[] = [];
+/** Statuses whose samples are judged: in the others the estimate is not
+ * meaningful (UNINITIALIZED, ALIGNING) or known to be wrong (INVALID). */
+export function judgedStatus(status: string): boolean {
+  return status === "NOMINAL" || status === "DEGRADED";
+}
+
+/** One component over the last WINDOW judged samples: share inside ±3σ and
+ * mean (error / sigma)^2, for display and for the pooled NEES. */
+export class ComponentWindow {
+  private readonly ring: (number | null)[] = [];
   private inside = 0;
   private judged = 0;
+  private sumSq = 0;
 
   /** Adds a sample; `sigma` null means "not provided". */
   add(err: number, sigma: number | null): void {
-    const v = sigma == null || !Number.isFinite(err) ? null : Math.abs(err) <= 3 * sigma;
-    this.ring.push(v);
-    if (v != null) {
+    const q = sigma == null || !(sigma > 0) || !Number.isFinite(err) ? null : (err / sigma) ** 2;
+    this.ring.push(q);
+    if (q != null) {
       this.judged++;
-      if (v) this.inside++;
+      this.sumSq += q;
+      if (q <= 9) this.inside++;
     }
     if (this.ring.length > WINDOW) {
       const old = this.ring.shift();
       if (old != null) {
         this.judged--;
-        if (old) this.inside--;
+        this.sumSq -= old;
+        if (old <= 9) this.inside--;
       }
     }
   }
@@ -77,37 +110,154 @@ export class Consistency {
     this.ring.length = 0;
     this.inside = 0;
     this.judged = 0;
+    this.sumSq = 0;
   }
 
+  /** Samples in the window (with or without a sigma). */
   get samples(): number {
     return this.ring.length;
   }
 
-  /** Share inside ±3 sigma, or null without judged samples. */
+  /** Samples with a sigma. */
+  get judgedSamples(): number {
+    return this.judged;
+  }
+
+  /** Share inside ±3 sigma, or null without a sigma. */
   get fraction(): number | null {
     return this.judged > 0 ? this.inside / this.judged : null;
   }
 
-  verdict(informational = false): Verdict {
-    if (this.ring.length === 0) return "no data";
-    if (this.judged === 0) return "no sigma";
-    if (informational) return "not judged";
-    if (this.judged < MIN_SAMPLES) return "no data";
-    const f = this.inside / this.judged;
-    if (f >= 0.97) return "consistent";
-    if (f >= 0.9) return "marginal";
-    return "inconsistent";
+  /** Sum of (error / sigma)^2 over the window. */
+  get sumSquares(): number {
+    return Math.max(this.sumSq, 0);
+  }
+
+  /** Mean (error / sigma)^2, or null without a sigma. */
+  get meanSquare(): number | null {
+    return this.judged > 0 ? this.sumSquares / this.judged : null;
   }
 }
 
-/** Overall verdict over the judged (observable) components. */
-export function overall(verdicts: Verdict[]): Verdict {
-  const judged = verdicts.filter((v) => v !== "not judged");
-  if (judged.includes("inconsistent")) return "inconsistent";
-  if (judged.includes("marginal")) return "marginal";
-  if (judged.length > 0 && judged.every((v) => v === "consistent")) return "consistent";
-  if (judged.some((v) => v === "no sigma")) return "no sigma";
-  return "no data";
+const RANK: Record<Verdict, number> = {
+  consistent: 3,
+  marginal: 2,
+  inconsistent: 1,
+  "no sigma": 0,
+  "no data": 0,
+  "not judged": 0,
+};
+
+/** Shows a better verdict at once and a worse one only after it has held for
+ * HOLD_S, so a brief excursion does not flash "marginal". */
+export class VerdictHold {
+  private shown: Verdict = "no data";
+  private pending: Verdict | null = null;
+  private since = 0;
+
+  update(raw: Verdict, met: number): Verdict {
+    const worse = RANK[raw] > 0 && RANK[this.shown] > 0 && RANK[raw] < RANK[this.shown];
+    if (!worse) {
+      this.shown = raw;
+      this.pending = null;
+      return raw;
+    }
+    // Worse than shown: start (or continue) the hold, then show the current
+    // raw verdict once the downgrade has lasted HOLD_S.
+    if (this.pending == null || met < this.since) this.since = met;
+    this.pending = raw;
+    if (met - this.since >= HOLD_S) {
+      this.shown = raw;
+      this.pending = null;
+    }
+    return this.shown;
+  }
+
+  get verdict(): Verdict {
+    return this.shown;
+  }
+
+  clear(): void {
+    this.shown = "no data";
+    this.pending = null;
+  }
+}
+
+/** One paired sample, as the nav_error message carries it. */
+export interface NavSample {
+  met_s: number;
+  nav_status: string;
+  /** The nine errors, COMPONENTS order, SI. */
+  errors: number[];
+  /** The nine sigmas, null where not provided. */
+  sigmas: (number | null)[];
+}
+
+/** The verdict over all components (see the file comment). */
+export class NavConsistency {
+  readonly components = COMPONENTS.map(() => new ComponentWindow());
+  private readonly hold = new VerdictHold();
+  private lastStatus: string | null = null;
+  private frames = 0;
+
+  /** Adds a sample. Samples outside NOMINAL and DEGRADED are not judged, and
+   * leaving INVALID starts over: the filter was re-initialised, and what it
+   * did while INVALID says nothing about it now. */
+  add(m: NavSample): Verdict {
+    if (this.lastStatus === "INVALID" && m.nav_status !== "INVALID") this.restart();
+    this.lastStatus = m.nav_status;
+    if (judgedStatus(m.nav_status)) {
+      COMPONENTS.forEach((_, i) => this.components[i].add(m.errors[i], m.sigmas[i]));
+      this.frames = Math.min(this.frames + 1, WINDOW);
+    }
+    return this.hold.update(this.raw(), m.met_s);
+  }
+
+  /** NAV_RESET (or a GNSS reset seen in the counters): start over. */
+  restart(): void {
+    this.components.forEach((c) => c.clear());
+    this.frames = 0;
+    this.hold.clear();
+  }
+
+  clear(): void {
+    this.restart();
+    this.lastStatus = null;
+  }
+
+  /** Judged frames in the window. */
+  get samples(): number {
+    return this.frames;
+  }
+
+  /** Pooled NEES per component over the window, or null without a sigma. */
+  get ratio(): number | null {
+    let sum = 0;
+    let n = 0;
+    COMPONENTS.forEach((c, i) => {
+      if (c.informational) return;
+      const w = this.components[i];
+      sum += w.sumSquares;
+      n += w.judgedSamples;
+    });
+    return n > 0 ? sum / n : null;
+  }
+
+  /** The verdict without the hold. */
+  raw(): Verdict {
+    if (this.frames === 0) return "no data";
+    const r = this.ratio;
+    if (r == null) return "no sigma";
+    if (this.frames < MIN_SAMPLES) return "no data";
+    if (r <= CONSISTENT_MAX) return "consistent";
+    if (r <= MARGINAL_MAX) return "marginal";
+    return "inconsistent";
+  }
+
+  /** The verdict shown (with the hold). */
+  get verdict(): Verdict {
+    return this.hold.verdict;
+  }
 }
 
 /** A counter's increase over the last `windowS` seconds of MET. */
@@ -133,52 +283,5 @@ export class RecentDelta {
 
   clear(): void {
     this.samples.length = 0;
-  }
-}
-
-/** One INVALID episode, in MET seconds; `end` is null while it lasts. */
-export interface Episode {
-  start: number;
-  end: number | null;
-}
-
-/**
- * Latches INVALID episodes until an operator acknowledges them. An episode
- * can be as short as one GNSS reset (a few seconds), so the live badge alone
- * is easy to miss; the latch keeps it on screen until someone has seen it.
- */
-export class InvalidLatch {
-  /** Episodes since the last acknowledgement, oldest first. */
-  readonly episodes: Episode[] = [];
-
-  onStatus(met: number, status: string): void {
-    const last = this.episodes[this.episodes.length - 1];
-    const open = last != null && last.end == null;
-    if (status === "INVALID") {
-      if (!open) this.episodes.push({ start: met, end: null });
-    } else if (open) {
-      last.end = met;
-    }
-  }
-
-  get active(): boolean {
-    const last = this.episodes[this.episodes.length - 1];
-    return last != null && last.end == null;
-  }
-
-  /** Episodes that ended and are not yet acknowledged. */
-  get unacknowledged(): Episode[] {
-    return this.episodes.filter((e) => e.end != null);
-  }
-
-  /** Clears the ended episodes; an ongoing one stays. */
-  acknowledge(): void {
-    const keep = this.active ? this.episodes[this.episodes.length - 1] : null;
-    this.episodes.length = 0;
-    if (keep) this.episodes.push(keep);
-  }
-
-  clear(): void {
-    this.episodes.length = 0;
   }
 }

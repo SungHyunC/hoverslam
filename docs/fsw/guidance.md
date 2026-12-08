@@ -160,7 +160,8 @@ method of the CVXOPT cone solvers (Vandenberghe 2010) without equality constrain
 
 The solver is a state machine: `start()` and each `iterate()` are one unit of work each.
 The cost of a unit depends only on the dimensions and the sparsity pattern, not on the
-data. Tests: `GuidanceSocp.*` (LP, SOCP, mixed, invalid input, iteration limit).
+data. Tests: `GuidanceSocp.*` (LP, SOCP, mixed, invalid input, iteration limit, the undone
+step and a kept one).
 
 ## Time of flight and the work bound
 
@@ -344,8 +345,13 @@ law while the first plan is computed.
    one saves more than 0.5 kg) was tried first and changed nothing: the flips were never a
    near-tie of two costs. `GuidanceTracking.ReplanChoiceIgnoresCmPerSecondStateErrors` flies
    the first ten draws in CI (one of which, 1004, leaves the family on `main`). Ten draws
-   catch a return to `main`'s behaviour only about 60 % of the time; deterministic tests of
-   the three mechanisms are a follow-up (#24).
+   catch a return to `main`'s behaviour only about 60 % of the time, so each of the three
+   mechanisms also has a deterministic test on a case built for it, which fails when the
+   rule is broken: the undone step (`GuidanceSocp.AStepThatBlowsUpAResidualIsUndone`, a test
+   hook scales one step 1e4-fold), the acceptance of an early stop at its edges and for each
+   solver status (`GuidancePlannerRules.*`, on `usable_solve_cost`) and the failed-solve rule
+   with fc = ∞ and fd finite, in and out of a re-plan's window (`keep_shorter_side`). The ten
+   draws stay as the end-to-end check.
 
    *Evaluating tf = T itself* (`replan_solve_at_time_left`: the first solve at T, the
    search over the rest) and a window reaching below T ([T − 0.5, T + 1.5 s],

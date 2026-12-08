@@ -130,6 +130,15 @@ enum Mode {
         /// Stop after this many seconds.
         #[arg(long)]
         duration: Option<f64>,
+        /// Stage-2 synthetic data: TruthState to the truth port, a synthetic
+        /// navigation filter (sigmas, biases, counters) and a LAND_AT divert
+        /// to a pad of the site file with GuidancePlan at 2 Hz.
+        #[arg(long)]
+        stage2: bool,
+        /// With --stage2: make the navigation filter diverge (NAV_INVALID)
+        /// for 3 s at this MET, then recover with a GNSS reset.
+        #[arg(long, requires = "stage2")]
+        nav_invalid_at: Option<f64>,
     },
 }
 
@@ -156,6 +165,12 @@ struct WebArgs {
     /// hs-ground itself is always allowed.
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+    /// Extra host name the dashboard may be reached by (the Host header), for
+    /// example a LAN name when --http-host is 0.0.0.0. Repeatable. Loopback
+    /// names, the --http-host address and the --allow-origin hosts are always
+    /// accepted; any other Host gets 403 (DNS rebinding).
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
 }
 
 fn parse_opcode_arg(s: &str) -> Result<CommandOpcode, String> {
@@ -236,30 +251,34 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         pads.join(", ")
     );
     match cli.mode {
-        Mode::Live { rec, web } => live(ports, rec, web, vehicle).await,
+        Mode::Live { rec, web } => live(ports, rec, web, vehicle, site).await,
         Mode::Record { out, duration } => record(ports, &out, secs(duration)?, vehicle).await,
         Mode::Replay {
             file,
             speed,
             exit_at_end,
             web,
-        } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle).await,
+        } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle, site).await,
         Mode::ExportCsv { file, out_dir } => {
-            let reader = RecordReader::open(&file)?;
+            let mut reader = RecordReader::open(&file)?;
             if let Some(notice) = reader.schema_notice(&file) {
                 eprintln!("warning: {notice}");
             }
-            let records = reader.read_all()?;
+            let records = reader.read_to_end()?;
+            if reader.damage().is_damaged() {
+                eprintln!("warning: {}: {}", file.display(), reader.damage());
+            }
             let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
-                "{}: {} states, {} events, {} truth, {} uplink, {} plans, {} rejected, \
-                 {} unknown enum values -> {}",
+                "{}: {} states, {} events, {} truth, {} uplink, {} plans, {} nav errors, \
+                 {} rejected, {} unknown enum values -> {}",
                 file.display(),
                 s.states,
                 s.events,
                 s.truths,
                 s.uplinks,
                 s.plans,
+                s.nav_errors,
                 s.rejected,
                 s.unknown_enum_values,
                 out_dir.display()
@@ -273,13 +292,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             pad,
             host,
         } => {
-            let req = if opcode == CommandOpcode::Launch {
+            let mut req = if opcode == CommandOpcode::Launch {
                 CommandRequest::launch(target_altitude, hover_duration)
-            } else if opcode == CommandOpcode::LandAt {
-                CommandRequest::land_at(pad)
             } else {
                 CommandRequest::simple(opcode)
             };
+            // Pass --pad for every opcode: the station refuses it where it does
+            // not apply instead of the CLI dropping it silently.
+            req.pad_id = pad;
             send_command(&host, ports.dashboard, req).await
         }
         Mode::FakeVehicle {
@@ -290,6 +310,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             drop_acks,
             seed,
             duration,
+            stage2,
+            nav_invalid_at,
         } => {
             let socket = UdpSocket::bind((LOCALHOST, ports.fsw_command))
                 .await
@@ -311,8 +333,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 drop_acks,
                 seed,
             };
+            let mut v = FakeVehicle::with_vehicle(seed, script, vehicle);
+            let mut truth_dest = None;
+            if stage2 {
+                v = v.with_stage2(fake::Stage2Config {
+                    pads: site.pads.iter().map(|p| (p.id, p.position_m)).collect(),
+                    nav_invalid_at_s: nav_invalid_at,
+                });
+                truth_dest = Some(SocketAddr::new(LOCALHOST, ports.truth));
+                tracing::info!("fake vehicle: stage 2, truth to :{}", ports.truth);
+            }
             tokio::select! {
-                r = fake::run(socket, dest, FakeVehicle::with_vehicle(seed, script, vehicle), imp, secs(duration)?) => r?,
+                r = fake::run_with_truth(socket, dest, truth_dest, v, imp, secs(duration)?) => r?,
                 _ = tokio::signal::ctrl_c() => {}
             }
             Ok(ExitCode::SUCCESS)
@@ -340,7 +372,8 @@ async fn start_server(handle: StationHandle, web: &WebArgs, port: u16) -> anyhow
     let listener = server::bind(addr)
         .await
         .with_context(|| format!("bind dashboard {addr}"))?;
-    let app = server::router(handle, Some(&web_dir), &web.allow_origins);
+    let access = server::Access::new(Some(web.http_host), &web.allow_origins, &web.allow_hosts);
+    let app = server::router(handle, Some(&web_dir), access);
     tracing::info!("dashboard: http://{addr}/");
     tokio::spawn(async move {
         if let Err(e) = server::serve(listener, app).await {
@@ -355,6 +388,7 @@ async fn live(
     rec: RecordArgs,
     web: WebArgs,
     vehicle: VehicleConfig,
+    site: hs_site::SiteConfig,
 ) -> anyhow::Result<ExitCode> {
     let telemetry = bind_udp(ports.telemetry, "telemetry").await?;
     let truth = bind_udp(ports.truth, "truth").await?;
@@ -363,6 +397,7 @@ async fn live(
 
     let mut cfg = CoreConfig::new(StationMode::Live);
     cfg.vehicle = vehicle;
+    cfg.site = site;
     cfg.uplink = Some((uplink, fsw));
     if !rec.no_record {
         std::fs::create_dir_all(&rec.record_dir)
@@ -454,12 +489,17 @@ async fn replay_mode(
     exit_at_end: bool,
     web: WebArgs,
     vehicle: VehicleConfig,
+    site: hs_site::SiteConfig,
 ) -> anyhow::Result<ExitCode> {
-    let reader = RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
+    let mut reader =
+        RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
     if let Some(notice) = reader.schema_notice(file) {
         tracing::warn!("{notice}");
     }
-    let records = reader.read_all()?;
+    let records = reader.read_to_end()?;
+    if reader.damage().is_damaged() {
+        tracing::warn!("{}: {}", file.display(), reader.damage());
+    }
     let span = records
         .last()
         .zip(records.first())
@@ -471,6 +511,7 @@ async fn replay_mode(
     );
     let mut cfg = CoreConfig::new(StationMode::Replay);
     cfg.vehicle = vehicle;
+    cfg.site = site;
     cfg.recording_label = Some(file.display().to_string());
     let (handle, core) = station::spawn_core(cfg);
     start_server(handle.clone(), &web, ports.dashboard).await?;

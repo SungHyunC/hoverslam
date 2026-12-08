@@ -60,6 +60,7 @@ impl Default for RetryPolicy {
 
 /// An operator command before it gets a sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandRequest {
     /// Opcode name: NOOP, ARM, DISARM, LAUNCH, ABORT or LAND_AT.
     #[serde(with = "opcode_name")]
@@ -233,6 +234,8 @@ pub struct CommandRecord {
     pub target_altitude_m: f32,
     /// LAUNCH hover duration, s.
     pub hover_duration_s: f32,
+    /// LAND_AT target pad (0 for other opcodes).
+    pub pad_id: u8,
     /// Status.
     pub status: CommandStatus,
     /// Transmissions so far (1 + retransmissions).
@@ -275,6 +278,9 @@ pub struct CommandManager {
     latest_met_us: u64,
     in_flight: Option<InFlight>,
     history: Vec<CommandRecord>,
+    /// The loaded site (name and pad ids), if any: LAND_AT to another pad is
+    /// refused before uplink.
+    site: Option<(String, Vec<u8>)>,
 }
 
 /// What the caller must do after [`CommandManager::poll`].
@@ -308,7 +314,20 @@ impl CommandManager {
             latest_met_us: 0,
             in_flight: None,
             history: Vec::new(),
+            site: None,
         }
+    }
+
+    /// Checks LAND_AT pads against `site` before uplink. fsw would nack an
+    /// unknown pad `UNKNOWN_PAD` anyway, but only after the command took the
+    /// single command slot and a round trip, possibly mid-divert.
+    #[must_use]
+    pub fn with_site(mut self, site: &hs_site::SiteConfig) -> Self {
+        self.site = Some((
+            site.site.name.clone(),
+            site.pads.iter().map(|p| p.id).collect(),
+        ));
+        self
     }
 
     /// The `cmd_seq` the next command will get, once known.
@@ -366,6 +385,16 @@ impl CommandManager {
         now: Duration,
     ) -> Result<Submitted, CommandError> {
         req.validate()?;
+        if let (CommandOpcode::LandAt, Some((name, pads))) = (req.opcode, &self.site) {
+            if !pads.contains(&req.pad_id) {
+                let list: Vec<String> = pads.iter().map(u8::to_string).collect();
+                return Err(CommandError::BadArgument(format!(
+                    "pad {} is not in site {name} (pads {})",
+                    req.pad_id,
+                    list.join(", ")
+                )));
+            }
+        }
         let cmd_seq = self.next_cmd_seq.ok_or(CommandError::NoTelemetry)?;
         let mut superseded = None;
         if let Some(f) = &self.in_flight {
@@ -399,6 +428,7 @@ impl CommandManager {
             opcode: req.opcode.name(),
             target_altitude_m: req.target_altitude_m,
             hover_duration_s: req.hover_duration_s,
+            pad_id: req.pad_id,
             status: CommandStatus::Pending,
             transmissions: 1,
             submitted_s: now.as_secs_f64(),
@@ -629,6 +659,49 @@ mod tests {
         assert_eq!(r.nack_reason.as_deref(), Some("INVALID_IN_MODE"));
     }
 
+    /// A reason this build does not define (a newer fsw) is kept and named
+    /// `UNKNOWN(n)`, not dropped or mistaken for an ack. 200 stays undefined
+    /// when FAULT_ACTIVE (10) is added.
+    #[test]
+    fn nack_with_an_unknown_reason_is_named() {
+        let mut m = started(0);
+        m.submit(arm(), ms(0)).unwrap();
+        let mut e = reply(EventKind::CmdNack, 1, NackReason::None);
+        e.nack_reason = hs_msgs::wire::Open::Unknown(200);
+        let r = m.on_event(&e, &PacketMeta::default(), ms(20)).unwrap();
+        assert_eq!(r.status, CommandStatus::Nacked);
+        assert_eq!(r.nack_reason.as_deref(), Some("UNKNOWN(200)"));
+    }
+
+    #[test]
+    fn land_at_to_a_pad_outside_the_site_is_refused_before_uplink() {
+        let site = hs_site::SiteConfig::baseline();
+        let mut m = started(0).with_site(&site);
+        let err = m.submit(CommandRequest::land_at(9), ms(0)).unwrap_err();
+        let CommandError::BadArgument(msg) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            msg.contains("pad 9 is not in site range-a (pads 1, 2)"),
+            "{msg}"
+        );
+        assert!(m.pending().is_none(), "nothing in flight");
+        // The slot and the sequence number are untouched.
+        let ok = m.submit(CommandRequest::land_at(2), ms(10)).unwrap();
+        assert_eq!(ok.record.cmd_seq, 1);
+        // Without a site every pad goes to fsw (which nacks UNKNOWN_PAD).
+        let mut bare = started(0);
+        assert!(bare.submit(CommandRequest::land_at(9), ms(0)).is_ok());
+    }
+
+    #[test]
+    fn unknown_fields_are_named() {
+        let e = serde_json::from_str::<CommandRequest>(r#"{"opcode":"LAND_AT","pad":2}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unknown field `pad`"), "{e}");
+    }
+
     #[test]
     fn sequence_file_acks_are_ignored() {
         let mut m = started(0);
@@ -845,5 +918,9 @@ mod tests {
         let sent = m.submit(CommandRequest::land_at(2), ms(0)).unwrap();
         let (c, _) = Command::decode(&sent.packet).unwrap();
         assert_eq!((c.opcode, c.pad_id), (CommandOpcode::LandAt, 2));
+        // The history (dashboard, commands.jsonl) names the pad too.
+        assert_eq!((sent.record.opcode, sent.record.pad_id), ("LAND_AT", 2));
+        let json = serde_json::to_value(&sent.record).unwrap();
+        assert_eq!(json["pad_id"], 2);
     }
 }

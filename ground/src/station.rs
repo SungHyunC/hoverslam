@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::command::{CommandError, CommandManager, CommandRecord, CommandRequest, RetryPolicy};
+use crate::filesink::{FileSink, QUEUE_CAPACITY};
+use crate::navlatch::{Episode, InvalidLatch};
 use crate::recording::RecordWriter;
 use crate::telemetry::{Decoded, Processor, Source, Update};
 
@@ -68,6 +70,14 @@ pub enum Input {
         /// Time of submission since start.
         now: Duration,
     },
+    /// An operator acknowledged the ended NAV_INVALID episodes. The reply is
+    /// the remaining list (an ongoing episode, if any).
+    NavAck {
+        /// Who acknowledged (free text from the request, optional).
+        by: Option<String>,
+        /// Where to reply.
+        reply: oneshot::Sender<Vec<Episode>>,
+    },
     /// Clock tick.
     Tick(Duration),
     /// Finalize files and stop the core; acknowledged once everything is
@@ -89,9 +99,70 @@ pub enum Outbound<'a> {
         protocol_version: u16,
         /// What is being replayed or where the recording goes.
         recording: Option<String>,
+        /// The test site: pads for the map and the LAND_AT picker.
+        site: &'a SiteView,
+        /// NAV_INVALID episodes not yet acknowledged (and an ongoing one).
+        nav_episodes: &'a [Episode],
     },
     /// A command changed state.
     Command(&'a CommandRecord),
+    /// The NAV_INVALID episode list changed (started, ended, acknowledged).
+    NavEpisodes {
+        /// Same as `hello.nav_episodes`.
+        episodes: &'a [Episode],
+    },
+    /// Command-history line: an operator acknowledged NAV_INVALID episodes.
+    NavAck {
+        /// Station time, s.
+        rx_s: f64,
+        /// Who, as given in the request.
+        by: Option<&'a str>,
+        /// The episodes acknowledged.
+        episodes: &'a [Episode],
+    },
+}
+
+/// The site file as the dashboard needs it (config/site.toml).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteView {
+    /// Site name.
+    pub name: String,
+    /// Pad the vehicle starts on.
+    pub launch_pad_id: u8,
+    /// Every landing pad.
+    pub pads: Vec<PadView>,
+}
+
+/// One pad of [`SiteView`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PadView {
+    /// Pad id (what LAND_AT names).
+    pub id: u8,
+    /// Pad name.
+    pub name: String,
+    /// Pad center, world ENU, m.
+    pub position_m: [f64; 3],
+    /// Touchdown within this horizontal distance of the center lands on the pad, m.
+    pub landing_zone_radius_m: f64,
+}
+
+impl From<&hs_site::SiteConfig> for SiteView {
+    fn from(s: &hs_site::SiteConfig) -> Self {
+        Self {
+            name: s.site.name.clone(),
+            launch_pad_id: s.site.launch_pad_id,
+            pads: s
+                .pads
+                .iter()
+                .map(|p| PadView {
+                    id: p.id,
+                    name: p.name.clone(),
+                    position_m: p.position_m,
+                    landing_zone_radius_m: p.landing_zone_radius_m,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// State shared with the HTTP server: backlog for new clients and status.
@@ -103,8 +174,10 @@ pub struct Shared {
     pub commands: Vec<CommandRecord>,
     /// Latest statistics JSON.
     pub stats: Option<Arc<str>>,
-    /// Hello message JSON.
+    /// Hello message JSON (rebuilt when the NAV_INVALID episodes change).
     pub hello: Option<Arc<str>>,
+    /// NAV_INVALID episodes not yet acknowledged.
+    pub nav_episodes: Vec<Episode>,
 }
 
 /// Handles for talking to a running core.
@@ -141,6 +214,17 @@ impl StationHandle {
         rx.await.unwrap_or(Err(CommandError::UplinkDisabled))
     }
 
+    /// Acknowledges the ended NAV_INVALID episodes; returns what is left, or
+    /// `None` if the core has stopped.
+    pub async fn nav_ack(&self, by: Option<String>) -> Option<Vec<Episode>> {
+        let (tx, rx) = oneshot::channel();
+        self.input
+            .send(Input::NavAck { by, reply: tx })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
     /// Asks the core to flush and close its files and stop, and waits until
     /// it has. Returns immediately if the core already stopped.
     pub async fn shutdown(&self) {
@@ -170,6 +254,8 @@ pub struct CoreConfig {
     pub los_timeout: Duration,
     /// Vehicle geometry for the altitude definition.
     pub vehicle: crate::vehicle::VehicleConfig,
+    /// Test site, sent to the dashboard.
+    pub site: hs_site::SiteConfig,
 }
 
 impl CoreConfig {
@@ -184,6 +270,7 @@ impl CoreConfig {
             policy: RetryPolicy::default(),
             los_timeout: crate::link::DEFAULT_LOS_TIMEOUT,
             vehicle: crate::vehicle::VehicleConfig::builtin(),
+            site: hs_site::SiteConfig::baseline(),
         }
     }
 }
@@ -209,14 +296,23 @@ struct Core {
     processor: Processor,
     commands: CommandManager,
     uplink: Option<(Arc<UdpSocket>, SocketAddr)>,
-    recorder: Option<RecordWriter<BufWriter<File>>>,
-    history: Option<BufWriter<File>>,
+    /// Recording and command history, written on their own thread.
+    files: Option<FileSink>,
     waiters: Vec<(u32, oneshot::Sender<CommandReply>)>,
     out: broadcast::Sender<Arc<str>>,
     shared: Arc<Mutex<Shared>>,
     last_stats: Option<Duration>,
     last_flush: Duration,
     now: Duration,
+    hello: HelloInfo,
+    latch: InvalidLatch,
+}
+
+/// The fixed part of the hello message.
+struct HelloInfo {
+    mode: StationMode,
+    recording: Option<String>,
+    site: SiteView,
 }
 
 fn to_json<T: Serialize>(v: &T) -> Arc<str> {
@@ -227,62 +323,89 @@ fn to_json<T: Serialize>(v: &T) -> Arc<str> {
 
 impl Core {
     fn new(cfg: CoreConfig, out: broadcast::Sender<Arc<str>>, shared: Arc<Mutex<Shared>>) -> Self {
-        let hello = to_json(&Outbound::Hello {
+        let hello = HelloInfo {
             mode: cfg.mode,
-            schema_hash: format!("0x{:016X}", hs_msgs::SCHEMA_HASH),
-            protocol_version: hs_msgs::PROTOCOL_VERSION,
             recording: cfg.recording_label.clone(),
-        });
-        if let Ok(mut s) = shared.lock() {
-            s.hello = Some(hello);
-        }
-        Self {
+            site: SiteView::from(&cfg.site),
+        };
+        let core = Self {
             mode: cfg.mode,
             processor: Processor::with_vehicle(cfg.los_timeout, cfg.vehicle),
-            commands: CommandManager::new(cfg.policy),
+            commands: CommandManager::new(cfg.policy).with_site(&cfg.site),
             uplink: cfg.uplink,
-            recorder: cfg.recorder,
-            history: cfg.history,
+            files: FileSink::spawn(cfg.recorder, cfg.history, QUEUE_CAPACITY),
             waiters: Vec::new(),
             out,
             shared,
             last_stats: None,
             last_flush: Duration::ZERO,
             now: Duration::ZERO,
+            hello,
+            latch: InvalidLatch::default(),
+        };
+        core.store_hello();
+        core
+    }
+
+    /// Rebuilds the hello message with the current episode list.
+    fn store_hello(&self) {
+        let episodes = self.latch.episodes();
+        let hello = to_json(&Outbound::Hello {
+            mode: self.hello.mode,
+            schema_hash: format!("0x{:016X}", hs_msgs::SCHEMA_HASH),
+            protocol_version: hs_msgs::PROTOCOL_VERSION,
+            recording: self.hello.recording.clone(),
+            site: &self.hello.site,
+            nav_episodes: episodes,
+        });
+        if let Ok(mut s) = self.shared.lock() {
+            s.hello = Some(hello);
+            s.nav_episodes = episodes.to_vec();
         }
+    }
+
+    /// The episode list changed: new hello for later clients, and a
+    /// `nav_episodes` message for the connected ones.
+    fn publish_episodes(&self) {
+        self.store_hello();
+        let _ = self.out.send(to_json(&Outbound::NavEpisodes {
+            episodes: self.latch.episodes(),
+        }));
     }
 
     async fn run(mut self, mut input: mpsc::Receiver<Input>) {
         while let Some(i) = input.recv().await {
             if let Input::Shutdown(done) = i {
-                self.finish();
+                self.finish().await;
                 let _ = done.send(());
                 return;
             }
             self.handle(i).await;
         }
         // Every sender dropped.
-        self.finish();
+        self.finish().await;
     }
 
     /// Flushes and closes the recording and the command history.
-    fn finish(&mut self) {
-        if let Some(r) = self.recorder.take() {
-            let n = r.records();
-            match r
-                .into_inner()
-                .and_then(|w| w.into_inner().map_err(|e| e.into_error()))
-            {
-                Ok(file) => match file.sync_all() {
-                    Ok(()) => tracing::info!("recording closed: {n} records"),
-                    Err(e) => tracing::error!("recording sync failed: {e}"),
-                },
-                Err(e) => tracing::error!("recording flush failed: {e}"),
-            }
-        }
-        if let Some(mut h) = self.history.take() {
-            if let Err(e) = h.flush() {
-                tracing::error!("command history flush failed: {e}");
+    async fn finish(&mut self) {
+        if let Some(f) = self.files.take() {
+            let r = f.finish().await;
+            if r.errors == 0 && r.records_dropped == 0 && r.history_dropped == 0 {
+                tracing::info!(
+                    "files closed: {} records, {} command-history lines",
+                    r.records,
+                    r.history_lines
+                );
+            } else {
+                tracing::error!(
+                    "files closed: {} records written, {} dropped (disk too slow); \
+                     {} command-history lines written, {} lost; {} write errors",
+                    r.records,
+                    r.records_dropped,
+                    r.history_lines,
+                    r.history_dropped,
+                    r.errors
+                );
             }
         }
         // Answer anyone still waiting.
@@ -298,6 +421,7 @@ impl Core {
             Update::Event(v) => Some(v.header.rx_s),
             Update::Truth(v) => Some(v.header.rx_s),
             Update::Plan(v) => Some(v.header.rx_s),
+            Update::NavError(v) => Some(v.header.rx_s),
             Update::Uplink(v) => Some(v.header.rx_s),
             Update::Link { rx_s, .. } => Some(*rx_s),
             Update::Stats(_) => None,
@@ -322,11 +446,8 @@ impl Core {
     }
 
     fn publish_command(&mut self, r: &CommandRecord) {
-        if let Some(h) = self.history.as_mut() {
-            let line = serde_json::to_string(r).unwrap_or_default();
-            if let Err(e) = writeln!(h, "{line}").and_then(|()| h.flush()) {
-                tracing::error!("command history write failed: {e}");
-            }
+        if let Some(f) = self.files.as_mut() {
+            f.history(serde_json::to_string(r).unwrap_or_default());
         }
         match r.status {
             crate::command::CommandStatus::Pending if r.transmissions == 1 => {
@@ -368,10 +489,8 @@ impl Core {
                 tracing::warn!("uplink send failed: {e}");
             }
         }
-        if let Some(r) = self.recorder.as_mut() {
-            if let Err(e) = r.write(self.now, Source::Uplink, packet) {
-                tracing::error!("recording write failed: {e}");
-            }
+        if let Some(f) = self.files.as_mut() {
+            f.record(self.now, Source::Uplink, packet);
         }
     }
 
@@ -379,16 +498,23 @@ impl Core {
         match input {
             Input::Datagram { source, rx, bytes } => {
                 self.now = self.now.max(rx);
-                if let Some(r) = self.recorder.as_mut() {
-                    if let Err(e) = r.write(rx, source, &bytes) {
-                        tracing::error!("recording write failed: {e}");
-                    }
+                if let Some(f) = self.files.as_mut() {
+                    f.record(rx, source, &bytes);
                 }
                 let mut updates = Vec::new();
                 self.processor.poll(rx, &mut updates);
                 let decoded = self.processor.ingest(source, rx, &bytes, &mut updates);
                 for u in &updates {
                     self.publish_update(u);
+                }
+                if let Some(Decoded::State(s, m)) = &decoded {
+                    let invalid = s.nav_status.known() == Some(hs_msgs::NavStatus::Invalid);
+                    if self
+                        .latch
+                        .on_state(m.met_us as f64 * 1e-6, rx.as_secs_f64(), invalid)
+                    {
+                        self.publish_episodes();
+                    }
                 }
                 if self.mode == StationMode::Replay {
                     return;
@@ -442,9 +568,31 @@ impl Core {
                     }
                 }
             }
+            Input::NavAck { by, reply } => {
+                let acked = self.latch.acknowledge();
+                if !acked.is_empty() {
+                    tracing::info!(
+                        "NAV_INVALID: {} episode(s) acknowledged{}",
+                        acked.len(),
+                        by.as_deref()
+                            .map(|b| format!(" by {b}"))
+                            .unwrap_or_default()
+                    );
+                    let line = to_json(&Outbound::NavAck {
+                        rx_s: self.now.as_secs_f64(),
+                        by: by.as_deref(),
+                        episodes: &acked,
+                    });
+                    if let Some(f) = self.files.as_mut() {
+                        f.history(line.to_string());
+                    }
+                    self.publish_episodes();
+                }
+                let _ = reply.send(self.latch.episodes().to_vec());
+            }
             // Handled in `run` before dispatch.
             Input::Shutdown(done) => {
-                self.finish();
+                self.finish().await;
                 let _ = done.send(());
             }
             Input::Tick(now) => {
@@ -470,10 +618,10 @@ impl Core {
                 }
                 if now.saturating_sub(self.last_flush) >= Duration::from_secs(1) {
                     self.last_flush = now;
-                    if let Some(r) = self.recorder.as_mut() {
-                        if let Err(e) = r.flush() {
-                            tracing::error!("recording flush failed: {e}");
-                        }
+                    // Recording and command history reach the disk within
+                    // about a second.
+                    if let Some(f) = self.files.as_mut() {
+                        f.flush();
                     }
                 }
             }

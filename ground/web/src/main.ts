@@ -1,13 +1,17 @@
 // hoverslam ground-station dashboard: live plots, flight mode, events, link
-// statistics and the command panel, fed by hs-ground over WebSocket.
+// statistics, the divert map, the navigation views and the command panel,
+// fed by hs-ground over WebSocket.
 
 import "./style.css";
 
 import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
+import { DivertMap } from "./map";
+import { NavPanel } from "./navview";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
+import { MetClock } from "./metclock";
 import { Series } from "./series";
-import { isKnownMode, modeColor, severityClass } from "./names";
+import { MODE_COLORS, isKnownMode, modeColor, severityClass } from "./names";
 import { ModeTimeline } from "./timeline";
 import type {
   CommandMsg,
@@ -17,6 +21,7 @@ import type {
   FlightMode,
   HelloMsg,
   LinkState,
+  PadInfo,
   ServerMsg,
   StateMsg,
   StatsMsg,
@@ -50,11 +55,14 @@ const attSeries = new Series(4, MAX_POINTS); // met, tilt x, tilt y, tilt
 const thrSeries = new Series(4, MAX_POINTS); // met, throttle, gimbal x, gimbal y
 let truthZ = NaN;
 let truthVz = NaN;
-let lastStateRx = -Infinity;
+const metClock = new MetClock();
 let lastState: StateMsg | null = null;
 let stationMode: HelloMsg["mode"] | null = null;
 const commands = new Map<number, CommandRecord>();
+/** Events already shown (backlog and live stream overlap); the oldest are
+ * forgotten past SEEN_EVENTS_MAX. */
 const seenEvents = new Set<string>();
+const SEEN_EVENTS_MAX = 4096;
 
 // ---------------------------------------------------------------- views
 
@@ -114,6 +122,12 @@ const charts = {
   ),
 };
 const timeline = new ModeTimeline($("timeline") as HTMLCanvasElement);
+$("timeline-legend").innerHTML = Object.entries(MODE_COLORS)
+  .map(([m, c]) => `<span><b style="background:${c}"></b>${m}</span>`)
+  .join("");
+const map = new DivertMap($("map") as HTMLCanvasElement, $("map-legend"));
+const nav = new NavPanel();
+let pads: PadInfo[] = [];
 const attCanvas = $("att-indicator") as HTMLCanvasElement;
 drawAttitude(attCanvas, 0, 0, [0, 0]);
 timeline.draw();
@@ -124,13 +138,21 @@ function setBadge(id: string, text: string, cls: "ok" | "warn" | "bad" | "") {
   el.className = `badge ${cls}`;
 }
 
-function resetData(): void {
+function clearCharts(): void {
   [altSeries, vzSeries, attSeries, thrSeries].forEach((s) => s.clear());
-  lastStateRx = -Infinity;
+  truthZ = NaN;
+  truthVz = NaN;
+  timeline.clear();
+  map.clearTracks();
+  nav.clear();
+}
+
+function resetData(): void {
+  clearCharts();
+  metClock.clear();
   lastState = null;
   commands.clear();
   seenEvents.clear();
-  timeline.clear();
   ($("events").querySelector("tbody") as HTMLElement).innerHTML = "";
   renderCommands();
 }
@@ -138,6 +160,20 @@ function resetData(): void {
 function onHello(m: HelloMsg): void {
   resetData();
   stationMode = m.mode;
+  pads = m.site?.pads ?? [];
+  map.pads = pads;
+  map.launchPadId = m.site?.launch_pad_id ?? 0;
+  map.touch();
+  nav.setEpisodes(m.nav_episodes ?? []);
+  const sel = $("pad") as HTMLSelectElement;
+  const keep = sel.value;
+  sel.innerHTML = pads
+    .filter((p) => p.id !== map.launchPadId)
+    .concat(pads.filter((p) => p.id === map.launchPadId))
+    .map((p) => `<option value="${p.id}">${esc(p.name)} #${p.id} (E ${p.position_m[0]}, N ${p.position_m[1]})</option>`)
+    .join("");
+  if (keep && pads.some((p) => String(p.id) === keep)) sel.value = keep;
+  $("map-info").textContent = m.site ? `site ${m.site.name}` : "";
   const label = m.mode === "replay" ? `replay` : m.mode;
   setBadge("station-mode", label, m.mode === "live" ? "ok" : "warn");
   $("station-mode").title = `${m.recording ?? "not recording"}\nschema ${m.schema_hash}`;
@@ -145,9 +181,11 @@ function onHello(m: HelloMsg): void {
 }
 
 function onState(s: StateMsg): void {
-  // Backlog and live stream can overlap on connect: keep time monotonic.
-  if (s.rx_s <= lastStateRx) return;
-  lastStateRx = s.rx_s;
+  // Backlog and live stream overlap on connect, packets can be reordered and
+  // fsw/sim can restart under a running station: keep chart time monotonic.
+  const verdict = metClock.next(s.rx_s, s.met_s);
+  if (verdict === "skip") return;
+  if (verdict === "reset") clearCharts();
   lastState = s;
   const t = s.met_s;
   altSeries.push([t, s.altitude_m, s.target_altitude_m > 0 ? s.target_altitude_m : NaN, truthZ]);
@@ -155,6 +193,26 @@ function onState(s: StateMsg): void {
   attSeries.push([t, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.attitude.tilt_deg]);
   thrSeries.push([t, s.throttle, s.gimbal_deg[0], s.gimbal_deg[1]]);
   timeline.add(s.mode, t);
+  // Redraw the map only when something on it changed (the track keeps a
+  // point per 5 cm moved, so a vehicle on the pad costs nothing).
+  let moved = map.nav.push(s.base_position_m[0], s.base_position_m[1]);
+  const predicted = s.guidance.predicted_touchdown_m ?? null;
+  const navInvalid = s.nav.status === "INVALID";
+  if (
+    map.targetPadId !== s.guidance.target_pad_id ||
+    map.navInvalid !== navInvalid ||
+    (s.guidance.plan_id === 0 && map.plan) ||
+    predicted?.[0] !== map.predicted?.[0] ||
+    predicted?.[1] !== map.predicted?.[1]
+  ) {
+    moved = true;
+  }
+  map.targetPadId = s.guidance.target_pad_id;
+  map.predicted = predicted;
+  map.navInvalid = navInvalid;
+  if (s.guidance.plan_id === 0) map.plan = null;
+  if (moved) map.touch();
+  nav.onState(s);
 }
 
 function renderState(): void {
@@ -173,6 +231,10 @@ function renderState(): void {
   $("ro-mass").textContent = `${fmt(s.mass_kg, 1)} kg`;
   $("ro-exec").textContent = `${s.exec_time_last_us} / ${s.exec_time_max_us} µs`;
   $("faults").textContent = s.faults.join(" ");
+  const g = s.guidance;
+  const pad = pads.find((p) => p.id === g.target_pad_id);
+  $("ro-target").textContent = g.target_pad_id ? `${pad ? pad.name : "pad"} #${g.target_pad_id} ${g.status}` : "-";
+  $("ro-tgo").textContent = g.target_pad_id && g.status !== "NONE" ? `${fmt(g.time_to_go_s, 1)} s` : "-";
   drawAttitude(attCanvas, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.gimbal_deg);
   updateButtons();
 }
@@ -181,6 +243,8 @@ function onEvent(e: EventMsg): void {
   const key = `${e.event_id}:${e.tick}`;
   if (seenEvents.has(key)) return;
   seenEvents.add(key);
+  if (e.kind === "INFO" && e.text.startsWith("NAV_RESET")) nav.onNavReset();
+  if (seenEvents.size > SEEN_EVENTS_MAX) seenEvents.delete(seenEvents.values().next().value as string);
   const body = $("events").querySelector("tbody") as HTMLElement;
   const tr = document.createElement("tr");
   tr.className = `sev-${severityClass(e.severity)}`;
@@ -251,7 +315,13 @@ function renderCommands(): void {
   const list = [...commands.values()].sort((a, b) => b.cmd_seq - a.cmd_seq);
   body.innerHTML = list
     .map((c) => {
-      const args = c.opcode === "LAUNCH" ? `${c.target_altitude_m} m, ${c.hover_duration_s} s` : "";
+      const padName = pads.find((p) => p.id === c.pad_id)?.name;
+      const args =
+        c.opcode === "LAUNCH"
+          ? `${c.target_altitude_m} m, ${c.hover_duration_s} s`
+          : c.opcode === "LAND_AT"
+            ? `pad ${padName ? `${esc(padName)} ` : ""}#${c.pad_id ?? "?"}`
+            : "";
       const lat = c.latency_ms == null ? "" : `${c.latency_ms.toFixed(1)} ms`;
       let detail = c.nack_reason ?? "";
       if (c.status === "TIMED_OUT") {
@@ -278,10 +348,13 @@ const VALID_IN: Record<CommandRequest["opcode"], FlightMode[]> = {
   DISARM: ["ARMED"],
   LAUNCH: ["ARMED"],
   ABORT: ["ASCENT", "HOVER", "DESCENT", "DIVERT", "TERMINAL_DESCENT"],
+  LAND_AT: ["ASCENT", "HOVER"],
 };
 
 let conn: Connection;
-let abortArmedUntil = 0;
+/** Two-step commands: the first click arms the button for 3 s and names what
+ * the second click will send. */
+const armed = new Map<HTMLButtonElement, { until: number; what: string }>();
 
 function setCmdMsg(text: string, err: boolean): void {
   const el = $("cmd-msg");
@@ -306,31 +379,65 @@ function sendCommand(op: CommandRequest["opcode"]): void {
     req.target_altitude_m = Number(($("target") as HTMLInputElement).value);
     req.hover_duration_s = Number(($("hover") as HTMLInputElement).value);
   }
+  if (op === "LAND_AT") {
+    const id = Number(($("pad") as HTMLSelectElement).value);
+    if (!(id >= 1 && id <= 255)) {
+      setCmdMsg("LAND_AT: pick a pad (the site file has none?)", true);
+      return;
+    }
+    req.pad_id = id;
+  }
   if (!conn.send(req)) setCmdMsg("not connected", true);
 }
 
+function padLabel(id: number): string {
+  const p = pads.find((x) => x.id === id);
+  return p ? `${p.name} #${id}` : `#${id}`;
+}
+
+/** What a two-step button will send, or null for a one-click command. */
+function confirmText(op: CommandRequest["opcode"]): string | null {
+  if (op === "ABORT") return "CONFIRM ABORT";
+  if (op === "LAND_AT") return `CONFIRM LAND AT ${padLabel(Number(($("pad") as HTMLSelectElement).value))}`;
+  return null;
+}
+
 document.querySelectorAll<HTMLButtonElement>("button[data-op]").forEach((b) => {
+  const label = b.textContent ?? "";
+  const disarm = () => {
+    armed.delete(b);
+    b.classList.remove("confirm");
+    b.textContent = label;
+  };
   b.addEventListener("click", () => {
     const op = b.dataset.op as CommandRequest["opcode"];
-    if (op === "ABORT") {
-      // Two-step: first click arms the button for 3 s.
+    const what = confirmText(op);
+    if (what != null) {
       const now = Date.now();
-      if (now > abortArmedUntil) {
-        abortArmedUntil = now + 3000;
+      const a = armed.get(b);
+      // The pad changed since the first click: ask again for the new one.
+      if (!a || now > a.until || a.what !== what) {
+        armed.set(b, { until: now + 3000, what });
         b.classList.add("confirm");
-        b.textContent = "CONFIRM ABORT";
+        b.textContent = what;
         window.setTimeout(() => {
-          b.classList.remove("confirm");
-          b.textContent = "ABORT";
+          if (armed.get(b)?.what === what && Date.now() >= (armed.get(b)?.until ?? 0)) disarm();
         }, 3000);
         return;
       }
-      abortArmedUntil = 0;
-      b.classList.remove("confirm");
-      b.textContent = "ABORT";
+      disarm();
     }
     sendCommand(op);
   });
+});
+
+// The pad selection changed: an armed LAND AT named the old pad; disarm it.
+$("pad").addEventListener("change", () => {
+  const b = document.querySelector<HTMLButtonElement>("button[data-op=\"LAND_AT\"]");
+  if (!b || !armed.has(b)) return;
+  armed.delete(b);
+  b.classList.remove("confirm");
+  b.textContent = "LAND AT";
 });
 
 // ---------------------------------------------------------------- wiring
@@ -349,12 +456,30 @@ function onMessage(m: ServerMsg): void {
     case "truth":
       truthZ = m.altitude_m;
       truthVz = m.velocity_mps[2];
+      if (map.truth.push(m.base_position_m[0], m.base_position_m[1])) map.touch();
+      break;
+    case "plan":
+      if (!map.plan || m.plan_id >= map.plan.plan_id || m.met_s < map.plan.met_s - 1) map.plan = m;
+      map.touch();
+      break;
+    case "nav_error":
+      nav.onNavError(m);
+      dirty = true;
+      break;
+    case "nav_episodes":
+      nav.setEpisodes(m.episodes);
+      dirty = true;
       break;
     case "event":
       onEvent(m);
       break;
     case "link":
       if (m.link === "telemetry") linkBadge(m.transition === "AOS" ? "ACQUIRED" : "LOST");
+      // No stale flat truth line after the sim stops.
+      if (m.link === "truth" && m.transition === "LOS") {
+        truthZ = NaN;
+        truthVz = NaN;
+      }
       break;
     case "stats":
       onStats(m);
@@ -367,7 +492,6 @@ function onMessage(m: ServerMsg): void {
       setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
       break;
     case "uplink":
-    case "plan":
       break;
   }
 }
@@ -393,7 +517,9 @@ function frame(): void {
     for (const c of Object.values(charts)) c.plot.setScale("x", range);
     renderState();
     timeline.draw();
+    nav.frame(range);
   }
+  map.draw();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

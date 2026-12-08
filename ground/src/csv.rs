@@ -1,8 +1,12 @@
 //! CSV export of a recording: one file per packet type.
 //!
 //! `export` decodes every record and writes `state.csv`, `events.csv`,
-//! `truth.csv`, `uplink.csv` and `plans.csv` (one row per `GuidancePlan`
-//! point) into a directory. Rejected datagrams are
+//! `truth.csv`, `uplink.csv`, `plans.csv` (one row per `GuidancePlan`
+//! point) and `nav_error.csv` (navigation estimate minus truth with the
+//! filter's sigmas, one row per state that has truth; see [`crate::naverr`];
+//! `err_*` = estimate − truth = −δx of docs/nav.md §2, which
+//! `tools/nav/check_flight.py` also uses, so its errors have the other sign)
+//! into a directory. Rejected datagrams are
 //! counted, not exported. Enum columns hold the ICD name, or `UNKNOWN(n)` for
 //! a value this build does not define; kind-specific event columns are empty
 //! for kinds they do not belong to (docs/icd.md section 7).
@@ -13,6 +17,7 @@ use std::path::Path;
 
 use hs_msgs::{decode_any, AnyPacket};
 
+use crate::naverr::{NavErrorTracker, NavErrorView};
 use crate::recording::Record;
 use crate::vehicle::VehicleConfig;
 use crate::view::{describe_event, Attitude, EventFields};
@@ -30,6 +35,8 @@ pub struct ExportSummary {
     pub uplinks: u64,
     /// `GuidancePlan` packets (each writes one row per valid point).
     pub plans: u64,
+    /// `nav_error.csv` rows (states paired with truth).
+    pub nav_errors: u64,
     /// Records that failed to decode.
     pub rejected: u64,
     /// Undefined enum values written as `UNKNOWN(n)` (open messages).
@@ -55,6 +62,7 @@ vel_z_mps,q_w,q_x,q_y,q_z,rate_x_radps,rate_y_radps,rate_z_radps,mass_kg,thrust_
 gimbal_x_rad,gimbal_y_rad,ground_contact";
 const UPLINK_HEADER: &str =
     "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s,pad_id";
+const NAV_ERROR_HEADER: &str = "rx_s,seq,tick,met_s,mode,nav_status,err_pos_e_m,err_pos_n_m,err_pos_u_m,err_vel_e_mps,err_vel_n_mps,err_vel_u_mps,err_att_x_rad,err_att_y_rad,err_att_z_rad,pos_sigma_e_m,pos_sigma_n_m,pos_sigma_u_m,vel_sigma_e_mps,vel_sigma_n_mps,vel_sigma_u_mps,att_sigma_x_rad,att_sigma_y_rad,att_sigma_z_rad,truth_offset_ticks";
 const PLAN_HEADER: &str = "rx_s,seq,tick,met_s,plan_id,target_pad_id,status,plan_met_s,\
 point_count,point,t_s,pos_e_m,pos_n_m,pos_u_m";
 
@@ -63,6 +71,34 @@ fn join<T: std::fmt::Display>(v: &[T]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Empty for "not provided".
+fn opt3(v: &[Option<f32>; 3]) -> String {
+    v.iter()
+        .map(|x| x.map(|x| x.to_string()).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn write_nav_error<W: Write>(w: &mut W, e: &NavErrorView) -> io::Result<()> {
+    writeln!(
+        w,
+        "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        e.header.rx_s,
+        e.header.seq,
+        e.header.tick,
+        e.header.met_s,
+        e.mode,
+        e.nav_status,
+        join(&e.position_m),
+        join(&e.velocity_mps),
+        join(&e.attitude_rad),
+        opt3(&e.position_sigma_m),
+        opt3(&e.velocity_sigma_mps),
+        opt3(&e.attitude_sigma_rad),
+        e.truth_offset_ticks,
+    )
 }
 
 /// Quotes a field if needed (RFC 4180).
@@ -93,6 +129,9 @@ pub fn export(
     let mut truth = open("truth.csv", TRUTH_HEADER)?;
     let mut uplink = open("uplink.csv", UPLINK_HEADER)?;
     let mut plans = open("plans.csv", PLAN_HEADER)?;
+    let mut nav_error = open("nav_error.csv", NAV_ERROR_HEADER)?;
+    let mut tracker = NavErrorTracker::new();
+    let mut errors = Vec::new();
     let mut sum = ExportSummary::default();
 
     for r in records {
@@ -162,6 +201,7 @@ pub fn export(
                     join(&s.predicted_touchdown_m),
                 )?;
                 sum.states += 1;
+                errors.extend(tracker.on_state(&s, &m, r.rx));
             }
             AnyPacket::TelemetryEvent(e) => {
                 // Kind-specific columns are empty where they do not apply.
@@ -193,6 +233,7 @@ pub fn export(
                 sum.events += 1;
             }
             AnyPacket::TruthState(t) => {
+                errors.extend(tracker.on_truth(&t, &m, r.rx));
                 writeln!(
                     truth,
                     "{head},{},{},{},{},{},{},{},{},{}",
@@ -237,9 +278,71 @@ pub fn export(
             }
             _ => sum.rejected += 1,
         }
+        for e in errors.drain(..) {
+            write_nav_error(&mut nav_error, &e)?;
+            sum.nav_errors += 1;
+        }
     }
-    for w in [&mut state, &mut events, &mut truth, &mut uplink, &mut plans] {
+    for w in [
+        &mut state,
+        &mut events,
+        &mut truth,
+        &mut uplink,
+        &mut plans,
+        &mut nav_error,
+    ] {
         w.flush()?;
     }
     Ok(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use hs_msgs::{PacketMeta, TelemetryState, TruthState};
+
+    use super::*;
+
+    /// A stage-1 state (sigmas 0) paired with truth: the error is there, the
+    /// sigmas are "not provided" (null in the JSON, empty in the CSV).
+    #[test]
+    fn sigmas_not_provided_are_null_and_empty() {
+        let meta = PacketMeta {
+            seq_count: 0,
+            tick: 20,
+            met_us: 20_000,
+        };
+        let mut t = NavErrorTracker::new();
+        t.on_truth(
+            &TruthState {
+                attitude_q: [1.0, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            &meta,
+            Duration::ZERO,
+        );
+        let s = TelemetryState {
+            position_est_m: [0.5, 0.0, 0.0],
+            attitude_est_q: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let e = t.on_state(&s, &meta, Duration::ZERO).unwrap();
+        assert_eq!(e.position_m[0], 0.5);
+        assert_eq!(e.position_sigma_m, [None; 3]);
+        let json = serde_json::to_value(&e).unwrap();
+        assert!(json["position_sigma_m"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_null()));
+
+        let mut out = Vec::new();
+        write_nav_error(&mut out, &e).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        let cols: Vec<&str> = line.trim_end().split(',').collect();
+        assert_eq!(cols.len(), NAV_ERROR_HEADER.split(',').count());
+        assert_eq!(cols[6], "0.5");
+        assert!(cols[15..24].iter().all(|c| c.is_empty()), "{line}");
+    }
 }

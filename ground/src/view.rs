@@ -109,6 +109,9 @@ pub struct StateView {
     pub altitude_m: f64,
     /// Estimated CoM position, world ENU, m (not the altitude).
     pub position_m: [f32; 3],
+    /// Estimated base-center position (the point that touches down), world
+    /// ENU, m: what the map draws and what `GuidancePlan` positions mean.
+    pub base_position_m: [f64; 3],
     /// Estimated velocity, world ENU, m/s.
     pub velocity_mps: [f32; 3],
     /// Estimated attitude quaternion (w, x, y, z).
@@ -208,6 +211,10 @@ impl StateView {
             active_faults: s.active_faults,
             faults: fault_names(s.active_faults),
             position_m: s.position_est_m,
+            base_position_m: vehicle.base_position(
+                s.position_est_m.map(f64::from),
+                s.attitude_est_q.map(f64::from),
+            ),
             velocity_mps: s.velocity_est_mps,
             attitude_q: s.attitude_est_q,
             attitude: Attitude::from_quaternion(s.attitude_est_q.map(f64::from)),
@@ -255,7 +262,7 @@ impl StateView {
 pub struct PlanPoint {
     /// Time after the plan start, s.
     pub t_s: f32,
-    /// Planned CoM position, E N U, m.
+    /// Planned base-center position (not the CoM), E N U, m.
     pub position_m: [f32; 3],
 }
 
@@ -384,9 +391,24 @@ impl EventFields {
     }
 }
 
+/// `BOOT_COMPLETE` value sent by `hs-ground fake-vehicle`. fsw sends the
+/// number of command-sequence entries it loaded (docs/icd.md §7.1), never
+/// negative, so the value marks a test double in the events and every
+/// recording of it.
+pub const FAKE_VEHICLE_BOOT_VALUE: f32 = -1.0;
+
 /// Human-readable one-liner for an event. `value` is printed with 3 decimals.
 pub fn describe_event(e: &TelemetryEvent) -> String {
     let v = e.value;
+    if e.kind.known() == Some(EventKind::Info)
+        && e.code.known() == Some(hs_msgs::InfoCode::BootComplete)
+        && v == FAKE_VEHICLE_BOOT_VALUE
+    {
+        return format!(
+            "{}: FAKE VEHICLE (hs-ground fake-vehicle), not flight software",
+            e.code
+        );
+    }
     match e.kind.known() {
         Some(EventKind::Info) => format!("{} (value {v:.3})", e.code),
         Some(EventKind::ModeChange) => format!("mode {} -> {}", e.mode_from, e.mode_to),
@@ -438,6 +460,8 @@ pub struct TruthView {
     pub altitude_m: f64,
     /// CoM position, world ENU, m (not the altitude).
     pub position_m: [f64; 3],
+    /// Base-center position, world ENU, m.
+    pub base_position_m: [f64; 3],
     /// Velocity, world ENU, m/s.
     pub velocity_mps: [f64; 3],
     /// Attitude quaternion (w, x, y, z).
@@ -461,6 +485,7 @@ impl TruthView {
     pub fn new(t: &TruthState, meta: &PacketMeta, rx: Duration, vehicle: &VehicleConfig) -> Self {
         Self {
             altitude_m: vehicle.base_altitude(t.position_m[2], t.attitude_q),
+            base_position_m: vehicle.base_position(t.position_m, t.attitude_q),
             header: Header::new(meta, rx),
             position_m: t.position_m,
             velocity_mps: t.velocity_mps,

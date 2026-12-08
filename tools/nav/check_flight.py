@@ -51,7 +51,7 @@ BOUNDS = {
     "altimeter_accept_ratio_min": 0.95,  # accepted / (accepted + rejected)
     "altimeter_accepted_min": 100,
     "zupt_accepted_min": 10,
-    "gnss_pos_accept_ratio_min": 0.95,  # accepted / new fixes in the log
+    "gnss_pos_accept_ratio_min": 0.95,  # accepted / fusable new fixes
 }
 # Over all runs of a campaign: the mean of the per-run mean NEES. Samples within a
 # run are strongly correlated, so a per-run lower bound tight enough to catch a
@@ -214,11 +214,17 @@ def check_run(run_dir: Path) -> dict:
     if n == 0:
         return {"run": str(run_dir), "pass": False, "failures": ["no truth rows at frame ticks"]}
     counts = records[-1].counts
-    fixes = 0  # new GNSS fixes in the log (section 4.3)
+    # New GNSS fixes the filter could fuse (section 4.3): measured after
+    # initialization (tau > t_init) and fused before the log ends (the epoch
+    # leaves the lag buffer L frames after tau).
+    t_init = records[start].met_us
+    t_last_fused = frames[-1]["met_us"] - params.lag_frames * ref.FRAME_PERIOD_US
+    fixes = 0
     prev = 0
     for f in frames:
         if f["gnss_fix_count"] != prev and f["gnss_valid"]:
-            fixes += 1
+            if t_init < f["gnss_time_met_us"] <= t_last_fused:
+                fixes += 1
         prev = f["gnss_fix_count"]
     alt_used = counts[ref.ALT_ACCEPTED] + counts[ref.ALT_REJECTED]
     metrics = {

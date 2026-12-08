@@ -395,7 +395,10 @@ counted) unless both hold at the state it would linearize at:
 
 The IMU cannot tell rest from flight at constant velocity, so the height
 check restricts the ZUPT to the ground and the speed check excludes a steady
-descent through the last decimetres. Then:
+descent through the last decimetres. The height check trusts the estimated
+height: after a vertically wrong GNSS reset (section 7.4) that puts the
+estimate near the ground, ZUPTs can be accepted in flight, for example in a
+calm hover. Then:
 
 * `z = (0, 0, 0)`
 * `h = v`
@@ -641,9 +644,11 @@ the reset state and covariance. After a reset the filter stays `INVALID` until
 altimeter rejection in between; a GNSS or altimeter rejection before that
 drops the confirmation, and the next usable fix resets again. A receiver that
 stays offset is therefore never confirmed while the altimeter sees the
-ground: the filter stays `INVALID` and resets at every fix (and fsw sends
-`NAV_RESET` each time). The attitude floor of step 4 keeps the gate from rejecting the
-confirming fixes when the attitude was the cause of the divergence. fsw sends
+ground if the offset has a vertical component larger than the altimeter
+gate: the filter stays `INVALID` and resets at every fix (and fsw sends
+`NAV_RESET` each time). A horizontal-only offset is confirmed after
+`confirm_fixes` fixes, and nothing in stage 2 detects it (single receiver).
+The attitude floor of step 4 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
 INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
 
 **Trade-offs.**
@@ -658,12 +663,20 @@ INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
   altimeter rejection is isolated (the longest run is 1), so 20 leaves a wide
   margin for wind, turbulence and dispersions, which the precision-landing
   campaign checks again.
+* The altimeter sees height only. A horizontal-only receiver offset (for
+  example multipath) is confirmed after `confirm_fixes` fixes and the filter
+  reports `NOMINAL` with it for as long as it lasts; with a single receiver
+  nothing in stage 2 detects it, and guidance flies on it.
 * On the ground the altimeter reads below `altimeter.min_range_m`, so its
   samples are skipped (section 4.3) and it cannot refuse a reset. A receiver
-  offset that persists after touchdown is confirmed from GNSS alone. In
-  flight the vehicle has aborted on `INVALID` by then; on the pad,
-  `LAUNCH` needs `NOMINAL` (icd.md section 8.1) and does not detect such an
-  offset.
+  offset that persists after touchdown is confirmed from GNSS alone; in
+  flight the vehicle has aborted on `INVALID` by then. An offset already
+  present on the pad is confirmed there, before launch, and `LAUNCH` is
+  accepted (icd.md section 8.1 checks only for `NOMINAL`). With a vertical
+  offset the altimeter refuses once it is in range after lift-off and the
+  filter becomes `INVALID`, about 1.7 s after lift-off for a 20 m offset, so
+  fsw aborts; until then ascent guidance flies on the offset estimate. A
+  horizontal-only offset is never caught.
 
 The reference vector (section 11.1) exercises every detection, a reset
 deferred by a held IMU, a reset refused by the altimeter, a confirmed reset
@@ -1025,7 +1038,7 @@ section 2. A run fails if any bound is exceeded:
 | altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 |
 | altimeter updates accepted | ≥ 100 | about 3 280 |
 | ZUPTs accepted | ≥ 10 | 318 |
-| GNSS positions accepted / new fixes in the log | ≥ 0.95 | 0.972 (the fixes before initialization are skipped) |
+| GNSS positions accepted / new fixes the filter could fuse (measured after initialization, fused before the log ends) | ≥ 0.95 | 0.997 |
 
 The counter bounds fail a filter that skips a sensor path, which the NEES and
 RMS bounds cannot see on this profile. The campaign also fails if the

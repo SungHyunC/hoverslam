@@ -210,10 +210,12 @@ fn print_summary(s: &Summary) {
         )
     };
     eprintln!(
-        "hs-sim: {} after {:.2} s simulated in {:.3} s wall ({:.0}x real time)\n\
+        "hs-sim: {} ({}, {}) after {:.2} s simulated in {:.3} s wall ({:.0}x real time)\n\
          hs-sim: max altitude {:.2} m, {hover}, propellant used {:.1} kg\n\
          hs-sim: {td}\nhs-sim: {}",
         serde_json::to_string(&s.end).unwrap_or_default(),
+        s.mode,
+        s.controller,
         s.sim_time_s,
         s.wall_time_s,
         s.speed_factor,

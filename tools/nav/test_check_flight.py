@@ -79,12 +79,29 @@ class CheckFlightTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "summary.json"
-            self.assertEqual(cf.read_com_offset(path), [0.0, 0.0, 0.0])  # no summary
+            with self.assertRaises(FileNotFoundError):
+                cf.read_com_offset(path)
             path.write_text(json.dumps({"dispersions": None}), encoding="utf-8")
             self.assertEqual(cf.read_com_offset(path), [0.0, 0.0, 0.0])  # dispersions off
             path.write_text(json.dumps({"dispersions": {"com_offset_m": [0.01, -0.02, 0.05]}}),
                             encoding="utf-8")
             self.assertEqual(cf.read_com_offset(path), [0.01, -0.02, 0.05])
+
+    def test_a_run_without_summary_is_an_input_error(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "sim").mkdir()
+            (run / cf.SENSOR_LOG).write_bytes(b"")
+            (run / cf.TRUTH).write_text("tick", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cf.main([str(run)]), 2)
+            self.assertIn("summary.json", err.getvalue())
 
     def test_sensor_frame_layout_matches_the_reference_filter(self):
         apid, fields = cf.sensor_frame_layout()

@@ -40,7 +40,13 @@ hs-fsw: exit 0, final mode LANDED
 
 
 def summary(passed: bool = True, **flags: bool) -> dict:
-    verdict = {"vehicle_intact": True, "touchdown_ok": True, "landing_position_ok": True, "hover_ok": True}
+    verdict = {
+        "vehicle_intact": True,
+        "touchdown_ok": True,
+        "landing_position_ok": True,
+        "hover_ok": True,
+        "precision_landing_ok": True,
+    }
     verdict.update(flags)
     verdict["pass"] = passed and all(verdict.values())
     return {
@@ -60,6 +66,9 @@ def summary(passed: bool = True, **flags: bool) -> dict:
             "position_error_m": 0.087,
         },
         "touchdown_count": 1,
+        "controller": "fsw-sensor-feedback",
+        "landing": {"target_pad_id": 1, "target_pad_name": "LP-1", "miss_distance_m": 0.087,
+                    "scored": False, "ok": True},
         "hover_time_s": 10.0,
         "propellant_used_kg": 154.87,
         "clamped_throttle_commands": 0,
@@ -117,6 +126,18 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(m["exec_p999_us"], 86)
         self.assertEqual(m["propellant_used_kg"], 154.87)
         self.assertEqual(r["name"], "seed-0007")
+        self.assertEqual((m["target_pad_id"], m["target_pad_name"]), (1, "LP-1"))
+        self.assertEqual(m["landing_miss_m"], 0.087)
+        self.assertFalse(m["landing_scored"])
+
+    def test_precision_landing_score_alone_fails_the_run(self) -> None:
+        # e.g. a miss between the score's 1.0 m and the pad radius, or a
+        # propellant shortfall: only precision_landing_ok is false.
+        r = hs_sil.evaluate(
+            self.spec, 0, 0, summary(precision_landing_ok=False), self.fsw, hs_sil.Criteria()
+        )
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["failures"], ["sim verdict: precision_landing_ok false"])
 
     def test_sim_verdict_flags_fail_the_run(self) -> None:
         r = hs_sil.evaluate(self.spec, 0, 0, summary(hover_ok=False), self.fsw, hs_sil.Criteria())

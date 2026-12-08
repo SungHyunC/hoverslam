@@ -409,7 +409,8 @@ pub struct PassFlags {
     /// At least one touchdown happened and every touchdown (bounces and hops
     /// included) was within the `[landing]` limits.
     pub touchdown_ok: bool,
-    /// Touchdown within `[pass] max_landing_position_error_m` of the pad center.
+    /// Touchdown within `[pass] max_landing_position_error_m` (default: the
+    /// pad's landing zone radius) of the target pad center.
     pub landing_position_ok: bool,
     /// If the mission has a hover (`hover_duration_s > 0`): HOVER was
     /// reported long enough to cover the commanded hover duration (after the
@@ -433,6 +434,12 @@ pub struct Summary {
     pub seed: u64,
     /// `standalone-builtin`, `standalone-script` or `lockstep`.
     pub mode: String,
+    /// What flew the vehicle and on what it fed back:
+    /// `builtin-truth-feedback` (the built-in controller reads the true
+    /// state, mass and thrust, so sensor noise and the sensor-bias
+    /// dispersions do not affect the flight), `script-open-loop`, or
+    /// `fsw-sensor-feedback` (flight software on the sensor frames).
+    pub controller: String,
     /// Pacing.
     pub pacing: Pacing,
     /// Ending.
@@ -503,6 +510,15 @@ fn hover_ok(
         && max_abs_error_m <= scenario.pass.max_hover_altitude_error_m
 }
 
+/// `Summary::controller` for a run mode.
+pub fn controller_kind(mode: &str) -> &'static str {
+    match mode {
+        "standalone-builtin" => "builtin-truth-feedback",
+        "standalone-script" => "script-open-loop",
+        _ => "fsw-sensor-feedback",
+    }
+}
+
 /// Builds the summary of a finished run.
 pub fn summarize(
     scenario: &Scenario,
@@ -525,7 +541,7 @@ pub fn summarize(
     let touchdown_ok = mon.touchdown.is_some_and(|t| t.ok());
     let landing_position_ok = mon
         .touchdown
-        .is_some_and(|t| t.position_error_m <= p.max_landing_position_error_m);
+        .is_some_and(|t| t.position_error_m <= scenario.landing_position_limit_m());
     let hover = &mon.stats.hover_error_settled;
     let hover_time_s = mon.stats.hover_error_all.samples as f64 * DT;
     let hover_ok = hover_ok(
@@ -546,6 +562,7 @@ pub fn summarize(
         scenario: scenario.scenario.name.clone(),
         seed,
         mode: mode.to_owned(),
+        controller: controller_kind(mode).to_owned(),
         pacing,
         exit_code: out.end.exit_code(),
         end: out.end.clone(),

@@ -92,3 +92,91 @@ const GOLDEN_TD_VZ: f64 = 0.601_346_602_581_086_9;
 const GOLDEN_TD_POS: f64 = 0.004_947_180_304_759_89;
 const GOLDEN_PROP_USED: f64 = 142.231_388_037_854_46;
 const GOLDEN_HOVER_RMS: f64 = 0.044_170_377_159_917_174;
+
+/// Seed 1 of `hover_dispersed.toml`: pins the dispersion draw (stream ids,
+/// draw order, distributions) and the whole trajectory with turbulence and
+/// every dispersion applied (`apply_to_vehicle`, the plant, engine and
+/// sensor hooks, the IMU lever arm).
+#[test]
+fn hover_dispersed_seed_1_matches_golden_run() {
+    let v = VehicleConfig::baseline();
+    let s = Scenario::parse(include_str!("../scenarios/hover_dispersed.toml")).unwrap();
+    let mut c = BuiltinController::new(&v, &s.mission);
+    let mut csv = Vec::new();
+    let out = run(
+        &v,
+        &s,
+        &mut c,
+        RunOptions {
+            seed: 1,
+            pacing: Pacing::Afap,
+            truth_log: Some(&mut csv),
+            truth_udp: None,
+            stop: None,
+            sensor_log: None,
+        },
+    );
+    let sum = summarize(&s, &out, 1, "standalone-builtin", Pacing::Afap, None, None);
+    let d = sum.dispersions.expect("dispersions on");
+    let hash = fnv1a(&csv);
+    eprintln!(
+        "golden dispersed: final_tick {} hash {hash:#018X} draw {}",
+        sum.final_tick,
+        serde_json::to_string(&d).unwrap()
+    );
+    assert_eq!(out.end, EndReason::Landed);
+    assert!(sum.pass.pass);
+    let got = [
+        d.dry_mass_kg,
+        d.propellant_kg,
+        d.com_offset_m[0],
+        d.com_offset_m[1],
+        d.com_offset_m[2],
+        d.thrust_bias_fraction,
+        d.thrust_misalignment_rad[0],
+        d.thrust_misalignment_rad[1],
+        d.throttle_time_constant_fraction,
+        d.gnss_position_bias_m[0],
+        d.gnss_position_bias_m[1],
+        d.gnss_position_bias_m[2],
+        d.altimeter_bias_m,
+        d.chamber_pressure_bias_pa,
+        d.gimbal_resolver_bias_rad[0],
+        d.gimbal_resolver_bias_rad[1],
+    ];
+    for (i, (g, w)) in got.iter().zip(GOLDEN_DISPERSED_DRAW).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-12 * w.abs().max(1.0),
+            "draw value {i}: {g:e} against {w:e}"
+        );
+    }
+    assert_eq!(sum.final_tick, GOLDEN_DISPERSED_FINAL_TICK);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(
+            hash, GOLDEN_DISPERSED_CSV_FNV1A,
+            "truth.csv hash {hash:#018X}"
+        );
+    }
+}
+
+/// Seed-1 draw of `hover_dispersed.toml`, in the order of `got` above.
+const GOLDEN_DISPERSED_DRAW: [f64; 16] = [
+    2.9558224140032245,
+    -1.421266152775827,
+    0.0007337308922713162,
+    -0.017028650939467205,
+    -0.007824399252980526,
+    -0.002569140662276218,
+    -0.0006105521911513512,
+    -0.001261624495988785,
+    -0.19125638214451612,
+    0.3123708051840997,
+    -0.5277498274402733,
+    0.52308162838725,
+    0.003387485959683818,
+    9360.022448178133,
+    -0.00018463840608910127,
+    -0.00018968096839067132,
+];
+const GOLDEN_DISPERSED_FINAL_TICK: u64 = 36_208;
+const GOLDEN_DISPERSED_CSV_FNV1A: u64 = 0x49B9_159A_0EE5_8F55;

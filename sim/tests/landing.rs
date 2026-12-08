@@ -91,6 +91,21 @@ fn bad_target_pads_and_landing_limits_are_rejected() {
         let text = base.replace(from, to);
         assert!(Scenario::parse(&text).is_err(), "{to} accepted");
     }
+    // Another pad without a LAND_AT: nothing would take the vehicle there.
+    let err =
+        Scenario::parse(&base.replace("land_at_met_s = 14.0", "land_at_met_s = -1.0")).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("target_pad_id = 2 needs mission.land_at_met_s"),
+        "{msg}"
+    );
+    // A non-positive position limit.
+    let mut bad = precision();
+    bad.pass.max_landing_position_error_m = Some(0.0);
+    assert!(bad.validate().is_err());
+    // Unset, the position limit is the target pad's landing-zone radius.
+    assert_eq!(precision().landing_position_limit_m(), 3.0);
+    assert_eq!(Scenario::hover().landing_position_limit_m(), 2.0);
     // A pad that exists in the scenario's site but not in the run's.
     let mut site = SiteConfig::baseline();
     site.pads.truncate(1);
@@ -181,4 +196,27 @@ fn the_score_enters_the_verdict_only_with_pass_landing() {
     let json = serde_json::to_value(&sum).unwrap();
     assert!(json["landing"]["miss_distance_m"].is_f64());
     assert_eq!(json["pass"]["precision_landing_ok"], true);
+}
+
+/// A LAND_AT that never takes effect (it comes after the hover has ended,
+/// so the built-in controller lands back on LP-1, as fsw does when it nacks
+/// LAND_AT): the run fails clearly against TP-1.
+#[test]
+fn landing_on_the_wrong_pad_fails_the_score_and_the_position_check() {
+    let mut s = precision();
+    s.mission.hover_duration_s = 5.0;
+    s.mission.land_at_met_s = 100.0;
+    s.validate().unwrap();
+    let (sum, _) = fly(&s, 1);
+    assert_eq!(sum.end, EndReason::Landed);
+    let l = &sum.landing;
+    assert_eq!(l.target_pad_name, "TP-1");
+    let miss = l.miss_distance_m.unwrap();
+    assert!((miss - 50.0).abs() < 1.0, "miss {miss} m");
+    assert!(!l.in_landing_zone && !l.miss_ok && !l.ok);
+    // The touchdown itself is fine: only the pad is wrong.
+    assert!(sum.pass.vehicle_intact && sum.pass.touchdown_ok);
+    assert!(!sum.pass.landing_position_ok);
+    assert!(!sum.pass.precision_landing_ok);
+    assert!(!sum.pass.pass);
 }

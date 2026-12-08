@@ -244,3 +244,74 @@ fn turbulence_changes_the_wind_but_not_the_draw() {
     }
     assert!(max_diff > 0.05, "{max_diff}");
 }
+
+/// The IMU stays at its structural mount r = −c when a dispersion moves the
+/// CoM by c: after a gimbal step it reads the CoM specific force plus
+/// ω̇ × r + ω × (ω × r), here rebuilt tick by tick from the truth state.
+#[test]
+fn imu_at_its_structural_mount_reads_the_lever_arm_terms() {
+    use hs_sim::math::Vec3;
+    let s = scenario(
+        "[dispersions]\nenabled = true\n\
+         com_offset_lateral_m = { dist = \"uniform\", bound = 0.05 }\n\
+         com_offset_axial_m = { dist = \"uniform\", bound = 0.1 }\n",
+    );
+    let mut seed = 1;
+    let c = loop {
+        let c = Draw::new(&s.dispersions, seed).unwrap().com_offset_m;
+        if c[0].abs() > 0.02 && c[1].abs() > 0.02 && c[2].abs() > 0.05 {
+            break Vec3::from_array(c);
+        }
+        seed += 1;
+    };
+    let v = VehicleConfig::baseline();
+    let g = Vec3::new(0.0, 0.0, v.environment.g0_mps2);
+    let mut sim = Simulation::new(&v, &s, seed);
+    let r = -c;
+    assert_eq!(sim.plant().imu_offset(), r);
+    // Gimbal step from rest: the vehicle starts to rotate and spin up.
+    sim.command(ActuatorCommand {
+        engine_on: true,
+        throttle: 1.0,
+        gimbal_angle_cmd_rad: [0.04, -0.03],
+        ..Default::default()
+    });
+    for _ in 0..200 {
+        sim.step();
+    }
+    let _ = sim.sensor_frame(); // start a fresh IMU window
+    let dt = 1e-3;
+    let mut max_err: f64 = 0.0;
+    let mut max_lever: f64 = 0.0;
+    for _ in 0..30 {
+        let (mut sf_com, mut lever) = (Vec3::ZERO, Vec3::ZERO);
+        let mut a = *sim.state();
+        for _ in 0..10 {
+            sim.step();
+            let b = *sim.state();
+            // Midpoint values over the tick.
+            let acc = (b.vel - a.vel) / dt + g;
+            sf_com += (a.q.rotate_inv(acc) + b.q.rotate_inv(acc)) * 0.5;
+            let w = (a.omega + b.omega) * 0.5;
+            let w_dot = (b.omega - a.omega) / dt;
+            lever += w_dot.cross(r) + w.cross(w.cross(r));
+            a = b;
+        }
+        let want = (sf_com + lever) / 10.0;
+        let got = Vec3::from_array(sim.sensor_frame().imu_specific_force_mps2);
+        max_err = max_err.max((got - want).norm());
+        max_lever = max_lever.max((lever / 10.0).norm());
+    }
+    assert!(
+        max_lever > 0.02,
+        "lever-arm term {max_lever} m/s^2 too small to test"
+    );
+    assert!(
+        max_err < 1e-4 * max_lever.max(1.0),
+        "IMU off by {max_err} m/s^2 (lever {max_lever})"
+    );
+
+    // No CoM offset: no lever arm.
+    let nominal = Simulation::new(&v, &scenario(""), seed);
+    assert_eq!(nominal.plant().imu_offset(), Vec3::ZERO);
+}

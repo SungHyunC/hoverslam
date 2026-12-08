@@ -30,7 +30,7 @@
 //! |---|---|
 //! | `dry_mass_kg` | added to the dry mass; dry inertia scaled by the mass ratio |
 //! | `propellant_kg` | added to the propellant load (the full load, or `initial.propellant_kg`); full inertia scaled by the wet-mass ratio |
-//! | `com_offset_lateral_m`, `com_offset_axial_m` | CoM moved from the vehicle axis (body x, y) and up (body z): every body-frame point (legs, gimbal, base, nose, GNSS antenna, altimeter) moves by `−offset`; inertia about the CoM unchanged (shift ≪ gyration radius) |
+//! | `com_offset_lateral_m`, `com_offset_axial_m` | CoM moved from the vehicle axis (body x, y) and up (body z): every body-frame point (legs, gimbal, base, nose, IMU, GNSS antenna, altimeter) moves by `−offset`; inertia about the CoM unchanged (shift ≪ gyration radius) |
 //! | `thrust_bias_fraction` | actual thrust `× (1 + b)`; mass flow follows the actual thrust, chamber pressure reads the actual thrust |
 //! | `thrust_misalignment_rad` | fixed angles added to the gimbal angles in the thrust direction (ICD §1 form), about body x and y; the resolver still reads the gimbal |
 //! | `throttle_time_constant_fraction` | throttle lag `× (1 + b)` |

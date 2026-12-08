@@ -40,12 +40,16 @@ on_pad = true                       # rest on the legs of LP-1 in static equilib
 
 [wind]
 steady_mps = [2.0, 1.0, 0.0]        # [m/s] world E, N, U
-gust_sigma_mps = [1.0, 1.0, 0.3]    # [m/s] 1-sigma per axis
+gust_sigma_mps = [0.0, 0.0, 0.0]    # [m/s] off: Dryden below models the gusts (no second gust model on top)
 gust_time_constant_s = 2.0          # [s]
 
 [wind.turbulence]
 model = "dryden"                    # "none" or "dryden" (MIL-F-8785C, low-altitude form)
-w20_mps = 7.7                       # [m/s] wind speed at 20 ft; 7.7 light
+w20_mps = 7.7                       # [m/s] wind speed at 20 ft: MIL-F-8785C "light" (7.7), "moderate" 15.4, "severe" 23.2
+# Deliberate stress level: light turbulence is defined for W20 = 7.7 m/s, three
+# times the 2.24 m/s steady wind above (sigma_u about 1.4 m/s at 20 m against a
+# 2.24 m/s mean). It is harsher than the mean wind implies on purpose; a sweep over
+# mean wind with a matching W20 belongs to the stage-3 integration campaigns.
 min_airspeed_mps = 1.0              # [m/s] floor of the advection speed (Taylor hypothesis)
 
 [sensors]
@@ -81,7 +85,7 @@ truth_log_hz = 100                  # [Hz] must divide 1000; 0 disables truth.cs
 [pass]
 hover_settle_s = 2.0                # [s] ignore the start of HOVER
 max_hover_altitude_error_m = 0.5    # [m] (LAND_AT ends the hover: only the error counts)
-max_landing_position_error_m = 3.0  # [m] TP-1 landing zone radius
+# max_landing_position_error_m defaults to the target pad's landing_zone_radius_m (3 m for TP-1).
 require_landing = true
 
 [pass.landing]

@@ -401,8 +401,10 @@ pub struct PassCriteria {
     pub hover_settle_s: f64,
     /// Largest allowed |altitude error| during the settled hover [m].
     pub max_hover_altitude_error_m: f64,
-    /// Largest allowed horizontal distance from the pad at touchdown [m].
-    pub max_landing_position_error_m: f64,
+    /// Largest allowed horizontal distance from the target pad center at
+    /// touchdown [m]; absent: the pad's `landing_zone_radius_m`
+    /// ([`Scenario::landing_position_limit_m`]).
+    pub max_landing_position_error_m: Option<f64>,
     /// The vehicle must land (not just survive until the time limit).
     pub require_landing: bool,
     /// `[pass.landing]`: precision-landing score against the target pad.
@@ -416,7 +418,7 @@ impl Default for PassCriteria {
         Self {
             hover_settle_s: 2.0,
             max_hover_altitude_error_m: 0.5,
-            max_landing_position_error_m: 2.0,
+            max_landing_position_error_m: None,
             require_landing: true,
             landing: None,
         }
@@ -534,8 +536,19 @@ impl Scenario {
     pub fn target_pad(&self) -> &hs_site::Pad {
         match self.mission.target_pad_id {
             0 => self.site.launch_pad(),
-            id => self.site.pad(id).unwrap_or_else(|| self.site.launch_pad()),
+            id => self
+                .site
+                .pad(id)
+                .expect("target_pad_id is checked against the site when bound"),
         }
+    }
+
+    /// `[pass] max_landing_position_error_m`, or the target pad's landing
+    /// zone radius when the scenario does not set it [m].
+    pub fn landing_position_limit_m(&self) -> f64 {
+        self.pass
+            .max_landing_position_error_m
+            .unwrap_or(self.target_pad().landing_zone_radius_m)
     }
 
     fn resolve_target_pad(&mut self) -> Result<()> {
@@ -614,6 +627,17 @@ impl Scenario {
             "final descent rate must be > 0"
         );
         let m = &self.mission;
+        ensure!(
+            m.target_pad_id == 0 || m.has_land_at(),
+            "mission.target_pad_id = {} needs mission.land_at_met_s: only a LAND_AT takes the              vehicle to another pad (without one it lands where it launched; leave              target_pad_id at 0)",
+            m.target_pad_id
+        );
+        if let Some(e) = self.pass.max_landing_position_error_m {
+            ensure!(
+                e > 0.0 && e.is_finite(),
+                "pass.max_landing_position_error_m must be > 0"
+            );
+        }
         if m.has_land_at() {
             ensure!(
                 m.land_at_met_s.is_finite() && m.land_at_met_s >= m.launch_met_s,

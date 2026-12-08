@@ -3,9 +3,9 @@
 //!
 //! | Sensor | Model |
 //! |---|---|
-//! | IMU | Truth specific force and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N / sqrt(T)` (noise density `N`, averaging time `T`), a turn-on bias `~ N(0, bias instability)` and a bias random walk. Mounted at the CoM. |
+//! | IMU | Truth specific force and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N / sqrt(T)` (noise density `N`, averaging time `T`), a turn-on bias `~ N(0, bias instability)` and a bias random walk. Mounted at its structural point `r` (the nominal CoM): `r = 0` nominally, `−c` with a CoM-offset dispersion `c`, adding `ω̇ × r + ω × (ω × r)` to the specific force ([`crate::dynamics::Plant::rk4_step_imu`]). |
 //! | GNSS | Antenna position and velocity (lever arm included) sampled at `rate_hz`, plus white noise, delivered `latency_s` later. `gnss_fix_count` counts delivered fixes; `gnss_time_met_us` is the measurement time of the latest one. |
-//! | Altimeter | Sampled at `rate_hz` on frame ticks: slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid beyond `max_range_m`, when the beam is more than `max_incidence_rad` from vertical, or on a dropout (`dropout_probability`, own stream). Between samples the frame repeats the last one (`altimeter_count` unchanged). |
+//! | Altimeter | Sampled at `rate_hz` on frame ticks: slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid (decided on the true range, before noise and bias) beyond `max_range_m`, when the beam is more than `max_incidence_rad` from vertical, or on a dropout (`dropout_probability`, own stream). Between samples the frame repeats the last one (`altimeter_count` unchanged). |
 //! | Chamber pressure | `p_max × T / T_max` plus white noise. |
 //! | Gimbal resolver | Actual gimbal angles plus white noise. |
 

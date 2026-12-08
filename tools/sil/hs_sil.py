@@ -168,7 +168,13 @@ def evaluate(
         verdict = summary.get("pass", {})
         failed_flags = [
             flag
-            for flag in ("vehicle_intact", "touchdown_ok", "landing_position_ok", "hover_ok")
+            for flag in (
+                "vehicle_intact",
+                "touchdown_ok",
+                "landing_position_ok",
+                "hover_ok",
+                "precision_landing_ok",
+            )
             if verdict.get(flag) is not True
         ]
         if verdict.get("pass") is not True and not failed_flags:
@@ -178,6 +184,7 @@ def evaluate(
         settled = flight.get("hover_error_settled") or {}
         whole = flight.get("hover_error_all") or {}
         td = summary.get("touchdown") or {}
+        landing = summary.get("landing") or {}
         metrics.update(
             {
                 "end": (summary.get("end") or {}).get("kind"),
@@ -194,6 +201,12 @@ def evaluate(
                 "touchdown_tilt_deg": _deg(td.get("tilt_rad")),
                 "touchdown_position_error_m": td.get("position_error_m"),
                 "touchdown_count": summary.get("touchdown_count"),
+                "controller": summary.get("controller"),
+                "target_pad_id": landing.get("target_pad_id"),
+                "target_pad_name": landing.get("target_pad_name"),
+                "landing_miss_m": landing.get("miss_distance_m"),
+                "landing_scored": landing.get("scored"),
+                "landing_score_ok": landing.get("ok"),
                 "propellant_used_kg": summary.get("propellant_used_kg"),
                 "clamped_commands": (summary.get("clamped_throttle_commands") or 0)
                 + (summary.get("clamped_gimbal_commands") or 0),
@@ -234,6 +247,7 @@ AGGREGATES: tuple[tuple[str, str, str, str], ...] = (
     ("touchdown_lateral_mps", "Touchdown lateral speed", "m/s", "{:.3f}"),
     ("touchdown_tilt_deg", "Touchdown tilt", "deg", "{:.2f}"),
     ("touchdown_position_error_m", "Touchdown distance from pad", "m", "{:.3f}"),
+    ("landing_miss_m", "Miss distance from the target pad center", "m", "{:.3f}"),
     ("propellant_used_kg", "Propellant used", "kg", "{:.1f}"),
     ("exec_mean_us", "fsw cycle time, mean", "µs", "{:.1f}"),
     ("exec_p50_us", "fsw cycle time, p50 (bin upper bound)", "µs", "{:.0f}"),
@@ -309,8 +323,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "Pass criteria: both processes exit 0 and the simulator's verdict passes "
         "(vehicle intact, touchdown within the `vehicle.toml` limits, landing within the "
-        "scenario's distance of the pad, HOVER held for the commanded time within the "
-        "scenario's altitude error)"
+        "scenario's distance of the target pad, HOVER held for the commanded time within the "
+        "scenario's altitude error, and the precision-landing score when the scenario has "
+        "`[pass.landing]`)"
         + (
             f", and at most {report['config']['max_overruns']} fsw overruns."
             if report["config"]["max_overruns"] is not None

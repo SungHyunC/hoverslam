@@ -1,7 +1,8 @@
 # Stage-1 hover mission with continuous turbulence and per-seed dispersions on.
 #
-# Same mission, wind, contact model and pass criteria as hover.toml, plus
-# light Dryden turbulence and every dispersion the simulator models, at
+# Same mission, steady wind, contact model and pass criteria as hover.toml,
+# with light Dryden turbulence in place of hover.toml's Gauss-Markov gusts
+# (one gust model at a time) and every dispersion the simulator models, at
 # plausible levels for a small hopper. hover.toml itself keeps both off, so
 # the stage-1 numbers (and the sil-hover CI job) are unchanged.
 #
@@ -34,12 +35,16 @@ on_pad = true                       # rest on the legs in static equilibrium
 
 [wind]
 steady_mps = [2.0, 1.0, 0.0]        # [m/s] world E, N, U
-gust_sigma_mps = [1.0, 1.0, 0.3]    # [m/s] 1-sigma per axis
+gust_sigma_mps = [0.0, 0.0, 0.0]    # [m/s] off: Dryden below models the gusts (no second gust model on top)
 gust_time_constant_s = 2.0          # [s]
 
 [wind.turbulence]
 model = "dryden"                    # "none" or "dryden" (MIL-F-8785C, low-altitude form)
-w20_mps = 7.7                       # [m/s] wind speed at 20 ft; 7.7 light, 15.4 moderate, 23.2 severe
+w20_mps = 7.7                       # [m/s] wind speed at 20 ft: MIL-F-8785C "light" (7.7), "moderate" 15.4, "severe" 23.2
+# Deliberate stress level: light turbulence is defined for W20 = 7.7 m/s, three
+# times the 2.24 m/s steady wind above (sigma_u about 1.4 m/s at 20 m against a
+# 2.24 m/s mean). It is harsher than the mean wind implies on purpose; a sweep over
+# mean wind with a matching W20 belongs to the stage-3 integration campaigns.
 min_airspeed_mps = 1.0              # [m/s] floor of the advection speed (Taylor hypothesis)
 
 [sensors]

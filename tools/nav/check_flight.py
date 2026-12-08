@@ -142,9 +142,9 @@ def read_truth(path: Path) -> dict[int, dict]:
 
 def read_com_offset(path: Path) -> list[float]:
     """CoM offset of the run's dispersion draw, body frame [m] (summary.json
-    `dispersions.com_offset_m`); zero without dispersions or a summary."""
-    if not path.exists():
-        return [0.0, 0.0, 0.0]
+    `dispersions.com_offset_m`); zero without dispersions. hs-sim always
+    writes summary.json, so a missing one is an error (main() checks first):
+    guessing zero would compare a CoM-offset flight against the wrong point."""
     with open(path, encoding="utf-8") as f:
         draw = json.load(f).get("dispersions")
     if not draw:
@@ -326,8 +326,9 @@ def main(argv=None) -> int:
     ap.add_argument("--report", type=Path, help="write the results as JSON here")
     args = ap.parse_args(argv)
     for r in args.runs:
-        if not (r / SENSOR_LOG).is_file() or not (r / TRUTH).is_file():
-            print(f"check_flight: {r} has no {SENSOR_LOG} and {TRUTH}", file=sys.stderr)
+        missing = [p for p in (SENSOR_LOG, TRUTH, SUMMARY) if not (r / p).is_file()]
+        if missing:
+            print(f"check_flight: {r} has no {', '.join(map(str, missing))}", file=sys.stderr)
             return 2
     with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(check_run, args.runs))

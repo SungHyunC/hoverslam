@@ -8,8 +8,10 @@
 //! start-up transient.
 //!
 //! **Turbulence** (`[wind.turbulence] model = "dryden"`): the Dryden
-//! velocity spectra of MIL-F-8785C §3.7.2 with the low-altitude scale lengths
-//! and intensities of MIL-HDBK-1797 (h in feet, valid 10 ft ≤ h ≤ 1000 ft):
+//! low-altitude model of MIL-F-8785C §3.7.2, scale lengths and intensities
+//! included (h in feet, valid 10 ft ≤ h ≤ 1000 ft). MIL-HDBK-1797 writes the
+//! same spectra with `2 L_w = h` and `L_u = 2 L_v`; this is the 8785C
+//! convention throughout, so `L_w = h` is not a mistake for `h/2`:
 //!
 //! ```text
 //! L_w = h            L_u = L_v = h / (0.177 + 0.000823 h)^1.2
@@ -33,10 +35,13 @@
 //! * v and w: `(1 + √3 T s) / (1 + T s)²`, realized as
 //!   `y = (σ/√2) (√3 z₁ + (1 − √3) z₂)` with `z₂ = z₁ / (1 + T s)`, which has
 //!   exactly the Dryden spectrum and variance σ² (z₂ uses a zero-order-hold
-//!   step, `dt/T ≤ 0.01` here).
+//!   step, accurate while `dt/T ≪ 1`: at the 10 ft clamp `T_w = 3.05 m / V`,
+//!   so `dt/T_w ≤ 0.01` for `V ≤ 30 m/s`, where the hold adds about 0.3 % to
+//!   the w variance).
 //!
-//! The filter states start in their stationary joint distribution
-//! (`var z₂ = ½`, `cov(z₁, z₂) = ½`). Altitude and airspeed are re-evaluated
+//! The filter states start in the stationary joint distribution of the
+//! continuous-time filter (`var z₂ = ½`, `cov(z₁, z₂) = ½`; the discrete
+//! chain's own stationary moments differ by O(dt/T)). Altitude and airspeed are re-evaluated
 //! every step, so σ, L and T follow the flight. Below 10 ft the 10 ft values
 //! are used, above 1000 ft the 1000 ft values.
 

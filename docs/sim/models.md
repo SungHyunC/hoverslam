@@ -78,10 +78,13 @@ q̇ = ½ q ⊗ (0, ω)
 
 `[wind.turbulence] model = "dryden"` adds continuous turbulence; the default
 `"none"` adds nothing, so the hover scenario is unchanged. The model is the
-Dryden form of MIL-F-8785C §3.7.2 (Flying Qualities of Piloted Airplanes,
-1980) with the low-altitude scale lengths and intensities of MIL-HDBK-1797
-(1997), the same form as the common Dryden wind-turbulence blocks of
-simulation toolboxes. With `h` the CoM height above the pad in feet,
+Dryden low-altitude model of MIL-F-8785C §3.7.2 (Flying Qualities of
+Piloted Airplanes, 1980), scale lengths and intensities included, the same
+form as the common Dryden wind-turbulence blocks of simulation toolboxes.
+MIL-HDBK-1797 (1997) writes the same spectra in another convention
+(`2 L_w = h`, `L_u = 2 L_v`, with the factors moved into the spectra);
+the table below is the 8785C convention throughout, so `L_w = h` is not a
+mistake for `h/2`. With `h` the CoM height above the pad in feet,
 clamped to the model's range 10 ft ≤ h ≤ 1000 ft:
 
 | Quantity | Value |
@@ -98,6 +101,12 @@ clamped to the model's range 10 ft ≤ h ≤ 1000 ft:
   (15.4 m/s) for moderate and 45 kt (23.2 m/s) for severe turbulence; the
   default is light. At 20 m and light turbulence `σ_u ≈ 1.4 m/s`,
   `σ_w = 0.77 m/s`, `L_u ≈ 116 m`, `L_w = 20 m`.
+* The bundled dispersed scenarios use light turbulence (`w20_mps = 7.7`) on
+  a 2.24 m/s steady wind. That is a deliberate stress level: 8785C ties
+  light turbulence to a 7.7 m/s wind at 20 ft, so `σ_u ≈ 1.4 m/s` is harsher
+  than the mean wind alone implies. They turn the Gauss-Markov gusts off
+  (`gust_sigma_mps = 0`) so only one gust model acts. A sweep over mean wind
+  with a matching W20 belongs to the stage-3 campaigns.
 * Axes: u along the horizontal steady-wind direction (world +x if it is
   calm), v horizontal to its left, w up.
 * Spatial to temporal frequency by Taylor's frozen-turbulence hypothesis,
@@ -110,9 +119,13 @@ clamped to the model's range 10 ft ≤ h ≤ 1000 ft:
   stream: u is a unit-variance Gauss-Markov process `z₁` with time constant
   `T_u = L_u / V` (exact discretization), scaled by `σ_u`; v and w pass
   `z₁` (time constant `T = L/V`) through a second lag `z₂ = z₁ / (1 + T s)`
-  (zero-order hold) and output `(σ/√2)(√3 z₁ + (1 − √3) z₂)`, whose spectrum
+  (zero-order hold, accurate while `dt/T ≪ 1`: at the 10 ft clamp
+  `T_w = 3.05 m / V`, so `dt/T_w ≤ 0.01` for `V ≤ 30 m/s`, where the hold
+  adds about 0.3 % to the w variance) and output `(σ/√2)(√3 z₁ + (1 − √3) z₂)`, whose spectrum
   is exactly the Dryden `(1 + √3 T s)/(1 + T s)²` form with variance σ². The
-  states start in their stationary joint distribution; `σ`, `L` and `T` are
+  states start in the stationary joint distribution of the continuous-time
+  filter (`var z₂ = ½`, `cov(z₁, z₂) = ½`; the discrete chain's own
+  stationary moments differ by O(dt/T)); `σ`, `L` and `T` are
   re-evaluated every tick from the current height and speed.
 * Tested (`wind.rs` unit tests): scale lengths and intensities against the
   formulas, standard deviation of each axis against σ (8 % for u, 4 % for w
@@ -156,7 +169,11 @@ each axis independently from the same spec.
   axis on the IMU stream, scaled by `noise_scale`), so they are not repeated
   here.
 * Inertia about the shifted CoM is not corrected (`m d²` ≤ 1 kg m² for a few
-  centimetres against 2500 kg m²), and the IMU stays modelled at the CoM.
+  centimetres against 2500 kg m²).
+* The IMU stays at its structural mount like every other sensor: with a CoM
+  offset `c` it sits at `r = −c` from the CoM and reads the CoM specific
+  force plus `ω̇ × r + ω × (ω × r)` (see Sensors). The rate gyros are
+  unaffected (a rigid body has one ω).
 * **Seeding.** Each quantity draws from its own stream
   `DISPERSION_BASE + index` (`dispersion::Quantity`, indices never
   renumbered), separate from the wind and noise streams. Seed N therefore
@@ -167,7 +184,7 @@ each axis independently from the same spec.
   (`null` when off).
 
 [`sim/scenarios/hover_dispersed.toml`](../../sim/scenarios/hover_dispersed.toml)
-flies the stage-1 mission with light turbulence and every dispersion at
+flies the stage-1 mission with light turbulence (Gauss-Markov gusts off) and every dispersion at
 plausible 1σ levels (1 % mass, 1 cm lateral CoM, 1 % thrust, 0.1°
 misalignment, ±20 % throttle lag, 0.3 / 0.5 m GNSS bias, ...).
 
@@ -186,8 +203,11 @@ Ft = −c_f (v_tip,x, v_tip,y)   capped at |Ft| ≤ μ N
 applied at the leg tip (force in world, moment `r_leg × Rᵀ F` in body).
 Defaults (`[contact]`): `k` = 3e5 N/m per leg (9.8 mm static compression at
 1200 kg), `c` = 1.5e4 N s/m (damping ratio about 0.8), `c_f` = 2e4 N s/m,
-`μ` = 0.8. The vehicle starts in exact static equilibrium on the pad, so it
-does not bounce at t = 0 (tested: velocity stays below 1e-9 m/s for 5 s).
+`μ` = 0.8. The vehicle starts in static equilibrium on the pad (exact for
+the nominal, axisymmetric vehicle), so it does not bounce at t = 0 (tested:
+velocity stays below 1e-9 m/s for 5 s). With a lateral CoM offset the legs
+share the weight unevenly and the start is only nearly balanced: the on-pad
+yaw drifts by up to 1.2e-6 rad (2.7e-10 rad nominal), which is negligible.
 
 ### Touchdown, crash and settling
 
@@ -210,14 +230,16 @@ about −1 cm on the pad because of the leg compression).
 
 Every noise source has its own seeded xoshiro256++ stream derived from the
 run seed and a fixed stream id, so changing one model never perturbs the
-random numbers of another. `[sensors] noise_scale` scales every noise and bias
-term (0 gives perfect sensors).
+random numbers of another. `[sensors] noise_scale` scales every noise term and
+the IMU turn-on biases and bias random walk (0 gives perfect sensors). The
+constant sensor biases of `[dispersions]` are not scaled: they are part of
+the draw, applied whatever `noise_scale` is.
 
 | Sensor | Model | Parameters |
 |---|---|---|
-| IMU (at the CoM) | Truth specific force `Rᵀ (F_non-grav / m)` and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N/√T` (`T` = 10 ms), a turn-on bias drawn once from `N(0, bias_instability)` per axis, and a bias random walk `b += N(0, q √T)` per frame. On the pad it reads `(0, 0, +9.81)`. | `[sensors.imu]` in vehicle.toml (N, bias instability); random walk `q` in the scenario |
+| IMU (at its structural mount) | Truth specific force `Rᵀ (F_non-grav / m)` at the CoM plus the lever-arm terms `ω̇ × r + ω × (ω × r)` of the mount `r` (zero nominally, `−c` with a CoM-offset dispersion `c`), and body rate, averaged over the 10 ticks before the frame (ICD §6.2; each RK4 stage uses its own ω and ω̇, so the mean stays exact), plus white noise `σ = N/√T` (`T` = 10 ms), a turn-on bias drawn once from `N(0, bias_instability)` per axis, and a bias random walk `b += N(0, q √T)` per frame. On the pad it reads `(0, 0, +9.81)`. | `[sensors.imu]` in vehicle.toml (N, bias instability); random walk `q` in the scenario |
 | GNSS | Antenna position `r + R r_ant` and velocity `v + R (ω × r_ant)` measured at `rate_hz` (10 Hz) on ticks that are multiples of 100, plus white noise; delivered `latency_s` later (default 50 ms). `gnss_fix_count` increments per delivered fix; `gnss_valid` is false until the first one. | `[sensors.gnss]`; `latency_s`, `first_fix_s` in the scenario |
-| Altimeter | Sampled at `rate_hz` (100 Hz: every frame, `altimeter_time_met_us` = the frame's MET) on ticks that are multiples of `1000 / rate_hz`; `altimeter_count` increments per sample. Slant range along body −z from the mount to the plane z = 0 (every pad is on it): `h_mount / cos(tilt)` plus white noise and the dispersed bias, clamped at 0. Invalid (`altimeter_valid = false`, range = `max_range_m`) beyond `max_range_m`, when the beam is more than `max_incidence_rad` (30°) from vertical or points up, or on a dropout (probability `dropout_probability` per sample in range, own seeded stream). | `[sensors.altimeter]` |
+| Altimeter | Sampled at `rate_hz` (100 Hz: every frame, `altimeter_time_met_us` = the frame's MET) on ticks that are multiples of `1000 / rate_hz`; `altimeter_count` increments per sample. Slant range along body −z from the mount to the plane z = 0 (every pad is on it): `h_mount / cos(tilt)` plus white noise and the dispersed bias, clamped at 0. Invalid (`altimeter_valid = false`, range = `max_range_m`) beyond `max_range_m`, when the beam is more than `max_incidence_rad` (30°) from vertical or points up, or on a dropout (probability `dropout_probability` per sample in range, own seeded stream). Validity is decided on the true range, before noise and bias, so a reading just inside `max_range_m` can come out slightly above it. | `[sensors.altimeter]` |
 | Chamber pressure | `p_max · T / T_max` plus white noise (not clamped: reads noise around 0 with the engine off). | `chamber_pressure_max_pa`, `[sensors.chamber_pressure]` |
 | Gimbal resolver | Actual gimbal angles plus white noise. | `[sensors.gimbal_resolver] sigma_rad` (scenario, default 1e-4 rad) |
 
@@ -225,7 +247,14 @@ term (0 gives perfect sensors).
 
 `hs-sim --standalone` with `[standalone] controller = "builtin"` flies the
 `[mission]` with a simple truth-feedback controller, so the simulator can be
-exercised without fsw. It is a test harness, not the flight software's GNC:
+exercised without fsw. It is a test harness, not the flight software's GNC.
+It reads the true state, the true (dispersed) mass and the actual thrust,
+never the sensor frame, so sensor noise and the sensor-bias dispersions
+(GNSS, altimeter, chamber pressure, resolver) have no effect on built-in
+runs; the plant dispersions (mass, CoM, thrust, misalignment, throttle lag)
+and the wind do. `summary.json` marks such runs with `"controller":
+"builtin-truth-feedback"` (`"fsw-sensor-feedback"` with fsw), and the console
+summary prints the mode.
 
 * modes IDLE → ARMED (at `arm_met_s`) → ASCENT (at `launch_met_s`) → HOVER
   (within 0.3 m of the target) → DESCENT (after `hover_duration_s`) → LANDED
@@ -268,7 +297,7 @@ agree on where it is.
 | `miss_distance_m` | Horizontal distance of the base center from the pad center [m] |
 | `in_landing_zone` | Miss distance within the pad's `landing_zone_radius_m` |
 | `vertical_speed_mps`, `lateral_speed_mps`, `tilt_rad` | Touchdown state (last tick before contact), as in the touchdown assessment |
-| `propellant_remaining_kg` | Propellant left at the end of the run (the engine is off after touchdown) |
+| `propellant_remaining_kg` | Propellant left at the end of the run. The engine is commanded off at touchdown but its thrust takes up to about 1 s to decay, so this is 0.4 to 0.8 kg below the value at the contact tick (immaterial against the 20 kg limit) |
 | `limits` | `[pass.landing]` with the defaults filled in: `max_miss_distance_m` 1.0 m; vertical speed, lateral speed and tilt from `vehicle.toml` `[landing]`; `min_propellant_remaining_kg` 0 |
 | `miss_ok`, `vertical_ok`, `lateral_ok`, `tilt_ok`, `propellant_ok`, `ok` | Each check, and all of them with a touchdown |
 | `scored` | The scenario has `[pass.landing]` |
@@ -277,5 +306,32 @@ Only a scenario with `[pass.landing]` puts the score in the verdict
 (`pass.precision_landing_ok`, part of `pass.pass`); without it the block is
 informational and `precision_landing_ok` is true. The stage-1 flags still
 apply: `landing_position_ok` uses `[pass] max_landing_position_error_m`
-against the same target pad, and `hover_ok` checks only the hover altitude
+(default: the target pad's `landing_zone_radius_m`) against the same target
+pad, and `hover_ok` checks only the hover altitude
 error when the mission has a `LAND_AT` (it ends the hover early by design).
+
+### GNSS bias against an absolute target pad
+
+The horizontal GNSS bias dispersion (`gnss_position_bias_horizontal_m`,
+σ 0.3 m per axis, bound 0.9 m) is a constant offset of every fix. fsw sets
+its position from GNSS at start-up and holds the launch point, so on a
+return-to-launch mission the bias cancels. In the review's isolation runs
+(fsw SIL, `hover_dispersed` seeds 1 to 10, before the gusts were turned off)
+the misses were 0.27 / 0.64 / 1.11 m with every dispersion, the same
+without the GNSS bias, 0.05 / 0.62 / 0.94 m with the lateral CoM offset
+alone and 0.08 / 0.11 / 0.38 m with the GNSS bias alone (the nominal
+hover's): they come from the lateral CoM offset, which fsw does not trim out. TP-1 is given in
+absolute coordinates, where the bias does not cancel and adds directly to
+the miss. Over 100 000 draws of the bias magnitude `|b_h|`:
+
+| `|b_h|` above | Share of seeds |
+|---|---|
+| 0.5 m | 24.5 % |
+| 0.7 m | 6.1 % |
+| 1.0 m | 0.11 % (99th percentile 0.87 m, largest 1.27 m) |
+
+So a quarter of fsw precision-landing runs spend half the 1.0 m miss limit
+on the bias alone. `precision_landing.toml` keeps σ 0.3 m for now; how
+navigation handles the bias (a pad-survey correction, bias states, or a
+differential-grade bias in the scenario) is decided separately. Built-in
+runs do not see the bias at all (truth feedback).

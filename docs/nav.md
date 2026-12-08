@@ -1134,6 +1134,28 @@ bound tight enough to catch a pessimistic covariance would be flaky; the
 pooled mean is not, and it fails a covariance inflated by a too-large `Q` or
 GNSS sigma. The pooled bound applies to campaigns of at least 10 runs.
 
+**Which flights the check can pass.** The bounds are tuned for the nominal
+hover, and the filter has no sensor-bias states, so the check can pass only
+flights whose dispersion draw has no sensor biases:
+
+* With the GNSS and altimeter biases of `hover_dispersed.toml` the filter is
+  confidently wrong by the bias: pooled NEES 258 on fsw seeds 1–10 (454
+  before the nominal-CoM shift), every run failing.
+* Without them (plant dispersions and turbulence only) the pooled NEES is
+  8.2 and passes, but lateral CoM offsets still fail the per-run "at most
+  1 % of frames above the 99.9 % quantile" bound on 5 of 10 fsw seeds (up to
+  2.8 %, NEES up to about 105). Every one of those frames falls in a window
+  of about 1 s that starts at the first accepted ZUPT, 0.6–0.8 s after
+  touchdown, while the vehicle is still rocking on its legs (2.4 cm/s in
+  seed 3 against 0.3–1 cm/s nominally): the ZUPTs shrink σ_v to about
+  2 mm/s and the horizontal velocity error reaches about 9σ. The nominal
+  hover shows the same effect at 2–3σ. When ZUPTs start is a navigation
+  question, not a defect of the check.
+
+The CoM offset itself is handled: the IMU, like every sensor, stays at its
+structural mount in the simulator (docs/sim/models.md), so after the shift
+above the filter and truth refer to the same point.
+
 The NEES bounds test that the covariance is neither optimistic (the upper
 bounds) nor pessimistic (the lower bounds) for the 9 navigation states. The
 flight check does not test the Jacobians: on a hover, the terms of `F` and

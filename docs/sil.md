@@ -25,11 +25,21 @@ scenario has one). `--bounds FILE` adds per-scenario regression bounds (below).
 measures the host (a 10 ms cycle budget against a loaded runner), not fsw. Overruns are
 always reported.
 
-**Determinism.** The simulator is deterministic per seed and the lockstep makes fsw see the
-same frames whatever the host does, so a seed gives the same flight for the same code: two
-campaigns of `precision_landing` seeds 1-20 on a host under a load average of about 22, one
-with 109 overruns and one with 21, gave bit-identical misses, touchdown speeds and
-propellant. CI bounds therefore catch regressions, not noise.
+**Determinism.** On one host a seed gives the same flight for the same code: the simulator
+is deterministic per seed and the lockstep makes fsw see the same frames whatever the host
+load does. Two campaigns of `precision_landing` seeds 1-20 on a host under a load average
+of about 22, one with 109 overruns and one with 21, gave bit-identical misses, touchdown
+speeds and propellant. **Across hosts it is not bit-identical**: the CI runner and the
+development host (both Ubuntu 24.04, different x86 CPUs) differ in the last bits of most
+seeds, presumably from the math library's CPU-dependent code paths, and the closed loop
+can amplify that. In the first CI run, 13 of the 18 CI runs matched the development host
+to 4 decimals and 5 differed only in the 4th decimal or beyond, but `precision_landing`
+seed 6 landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-relative
+0.199 m against 0.253 m, touchdown 0.24 s earlier. So the bounds must keep a margin over
+the spread of a large campaign, not over one host's value for the CI seeds; the margins
+below do (the worst cases come from 50-100 seeds, and the seed-6 shift is well inside
+them). A given CI runner type still gives repeatable numbers for given code, so the bounds
+catch regressions, not noise.
 
 For each precision run the runner also reports, beyond `summary.json`:
 
@@ -76,8 +86,8 @@ navigation does not estimate yet, so it is as large as the bias wherever guidanc
 
 | Scenario (campaign) | Quantity | Worst in the campaign | Bound | CI seeds: worst |
 |---|---|---|---|---|
-| `precision_landing` (seeds 1-100) | truth miss | 0.838 m (seeds 6, 36) | 0.95 m | 0.838 m (seed 6) |
-| | guidance-relative miss | 0.271 m (seed 88) | 0.35 m | 0.253 m |
+| `precision_landing` (seeds 1-100) | truth miss | 0.838 m (seeds 6, 36) | 0.95 m | 0.838 m (seed 6; 0.816 m on CI) |
+| | guidance-relative miss | 0.271 m (seed 88) | 0.35 m | 0.253 m (seed 6; 0.240 m on CI) |
 | | touchdown down | 0.539 m/s (seed 58) | 0.65 m/s | 0.529 m/s |
 | | touchdown lateral | 0.213 m/s (seed 5) | 0.30 m/s | 0.213 m/s (seed 5) |
 | `precision_headwind` (seeds 1-50) | truth miss | 0.879 m (seed 6) | 1.0 m | 0.879 m (seed 6) |
@@ -89,7 +99,8 @@ navigation does not estimate yet, so it is as large as the bias wherever guidanc
 | | touchdown down | 0.532 m/s (seed 21) | 0.65 m/s | 0.529 m/s |
 | | touchdown lateral | 0.190 m/s (seed 30) | 0.25 m/s | 0.10 m/s |
 
-Seed 6 is in the wind CI sets because it is the worst guidance-relative miss of both wind
+"CI seeds: worst" is from the development host; the CI runner's values are in the
+`sil-precision` job summary (see Determinism above for why they can differ). Seed 6 is in the wind CI sets because it is the worst guidance-relative miss of both wind
 campaigns. The campaigns, as the results table prints them:
 
 | Campaign | Seeds | Landed on target | Truth miss min / med / max | Guidance-relative miss min / med / max | Touchdown down med / max | Touchdown lateral med / max | Propellant LAND_AT → touchdown min / med / max |

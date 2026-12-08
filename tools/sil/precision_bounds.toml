@@ -22,9 +22,12 @@
 #     scenario's 1.0 m limit. A relative margin would pass the limit: the truth
 #     miss is dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
 #     navigation does not estimate yet.
-# The simulator is deterministic per seed (bit-identical summaries across reruns
-# and host loads), so the CI seeds give fixed numbers for given code; the bounds
-# catch regressions, not noise. Re-derive them after a change that moves the
+# On one host the simulator is deterministic per seed (bit-identical summaries
+# across reruns and host loads). Across hosts it is not: CPU-dependent math-library
+# results differ in the last bits and the closed loop can amplify them (CI vs the
+# development host: calm seed 6 truth miss 0.816 vs 0.838 m). The margins are over
+# the spread of the large campaign, which covers that; the bounds catch
+# regressions, not noise. Re-derive them after a change that moves the
 # numbers on purpose (the nav-bias and CoM-trim work will), with the commands in
 # docs/sil.md.
 

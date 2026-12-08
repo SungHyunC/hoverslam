@@ -162,8 +162,9 @@ jobs:
   # (landing_position_ok and precision_landing_ok on TP-1 included), end with fsw
   # in LANDED (no HARD_IMPACT) and stay within the regression bounds of
   # tools/sil/precision_bounds.toml, which say how each bound was derived. The
-  # sim is deterministic per seed, so these seeds give fixed numbers for given
-  # code. Overruns are reported, not gated: they measure the runner. Each
+  # sim is deterministic per seed on a given host (not bit-identical across CPUs,
+  # docs/sil.md), and the bounds' margins cover the spread of a 50-100 seed
+  # campaign. Overruns are reported, not gated: they measure the runner. Each
   # campaign step runs even if an earlier one failed, and the sensor logs go to
   # the nav cross-check (the divert excites the variant pass's lever arms).
   sil-precision:

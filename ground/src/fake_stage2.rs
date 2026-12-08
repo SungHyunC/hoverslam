@@ -24,6 +24,17 @@
 //!   TERMINAL_DESCENT straight down at 1 m/s. `GuidancePlan` is re-sent at
 //!   2 Hz as a fresh plan from where the vehicle is, which absorbs the
 //!   simulated wind.
+//!
+//! Where it is simpler than fsw (fine for a test double, wrong for judging
+//! fsw from its output):
+//! * plans go out every 50 cycles counted from cycle 0, not on the ICD
+//!   schedule `(tick / 10) % 50 == 25`;
+//! * INVALID clears exactly `NAV_INVALID_S` after it starts, with no GNSS
+//!   reset logic behind it;
+//! * a pad that is not in the site is nacked `UNKNOWN_PAD`; pad 0 is
+//!   nacked `BAD_ARGUMENT` by the common argument check, as fsw does;
+//! * its `BOOT_COMPLETE` carries `FAKE_VEHICLE_BOOT_VALUE`, so the events
+//!   and its recordings say it is the fake.
 
 use hs_msgs::{
     EventKind, FaultCode, FlightMode, GuidancePlan, GuidanceStatus, InfoCode, NackReason,

@@ -262,7 +262,7 @@ impl StateView {
 pub struct PlanPoint {
     /// Time after the plan start, s.
     pub t_s: f32,
-    /// Planned CoM position, E N U, m.
+    /// Planned base-center position (not the CoM), E N U, m.
     pub position_m: [f32; 3],
 }
 
@@ -391,9 +391,24 @@ impl EventFields {
     }
 }
 
+/// `BOOT_COMPLETE` value sent by `hs-ground fake-vehicle`. fsw sends the
+/// number of command-sequence entries it loaded (docs/icd.md §7.1), never
+/// negative, so the value marks a test double in the events and every
+/// recording of it.
+pub const FAKE_VEHICLE_BOOT_VALUE: f32 = -1.0;
+
 /// Human-readable one-liner for an event. `value` is printed with 3 decimals.
 pub fn describe_event(e: &TelemetryEvent) -> String {
     let v = e.value;
+    if e.kind.known() == Some(EventKind::Info)
+        && e.code.known() == Some(hs_msgs::InfoCode::BootComplete)
+        && v == FAKE_VEHICLE_BOOT_VALUE
+    {
+        return format!(
+            "{}: FAKE VEHICLE (hs-ground fake-vehicle), not flight software",
+            e.code
+        );
+    }
     match e.kind.known() {
         Some(EventKind::Info) => format!("{} (value {v:.3})", e.code),
         Some(EventKind::ModeChange) => format!("mode {} -> {}", e.mode_from, e.mode_to),

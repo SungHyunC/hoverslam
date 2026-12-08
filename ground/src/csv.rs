@@ -3,7 +3,9 @@
 //! `export` decodes every record and writes `state.csv`, `events.csv`,
 //! `truth.csv`, `uplink.csv`, `plans.csv` (one row per `GuidancePlan`
 //! point) and `nav_error.csv` (navigation estimate minus truth with the
-//! filter's sigmas, one row per state that has truth; see [`crate::naverr`])
+//! filter's sigmas, one row per state that has truth; see [`crate::naverr`];
+//! `err_*` = estimate − truth = −δx of docs/nav.md §2, which
+//! `tools/nav/check_flight.py` also uses, so its errors have the other sign)
 //! into a directory. Rejected datagrams are
 //! counted, not exported. Enum columns hold the ICD name, or `UNKNOWN(n)` for
 //! a value this build does not define; kind-specific event columns are empty
@@ -60,7 +62,7 @@ vel_z_mps,q_w,q_x,q_y,q_z,rate_x_radps,rate_y_radps,rate_z_radps,mass_kg,thrust_
 gimbal_x_rad,gimbal_y_rad,ground_contact";
 const UPLINK_HEADER: &str =
     "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s,pad_id";
-const NAV_ERROR_HEADER: &str = "rx_s,seq,tick,met_s,mode,nav_status,err_pos_e_m,err_pos_n_m,err_pos_u_m,err_vel_e_mps,err_vel_n_mps,err_vel_u_mps,err_att_x_rad,err_att_y_rad,err_att_z_rad,sigma_pos_e_m,sigma_pos_n_m,sigma_pos_u_m,sigma_vel_e_mps,sigma_vel_n_mps,sigma_vel_u_mps,sigma_att_x_rad,sigma_att_y_rad,sigma_att_z_rad,truth_offset_ticks";
+const NAV_ERROR_HEADER: &str = "rx_s,seq,tick,met_s,mode,nav_status,err_pos_e_m,err_pos_n_m,err_pos_u_m,err_vel_e_mps,err_vel_n_mps,err_vel_u_mps,err_att_x_rad,err_att_y_rad,err_att_z_rad,pos_sigma_e_m,pos_sigma_n_m,pos_sigma_u_m,vel_sigma_e_mps,vel_sigma_n_mps,vel_sigma_u_mps,att_sigma_x_rad,att_sigma_y_rad,att_sigma_z_rad,truth_offset_ticks";
 const PLAN_HEADER: &str = "rx_s,seq,tick,met_s,plan_id,target_pad_id,status,plan_met_s,\
 point_count,point,t_s,pos_e_m,pos_n_m,pos_u_m";
 

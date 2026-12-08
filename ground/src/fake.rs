@@ -410,6 +410,8 @@ impl FakeVehicle {
                 kind: EventKind::Info.into(),
                 severity: Severity::Info.into(),
                 code: InfoCode::BootComplete.into(),
+                // Says "fake" in the events and in every recording of it.
+                value: crate::view::FAKE_VEHICLE_BOOT_VALUE,
                 ..Default::default()
             });
             self.set_mode(FlightMode::Idle);
@@ -839,6 +841,18 @@ mod tests {
         assert_eq!(states[1].tick, 20);
         assert_eq!(states[1].met_us, 20_000);
         assert_eq!(states[4].seq_count, 4);
+    }
+
+    /// The dashboard and recordings cannot otherwise tell the fake from fsw.
+    #[test]
+    fn boot_event_says_it_is_the_fake() {
+        let mut v = FakeVehicle::new(1, Vec::new());
+        let e = events(&run_cycles(&mut v, 60));
+        let boot = e
+            .iter()
+            .find(|e| e.code.known() == Some(InfoCode::BootComplete))
+            .expect("boot event");
+        assert!(crate::view::describe_event(boot).contains("FAKE VEHICLE"));
     }
 
     #[test]

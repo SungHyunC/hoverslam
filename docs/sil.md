@@ -129,8 +129,8 @@ for both passes in one job); split into four parallel cells,
 each takes 1.3-2.1 min (2.2 min with the summary job, against 8.3 min for the single
 job), and the whole CI run went from 11.0 to 4.5 min. Since #13 every cell also builds and
 runs fsw's C++ replay tool, and the two faults cells replay the 21 fault flights and the
-synthetic log: the six cells take 2.2-3.5 min each, and `sil-faults` takes 0.9 min with
-its build.
+synthetic log. With #16's two dispersed cells and #19's faster reference, the eight cells
+take 1.6-2.5 min each (run 48058533840), and `sil-faults` takes 0.8 min with its build.
 
 ## Precision-landing bounds
 

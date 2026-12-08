@@ -84,7 +84,7 @@ filter step there: mean 27.8 to 30.7 µs, p99 55 to 78 µs, at most 210 µs; wit
   implementations replayed the 10 SIL flights above (3919 to 3923 frames), the 13 SIL flights
   of the `sil-dispersed` job (10 hovers with dispersed sensor biases, 3911 to 3931 frames, and
   3 of them with a 30 s hold on the pad, 6714 to 6722), the 18 SIL precision landings of the
-  `sil-precision` job (3705 to 3791), the 21 SIL fault flights below (the frames fsw
+  `sil-precision` job (3705 to 3826), the 21 SIL fault flights below (the frames fsw
   received, 2926 to 3922), the synthetic held-epoch log (450) and the vector's sensor stream
   (1049). With the repository's configuration all 192 comparisons agree, every record
   bit-identical: the largest normalized difference is 0. The replays of the fault flights

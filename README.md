@@ -241,7 +241,7 @@ reference filter, the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-rep
 fsw's C++ filter, the one that flies ([`fsw/src/nav`](fsw/src/nav), `hs-fsw-nav-replay`),
 and compares every pair frame by frame (docs/nav.md sections 8.3 and 10.3): on all 62 flights
 (the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3911 to
-6722, the 18 precision landings, 3705 to 3791, and the 21 sensor-fault flights as fsw
+6722, the 18 precision landings, 3705 to 3826, and the 21 sensor-fault flights as fsw
 received them, 2926 to 3922), a synthetic log of a reset on a held epoch and the vector
 (1049 frames) every record is bit-identical,
 so the largest normalized difference is 0 against a limit of 1e-9. A second pass

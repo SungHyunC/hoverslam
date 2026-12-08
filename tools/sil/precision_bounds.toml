@@ -44,9 +44,10 @@
 # crosses the Dryden model's 10 ft clamp, where the IMU specific force differs
 # by 1 ULP, and a discrete re-plan (41 plans against 40) amplifies that to 22 mm
 # of truth miss (calm seed 6, before the gimbal trim: 0.816 m on CI, 0.838 m
-# locally). The toolchain, the glibc version and glibc's libm ifunc dispatch are
-# ruled out; where the ULP comes from on CI's CPU is open (docs/sil.md,
-# "Determinism"). A perturbed seed redraws its guidance error, not its GNSS
+# locally). The toolchain, the glibc version, glibc's libm ifunc dispatch and
+# libm itself are ruled out (CI's libm fingerprint of wind.rs's powf/exp inputs
+# equals the development host's bit for bit); where the ULP comes from on CI's
+# CPU is open (docs/sil.md, "Determinism"). A perturbed seed redraws its guidance error, not its GNSS
 # bias, and 450 perturbed CI runs (up to 100 ULP) stayed inside these margins:
 # the bounds catch regressions, not noise. Re-derive them after a change that
 # moves the numbers on purpose (the nav-bias work will), with the commands in

@@ -62,7 +62,17 @@ trim) landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-r
 * A discrete re-plan amplifies it: fsw adopts 41 plans locally against 40 on CI, which
   turns the ULP into 22 mm and 0.24 s. Scaling the turbulence length `L_uv` by 1 ULP
   reproduces CI's 0.816161 m exactly.
-* **Where the ULP comes from on CI's CPU is open.** LIBM_FINGERPRINT_RESULT
+* **Where the ULP comes from on CI's CPU is open.** It is not libm: CI's
+  runner (AMD EPYC 9V45, Zen 5, under Hyper-V; glibc 2.43 with the x86-64-v4 hwcaps
+  active) gives the same libm fingerprint as the development host, all five hashes and the
+  per-height listing byte for byte, so `powf` and `exp` over every input `wind.rs` gives
+  them between 3 and 30 m, and `dryden_low_altitude`'s outputs, are bit-identical on both.
+  On 3aefc69 the CI runs still differ: 16 of the 18 CI runs land differently than on the
+  development host, 15 of them in the truth miss by between
+  1e-14 m and 0.22 mm, and calm seed 2 by 59 mm (0.097 m
+  on CI, 0.156 m locally); calm seeds 5 and 8 are identical. Other floating-point paths
+  that depend on the CPU (the simulator's other `f64` math, fsw's `<cmath>` calls in
+  guidance and navigation) are not fingerprinted yet.
 
 So the bounds keep a margin over the spread of a large campaign, not over one host's
 value for the CI seeds (the worst cases come from 50-100 seeds). Perturbing a seed, for
@@ -113,7 +123,9 @@ rate excursions excite the lever-arm terms that the variant pass exists for, whi
 barely reaches. On the development host the three campaigns take about 6 s of wall time
 after the build. The Python reference takes about 13 s per precision log locally and about
 twice that on CI, so one pass over all 28 logs took about 4 min on CI with 4 jobs (8 min
-for both passes in one job); split into four parallel cells, CROSSCHECK_TIMING.
+for both passes in one job); split into four parallel cells,
+each takes 1.3-2.1 min (2.2 min with the summary job, against 8.3 min for the single
+job), and the whole CI run went from 11.0 to 4.5 min.
 
 ## Precision-landing bounds
 

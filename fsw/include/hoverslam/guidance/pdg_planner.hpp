@@ -1,0 +1,141 @@
+#pragma once
+
+// Incremental powered-descent planner: chooses the time of flight with a bounded
+// golden-section search over fuel-optimal solves (pdg.hpp), and spreads the work over as
+// many control cycles as needed.
+//
+// Work is counted in units: building a problem and computing the solver's initial point is
+// one unit, one interior-point iteration is one unit. step(max_units) never does more than
+// max_units units, so the time a planner adds to a cycle is bounded by max_units times the
+// worst-case unit time (measured in docs/fsw/guidance.md). A plan needs at most
+// evaluations x (1 + max_iterations) units, which bounds the planning latency too.
+//
+// No heap allocation, no exceptions; deterministic (the result depends only on the inputs,
+// never on wall time).
+
+#include <array>
+#include <cstdint>
+
+#include "hoverslam/guidance/pdg.hpp"
+#include "hoverslam/guidance/socp.hpp"
+
+namespace hoverslam::guidance {
+
+struct PdgSearchSettings {
+  int golden_evaluations = 10;        ///< Solves per time-of-flight search (>= 2).
+  int max_iterations_per_solve = 40;  ///< Interior-point iteration limit per solve.
+  double tf_min_s = 2.0;              ///< Bounds of the time-of-flight search.
+  double tf_max_s = 60.0;
+  // Feasibility tolerances on the slacks and on the true-constraint check.
+  double terminal_position_tol_m = 0.05;
+  double terminal_velocity_tol_mps = 0.05;
+  double glide_slope_tol_m = 0.05;
+  double final_mass_tol_kg = 0.1;
+  double thrust_tol_fraction = 1e-4;  ///< Of thrust_max (2 N for this engine).
+  double tilt_tol_rad = 0.005;
+
+  /// Units a plan can take at most.
+  [[nodiscard]] int max_units() const noexcept {
+    return golden_evaluations * (1 + max_iterations_per_solve);
+  }
+};
+
+/// A completed planning request.
+struct PdgPlan {
+  bool feasible = false;
+  std::uint8_t reasons = kPdgInvalidInput;  ///< PdgReason bits; 0 when feasible.
+  double t0_s = 0.0;                        ///< Plan start time (caller's time base).
+  PdgInput input;
+  PdgTrajectory trajectory;
+  PdgViolations violations;
+  int solves = 0;        ///< Problems solved (time-of-flight evaluations).
+  int iterations = 0;    ///< Interior-point iterations, all solves.
+  int units = 0;         ///< Work units used.
+  std::uint32_t id = 0;  ///< Increments with every completed plan.
+};
+
+class PdgPlanner {
+ public:
+  PdgPlanner(const PdgLimits& limits, const PdgWeights& weights,
+             const PdgSearchSettings& settings) noexcept;
+
+  /// Starts a plan from `input`, abandoning any plan in progress. `t0_s` is stored with the
+  /// result. `fixed_tf_s` > 0 solves once with that time of flight; otherwise the time of
+  /// flight is searched. Invalid inputs complete immediately (at the next step) as
+  /// infeasible with kPdgInvalidInput.
+  void request(const PdgInput& input, double t0_s, double fixed_tf_s = 0.0) noexcept;
+  /// Starts a plan whose time of flight is searched in [tf_lo_s, tf_hi_s] with
+  /// `evaluations` solves (at least 1; 1 solves at tf_lo_s). Used by re-plans, which may
+  /// arrive later than the plan they replace when the vehicle lags it.
+  void request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
+                      int evaluations) noexcept;
+  /// Units a window request with `evaluations` solves can take at most.
+  [[nodiscard]] int max_units_for(int evaluations) const noexcept {
+    return evaluations * (1 + settings_.max_iterations_per_solve);
+  }
+
+  /// Abandons the plan in progress (the last completed plan stays available).
+  void cancel() noexcept { phase_ = Phase::kIdle; }
+
+  /// Does at most `max_units` units of work; returns true when a plan completed during
+  /// this call (then plan() holds it).
+  bool step(int max_units) noexcept;
+
+  [[nodiscard]] bool busy() const noexcept { return phase_ != Phase::kIdle; }
+  [[nodiscard]] const PdgPlan& plan() const noexcept { return plan_; }
+  [[nodiscard]] const PdgLimits& limits() const noexcept { return limits_; }
+  [[nodiscard]] const PdgSearchSettings& settings() const noexcept { return settings_; }
+  /// Work units done in the last step() call.
+  [[nodiscard]] int last_step_units() const noexcept { return last_units_; }
+
+  /// Time-of-flight search bracket for `input` (exposed for tests and the docs).
+  [[nodiscard]] std::array<double, 2> bracket(const PdgInput& input) const noexcept;
+
+ private:
+  enum class Phase : std::uint8_t { kIdle, kStartSolve, kIterating, kFinish };
+
+  void start_request(const PdgInput& input, double t0_s, bool tf_ok) noexcept;
+  void begin_solve(double tf_s) noexcept;
+  void finish_solve() noexcept;
+  void next_evaluation() noexcept;
+  void complete() noexcept;
+
+  PdgLimits limits_;
+  PdgWeights weights_;
+  PdgSearchSettings settings_;
+  SocpSettings socp_;
+  PdgSolver solver_;
+
+  Phase phase_ = Phase::kIdle;
+  PdgInput input_;
+  double t0_s_ = 0.0;
+  bool fixed_ = false;
+  bool input_ok_ = false;
+  // Golden-section state.
+  double a_ = 0.0;
+  double b_ = 0.0;
+  double c_ = 0.0;
+  double d_ = 0.0;
+  double fc_ = 0.0;
+  double fd_ = 0.0;
+  int evals_ = 0;
+  int max_evals_ = 0;     ///< Solves of the request in progress.
+  double tf_eval_ = 0.0;  ///< Time of flight being solved.
+  bool eval_is_c_ = true;
+  // Best solve so far.
+  double best_cost_ = 0.0;
+  double best_tf_ = 0.0;
+  PdgTrajectory best_;       ///< Trajectory of the best solve.
+  PdgTrajectory scratch_;    ///< Trajectory of the solve just finished.
+  bool lossy_seen_ = false;  ///< A solve violated the true thrust bounds (not lossless).
+  double lossy_cost_ = 0.0;
+  PdgTrajectory lossy_;  ///< Least-cost lossy solve (only to classify an infeasible target).
+  int iterations_ = 0;
+  int units_ = 0;
+  int last_units_ = 0;
+  std::uint32_t next_id_ = 1;
+
+  PdgPlan plan_;
+};
+
+}  // namespace hoverslam::guidance

@@ -6,15 +6,19 @@
 // and the uplink, estimator, FDIR, modes, guidance, control, encode ActuatorCommand,
 // TelemetryState and TelemetryEvents) against the test plant, and asserts that not a single
 // allocation happened. A second run drives the off-nominal paths (sensor faults, degraded
-// descent, command errors, abort, hard impact, shutdown). Built as its own executable so the
-// hook does not affect other tests.
+// descent, command errors, abort, hard impact, shutdown). A third run covers powered-descent
+// guidance: the first plan with its time-of-flight search, re-plans, the tracker, and
+// infeasible and invalid requests. Built as its own executable so the hook does not affect
+// other tests.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -26,6 +30,10 @@
 #include "hoverslam/estimator.hpp"
 #include "hoverslam/executive.hpp"
 #include "hoverslam/flight_computer.hpp"
+#include "hoverslam/guidance/divert.hpp"
+#include "hoverslam/guidance/pdg.hpp"
+#include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
@@ -376,6 +384,73 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   EXPECT_EQ(fc->mode(), msgs::FlightMode::kAbort);  // after the hard impact: never LANDED
   EXPECT_EQ(exec->phase(), Executive::Phase::kLinger);
   EXPECT_TRUE(transport->last<msgs::FswShutdownAck>().has_value());
+}
+
+TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
+  using guidance::DivertConfig;
+  using guidance::DivertGuidance;
+  using guidance::DivertPhase;
+  const VehicleConfig v = testing::repo_vehicle();
+  DivertConfig cfg;
+  cfg.limits.g0_mps2 = v.g0_mps2;
+  cfg.limits.isp_s = v.isp_s;
+  cfg.limits.thrust_min_n = 0.45 * v.max_thrust_n;
+  cfg.limits.thrust_max_n = 0.85 * v.max_thrust_n;
+  cfg.limits.min_final_mass_kg = v.dry_mass_kg + v.propellant_reserve_kg;
+  auto divert = std::make_unique<DivertGuidance>(cfg);
+  auto planner = std::make_unique<guidance::PdgPlanner>(cfg.limits, cfg.weights, cfg.search);
+  guidance::PlanTracker tracker(guidance::TrackerConfig{}, v.g0_mps2, v.max_thrust_n,
+                                v.throttle_min, v.throttle_max);
+  const Vec3 start{0.0, 0.0, 23.0};
+  const Vec3 gate{40.0, 10.0, 11.0};
+  double mass = v.dry_mass_kg + v.propellant_reserve_kg + 120.0;
+
+  g_allocations = 0;
+  g_counting = true;
+  divert->begin(start, mass, gate, Vec3{}, 0.0);
+  // The vehicle follows the reference exactly (perfect tracking, slightly off in velocity so
+  // that the re-plans have something to correct).
+  Vec3 pos = start;
+  Vec3 vel{};
+  double t = 0.0;
+  int cycles = 0;
+  double throttle_sum = 0.0;
+  for (; cycles < 3000 && divert->phase() != DivertPhase::kArrived; ++cycles) {
+    const guidance::DivertStatus st = divert->update(t, pos, vel, mass);
+    const guidance::TrackerOutput out =
+        tracker.update(st.reference, pos, vel, mass, Vec3{0.0, 0.0, 1.0}, true, 0.01);
+    throttle_sum += out.throttle;
+    pos = st.reference.position_m;
+    vel = st.reference.velocity_mps * 1.01;
+    mass = std::min(mass, st.reference.mass_kg);
+    t += 0.01;
+  }
+  // Infeasible (too far) and invalid requests, run to completion.
+  guidance::PdgInput far;
+  far.position_m = Vec3{0.0, 0.0, 23.0};
+  far.mass_kg = mass;
+  far.target_position_m = Vec3{900.0, 0.0, 11.0};
+  planner->request(far, 0.0);
+  while (!planner->step(4)) {
+  }
+  const bool far_feasible = planner->plan().feasible;
+  guidance::PdgInput bad = far;
+  bad.velocity_mps.x = std::numeric_limits<double>::quiet_NaN();
+  planner->request(bad, 0.0);
+  while (!planner->step(4)) {
+  }
+  const std::uint8_t bad_reasons = planner->plan().reasons;
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+
+  std::printf("[no-alloc guidance] %d cycles, %zu allocations, re-plans %d (%d rejected)\n", cycles,
+              allocations, divert->replans(), divert->replans_rejected());
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(divert->phase(), DivertPhase::kArrived);
+  EXPECT_GE(divert->replans(), 1);
+  EXPECT_GT(throttle_sum, 0.0);
+  EXPECT_FALSE(far_feasible);
+  EXPECT_NE(bad_reasons & guidance::kPdgInvalidInput, 0);
 }
 
 }  // namespace

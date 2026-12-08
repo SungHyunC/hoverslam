@@ -82,7 +82,13 @@ lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED.
 
-**Tests**: 174 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
+within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
+constraint they break, and closed-loop diverts on the test plant arriving within 0.8 m and
+0.21 m/s. Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
+[guidance.md](guidance.md).
+
+**Tests**: 191 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
 and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
 version) reports nothing with `fsw/.clang-tidy`.
@@ -114,6 +120,7 @@ version) reports nothing with `fsw/.clang-tidy`.
 | Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
 | Estimation | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`. |
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
+| Powered-descent guidance | `guidance/*.hpp` | Fuel-optimal divert planning (SOCP), re-planning and plan tracking; not yet wired into the flight modes. See [guidance.md](guidance.md). |
 | Control | `controllers.hpp` | Horizontal PD, vertical PID with feedforward, attitude PD to gimbal. |
 | FDIR | `fault_monitor.hpp` | Persistence-filtered faults and the abort decision. |
 | Config | `config.hpp` | Strict loaders for `config/vehicle.toml`, `config/site.toml` and `fsw/config/fsw.toml`. |
@@ -358,8 +365,9 @@ hs-fsw prints a summary with the final mode, the timing percentiles and the link
 | Estimation | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
 | FDIR | `FaultMonitorTest.*`, `CycleStats.*` |
+| Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
-| End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal and off-nominal) |
+| End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal, off-nominal and guidance) |
 
 The `ClosedLoop.*` flights cover:
 - nominal, sensor noise and wind

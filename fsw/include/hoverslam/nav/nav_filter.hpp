@@ -1,9 +1,9 @@
 #pragma once
 
-// The stage-2 navigation filter (docs/nav.md): a 15-state error-state extended Kalman filter
+// The stage-2 navigation filter (docs/nav.md): a 19-state error-state extended Kalman filter
 // that fuses the IMU, GNSS position and velocity, the laser altimeter and a zero-velocity
-// pseudo-measurement, and fuses delayed measurements at their own epoch with a fixed lag
-// (section 4).
+// pseudo-measurement, estimates the GNSS position bias and the altimeter range bias, and fuses
+// delayed measurements at their own epoch with a fixed lag (section 4).
 //
 // fsw flies this code, and hs-fsw-nav-replay runs the same code on recorded sensor logs. It follows
 // docs/nav.md and its Python reference (tools/nav/hs_nav_ref.py) step by step, with the
@@ -24,23 +24,27 @@
 
 namespace hoverslam::nav {
 
-// The state layout (section 2), in one place: the first index of each 3-element block of the
-// error state. The nominal state has the same blocks, with the 4-element quaternion where the
-// error state has δθ.
+// The state layout (section 2), in one place: the first index of each block of the error
+// state. Every block has 3 elements except the last, δb_h, which has 1. The nominal state has
+// the same blocks, with the 4-element quaternion where the error state has δθ.
 inline constexpr std::size_t kPos = 0;         ///< δp
 inline constexpr std::size_t kVel = 3;         ///< δv
 inline constexpr std::size_t kAtt = 6;         ///< δθ
 inline constexpr std::size_t kAccelBias = 9;   ///< δb_a
 inline constexpr std::size_t kGyroBias = 12;   ///< δb_g
-inline constexpr std::size_t kErrorStates = kGyroBias + 3;      ///< 15
-inline constexpr std::size_t kNominalStates = kErrorStates + 1;  ///< p, v, q (w, x, y, z), b_a, b_g.
+inline constexpr std::size_t kGnssBias = 15;   ///< δb_p, world E N U
+inline constexpr std::size_t kAltBias = 18;    ///< δb_h, 1 element
+inline constexpr std::size_t kErrorStates = kAltBias + 1;        ///< 19
+/// p, v, q (w, x, y, z), b_a, b_g, b_p, b_h.
+inline constexpr std::size_t kNominalStates = kErrorStates + 1;
 /// Upper triangle of the covariance with the diagonal (section 10.2).
 inline constexpr std::size_t kCovarianceEntries = kErrorStates * (kErrorStates + 1) / 2;
 inline constexpr std::size_t kCounters = 11;      ///< Section 6.4.
 /// Largest fusion.lag_frames (9.2): load_nav_config reads this constant, and the epoch buffer
 /// holds that many frames.
 inline constexpr std::size_t kMaxLagFrames = 64;
-static_assert(kErrorStates == 15 && kCovarianceEntries == 120, "docs/nav.md section 2");
+static_assert(kErrorStates == 19 && kNominalStates == 20 && kCovarianceEntries == 190,
+              "docs/nav.md section 2");
 static_assert(kMaxLagFrames == 64, "docs/nav.md section 9.2: fusion.lag_frames is in [1, 64]");
 
 using Covariance = Matrix<kErrorStates, kErrorStates>;
@@ -85,8 +89,12 @@ struct Params {
   double velocity_sigma_mps = 0.0;
   double tilt_sigma_rad = 0.0;
   double yaw_sigma_rad = 0.0;
+  Vector<3> gnss_bias_sigma_m{};
+  double altimeter_bias_sigma_m = 0.0;
   double accel_bias_random_walk_mps2_rts = 0.0;
   double gyro_bias_random_walk_radps_rts = 0.0;
+  double gnss_bias_random_walk_m_rts = 0.0;
+  double altimeter_bias_random_walk_m_rts = 0.0;
   int lag_frames = 1;
   double max_gnss_latency_s = 0.0;
   double gnss_outage_degraded_s = 0.0;
@@ -144,8 +152,10 @@ struct State {
   Vector<4> q{};   ///< Attitude body -> world, (w, x, y, z).
   Vector<3> ba{};  ///< Accelerometer bias [m/s², body].
   Vector<3> bg{};  ///< Gyro bias [rad/s, body].
+  Vector<3> bp{};  ///< GNSS position bias [m, world].
+  double bh = 0.0;  ///< Altimeter range bias [m].
 
-  /// The 16 numbers in the order of NavRecord.state.
+  /// The 20 numbers in the order of NavRecord.state.
   [[nodiscard]] Vector<kNominalStates> vector() const noexcept;
 };
 
@@ -157,7 +167,7 @@ struct Record {
   msgs::NavStatus status = msgs::NavStatus::kUninitialized;
   std::uint64_t fused_met_us = 0;  ///< t_f after this frame; 0 before initialization.
   State state;
-  Covariance covariance;  ///< Full 15 x 15 (the file keeps the upper triangle).
+  Covariance covariance;  ///< Full 19 x 19 (the file keeps the upper triangle).
   Counts counts{};
 };
 
@@ -184,7 +194,8 @@ class NavFilter {
   /// Kinematic acceleration of the newest output propagation step [m/s², world]; zero
   /// before initialization.
   [[nodiscard]] const Vector<3>& output_accel() const noexcept { return output_accel_; }
-  /// Distance the fused CoM position moved at the last GNSS reset [m] (INFO NAV_RESET).
+  /// Distance the fused CoM position moved at the last GNSS reset [m] (INFO NAV_RESET). The reset
+  /// subtracts the estimated GNSS bias b_p (section 7.4), so the distance includes it.
   [[nodiscard]] double last_reset_shift_m() const noexcept { return last_reset_shift_m_; }
 
  private:

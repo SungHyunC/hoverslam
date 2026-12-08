@@ -413,8 +413,11 @@ MODE_DIVERT, MODE_TERMINAL_DESCENT = 8, 9
 def guidance_miss(summary: dict[str, Any]) -> float | None:
     """|touchdown + GNSS horizontal bias - pad|: the miss guidance controls (docs/fsw/guidance.md).
 
-    Guidance puts the estimate on the pad; the estimate carries the GNSS bias, so
-    the truth touchdown is off by -bias. None when the bias is unknown (gnss_bias).
+    Guidance puts the estimate on the pad; an estimate that carries the whole GNSS
+    bias puts the truth touchdown off by -bias. fsw's 19-state filter estimates the
+    bias on the launch pad, so with it this also measures that estimate, and
+    precision_bounds.toml leaves it ungated until integration part B replaces it.
+    None when the bias is unknown (gnss_bias).
     """
     landing = summary.get("landing") or {}
     td = landing.get("touchdown_position_m")

@@ -25,9 +25,11 @@ inline constexpr std::size_t kReplayHeaderSize = 64;
 /// triangle of the covariance and the counters.
 inline constexpr std::size_t kNavRecordSize =
     25 + (8 * kNominalStates) + (8 * kCovarianceEntries) + (4 * kCounters);
-static_assert(kNavRecordSize == 1157, "docs/nav.md section 10.2: the record of format version 1");
+static_assert(kNavRecordSize == 1749, "docs/nav.md section 10.2: the record of format version 2");
 inline constexpr std::uint16_t kSensorLogVersion = 1;
-inline constexpr std::uint16_t kNavOutputVersion = 1;
+/// 2 since the filter has 19 error states (1 was the 15-state filter). This tool only writes nav
+/// output; its readers (hs-sensorlog, tools/nav/navfiles.py) refuse other versions.
+inline constexpr std::uint16_t kNavOutputVersion = 2;
 /// Nav output `implementation` codes (section 10.2).
 inline constexpr std::uint16_t kImplementationFswCpp = 1;
 
@@ -74,10 +76,10 @@ struct NavOutputHeader {
 [[nodiscard]] std::array<std::uint8_t, kReplayHeaderSize> encode_header(
     const NavOutputHeader& header) noexcept;
 
-/// The 1157 bytes of one nav output record (section 10.2).
+/// The 1749 bytes of one nav output record (section 10.2).
 [[nodiscard]] std::array<std::uint8_t, kNavRecordSize> encode_record(const Record& r) noexcept;
 
-/// The upper triangle of a covariance with the diagonal, by rows (P00 .. P0,14, P11 ..).
+/// The upper triangle of a covariance with the diagonal, by rows (P00 .. P0,18, P11 ..).
 [[nodiscard]] std::array<double, kCovarianceEntries> upper_triangle(const Covariance& p) noexcept;
 
 }  // namespace hoverslam::nav

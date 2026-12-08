@@ -3,8 +3,9 @@
 # tools/sil/hs_sil.py --bounds applies the table of the scenario it flies and
 # fails a run whose scenario has no table. Every table sets every key; a key
 # left ungated on purpose goes in an `ungated = [...]` list with a comment saying
-# why (none is today). A missing key, an unknown key or an unknown mode or fault
-# name is an error, so a typo or a deleted line cannot stop a check.
+# why (max_guidance_miss_m is, since #13: see the end of this header). A missing
+# key, an unknown key or an unknown mode or fault name is an error, so a typo or
+# a deleted line cannot stop a check.
 #
 # On top of the simulator's verdict (vehicle intact, touchdown within the
 # vehicle.toml limits, landing_position_ok within TP-1's 3 m zone, and the
@@ -25,7 +26,7 @@
 #     --jobs 1 with none (docs/sil.md), and on an idle host the longest cycle,
 #     the first full divert plan, takes about 3.3 ms of the 10 ms budget. The
 #     reports count overruns and the longest cycle per run;
-#   * stay within the four numeric bounds below.
+#   * stay within the numeric bounds below (three since #13).
 #
 # How each bound was set: from a local campaign of at least 50 seeds of the same
 # scenario, sequence and code (precision_landing seeds 1-100, each wind variant
@@ -35,8 +36,8 @@
 #     the next 0.05;
 #   * truth miss: worst + 0.10 m, rounded up to the next 0.05 m and capped at the
 #     scenario's 1.0 m limit. A relative margin would pass the limit: the truth
-#     miss is dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
-#     navigation does not estimate yet. precision_crosswind's truth-miss bound
+#     miss was dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
+#     navigation did not estimate then. precision_crosswind's truth-miss bound
 #     sits at that cap, so it adds nothing beyond precision_landing_ok.
 # On one host the simulator is deterministic per seed (bit-identical summaries
 # across reruns and host loads). Across hosts it is not: CI (ubuntu-26.04, pinned
@@ -50,8 +51,15 @@
 # CPU is open (docs/sil.md, "Determinism"). A perturbed seed redraws its guidance error, not its GNSS
 # bias, and 450 perturbed CI runs (up to 100 ULP) stayed inside these margins:
 # the bounds catch regressions, not noise. Re-derive them after a change that
-# moves the numbers on purpose (the nav-bias work will), with the commands in
-# docs/sil.md.
+# moves the numbers on purpose, with the commands in docs/sil.md.
+#
+# The 19-state filter (#13) is such a change; integration part B re-derives the
+# bounds for it. The filter estimates the GNSS bias on the launch pad
+# (docs/nav.md 7.5): on the 18 CI flights the truth miss is 0.03-0.17 m (0.76-0.78 m
+# at worst before), and every bound below holds. The guidance-relative miss,
+# |touchdown + GNSS bias - pad|, assumes the estimate carries the whole bias; with
+# the filter it carries the bias estimate as well (0.02-0.76 m on those flights),
+# so each table lists it as ungated until part B replaces the quantity.
 
 [precision_landing]
 derivation = "seeds 1-100: worst truth miss 0.841 m (seed 20), guidance-relative 0.231 m (seed 78), touchdown 0.539 m/s down (seed 58), 0.178 m/s lateral (seed 30)"
@@ -62,7 +70,10 @@ land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
 forbid_faults = true
 allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
 max_truth_miss_m = 0.95              # 0.841 + 0.10 = 0.941
-max_guidance_miss_m = 0.30           # 0.231 x 1.2 = 0.277
+# max_guidance_miss_m was 0.30 (0.231 x 1.2 = 0.277). Its quantity assumes the
+# estimate carries the whole GNSS bias, which the 19-state filter no longer does;
+# integration part B replaces the quantity (see the header).
+ungated = ["max_guidance_miss_m"]
 max_touchdown_vertical_mps = 0.65    # 0.539 x 1.2 = 0.646
 max_touchdown_lateral_mps = 0.25     # 0.178 x 1.2 = 0.214
 
@@ -75,7 +86,10 @@ land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
 forbid_faults = true
 allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
 max_truth_miss_m = 0.95              # 0.839 + 0.10 = 0.939
-max_guidance_miss_m = 0.30           # 0.213 x 1.2 = 0.256
+# max_guidance_miss_m was 0.30 (0.213 x 1.2 = 0.256). Its quantity assumes the
+# estimate carries the whole GNSS bias, which the 19-state filter no longer does;
+# integration part B replaces the quantity (see the header).
+ungated = ["max_guidance_miss_m"]
 max_touchdown_vertical_mps = 0.65    # 0.531 x 1.2 = 0.637
 max_touchdown_lateral_mps = 0.25     # 0.169 x 1.2 = 0.203
 
@@ -88,6 +102,9 @@ land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
 forbid_faults = true
 allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
 max_truth_miss_m = 1.0               # 0.851 + 0.10 = 0.951, capped at the 1.0 m limit
-max_guidance_miss_m = 0.35           # 0.264 x 1.2 = 0.317
+# max_guidance_miss_m was 0.35 (0.264 x 1.2 = 0.317). Its quantity assumes the
+# estimate carries the whole GNSS bias, which the 19-state filter no longer does;
+# integration part B replaces the quantity (see the header).
+ungated = ["max_guidance_miss_m"]
 max_touchdown_vertical_mps = 0.65    # 0.532 x 1.2 = 0.638
 max_touchdown_lateral_mps = 0.25     # 0.178 x 1.2 = 0.214

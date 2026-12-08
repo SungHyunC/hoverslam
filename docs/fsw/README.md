@@ -96,29 +96,41 @@ average and 26.8 µs at most; the other steps take 12.3 µs and 13.8 µs.
 on seeds 1 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames
 fsw receives from 2 s into HOVER, `fsw/tests/sil_faults.py`). A jump, the altimeter offset
 and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
-the gated backup to touchdown (docs/icd.md section 9.1). The slow ramp is caught late, and
-a GNSS outage aborts on `GNSS_LOST` with the filter DEGRADED, so that ABORT flies the
-filter:
+the gated backup to touchdown (docs/icd.md section 9.1). The 60 s ramp is not caught while
+it matters: the filter takes the drift into its receiver bias estimate `b_p` and stays
+`NOMINAL` until 19.8 to 21.1 s after the onset, 0.7 to 1.9 s before touchdown (docs/nav.md
+§7.4), so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch point.
+A GNSS outage aborts on `GNSS_LOST` with the filter DEGRADED, so that ABORT flies the
+filter. The largest `NAV_RESET` value is the largest position change a reset reported; the
+reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md section 7.1):
 
-| Case | Touchdown vertical / lateral | From the abort start to touchdown | HARD_IMPACT | Abort fault | NAV_INVALID episodes | NAV_RESET events / resets |
-|---|---|---|---|---|---|---|
-| Receiver off by (15, 0, 8) m for 3 s | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.12 m | none | NAV_INVALID | 1 (cleared 2.9 s later) | 3 / 27 |
-| Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | none | NAV_INVALID | 1 (cleared on the ground) | 12 / 114 to 115 |
-| Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.02 to 0.16 m | none | NAV_INVALID | 1 (never cleared) | 14 to 15 / 140 to 142 |
-| Receiver offset ramped to (15, 0, 8) m over 20 s | 0.51 to 0.53 / 0.02 to 0.04 m/s | 0.55 to 0.70 m | none | NAV_INVALID | 3 to 4 | 7 / 43 to 44 |
-| The same ramped over 60 s | 0.52 / 0.20 to 0.25 m/s | 0.92 to 1.15 m | none | NAV_INVALID | 1 to 2 | 1 to 2 / 1 to 2 |
-| No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.02 to 0.15 m | none | GNSS_LOST | 0 | 0 / 0 |
-| No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.07 m/s | 0.02 to 0.12 m | none | GNSS_LOST | 0 | 0 / 0 |
+| Case | Touchdown vertical / lateral | From the abort start to touchdown | From the launch point to touchdown | HARD_IMPACT | Abort fault | NAV_INVALID episodes | NAV_RESET events / resets | Largest NAV_RESET |
+|---|---|---|---|---|---|---|---|---|
+| Receiver off by (15, 0, 8) m for 3 s | 0.52 / 0.01 to 0.03 m/s | 0.02 to 0.12 m | 0.06 to 0.15 m | none | NAV_INVALID | 1 (cleared 2.9 s later) | 3 / 27 | 15.85 to 17.70 m |
+| Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | 0.09 to 0.19 m | none | NAV_INVALID | 1 (cleared on the ground) | 12 / 114 to 115 | 15.85 to 17.70 m |
+| Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.02 to 0.16 m | 0.05 to 0.20 m | none | NAV_INVALID | 1 (never cleared) | 14 to 15 / 140 to 141 | 2.43 to 4.12 m |
+| Receiver offset ramped to (15, 0, 8) m over 20 s | 0.52 to 0.53 / 0.01 to 0.04 m/s | 0.42 to 0.70 m | 0.41 to 0.57 m | none | NAV_INVALID | 3 | 4 to 6 / 17 to 27 | 4.47 to 5.56 m |
+| The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, 0.7 to 1.9 s before touchdown | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
+| No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.04 to 0.17 m | 0.10 to 0.19 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+| No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.06 m/s | 0.03 to 0.11 m | 0.10 to 0.22 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+
+On the 15-state filter (before #16) the jumps, the altimeter offset and the outages gave
+the same rows to within 0.02 m and 0.01 m/s (140 to 142 altimeter resets). The ramps
+differed: the 20 s ramp had 3 to 4 `INVALID` episodes, 7 `NAV_RESET` events and 43 to 44
+resets, and landed 0.55 to 0.70 m from the abort start. The 60 s ramp was caught 10.8 to
+12.7 s after its onset, early in the descent; the vehicle then followed the backup 0.92 to
+1.15 m from the abort start, at 0.20 to 0.25 m/s laterally.
 
 All 21 flights end LANDED within the touchdown limits, and no fallback descent switches
 back to the filter: after the 3 s jump the filter is valid again 2.9 s after it became
 `INVALID` and is reported so, but the descent stays on the backup. Before the fallback was
-held to touchdown, the descent went back to the filter whenever it recovered: the 3 s jump
-then landed 0.23 to 0.33 m from the abort start, and the 20 s ramp, whose filter is
-confirmed onto the drifting receiver 3 to 4 times, switched the source 6 to 8 times in one
-descent (0.23 to 0.59 m). The hold costs the ramps distance: the backup follows a slow
-drift until its gate catches it, and the vehicle now follows the backup to the ground (0.41
-to 0.90 m after the 60 s ramp without the hold; see Limits of the fallback). The closed-loop
+held to touchdown (on the 15-state filter), the descent went back to the filter whenever it
+recovered: the 3 s jump then landed 0.23 to 0.33 m from the abort start, and the 20 s ramp,
+whose filter was confirmed onto the drifting receiver 3 to 4 times, switched the source 6
+to 8 times in one descent (0.23 to 0.59 m). The hold costs the 20 s ramp distance: the
+backup follows a slow drift until its gate catches it, and the vehicle now follows the
+backup to the ground (on the 15-state filter the 60 s ramp landed 0.41 to 0.90 m from the
+abort start without the hold; see Limits of the fallback). The closed-loop
 harness flies the first three cases (`ClosedLoop.SensorFaultsInHoverAbortOnTheGatedBackup`,
 seed 42): touchdown 0.53 to 0.54 m/s, the vehicle ends 0.01 to 0.11 m from where the abort
 began, and no ABORT cycle flies the filter.
@@ -189,6 +201,13 @@ off-nominal paths, with **0 allocations**:
   descent (NAV_INVALID, the gated backup, NAV_RESET)
 - a third flight with an engine failure, ENGINE_PRESSURE and a hard impact
 - SimShutdown and its acknowledgement
+
+**Stack**: without a heap, the filter's 19 × 19 temporaries (2,888 bytes each) live on the
+stack. `StackUse.LandAtFlightCyclesAndFilterSteps` flies a LAND_AT flight (the divert demo,
+5,000 cycles) on a thread whose stack it paints first, then steps the filter alone over the
+same frames, and reports the deepest use: 33.2 kB per cycle in release (33.3 kB in Debug),
+31.3 kB of it the filter's step. The test's budget is 64 KiB; the main thread's default
+stack is 8 MiB.
 
 **IMU loss in hover** (`ClosedLoop.ImuLossInHoverLandsUprightInLimits`, test plant, the IMU
 lost 2 s into HOVER for good). `IMU_INVALID` and `NAV_INVALID` are raised in the same cycle,
@@ -274,7 +293,7 @@ repository's `.clang-tidy`.
 | Events | `event_queue.hpp` | 32-entry ring that drops the oldest entry and counts the drop. `event_id` is monotonic, so the ground can see gaps. |
 | Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
 | Flight estimator | `nav_estimator.hpp` | `NavEstimator`: the navigation filter and the backup on every frame, the source selection, the filter's step timing. |
-| Navigation filter | `nav/nav_filter.hpp`, `nav/matrix.hpp` | The 15-state error-state EKF of docs/nav.md (`nav::NavFilter`) and the fixed-size matrix code it is written in. |
+| Navigation filter | `nav/nav_filter.hpp`, `nav/matrix.hpp` | The 19-state error-state EKF of docs/nav.md (`nav::NavFilter`) and the fixed-size matrix code it is written in. |
 | Backup estimator | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`, with innovation gates. |
 | Replay | `nav/replay_files.hpp`, `nav/replay_tool.hpp` | Sensor replay log and nav output file formats (docs/nav.md §10) and `hs-fsw-nav-replay`. Not used in flight. |
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
@@ -453,7 +472,7 @@ The estimates are those of the source the cycle flies on (Estimation).
 `NavEstimator` (`nav_estimator.hpp`) is what guidance, control, FDIR and telemetry see. It
 steps two estimators on every SensorFrame and gives the cycle one of them as its source:
 
-* the **navigation filter** (`nav::NavFilter`), the 15-state error-state EKF of
+* the **navigation filter** (`nav::NavFilter`), the 19-state error-state EKF of
   [docs/nav.md](../nav.md): the primary;
 * the **backup**, the stage-1 `CascadedEstimator`, independent of the filter and taking
   nothing from it.
@@ -467,16 +486,18 @@ What it does is specified in docs/nav.md; in short:
   yaw from `nav.toml` and the position from the launch pad of `site.toml`. `nav_status` is
   UNINITIALIZED until the first usable IMU sample, ALIGNING during the average, then
   NOMINAL.
-* **Prediction** on every IMU sample: position, velocity, attitude and both IMU bias
-  triads, with the 15 × 15 error covariance.
+* **Prediction** on every IMU sample: position, velocity, attitude, both IMU bias triads,
+  the receiver's position bias (east, north, up) and the altimeter's range bias, with the
+  19 × 19 error covariance.
 * **Fixed-lag fusion**: the last 7 epochs are buffered (`fusion.lag_frames`), so a GNSS fix
   measured up to 60 ms earlier, and each altimeter sample, is fused at the epoch it was
   measured and the state is propagated forward again. Each update passes a chi-square gate:
-  GNSS position (with the antenna lever arm) and velocity, the altimeter's slant range, and
-  zero-velocity updates on the ground.
+  GNSS position (the antenna, through its lever arm, plus the receiver's bias) and velocity,
+  the altimeter's slant range plus its bias, and zero-velocity updates of the base centre on
+  the ground.
 * **Status and recovery** (nav.md §7): DEGRADED after 1 s without an accepted GNSS position.
-  INVALID after 5 rejected GNSS positions in a row (the filter resets its position and
-  velocity to that fix), after 20 rejected altimeter samples in a row (the next fix resets),
+  INVALID after 5 rejected GNSS positions in a row (the filter resets its position, less the
+  estimated receiver bias, and its velocity to that fix), after 20 rejected altimeter samples in a row (the next fix resets),
   or after 10 frames without a usable IMU sample. A reset is confirmed by 3 accepted fixes
   and refused by a rejected fix or altimeter sample, after which the next fix resets again.
 * **Overconfident under sensor biases.** The filter has no states for GNSS or altimeter
@@ -494,10 +515,10 @@ the Rust filter to the bit on every log tried, so it follows nav.md §8 to the l
 arithmetic is binary64 with no FMA contraction (`-ffp-contract=off`). The matrix code is its
 own (`nav/matrix.hpp`), fixed-size, with every sum starting at 0.0 and running in ascending
 index order, divisions as written, and `sym()` building a new matrix. The state dimension
-and the index range of each block (position, velocity, attitude, accelerometer bias, gyro
-bias) are constants in one place, `nav/nav_filter.hpp`, so that adding states is mechanical.
-There is no heap after construction (the filter is 13 kB of fixed-size state) and nothing
-throws. Each step returns a `nav::Record` (status, fused MET, state, covariance, the 11
+and the first index of each block (position, velocity, attitude, accelerometer bias, gyro
+bias, GNSS bias, and the altimeter bias, the one block of 1) are constants in one place,
+`nav/nav_filter.hpp`. There is no heap after construction (the filter is 15 kB of
+fixed-size state) and nothing throws. Each step returns a `nav::Record` (status, fused MET, state, covariance, the 11
 counters): the telemetry's navigation fields come from it, and the replay tool writes it to
 the nav output file. The step costs 14.4 to 15.4 µs on average in SIL (p99 ≤ 30 to 38 µs),
 and about twice that when it fuses a GNSS fix (Measured results).
@@ -590,9 +611,11 @@ status, sigmas, biases and counters (ICD §7, §9.1).
   each fix stays inside its gate. Ramped to (15, 0, 8) m over 20 s, the offset pulls the
   backup about 1 m before the gate rejects the rest; ramped over 60 s, it is followed to the
   ground (2.8 m of backup error by touchdown in the test plant). As the fallback lasts until
-  touchdown, the vehicle follows the backup: it lands 0.55 to 0.70 m and 0.92 to 1.15 m from
-  where the abort began in SIL, at up to 0.25 m/s laterally. The filter follows such a drift
-  too, until its gate trips (3 to 4 INVALID episodes with the 20 s ramp).
+  touchdown, the vehicle follows the backup: after the 20 s ramp it lands 0.42 to 0.70 m
+  from where the abort began in SIL. The filter follows such a drift too, into its bias
+  estimate `b_p`, until its gate trips (3 INVALID episodes with the 20 s ramp). The 60 s
+  ramp trips it only 0.7 to 1.9 s before touchdown, so that flight lands on the filter's
+  estimate, 0.79 to 1.02 m from the launch point (docs/nav.md §7.4).
 * GNSS velocity is not gated, so a velocity fault pulls the backup.
 * An IMU loss together with a GNSS or altimeter fault is not covered: once `IMU_INVALID` is
   active the gates are off.
@@ -781,7 +804,9 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
 for a later reset of the same episode only if the last one was sent at least 1 s earlier.
 `nav_resets` in TelemetryState counts every reset. A receiver that stays offset is reset to
 on almost every fix (114 resets in the SIL case above); the rate limit keeps that to 12
-events.
+events. The event's value is how far the reset moved the position estimate. The reset puts
+the position at the fix minus the bias estimate `b_p` (nav.md §7.4), so the value includes
+`b_p`: 15.85 to 17.70 m for the (15, 0, 8) m jump in SIL.
 
 **IMU persistence: 10 samples (100 ms).** A single bad sample used to abort the mission.
 Below the threshold, the estimator coasts and the gimbal is centred, so a short dropout costs

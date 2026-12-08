@@ -9,7 +9,8 @@
 // descent, command errors, abort, hard impact, shutdown). A third run covers powered-descent
 // guidance: the first plan with its time-of-flight search, re-plans, the tracker, and
 // infeasible and invalid requests. Built as its own executable so the hook does not affect
-// other tests.
+// other tests. Without a heap, the navigation filter's 19 x 19 temporaries live on the stack: a
+// last test measures the stack a LAND_AT flight's cycles and the filter steps use.
 
 #include <algorithm>
 #include <array>
@@ -18,13 +19,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/estimator.hpp"
@@ -36,6 +40,7 @@
 #include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
 #include "support/repo_config.hpp"
@@ -529,6 +534,130 @@ TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
   EXPECT_GT(throttle_sum, 0.0);
   EXPECT_FALSE(far_feasible);
   EXPECT_NE(bad_reasons & guidance::kPdgInvalidInput, 0);
+}
+
+// --- Stack use ---------------------------------------------------------------------------------
+
+/// The stack one GNC cycle may use. A LAND_AT flight's cycles use about 33 kB in Debug and in
+/// release, 31 kB of it the navigation filter's step (docs/fsw/README.md); 64 KiB leaves room
+/// for both and catches a large array put on the stack.
+constexpr std::size_t kStackBudgetBytes = std::size_t{64} << 10U;
+
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizer = true;
+#else
+constexpr bool kAddressSanitizer = false;
+#endif
+#else
+constexpr bool kAddressSanitizer = false;
+#endif
+
+/// Runs `body` on a thread whose stack, `size` bytes of our own, is painted first, and returns how
+/// deep the thread used it: the stack grows down, so the lowest byte that changed marks the
+/// deepest use. glibc keeps the thread's descriptor and static TLS at the top of a stack it is
+/// given, so the figure includes them and the thread's start-up frames: it bounds the stack `body`
+/// needs from above. Returns `size` if the thread could not run.
+template <typename F>
+std::size_t peak_stack_bytes(F& body, std::size_t size) {
+  constexpr unsigned char kPaint = 0xA5;
+  constexpr std::size_t kPage = 4096;
+  void* const stack = std::aligned_alloc(kPage, size);
+  if (stack == nullptr) {
+    return size;
+  }
+  std::memset(stack, kPaint, size);
+  pthread_attr_t attr;
+  pthread_t thread;
+  void* (*const start)(void*) = [](void* arg) -> void* {
+    (*static_cast<F*>(arg))();
+    return nullptr;
+  };
+  bool ok = pthread_attr_init(&attr) == 0;
+  ok = ok && pthread_attr_setstack(&attr, stack, size) == 0;
+  ok = ok && pthread_create(&thread, &attr, start, &body) == 0;
+  ok = ok && pthread_join(thread, nullptr) == 0;
+  pthread_attr_destroy(&attr);
+  const auto* bytes = static_cast<const unsigned char*>(stack);
+  std::size_t untouched = 0;
+  while (untouched < size && bytes[untouched] == kPaint) {
+    ++untouched;
+  }
+  std::free(stack);
+  return ok ? size - untouched : size;
+}
+
+// The stack of the GNC cycle, measured on a whole LAND_AT flight (the divert-demo sequence, with
+// the first plan, re-plans, the tracker and TERMINAL_DESCENT), and of the navigation filter's
+// steps alone over the same sensor frames. ASan's redzones make every frame larger than in
+// flight, so the ASan build only flies the flight.
+TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  const nav::Params nav_params = testing::repo_nav_params(vehicle);
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence,
+                                             testing::repo_site());
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  options.wind_mps = Vec3{2.0, -1.0, 0.0};
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+
+  constexpr int kCycles = 5'000;
+  std::vector<nav::Frame> frames;
+  frames.reserve(kCycles);
+  int lost = 0;
+  bool saw_terminal = false;
+  auto flight = [&] {
+    for (int i = 0; i < kCycles; ++i) {
+      const msgs::SensorFrame frame = plant->sense();
+      const msgs::PacketMeta meta = plant->meta();
+      frames.push_back(nav::make_frame(frame, meta));
+      transport->inject_msg(Link::kLockstep, frame, meta);
+      (void)exec->poll_once();
+      const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+      if (!cmd.has_value()) {
+        ++lost;
+        continue;
+      }
+      saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+      plant->advance(*cmd);
+    }
+  };
+  auto filter = std::make_unique<nav::NavFilter>(nav_params);
+  std::uint32_t gnss_updates = 0;
+  auto filter_steps = [&] {
+    for (const nav::Frame& f : frames) {
+      gnss_updates = filter->step(f).counts.at(static_cast<std::size_t>(nav::Counter::kGnssPosAccepted));
+    }
+  };
+
+  constexpr std::size_t kThreadStack = std::size_t{8} << 20U;  // the main thread's default
+  const std::size_t cycle_bytes = peak_stack_bytes(flight, kThreadStack);
+  EXPECT_EQ(lost, 0);
+  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(plant->touched_down());
+  if (kAddressSanitizer) {
+    GTEST_SKIP() << "ASan's redzones enlarge every frame: stack use is measured in Debug and release";
+  }
+  const std::size_t filter_bytes = peak_stack_bytes(filter_steps, kThreadStack);
+  std::printf("[stack] LAND_AT flight, %d cycles: %zu bytes; nav filter steps alone (%zu frames, "
+              "%u GNSS positions accepted): %zu bytes; a 19 x 19 covariance is %zu bytes\n",
+              kCycles, cycle_bytes, frames.size(), gnss_updates, filter_bytes,
+              sizeof(nav::Covariance));
+  RecordProperty("cycle_stack_bytes", std::to_string(cycle_bytes));
+  RecordProperty("filter_stack_bytes", std::to_string(filter_bytes));
+  EXPECT_GT(gnss_updates, 100U);
+  EXPECT_LT(cycle_bytes, kStackBudgetBytes);
+  EXPECT_LT(filter_bytes, kStackBudgetBytes);
 }
 
 }  // namespace

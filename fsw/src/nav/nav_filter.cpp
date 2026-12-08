@@ -119,7 +119,9 @@ constexpr double kExpSmallAngleRad = 1e-6;  // section 3.2
     element(out.v, i) = element(x.v, i) + element(dx, kVel + i);
     element(out.ba, i) = element(x.ba, i) + element(dx, kAccelBias + i);
     element(out.bg, i) = element(x.bg, i) + element(dx, kGyroBias + i);
+    element(out.bp, i) = element(x.bp, i) + element(dx, kGnssBias + i);
   }
+  out.bh = x.bh + dx[kAltBias];
   out.q = qnormalize(qmul(x.q, qexp({dx[kAtt], dx[kAtt + 1], dx[kAtt + 2]})));
   return out;
 }
@@ -160,6 +162,8 @@ struct Mechanization {
   m.x.q = q1;
   m.x.ba = x.ba;
   m.x.bg = x.bg;
+  m.x.bp = x.bp;
+  m.x.bh = x.bh;
   return m;
 }
 
@@ -180,7 +184,7 @@ struct SparseRow {
 };
 using Transition = std::array<SparseRow, kErrorStates>;
 
-/// F of section 3.3.
+/// F of section 3.3: the bias blocks are identity.
 [[nodiscard]] Transition transition_matrix(const Mechanization& m, double dt) noexcept {
   Transition f{};
   const Mat3 rf = multiply(m.rb, skew(m.f));
@@ -207,7 +211,9 @@ using Transition = std::array<SparseRow, kErrorStates>;
 
     element(f, kAccelBias + i).push(kAccelBias + i, 1.0);
     element(f, kGyroBias + i).push(kGyroBias + i, 1.0);
+    element(f, kGnssBias + i).push(kGnssBias + i, 1.0);
   }
+  element(f, kAltBias).push(kAltBias, 1.0);
   return f;
 }
 
@@ -236,12 +242,16 @@ using Transition = std::array<SparseRow, kErrorStates>;
       (p.accel_bias_random_walk_mps2_rts * p.accel_bias_random_walk_mps2_rts) * dt;
   const double bg =
       (p.gyro_bias_random_walk_radps_rts * p.gyro_bias_random_walk_radps_rts) * dt;
+  const double bp = (p.gnss_bias_random_walk_m_rts * p.gnss_bias_random_walk_m_rts) * dt;
   for (std::size_t i = 0; i < 3; ++i) {
     element(q, kVel + i) = vel;
     element(q, kAtt + i) = att;
     element(q, kAccelBias + i) = ba;
     element(q, kGyroBias + i) = bg;
+    element(q, kGnssBias + i) = bp;
   }
+  element(q, kAltBias) =
+      (p.altimeter_bias_random_walk_m_rts * p.altimeter_bias_random_walk_m_rts) * dt;
   return q;
 }
 
@@ -275,7 +285,7 @@ struct Measurement {
   Vector<M> r{};                     ///< Diagonal of R_m.
 };
 
-/// GNSS position (section 5.1).
+/// GNSS position (section 5.1): the antenna position plus the receiver's bias.
 [[nodiscard]] Measurement<3> gnss_position(const Params& params, const State& x,
                                            const V3& z) noexcept {
   Measurement<3> m;
@@ -285,8 +295,9 @@ struct Measurement {
   const V3 rr = multiply(r, ra);
   const Mat3 rs = multiply(r, skew(ra));
   for (std::size_t i = 0; i < 3; ++i) {
-    element(m.h, i) = element(x.p, i) + element(rr, i);
+    element(m.h, i) = (element(x.p, i) + element(rr, i)) + element(x.bp, i);
     m.jacobian(i, kPos + i) = 1.0;
+    m.jacobian(i, kGnssBias + i) = 1.0;
     for (std::size_t j = 0; j < 3; ++j) {
       m.jacobian(i, kAtt + j) = -rs(i, j);
     }
@@ -296,19 +307,19 @@ struct Measurement {
   return m;
 }
 
-/// GNSS velocity (section 5.2), with the IMU rate `w_meas` of the fused epoch.
-[[nodiscard]] Measurement<3> gnss_velocity(const Params& params, const State& x,
-                                           const V3& w_meas, const V3& z) noexcept {
+/// Velocity of the body point `arm` (body frame, from the CoM), h = v + R (ω × arm), with the
+/// IMU rate `w_meas` of the fused epoch (after the hold rule) less the estimated gyro bias
+/// (sections 5.2 and 5.4). `var` is the variance of each component.
+[[nodiscard]] Measurement<3> point_velocity(const State& x, const V3& w_meas, const V3& arm,
+                                            const V3& z, double var) noexcept {
   Measurement<3> m;
   m.z = z;
   const Mat3 r = rot(x.q);
-  const V3& ra = params.gnss_antenna_body_m;
   const V3 w{w_meas[0] - x.bg[0], w_meas[1] - x.bg[1], w_meas[2] - x.bg[2]};
-  const V3 wxr = cross3(w, ra);
+  const V3 wxr = cross3(w, arm);
   const V3 rw = multiply(r, wxr);
   const Mat3 rsw = multiply(r, skew(wxr));
-  const Mat3 rsa = multiply(r, skew(ra));
-  const double var = params.gnss_velocity_sigma_mps * params.gnss_velocity_sigma_mps;
+  const Mat3 rsa = multiply(r, skew(arm));
   for (std::size_t i = 0; i < 3; ++i) {
     element(m.h, i) = element(x.v, i) + element(rw, i);
     m.jacobian(i, kVel + i) = 1.0;
@@ -321,7 +332,14 @@ struct Measurement {
   return m;
 }
 
-/// Laser altimeter slant range (section 5.3), with c = R₃₃.
+/// GNSS velocity (section 5.2): the antenna velocity.
+[[nodiscard]] Measurement<3> gnss_velocity(const Params& params, const State& x,
+                                           const V3& w_meas, const V3& z) noexcept {
+  return point_velocity(x, w_meas, params.gnss_antenna_body_m, z,
+                        params.gnss_velocity_sigma_mps * params.gnss_velocity_sigma_mps);
+}
+
+/// Laser altimeter: the slant range s plus the altimeter's bias (section 5.3), with c = R₃₃.
 struct AltimeterModel {
   Measurement<1> m;
   double c = 0.0;
@@ -338,28 +356,30 @@ struct AltimeterModel {
   rho_rm += rho[0] * rm[0];
   rho_rm += rho[1] * rm[1];
   rho_rm += rho[2] * rm[2];
-  const double h = (x.p[2] + rho_rm) / a.c;
+  const double s = (x.p[2] + rho_rm) / a.c;  // the slant range; c = 0 at 90 degrees of tilt
   a.m.z = {range};
-  a.m.h = {h};
+  a.m.h = {s + x.bh};
   a.m.jacobian(0, kPos + 2) = 1.0 / a.c;
-  const V3 jt = cross3(rho, {-rm[0], -rm[1], h - rm[2]});
+  const V3 jt = cross3(rho, {-rm[0], -rm[1], s - rm[2]});
   for (std::size_t j = 0; j < 3; ++j) {
     a.m.jacobian(0, kAtt + j) = element(jt, j) / a.c;
   }
+  a.m.jacobian(0, kAltBias) = 1.0;
   a.m.r = {params.altimeter_sigma_m * params.altimeter_sigma_m};
   return a;
 }
 
-/// Zero-velocity pseudo-measurement (section 5.4).
-[[nodiscard]] Measurement<3> zupt(const Params& params, const State& x) noexcept {
-  Measurement<3> m;
-  m.h = x.v;
-  const double var = params.zupt_sigma_mps * params.zupt_sigma_mps;
-  for (std::size_t i = 0; i < 3; ++i) {
-    m.jacobian(i, kVel + i) = 1.0;
-    element(m.r, i) = var;
-  }
-  return m;
+/// r_b: the base center relative to the CoM, body frame (section 5.4).
+[[nodiscard]] V3 base_arm(const Params& params) noexcept {
+  return {0.0, 0.0, -params.com_height_above_base_m};
+}
+
+/// Zero-velocity pseudo-measurement (section 5.4): the base center is at rest, with the IMU rate
+/// `w_meas` of the fused epoch.
+[[nodiscard]] Measurement<3> zupt(const Params& params, const State& x,
+                                  const V3& w_meas) noexcept {
+  return point_velocity(x, w_meas, base_arm(params), {0.0, 0.0, 0.0},
+                        params.zupt_sigma_mps * params.zupt_sigma_mps);
 }
 
 /// Height of the base center above z = 0 (section 5.4).
@@ -557,8 +577,12 @@ std::optional<std::string> make_params(const VehicleConfig& vehicle, const SiteC
   p.velocity_sigma_mps = nav.alignment.velocity_sigma_mps;
   p.tilt_sigma_rad = nav.alignment.tilt_sigma_rad;
   p.yaw_sigma_rad = nav.alignment.yaw_sigma_rad;
+  p.gnss_bias_sigma_m = nav.alignment.gnss_bias_sigma_m.to_array();
+  p.altimeter_bias_sigma_m = nav.alignment.altimeter_bias_sigma_m;
   p.accel_bias_random_walk_mps2_rts = nav.process.accel_bias_random_walk_mps2_rts;
   p.gyro_bias_random_walk_radps_rts = nav.process.gyro_bias_random_walk_radps_rts;
+  p.gnss_bias_random_walk_m_rts = nav.process.gnss_bias_random_walk_m_rts;
+  p.altimeter_bias_random_walk_m_rts = nav.process.altimeter_bias_random_walk_m_rts;
   p.lag_frames = nav.fusion.lag_frames;
   p.max_gnss_latency_s = nav.fusion.max_gnss_latency_s;
   p.gnss_outage_degraded_s = nav.fusion.gnss_outage_degraded_s;
@@ -604,7 +628,7 @@ Frame make_frame(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta) n
 
 Vector<kNominalStates> State::vector() const noexcept {
   return nominal_vector(p[0], p[1], p[2], v[0], v[1], v[2], q[0], q[1], q[2], q[3], ba[0], ba[1],
-                        ba[2], bg[0], bg[1], bg[2]);
+                        ba[2], bg[0], bg[1], bg[2], bp[0], bp[1], bp[2], bh);
 }
 
 // --- The filter (sections 4 and 7) -------------------------------------------------------------
@@ -686,6 +710,7 @@ void NavFilter::initialize(const Frame& frame) noexcept {
   const double vel = p.velocity_sigma_mps * p.velocity_sigma_mps;
   const double ba = p.accel_bias_instability_mps2 * p.accel_bias_instability_mps2;
   const double bg = p.gyro_bias_instability_radps * p.gyro_bias_instability_radps;
+  // The 19 variances of section 7.2; every other entry is 0.
   p_ = Covariance{};
   for (std::size_t i = 0; i < 3; ++i) {
     const double s = element(p.position_sigma_m, i);
@@ -693,10 +718,13 @@ void NavFilter::initialize(const Frame& frame) noexcept {
     p_(kVel + i, kVel + i) = vel;
     p_(kAccelBias + i, kAccelBias + i) = ba;
     p_(kGyroBias + i, kGyroBias + i) = bg;
+    const double sb = element(p.gnss_bias_sigma_m, i);
+    p_(kGnssBias + i, kGnssBias + i) = sb * sb;
   }
   p_(kAtt, kAtt) = p.tilt_sigma_rad * p.tilt_sigma_rad;
   p_(kAtt + 1, kAtt + 1) = p.tilt_sigma_rad * p.tilt_sigma_rad;
   p_(kAtt + 2, kAtt + 2) = p.yaw_sigma_rad * p.yaw_sigma_rad;
+  p_(kAltBias, kAltBias) = p.altimeter_bias_sigma_m * p.altimeter_bias_sigma_m;
 
   fused_met_us_ = frame.met_us;
   init_met_us_ = frame.met_us;
@@ -781,27 +809,45 @@ void NavFilter::gnss_reset(const Epoch& e) noexcept {
   const V3 rr = multiply(r, ra);
   const V3 w{e.imu_w[0] - x_.bg[0], e.imu_w[1] - x_.bg[1], e.imu_w[2] - x_.bg[2]};
   const V3 rw = multiply(r, cross3(w, ra));
+  // Step 1: the fix less the lever arm and the estimated receiver bias.
   for (std::size_t i = 0; i < 3; ++i) {
-    element(x_.p, i) = element(e.gnss_position, i) - element(rr, i);
+    element(x_.p, i) = (element(e.gnss_position, i) - element(rr, i)) - element(x_.bp, i);
     element(x_.v, i) = element(e.gnss_velocity, i) - element(rw, i);
   }
-  for (std::size_t i = kPos; i < kVel + 3; ++i) {  // rows and columns of δp and δv
+  // Step 2: clear the rows and columns of δp and δv, against all 19 states.
+  for (std::size_t i = kPos; i < kVel + 3; ++i) {
     for (std::size_t j = 0; j < kErrorStates; ++j) {
       p_(i, j) = 0.0;
       p_(j, i) = 0.0;
     }
   }
+  // Step 3: the new position error is -δb_p minus the fix's noise. The position takes the bias's
+  // covariance, negated against every other state from δθ on, plus the fix's variance.
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = kAtt; j < kErrorStates; ++j) {
+      p_(kPos + i, j) = -p_(kGnssBias + i, j);
+      p_(j, kPos + i) = p_(kPos + i, j);
+    }
+  }
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t j = 0; j < 3; ++j) {
+      p_(kPos + i, kPos + j) = p_(kGnssBias + i, kGnssBias + j);
+    }
+    const double s = element(p.gnss_position_sigma_m, i);
+    p_(kPos + i, kPos + i) = p_(kGnssBias + i, kGnssBias + i) + (s * s);
+  }
+  // Step 4: the velocity variance of the fix.
   const double vel = p.gnss_velocity_sigma_mps * p.gnss_velocity_sigma_mps;
   for (std::size_t i = 0; i < 3; ++i) {
-    const double s = element(p.gnss_position_sigma_m, i);
-    p_(kPos + i, kPos + i) = s * s;
     p_(kVel + i, kVel + i) = vel;
   }
+  // Step 5: the attitude floor.
   const double floor = p.reset_attitude_sigma_rad * p.reset_attitude_sigma_rad;
   for (std::size_t i = kAtt; i < kAtt + 3; ++i) {
     // std::max(a, b) is (a < b) ? b : a: "if P_ii < floor, P_ii <- floor", NaN included.
     p_(i, i) = std::max(p_(i, i), floor);
   }
+  // Step 6.
   count(Counter::kNavResets);
   last_pos_time_us_ = e.gnss_time_us;
   invalid_ = true;
@@ -875,7 +921,7 @@ void NavFilter::fuse_oldest() noexcept {
   }
   if (e.zupt && base_height_m(p, x_) <= p.zupt_max_base_height_m &&
       norm3(x_.v) <= p.zupt_max_speed_mps) {
-    const bool accepted = update(x_, p_, zupt(p, x_), p.zupt_chi2);
+    const bool accepted = update(x_, p_, zupt(p, x_, e.imu_w), p.zupt_chi2);
     count(accepted ? Counter::kZuptAccepted : Counter::kZuptRejected);
   }
 }

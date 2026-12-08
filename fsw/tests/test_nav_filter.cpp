@@ -79,8 +79,12 @@ nav::Params params_from_json(const Json& j) {
   p.velocity_sigma_mps = j["velocity_sigma_mps"].as_double();
   p.tilt_sigma_rad = j["tilt_sigma_rad"].as_double();
   p.yaw_sigma_rad = j["yaw_sigma_rad"].as_double();
+  p.gnss_bias_sigma_m = vec3(j["gnss_bias_sigma_m"]);
+  p.altimeter_bias_sigma_m = j["altimeter_bias_sigma_m"].as_double();
   p.accel_bias_random_walk_mps2_rts = j["accel_bias_random_walk_mps2_rts"].as_double();
   p.gyro_bias_random_walk_radps_rts = j["gyro_bias_random_walk_radps_rts"].as_double();
+  p.gnss_bias_random_walk_m_rts = j["gnss_bias_random_walk_m_rts"].as_double();
+  p.altimeter_bias_random_walk_m_rts = j["altimeter_bias_random_walk_m_rts"].as_double();
   p.lag_frames = j["lag_frames"].as_int();
   p.max_gnss_latency_s = j["max_gnss_latency_s"].as_double();
   p.gnss_outage_degraded_s = j["gnss_outage_degraded_s"].as_double();
@@ -125,7 +129,7 @@ nav::Frame frame_from_json(const Json& j) {
 
 /// Error-state index of the sigma that scales nominal-state element i (section 8.3).
 std::size_t sigma_index(std::size_t i) {
-  return i < 6 ? i : i - 1;  // p, v: 0-5; b_a, b_g (10-15): 9-14
+  return i < 6 ? i : i - 1;  // p, v: 0-5; b_a, b_g, b_p (10-18): 9-17; b_h (19): 18
 }
 
 /// Section 8.3: equal values agree (infinities included) and a NaN never agrees (another NaN
@@ -379,7 +383,7 @@ struct ParamField {
   ParamMember member;
 };
 
-const std::array<ParamField, 41> kParamFields{{
+const std::array<ParamField, 45> kParamFields{{
     {"g0_mps2", "vehicle", "environment.g0_mps2", &nav::Params::g0_mps2},
     {"com_height_above_base_m", "vehicle", "geometry.com_height_above_base_m", &nav::Params::com_height_above_base_m},
     {"gyro_noise_density_radps_rthz", "vehicle", "sensors.imu.gyro_noise_density_radps_rthz", &nav::Params::gyro_noise_density_radps_rthz},
@@ -399,8 +403,12 @@ const std::array<ParamField, 41> kParamFields{{
     {"velocity_sigma_mps", "nav", "alignment.velocity_sigma_mps", &nav::Params::velocity_sigma_mps},
     {"tilt_sigma_rad", "nav", "alignment.tilt_sigma_rad", &nav::Params::tilt_sigma_rad},
     {"yaw_sigma_rad", "nav", "alignment.yaw_sigma_rad", &nav::Params::yaw_sigma_rad},
+    {"gnss_bias_sigma_m", "nav", "alignment.gnss_bias_sigma_m", &nav::Params::gnss_bias_sigma_m},
+    {"altimeter_bias_sigma_m", "nav", "alignment.altimeter_bias_sigma_m", &nav::Params::altimeter_bias_sigma_m},
     {"accel_bias_random_walk_mps2_rts", "nav", "process.accel_bias_random_walk_mps2_rts", &nav::Params::accel_bias_random_walk_mps2_rts},
     {"gyro_bias_random_walk_radps_rts", "nav", "process.gyro_bias_random_walk_radps_rts", &nav::Params::gyro_bias_random_walk_radps_rts},
+    {"gnss_bias_random_walk_m_rts", "nav", "process.gnss_bias_random_walk_m_rts", &nav::Params::gnss_bias_random_walk_m_rts},
+    {"altimeter_bias_random_walk_m_rts", "nav", "process.altimeter_bias_random_walk_m_rts", &nav::Params::altimeter_bias_random_walk_m_rts},
     {"lag_frames", "nav", "fusion.lag_frames", &nav::Params::lag_frames},
     {"max_gnss_latency_s", "nav", "fusion.max_gnss_latency_s", &nav::Params::max_gnss_latency_s},
     {"gnss_outage_degraded_s", "nav", "fusion.gnss_outage_degraded_s", &nav::Params::gnss_outage_degraded_s},
@@ -805,12 +813,17 @@ TEST(ReplayFiles, RecordLayoutMatchesSection10) {
   r.fused_met_us = 7;
   r.state.p = {1.5, 0.0, 0.0};
   r.state.bg = {0.0, 0.0, -2.0};
+  r.state.bp = {0.0, 5.0, 0.0};
+  r.state.bh = -6.0;
   r.covariance(0, 1) = 3.0;
   r.covariance(1, 0) = 3.0;
   r.covariance(14, 14) = 4.0;
+  r.covariance(15, 18) = 7.0;
+  r.covariance(18, 15) = 7.0;
+  r.covariance(18, 18) = 8.0;
   r.counts.at(10) = 0xA0B0C0D0U;
   const auto b = nav::encode_record(r);
-  ASSERT_EQ(b.size(), 1157U);
+  ASSERT_EQ(b.size(), 1749U);
   auto be = [&](std::size_t at, std::size_t n) {
     std::uint64_t v = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -822,11 +835,18 @@ TEST(ReplayFiles, RecordLayoutMatchesSection10) {
   EXPECT_EQ(be(8, 8), 42U);
   EXPECT_EQ(b.at(16), 3U);
   EXPECT_EQ(be(17, 8), 7U);
+  // The state: 20 numbers from byte 25; b_g[2] is number 15, b_p[1] 17 and b_h 19.
   EXPECT_EQ(std::bit_cast<double>(be(25, 8)), 1.5);
   EXPECT_EQ(std::bit_cast<double>(be(25 + (15 * 8), 8)), -2.0);
-  EXPECT_EQ(std::bit_cast<double>(be(153 + 8, 8)), 3.0);           // P01
-  EXPECT_EQ(std::bit_cast<double>(be(153 + (119 * 8), 8)), 4.0);   // P14,14
-  EXPECT_EQ(be(1113 + (10 * 4), 4), 0xA0B0C0D0U);
+  EXPECT_EQ(std::bit_cast<double>(be(25 + (17 * 8), 8)), 5.0);
+  EXPECT_EQ(std::bit_cast<double>(be(25 + (19 * 8), 8)), -6.0);
+  // The covariance: 190 numbers from byte 185, the upper triangle by rows.
+  EXPECT_EQ(std::bit_cast<double>(be(185 + 8, 8)), 3.0);           // P0,1
+  EXPECT_EQ(std::bit_cast<double>(be(185 + (175 * 8), 8)), 4.0);   // P14,14
+  EXPECT_EQ(std::bit_cast<double>(be(185 + (183 * 8), 8)), 7.0);   // P15,18
+  EXPECT_EQ(std::bit_cast<double>(be(185 + (189 * 8), 8)), 8.0);   // P18,18
+  // The counts from byte 1705.
+  EXPECT_EQ(be(1705 + (10 * 4), 4), 0xA0B0C0D0U);
 
   nav::NavOutputHeader h;
   h.sensor_log_hash = 1;
@@ -835,7 +855,7 @@ TEST(ReplayFiles, RecordLayoutMatchesSection10) {
   const auto hb = nav::encode_header(h);
   EXPECT_EQ(std::string(hb.begin(), hb.begin() + 5), "HSNAV");
   EXPECT_EQ(hb.at(5), 0U);
-  EXPECT_EQ(hb.at(9), 1U);   // format version
+  EXPECT_EQ(hb.at(9), 2U);   // format version
   EXPECT_EQ(hb.at(11), 1U);  // implementation: fsw C++
   EXPECT_EQ(hb.at(23), 1U);
   EXPECT_EQ(hb.at(47), 0xFFU);
@@ -936,7 +956,7 @@ TEST(ReplayTool, WritesOneRecordPerFrame) {
   EXPECT_FALSE(stats["warnings"][0].as_string().empty());
 
   const std::string bytes = read_text(out_path);
-  ASSERT_EQ(bytes.size(), 64U + (150U * 1157U));
+  ASSERT_EQ(bytes.size(), 64U + (150U * 1749U));
   EXPECT_EQ(bytes.substr(0, 5), "HSNAV");
   // Replaying in-process gives the same records.
   nav::SensorLog parsed;
@@ -945,7 +965,7 @@ TEST(ReplayTool, WritesOneRecordPerFrame) {
   for (std::size_t i = 0; i < parsed.frames.size(); ++i) {
     const auto rec = nav::encode_record(filter.step(parsed.frames.at(i)));
     const std::string want(rec.begin(), rec.end());
-    ASSERT_EQ(bytes.substr(64 + (i * 1157), 1157), want) << "record " << i;
+    ASSERT_EQ(bytes.substr(64 + (i * 1749), 1749), want) << "record " << i;
   }
   EXPECT_EQ(filter.record().status, NavStatus::kNominal);
 

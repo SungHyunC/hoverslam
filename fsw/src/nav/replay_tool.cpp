@@ -279,7 +279,7 @@ ExitCode run_replay(std::span<const std::string_view> args, std::ostream& out,
   std::vector<std::uint8_t> output(encoded_header.begin(), encoded_header.end());
   output.reserve(kReplayHeaderSize + (log.frames.size() * kNavRecordSize));
   stats.step_us.reserve(log.frames.size());
-  // The filter keeps 13 kB of fixed-size state; keep it off the stack.
+  // The filter keeps 15 kB of fixed-size state; keep it off the stack.
   const auto filter = std::make_unique<NavFilter>(params);
   std::optional<std::uint64_t> last_met;
   std::optional<std::uint64_t> first_nominal_us;

@@ -108,12 +108,13 @@ For each precision run the runner also reports, beyond `summary.json`:
 |---|---|---|---|
 | `sil-hover` | `hover.toml` + `hover_demo` sequence, seeds 1-10 | the simulator's verdict; nav flight check ([nav.md](nav.md) 11.2) | `sil-hover-report`, `sensor-logs-hover` |
 | `sil-precision` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-10; `precision_headwind.toml` and `precision_crosswind.toml`, seeds 1-3 and 6 | the simulator's verdict (TP-1 `landing_position_ok` and `precision_landing_ok` included), the mode and fault gate and the bounds of [`tools/sil/precision_bounds.toml`](../tools/sil/precision_bounds.toml); also prints the host fingerprint | `sil-precision-report` (results table, track plot, reports, summaries, logs, `events.csv`, `libm-fingerprint.txt`), `sensor-logs-precision` |
+| `sil-dispersed` | `hover_dispersed.toml` + `hover_demo` sequence, seeds 1-10, and seeds 1-3 with the `hover_hold30` sequence (30 s on the pad before LAUNCH) | the simulator's verdict; nav flight check, dispersed campaign, and the drift test ([nav.md](nav.md) 11.2) | `sil-dispersed-report`, `sensor-logs-dispersed` |
 | `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults in hover") | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
-| `nav-crosscheck` | six cells, {default, variant} configuration × {hover, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 18 precision and 22 faults-cell logs (21 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
+| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 22 faults-cell logs (21 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
 | `nav-crosscheck-summary` | | every cross-check cell passed; merges their summaries into one job summary | |
 
 All jobs run on the `ubuntu-26.04` runner image, pinned in `ci.yml` (see Determinism); a
-new job must use it too. The three sensor-log artifacts fail their upload when they hold no
+new job must use it too. The four sensor-log artifacts fail their upload when they hold no
 log, and the cross-check fails unless each cell finds the expected number of logs, so a
 SIL job that stops recording cannot shrink the cross-check unnoticed.
 
@@ -152,7 +153,8 @@ Every `sil-precision` run must, on top of the simulator's verdict:
   headwind 47 and 37 of 50, crosswind 37 and 46 of 50; it depends on the host's load) and
   no run raised any other fault or entered ABORT. At `--jobs 1` no run overruns. The results
   table reports overruns and the longest cycle;
-* stay within the four numeric bounds below.
+* stay within the numeric bounds below: the truth miss and the two touchdown speeds, and
+  the guidance-relative miss until #13 (ungated since: see "On the navigation filter").
 
 Every table must set every key, or name it in an `ungated` list with a comment saying why;
 a missing or unknown key, mode or fault name stops the campaign (exit 2). A non-finite
@@ -167,21 +169,21 @@ HOVER > DIVERT > TERMINAL_DESCENT > LANDED**. Margins over the worst run of that
 campaign: the guidance-relative miss and the touchdown speeds get worst × 1.2, rounded up
 to the next 0.05; the truth miss gets worst + 0.10 m, rounded up to the next 0.05 m and
 capped at the scenario's 1.0 m limit. A relative margin would pass the limit there: the
-truth miss is dominated by each seed's GNSS bias draw (σ 0.3 m per axis), which
-navigation does not estimate yet, so it is as large as the bias wherever guidance is good.
+truth miss was dominated by each seed's GNSS bias draw (σ 0.3 m per axis), which
+navigation did not estimate then, so it was as large as the bias wherever guidance was good.
 
 | Scenario (campaign) | Quantity | Worst in the campaign | Bound | CI seeds: worst |
 |---|---|---|---|---|
 | `precision_landing` (seeds 1-100) | truth miss | 0.841 m (seed 20) | 0.95 m | 0.796 m (seed 6) |
-| | guidance-relative miss | 0.231 m (seed 78) | 0.30 m | 0.207 m (seed 7) |
+| | guidance-relative miss | 0.231 m (seed 78) | 0.30 m, ungated since #13 | 0.207 m (seed 7) |
 | | touchdown down | 0.539 m/s (seed 58) | 0.65 m/s | 0.529 m/s (seed 2) |
 | | touchdown lateral | 0.178 m/s (seed 30) | 0.25 m/s | 0.171 m/s (seed 9) |
 | `precision_headwind` (seeds 1-50) | truth miss | 0.839 m (seed 20) | 0.95 m | 0.776 m (seed 6) |
-| | guidance-relative miss | 0.213 m (seed 7) | 0.30 m | 0.161 m (seed 6) |
+| | guidance-relative miss | 0.213 m (seed 7) | 0.30 m, ungated since #13 | 0.161 m (seed 6) |
 | | touchdown down | 0.531 m/s (seed 48) | 0.65 m/s | 0.529 m/s (seed 2) |
 | | touchdown lateral | 0.169 m/s (seed 9) | 0.25 m/s | 0.078 m/s (seed 6) |
 | `precision_crosswind` (seeds 1-50) | truth miss | 0.851 m (seed 20) | 1.0 m (the cap) | 0.766 m (seed 6) |
-| | guidance-relative miss | 0.264 m (seed 9) | 0.35 m | 0.173 m (seed 1) |
+| | guidance-relative miss | 0.264 m (seed 9) | 0.35 m, ungated since #13 | 0.173 m (seed 1) |
 | | touchdown down | 0.532 m/s (seed 21) | 0.65 m/s | 0.529 m/s (seed 2) |
 | | touchdown lateral | 0.178 m/s (seed 30) | 0.25 m/s | 0.080 m/s (seed 6) |
 
@@ -205,19 +207,33 @@ Landed on target: intact, within the vehicle's touchdown limits and inside the t
 
 **On the navigation filter (#13).** Since #13 fsw flies the navigation filter, not the
 stage-1 estimator, so every CI seed flies a new trajectory. The bounds above come from the
-stage-1 campaigns and are not re-derived for the filter (stage 2 integration, part B). On
-the development host all 18 CI runs on the filter pass the gate: HOVER > DIVERT >
-TERMINAL_DESCENT > LANDED, no ABORT, no fault but LOOP_OVERRUN, every event delivered. The
-worst of each bounded quantity, with the stage-1 value ("CI seeds: worst" above) in brackets:
+stage-1 campaigns and are not re-derived for the filter (stage 2 integration, part B).
+Since #16 the filter has 19 error states: it estimates each seed's GNSS bias on the launch
+pad (docs/nav.md 7.5), so the truth miss no longer follows the bias draw. The
+guidance-relative miss, |touchdown + GNSS bias − pad|, assumes the estimate carries the
+whole bias; on the filter it carries the bias estimate as well, so the three tables of
+`precision_bounds.toml` list `max_guidance_miss_m` as ungated, and part B replaces the
+quantity with |fsw's estimate in the first LANDED packet − pad|. On the development host
+all 18 CI runs on the 19-state filter pass the gate: HOVER > DIVERT > TERMINAL_DESCENT >
+LANDED, no ABORT, no fault, every event delivered. The worst of each quantity, with the
+15-state filter's and the stage-1 value ("CI seeds: worst" above) in brackets. "With `b_p`"
+is |touchdown + GNSS bias − `b_p` − pad|, with the filter's `b_p` at the touchdown tick from
+replaying the recorded sensors through `hs-fsw-nav-replay`: the miss guidance controls on
+the 19-state filter.
 
-| Scenario (CI seeds) | Truth miss | Guidance-relative miss | Touchdown down | Touchdown lateral |
-|---|---|---|---|---|
-| `precision_landing` (1-10) | 0.774 m, seed 6 (0.796) | 0.186 m, seed 9 (0.207) | 0.524 m/s, seed 2 (0.529) | 0.098 m/s, seed 3 (0.171) |
-| `precision_headwind` (1-3, 6) | 0.777 m, seed 6 (0.776) | 0.137 m, seed 6 (0.161) | 0.525 m/s, seed 2 (0.529) | 0.089 m/s, seed 3 (0.078) |
-| `precision_crosswind` (1-3, 6) | 0.760 m, seed 6 (0.766) | 0.122 m, seed 1 (0.173) | 0.524 m/s, seed 2 (0.529) | 0.051 m/s, seed 3 (0.080) |
+| Scenario (CI seeds) | Truth miss | Guidance-relative miss (ungated) | With `b_p` | Touchdown down | Touchdown lateral |
+|---|---|---|---|---|---|
+| `precision_landing` (1-10) | 0.166 m, seed 3 (0.774; 0.796) | 0.762 m, seed 9 (0.186; 0.207) | 0.251 m, seed 9 | 0.521 m/s, seed 5 (0.524; 0.529) | 0.082 m/s, seed 3 (0.098; 0.171) |
+| `precision_headwind` (1-3, 6) | 0.154 m, seed 6 (0.777; 0.776) | 0.646 m, seed 6 (0.137; 0.161) | 0.146 m, seed 6 | 0.525 m/s, seed 2 (0.525; 0.529) | 0.073 m/s, seed 3 (0.089; 0.078) |
+| `precision_crosswind` (1-3, 6) | 0.169 m, seed 3 (0.760; 0.766) | 0.664 m, seed 6 (0.122; 0.173) | 0.131 m, seed 6 | 0.525 m/s, seed 2 (0.524; 0.529) | 0.077 m/s, seed 3 (0.051; 0.080) |
 
-**Re-deriving.** After a change that moves the numbers on purpose (the navigation bias
-states will take the truth miss down), fly the campaigns again with the bounds, read the
+Gated as before, the guidance-relative miss would fail 10 of the 18 runs (0.49-0.76 m
+against 0.30 and 0.35 m) and nothing else would: it follows each seed's bias draw
+(0.07-0.74 m), while the filter's `b_p` is within 0.01-0.23 m of the draw at touchdown and
+the truth miss is 0.03-0.17 m.
+
+**Re-deriving.** After a change that moves the numbers on purpose (the 19-state filter is
+one: part B re-derives the bounds for it), fly the campaigns again with the bounds, read the
 worst cases from the table, apply the same margins and update `precision_bounds.toml`,
 this table and the `derivation` strings. A run that fails the mode or fault gate is a
 finding, not a bound to widen:

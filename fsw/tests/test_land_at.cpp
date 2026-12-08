@@ -391,12 +391,13 @@ TEST(LandAt, WindNoiseAndDispersionsLandOnThePad) {
   EXPECT_LT(percentile(misses, 1.0), 1.0);
 }
 
-/// A constant GNSS position bias is invisible to the filter (docs/nav.md 7.4): guidance puts
-/// the estimate on the pad, so the vehicle lands off the pad by the bias. Two bounds, as in
-/// docs/fsw/guidance.md: the guidance-relative miss (truth plus bias, minus the pad) is
-/// guidance's own error and is bounded tightly; the truth miss is bounded with margin over
-/// the SIL seeds (largest 0.83 m with the sim's 0.3 m per axis bias dispersion).
-TEST(LandAt, GnssBiasMovesTheTouchdownAndNothingElse) {
+/// A constant GNSS position bias is estimated on the launch pad (docs/nav.md 7.5): before
+/// launch the pad prior and the ZUPTs hold the position, so the fixes estimate b_p. Guidance
+/// puts the estimate on the pad, and the estimate is the truth plus the bias minus b_p, so the
+/// vehicle lands off the pad by b_p's error only. Four bounds, as in docs/fsw/guidance.md:
+/// b_p's horizontal error; the miss of the estimate (truth plus bias minus b_p, minus the pad),
+/// guidance's own error, bounded tightly per flight and in the median; and the truth miss.
+TEST(LandAt, GnssBiasIsEstimatedOnTheLaunchPad) {
   const std::array<Vec3, 4> biases{
       {{0.31, -0.53, 0.52}, {-0.6, 0.4, -0.3}, {0.15, 0.7, 0.0}, {-0.45, -0.45, 1.0}}};
   std::vector<double> guidance_misses;
@@ -407,16 +408,28 @@ TEST(LandAt, GnssBiasMovesTheTouchdownAndNothingElse) {
     o.wind_mps = Vec3{2.0, 1.0, 0.0};
     o.gnss_bias_m = biases[i];
     Rig rig(o);
-    const LandRun r = fly_land_at(rig, kTargetPad);
+    std::array<double, 3> bp{};  // the filter's b_p when fsw enters LANDED
+    bool landed = false;
+    const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+      if (!landed && g.fc->mode() == FlightMode::kLanded) {
+        bp = g.fc->estimator().record().state.bp;
+        landed = true;
+      }
+    });
     ASSERT_TRUE(r.landed);
+    ASSERT_TRUE(landed);
     const Vec3 p = rig.plant->position();
-    const double guidance_miss = std::hypot(p.x + biases[i].x - 40.0, p.y + biases[i].y - 30.0);
-    const double bias_h = std::hypot(biases[i].x, biases[i].y);
-    std::printf("[gnss bias %.2f m] truth miss %.2f m, guidance-relative miss %.2f m\n", bias_h,
-                r.miss_m, guidance_miss);
+    const Vec3& b = biases[i];
+    const double bp_error = std::hypot(bp[0] - b.x, bp[1] - b.y);
+    const double guidance_miss = std::hypot(p.x + b.x - bp[0] - 40.0, p.y + b.y - bp[1] - 30.0);
+    std::printf(
+        "[gnss bias %.2f m] b_p error %.2f m, truth miss %.2f m, guidance-relative miss %.2f m "
+        "(%.2f m without b_p)\n",
+        std::hypot(b.x, b.y), bp_error, r.miss_m, guidance_miss,
+        std::hypot(p.x + b.x - 40.0, p.y + b.y - 30.0));
+    EXPECT_LT(bp_error, 0.3);
     EXPECT_LT(guidance_miss, 0.3);
-    EXPECT_LT(r.miss_m, 1.2);
-    EXPECT_NEAR(r.miss_m, bias_h, 0.3);  // the truth miss is the bias
+    EXPECT_LT(r.miss_m, 0.4);
     guidance_misses.push_back(guidance_miss);
   }
   EXPECT_LT(percentile(guidance_misses, 0.5), 0.2);

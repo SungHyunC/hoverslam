@@ -642,37 +642,50 @@ settle on a later arrival (+1.93 s over four instead of +1.17 s; Re-plan, above)
 costs 1.4 kg and 0.3 s against the stage-1 flight; before the trim this flight took the
 +1.17 s sequence on the filter too (0.12 m, 92.4 kg, 20.7 s).
 
-**GNSS position bias.** A constant GNSS bias is invisible to the filter (docs/nav.md §7.4).
-Guidance puts the *estimate* on the pad, so the vehicle lands off the pad by the bias. Two
-numbers are therefore reported: the **guidance-relative miss** (truth base position plus the
-GNSS bias, minus the pad: guidance's own error) and the **truth miss** (from the pad
-centre), which navigation limits. `LandAt.GnssBiasMovesTheTouchdownAndNothingElse` flies
-four biases of 0.61–0.72 m: truth miss 0.61–0.82 m, guidance-relative miss 0.01–0.13 m. It
-bounds the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the truth miss
-at 1.2 m. A pad-survey correction of the GNSS fixes belongs to navigation and is not part
-of guidance.
+**GNSS position bias.** The filter estimates a constant GNSS bias `b_p` on the launch pad
+(docs/nav.md §7.5): before launch the pad prior and the ZUPTs hold the position, so the fixes
+estimate the bias. Guidance puts the *estimate* on the pad, and the estimate is the truth
+plus the bias minus `b_p`, so the vehicle lands off the pad by `b_p`'s error, not by the
+bias. Two numbers are reported: the **guidance-relative miss** (truth base position plus
+the GNSS bias minus `b_p`, minus the pad: guidance's own error) and the **truth miss**
+(from the pad centre), which navigation limits. `LandAt.GnssBiasIsEstimatedOnTheLaunchPad`
+flies four biases of 0.61–0.72 m and reads `b_p` when fsw enters LANDED: `b_p` error
+0.09–0.16 m, truth miss 0.06–0.25 m, guidance-relative miss 0.07–0.16 m. It bounds `b_p`'s
+error at 0.3 m, the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the
+truth miss at 0.4 m. The same formula without `b_p`, right for the 15-state filter, which
+did not estimate the bias, gives 0.43–0.65 m on these flights; on that filter the test's
+truth miss was 0.61–0.82 m and its guidance-relative miss 0.01–0.13 m. A bias and an error
+in the pad's survey are not separable (docs/nav.md §7.5).
 
 **SIL against hs-sim with turbulence and dispersions.** `hs-fsw` against main's `hs-sim`
 (stage-2 sim: Dryden turbulence, steady wind and every per-seed dispersion: mass, CoM, thrust
 bias and misalignment, throttle lag, sensor biases, **GNSS position bias 0.3 m per axis
 1σ**), afap pacing, 3 runs in parallel on the development host. Truth miss is the base
 centre at touchdown to the TP-1 centre (from the sim's truth, matching `summary.json`
-`landing.miss_distance_m` within 0.03 m); guidance-relative miss is |touchdown + GNSS bias −
-pad|, the part guidance controls. The rows on the filter were flown on this branch; the rows
-marked *stage-1 estimator* were flown on `main` before the filter replaced it.
+`landing.miss_distance_m` within 0.03 m). The guidance-relative miss is |touchdown + GNSS
+bias − pad|, the part guidance controls while the estimate carries the whole bias (the
+stage-1 estimator and the 15-state filter). The 19-state filter estimates the bias, so its
+rows give |touchdown + GNSS bias − `b_p` − pad|, with `b_p` at the touchdown tick from
+replaying the recorded sensors through `hs-fsw-nav-replay`, and the first form in brackets;
+`sil-precision` no longer bounds the first form (docs/sil.md). The rows on the filter were
+flown on this branch; the rows marked *stage-1 estimator* were flown on `main` before the
+filter replaced it.
 
 | Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
 |---|---|---|---|---|---|
-| **After** the trim, on the filter: `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.24 / 0.82 m | 0.11 / 0.19 m | 0.52 / 0.10 m/s | 90.6–95.3 kg |
-| **Before** the trim, on the filter: the same | 20/20 | 0.28 / 0.83 m | 0.09 / 0.27 m | 0.52 / 0.11 m/s | 90.5–94.8 kg |
+| **After** the trim, on the **19-state filter**: `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.11 / 0.17 m | 0.08 / 0.25 m (0.42 / 0.76 m) | 0.52 / 0.08 m/s | 90.5–95.1 kg |
+| **After** the trim, on the 15-state filter: the same | 20/20 | 0.24 / 0.82 m | 0.11 / 0.19 m | 0.52 / 0.10 m/s | 90.6–95.3 kg |
+| **Before** the trim, on the 15-state filter: the same | 20/20 | 0.28 / 0.83 m | 0.09 / 0.27 m | 0.52 / 0.11 m/s | 90.5–94.8 kg |
 | *Stage-1 estimator*, **after** the trim: the same | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
 | *Stage-1 estimator*, **before** the trim: the same | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
 | *Stage-1 estimator*, **before** the trim: the same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.36 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–95.6 kg |
-| **After** the trim, on the filter: the same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.36 / 0.76 m | 0.11 / 0.24 m | 0.53 / 0.12 m/s | 90.6–92.5 kg |
+| **After** the trim, on the **19-state filter**: the same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.07 / 0.17 m | 0.12 / 0.25 m (0.49 / 0.77 m) | 0.52 / 0.08 m/s | 90.8–92.6 kg |
+| **After** the trim, on the 15-state filter: the same crosswind | 10/10 | 0.36 / 0.76 m | 0.11 / 0.24 m | 0.53 / 0.12 m/s | 90.6–92.5 kg |
 | *Stage-1 estimator*, **after** the trim: the same crosswind | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
 | *Stage-1 estimator*, **before** the trim: the same crosswind | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
-| **After** the trim, on the filter: `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.36 / 0.74 m | 0.09 / 0.23 m | 0.52 / 0.06 m/s | 89.9–91.8 kg |
-| **Before** the trim, on the filter: the same | 10/10 | 0.30 / 0.80 m | 0.14 / 0.24 m | 0.52 / 0.06 m/s | 89.8–91.3 kg |
+| **After** the trim, on the **19-state filter**: `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.11 / 0.19 m | 0.08 / 0.21 m (0.45 / 0.80 m) | 0.52 / 0.06 m/s | 89.9–93.9 kg |
+| **After** the trim, on the 15-state filter: the same | 10/10 | 0.36 / 0.74 m | 0.09 / 0.23 m | 0.52 / 0.06 m/s | 89.9–91.8 kg |
+| **Before** the trim, on the 15-state filter: the same | 10/10 | 0.30 / 0.80 m | 0.14 / 0.24 m | 0.52 / 0.06 m/s | 89.8–91.3 kg |
 | *Stage-1 estimator*, **before** the trim: the same | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
 | *Stage-1 estimator*, **before** the trim: late divert, `precision_landing` with a 60 s hover and LAND_AT at T+55 s (958–979 kg), seeds 1–3 | 3/3 | 0.20 / 0.50 m | 0.10 / 0.13 m | 0.53 / 0.14 m/s | 77.2–80.8 kg (80–98 kg left) |
 | *Stage-1 estimator*, **before** the trim: the same, LAND_AT at T+60 s (939–960 kg) | 3/3 | 0.35 / 0.53 m | 0.10 / 0.19 m | 0.60 / 0.19 m/s | 75.1–80.6 kg (64–79 kg left) |
@@ -680,25 +693,35 @@ marked *stage-1 estimator* were flown on `main` before the filter replaced it.
 
 Each row says which estimator flew it and whether the gimbal trim was in (docs/fsw/README.md,
 "Gimbal trim", PR #14). The *stage-1 estimator* rows are `main` before the navigation
-filter: **after** the trim at `3aefc69`, **before** it at `2d43dc9`. The rows on the filter
-are this branch: **after** the trim since its rebase onto `3aefc69`, **before** it at the
-commit before the rebase. The headwind and late-divert rows were flown on the stage-1
-estimator before the trim only. On the filter the trim changes these campaigns within the
-seed-to-seed spread (the truth miss follows the GNSS bias; the guidance-relative maximum is
-0.19–0.24 m after against 0.24–0.27 m before).
+filter: **after** the trim at `3aefc69`, **before** it at `2d43dc9`. The rows on the
+15-state filter are this branch before #16: **after** the trim since its rebase onto
+`3aefc69`, **before** it at the commit before that rebase. The rows on the 19-state filter
+are this branch since its rebase onto `0e856d5` (#16). The headwind and late-divert rows were flown on the
+stage-1 estimator before the trim only. On the 15-state filter the trim changes these
+campaigns within the seed-to-seed spread (the truth miss follows the GNSS bias; the
+guidance-relative maximum is 0.19–0.24 m after against 0.24–0.27 m before). The 19-state
+filter takes the largest truth miss from 0.74–0.82 m to 0.17–0.19 m: the miss follows
+`b_p`'s error (at most 0.23 m) instead of the bias (up to 0.79 m). Its guidance-relative
+maximum, 0.21–0.25 m, is about the 15-state filter's.
 `LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` checks the trim through a divert's
 throttle range on the test plant (4.0 mrad needed, 3.5–4.2 mrad held at 8–18 kN). Every run
 flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and lands on TP-1 within the `vehicle.toml`
 touchdown limits (2.0 / 0.5 m/s); the divert's apex is 29.3–30.8 m (the 53 m ceiling is not
-reached). The truth miss follows the GNSS bias seed by seed.
+reached). On the stage-1 estimator and the 15-state filter the truth miss follows the GNSS
+bias seed by seed.
 (`hover_dispersed.toml` scores a landing on the launch pad, so the sim marks the
 `divert_demo` runs FAIL; they are scored here from truth.) The late diverts reach the
 reserve-intact landing without PROPELLANT_LOW; two of them touch down harder (Limits). The
-40 runs on the filter after the trim were flown while other work loaded the host (load
+40 runs on the 19-state filter were flown 4 at a time while other work kept the host at a
+load average of 5–6: no run had an overrun, and the slowest cycle was the first-plan cycle
+right after LAND_AT (DIVERT, 12 planner units, 2.4–3.6 ms) in 39 of them and an ASCENT
+cycle of 9.0 ms, a host stall, in the other. The cycle budget with the planner is measured
+on an idle host in docs/fsw/README.md. The 40 runs on the 15-state filter after the trim
+were flown while other work loaded the host (load
 average 10–25): 18 of them had 1–6 overruns, with slowest cycles of 3.2–30.1 ms, the
 first-plan cycle right after LAND_AT (DIVERT, 11–12 planner units) in 25 of the 40; those
-timings measure the host. In the 30 runs on the filter before the trim (host load average
-7–14) no run had an overrun; the
+timings measure the host. In the 30 runs on the 15-state filter before the trim (host load
+average 7–14) no run had an overrun; the
 slowest cycle was the first-plan cycle in 28 of them, 2.2–5.0 ms, and a LANDED cycle in the
 other two (2.9 and 6.2 ms). On the stage-1 estimator, on an idle development host, no run had an
 overrun and the slowest cycle of every divert run was that first-plan cycle, 2.1–3.7 ms;
@@ -747,9 +770,13 @@ docs/fsw/README.md.
   allows; the search does not reach it and reports CEILING | CONSTRAINT_CHECK. LAUNCH
   (at most 50 m) does not produce such states; LAND_AT at 52.5 m climbing at 1.0 m/s, or
   at 52.9 m climbing at 0.48 m/s, plans and lands on TP-1 (peak 53.2 m).
-* **GNSS bias.** The landing is as accurate as the position estimate: a constant GNSS
-  offset moves the touchdown by the offset. The truth miss in the SIL is the dispersion's
-  0.3 m per axis, not guidance.
+* **GNSS bias.** The landing is as accurate as the position estimate. The filter estimates a
+  constant GNSS bias on the launch pad (docs/nav.md §7.5), so the touchdown moves by that
+  estimate's error, 0.23 m at most in the SIL campaigns above, which is most of the truth
+  miss there. The estimate is no better than the pad's survey. In flight nothing else
+  measures horizontal position: part of a slow receiver drift goes into the position
+  estimate, and a horizontal jump is confirmed by a reset and goes into it whole
+  (docs/nav.md §7.4). The touchdown moves with the estimate.
 * **Re-plans cost propellant.** A re-plan that has to arrive later than the plan it replaces
   flies longer: the flown propellant is 10 % above the first plan in the closed-loop tests,
   and 19 % in the diagonal case above.

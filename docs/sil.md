@@ -126,7 +126,10 @@ after the build. The Python reference takes about 13 s per precision log locally
 twice that on CI, so one pass over all 28 logs took about 4 min on CI with 4 jobs (8 min
 for both passes in one job); split into four parallel cells,
 each takes 1.3-2.1 min (2.2 min with the summary job, against 8.3 min for the single
-job), and the whole CI run went from 11.0 to 4.5 min.
+job), and the whole CI run went from 11.0 to 4.5 min. Since #13 every cell also builds and
+runs fsw's C++ replay tool, and the two faults cells replay the 21 fault flights and the
+synthetic log: the six cells take 2.2-3.5 min each, and `sil-faults` takes 0.9 min with
+its build.
 
 ## Precision-landing bounds
 

@@ -1,0 +1,56 @@
+# Regression bounds of the sil-precision CI job (docs/sil.md, "Precision-landing
+# bounds"). One table per scenario, keyed by the scenario's [scenario] name;
+# tools/sil/hs_sil.py --bounds applies the table of the scenario it flies and
+# fails a run whose scenario has no table.
+#
+# On top of the simulator's verdict (vehicle intact, touchdown within the
+# vehicle.toml limits, landing_position_ok within TP-1's 3 m zone, and the
+# [pass.landing] score precision_landing_ok with its 1.0 m miss limit), every run
+# must:
+#   * be scored against TP-1 (target_pad_id);
+#   * end with fsw in LANDED (fsw_final_mode): HARD_IMPACT leaves fsw in ABORT
+#     and never LANDED (docs/icd.md section 7), so this rules it out;
+#   * stay within the four numeric bounds below.
+#
+# How each bound was set: from a local campaign of at least 50 seeds of the same
+# scenario, sequence and code (precision_landing seeds 1-100, each wind variant
+# seeds 1-50; commit 2d43dc9 + this change, 2026-12-08), with a stated margin
+# over the worst run:
+#   * guidance-relative miss and touchdown speeds: worst x 1.2, rounded up to
+#     the next 0.05;
+#   * truth miss: worst + 0.10 m, rounded up to the next 0.05 m and capped at the
+#     scenario's 1.0 m limit. A relative margin would pass the limit: the truth
+#     miss is dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
+#     navigation does not estimate yet.
+# The simulator is deterministic per seed (bit-identical summaries across reruns
+# and host loads), so the CI seeds give fixed numbers for given code; the bounds
+# catch regressions, not noise. Re-derive them after a change that moves the
+# numbers on purpose (the nav-bias and CoM-trim work will), with the commands in
+# docs/sil.md.
+
+[precision_landing]
+derivation = "seeds 1-100: worst truth miss 0.838 m (seeds 6 and 36), guidance-relative 0.271 m (seed 88), touchdown 0.539 m/s down (seed 58), 0.213 m/s lateral (seed 5)"
+target_pad_id = 2                    # TP-1
+fsw_final_mode = "LANDED"
+max_truth_miss_m = 0.95              # 0.838 + 0.10
+max_guidance_miss_m = 0.35           # 0.271 x 1.2 = 0.325
+max_touchdown_vertical_mps = 0.65    # 0.539 x 1.2 = 0.646
+max_touchdown_lateral_mps = 0.30     # 0.213 x 1.2 = 0.256
+
+[precision_headwind]
+derivation = "seeds 1-50: worst truth miss 0.879 m (seed 6), guidance-relative 0.302 m (seed 6), touchdown 0.531 m/s down (seed 21), 0.220 m/s lateral (seed 15)"
+target_pad_id = 2
+fsw_final_mode = "LANDED"
+max_truth_miss_m = 1.0               # 0.879 + 0.10 = 0.979
+max_guidance_miss_m = 0.40           # 0.302 x 1.2 = 0.362
+max_touchdown_vertical_mps = 0.65    # 0.531 x 1.2 = 0.638
+max_touchdown_lateral_mps = 0.30     # 0.220 x 1.2 = 0.263
+
+[precision_crosswind]
+derivation = "seeds 1-50: worst truth miss 0.852 m (seed 20), guidance-relative 0.223 m (seed 6), touchdown 0.532 m/s down (seed 21), 0.190 m/s lateral (seed 30)"
+target_pad_id = 2
+fsw_final_mode = "LANDED"
+max_truth_miss_m = 1.0               # 0.852 + 0.10 = 0.952
+max_guidance_miss_m = 0.30           # 0.223 x 1.2 = 0.267
+max_touchdown_vertical_mps = 0.65    # 0.532 x 1.2 = 0.638
+max_touchdown_lateral_mps = 0.25     # 0.190 x 1.2 = 0.228

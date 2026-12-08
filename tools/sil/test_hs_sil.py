@@ -171,6 +171,106 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(r["failures"], ["2 fsw overruns (limit 0)"])
 
 
+def precision_summary(**over: object) -> dict:
+    """A precision-landing summary: TP-1 at (40, 30), GNSS bias (0.3, -0.4)."""
+    s = summary()
+    s["scenario"] = "precision_landing"
+    s["landing"] = {
+        "target_pad_id": 2, "target_pad_name": "TP-1", "target_pad_position_m": [40.0, 30.0, 0.0],
+        "touchdown_position_m": [39.6, 30.5], "miss_distance_m": 0.6403, "scored": True, "ok": True,
+    }
+    s["dispersions"] = {"gnss_position_bias_m": [0.3, -0.4, 0.5]}
+    s.update(over)
+    return s
+
+
+class PrecisionBounds(unittest.TestCase):
+    spec = hs_sil.RunSpec(seed=3)
+    fsw = hs_sil.parse_fsw_output(FSW_STDOUT)
+    bounds = {"precision_landing": hs_sil.Bounds(
+        target_pad_id=2, fsw_final_mode="LANDED", max_truth_miss_m=0.95, max_guidance_miss_m=0.35,
+        max_touchdown_vertical_mps=0.65, max_touchdown_lateral_mps=0.30)}
+
+    def test_guidance_miss_adds_the_gnss_bias(self) -> None:
+        # (39.6 + 0.3 - 40, 30.5 - 0.4 - 30) = (-0.1, 0.1)
+        self.assertAlmostEqual(hs_sil.guidance_miss(precision_summary()), 0.14142, places=4)
+        self.assertAlmostEqual(hs_sil.guidance_miss(precision_summary(dispersions=None)), 0.6403, places=4)
+        self.assertIsNone(hs_sil.guidance_miss(summary()))
+
+    def test_within_bounds_passes(self) -> None:
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertTrue(r["pass"], r["failures"])
+        self.assertAlmostEqual(r["metrics"]["gnss_bias_horizontal_m"], 0.5)
+        self.assertTrue(r["metrics"]["landed_on_target"])
+
+    def test_each_bound_fails_the_run(self) -> None:
+        s = precision_summary()
+        s["landing"]["miss_distance_m"] = 0.97
+        s["landing"]["touchdown_position_m"] = [39.0, 30.5]
+        s["touchdown"] = dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31)
+        fsw = dict(self.fsw, final_mode="ABORT")
+        r = hs_sil.evaluate(self.spec, 0, 0, s, fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], [
+            "bounds: fsw final mode ABORT (expected LANDED)",
+            "bounds: truth miss 0.970 m > 0.95 m",
+            "bounds: guidance-relative miss 0.707 m > 0.35 m",
+            "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
+            "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
+        ])
+
+    def test_wrong_pad_and_unknown_scenario_fail(self) -> None:
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(scenario="hover"), self.fsw,
+                            hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: none for scenario 'hover'"])
+        s = precision_summary()
+        s["landing"]["target_pad_id"] = 1
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: not scored against pad 2 (pad 1, scored True)"])
+
+    def test_committed_bounds_file_covers_the_ci_scenarios(self) -> None:
+        bounds = hs_sil.load_bounds(REPO / "tools/sil/precision_bounds.toml")
+        for name in ("precision_landing", "precision_headwind", "precision_crosswind"):
+            with self.subTest(name=name):
+                self.assertEqual(hs_sil.scenario_name(REPO / f"sim/scenarios/{name}.toml"), name)
+                b = bounds[name]
+                self.assertEqual((b.target_pad_id, b.fsw_final_mode), (2, "LANDED"))
+                self.assertLessEqual(b.max_truth_miss_m, 1.0, "at most the scenario's precision limit")
+                self.assertLess(b.max_guidance_miss_m, b.max_truth_miss_m)
+
+    def test_unknown_bounds_key_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            hs_sil.Bounds.from_table("x", {"max_truth_mis_m": 1.0})
+
+    def test_truth_metrics_from_the_truth_log(self) -> None:
+        rows = ["tick,met_s,mass_kg,mode"]
+        rows += [f"{t},{t / 1000:.3f},{1150 - t / 1000:.3f},4" for t in range(13980, 14010, 10)]
+        rows += [f"{t},{t / 1000:.3f},{1150 - t / 1000 - (t - 14000) / 200:.3f},8" for t in range(14010, 30000, 10)]
+        rows += [f"{t},{t / 1000:.3f},1000.000,9" for t in range(30000, 34600, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "truth.csv"
+            f.write_text("\n".join(rows) + "\n")
+            m = hs_sil.truth_metrics(f, 34595)
+            self.assertAlmostEqual(m["land_at_met_s"], 14.0)
+            self.assertAlmostEqual(m["mass_at_land_at_kg"], 1136.0)
+            self.assertAlmostEqual(m["propellant_land_at_to_touchdown_kg"], 136.0)
+            self.assertAlmostEqual(m["land_at_to_touchdown_s"], 20.59)
+            self.assertAlmostEqual(m["terminal_descent_met_s"], 30.0)
+            self.assertEqual(hs_sil.truth_metrics(Path(tmp) / "missing.csv", 1), {})
+
+    def test_precision_report_columns(self) -> None:
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                            truth={"propellant_land_at_to_touchdown_kg": 91.04})
+        report = {
+            "config": {"scenario": "p.toml", "sequence": "q.toml", "jobs": 1, "max_overruns": None,
+                       "bounds": "tools/sil/precision_bounds.toml"},
+            "wall_time_s": 1.0, "aggregate": hs_sil.aggregate([r]), "runs": [r],
+        }
+        md = hs_sil.render_markdown(report)
+        self.assertIn("# SIL report", md)
+        self.assertIn("| 3 | PASS | TP-1 | 0.64 / 0.14 m | 0.51 / 0.03 m/s | 91.0 kg |", md)
+        self.assertIn("regression bounds in `tools/sil/precision_bounds.toml`", md)
+
+
 class AggregateAndReport(unittest.TestCase):
     def test_aggregate_and_markdown(self) -> None:
         fsw = hs_sil.parse_fsw_output(FSW_STDOUT)

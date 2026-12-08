@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import dataclasses
 import json
+import math
 import os
 import queue
 import re
@@ -71,10 +73,58 @@ class RunSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class Bounds:
+    """Regression bounds of one scenario (tools/sil/precision_bounds.toml, docs/sil.md).
+
+    Every field is optional; None leaves that quantity ungated.
+    """
+
+    target_pad_id: int | None = None  # the run must be scored against this pad
+    fsw_final_mode: str | None = None  # e.g. LANDED: HARD_IMPACT leaves fsw in ABORT
+    max_truth_miss_m: float | None = None  # landing.miss_distance_m
+    max_guidance_miss_m: float | None = None  # |touchdown + GNSS bias - pad|
+    max_touchdown_vertical_mps: float | None = None
+    max_touchdown_lateral_mps: float | None = None
+
+    @classmethod
+    def from_table(cls, name: str, table: dict[str, Any]) -> "Bounds":
+        fields = {f.name for f in dataclasses.fields(cls)}
+        unknown = sorted(set(table) - fields - {"derivation"})
+        if unknown:
+            raise ValueError(f"bounds for {name!r}: unknown keys {unknown}")
+        return cls(**{k: v for k, v in table.items() if k in fields})
+
+
+def load_bounds(path: Path) -> dict[str, Bounds]:
+    """Scenario name ([scenario] name) -> Bounds, from a TOML file of one table per scenario."""
+    import tomllib  # Python >= 3.11; only --bounds needs it
+
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return {name: Bounds.from_table(name, table) for name, table in data.items() if isinstance(table, dict)}
+
+
+def scenario_name(path: Path) -> str | None:
+    """[scenario] name of a scenario file (stdlib TOML when available, else a line scan)."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        return tomllib.loads(text).get("scenario", {}).get("name")
+    except ImportError:
+        m = re.search(r'^\[scenario\][^\[]*?^name\s*=\s*"([^"]*)"', text, re.M | re.S)
+        return m[1] if m else None
+
+
+@dataclasses.dataclass(frozen=True)
 class Criteria:
     """Campaign-level pass criteria on top of the simulator's own verdict."""
 
     max_overruns: int | None = None  # None: report overruns but do not fail on them
+    # Scenario name -> regression bounds. None: no bounds. A scenario missing
+    # from a given table fails the run, so a renamed scenario cannot go ungated.
+    bounds: dict[str, Bounds] | None = None
+    bounds_file: Path | None = None  # for the report only
+    command: str | None = None  # the command line that ran the campaign, for the report
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,6 +182,87 @@ def parse_fsw_output(text: str) -> dict[str, Any] | None:
     }
 
 
+def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]:
+    """LAND_AT-to-touchdown figures from the simulator's truth.csv (empty if it has none).
+
+    The LAND_AT time is the first row whose commanded mode is DIVERT (fsw accepted
+    the LAND_AT); the propellant is the mass at the row before it minus the mass at
+    the last row at or before the touchdown tick.
+    """
+    out: dict[str, Any] = {}
+    if not truth_csv.is_file():
+        return out
+    prev: dict[str, str] | None = None
+    land_at: dict[str, str] | None = None
+    terminal_met: float | None = None
+    at_touchdown: dict[str, str] | None = None
+    with truth_csv.open(newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            mode = int(row["mode"])
+            if land_at is None and mode == MODE_DIVERT:
+                land_at = prev or row
+            if terminal_met is None and mode == MODE_TERMINAL_DESCENT:
+                terminal_met = float(row["met_s"])
+            if touchdown_tick is not None and int(row["tick"]) <= touchdown_tick:
+                at_touchdown = row
+            prev = row
+    if land_at is not None:
+        out["land_at_met_s"] = float(land_at["met_s"])
+        out["mass_at_land_at_kg"] = float(land_at["mass_kg"])
+        if at_touchdown is not None and int(at_touchdown["tick"]) >= int(land_at["tick"]):
+            out["propellant_land_at_to_touchdown_kg"] = float(land_at["mass_kg"]) - float(at_touchdown["mass_kg"])
+            out["land_at_to_touchdown_s"] = float(at_touchdown["met_s"]) - float(land_at["met_s"])
+    if terminal_met is not None:
+        out["terminal_descent_met_s"] = terminal_met
+    return out
+
+
+# ActuatorCommand.mode values in truth.csv (interface/messages.toml FlightMode).
+MODE_DIVERT, MODE_TERMINAL_DESCENT = 8, 9
+
+
+def guidance_miss(summary: dict[str, Any]) -> float | None:
+    """|touchdown + GNSS horizontal bias - pad|: the miss guidance controls (docs/fsw/guidance.md).
+
+    Guidance puts the estimate on the pad; the estimate carries the GNSS bias, so
+    the truth touchdown is off by -bias. Without dispersions the bias is zero.
+    """
+    landing = summary.get("landing") or {}
+    td = landing.get("touchdown_position_m")
+    pad = landing.get("target_pad_position_m")
+    if td is None or pad is None:
+        return None
+    bias = ((summary.get("dispersions") or {}).get("gnss_position_bias_m")) or [0.0, 0.0, 0.0]
+    return math.hypot(td[0] + bias[0] - pad[0], td[1] + bias[1] - pad[1])
+
+
+def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
+    """Failure texts of one run against its scenario's bounds (a missing value fails)."""
+    failures: list[str] = []
+    if bounds.target_pad_id is not None:
+        if metrics.get("target_pad_id") != bounds.target_pad_id or metrics.get("landing_scored") is not True:
+            failures.append(
+                f"bounds: not scored against pad {bounds.target_pad_id} "
+                f"(pad {metrics.get('target_pad_id')}, scored {metrics.get('landing_scored')})"
+            )
+    if bounds.fsw_final_mode is not None and metrics.get("final_mode") != bounds.fsw_final_mode:
+        failures.append(f"bounds: fsw final mode {metrics.get('final_mode')} (expected {bounds.fsw_final_mode})")
+    for key, limit, label, unit in (
+        ("landing_miss_m", bounds.max_truth_miss_m, "truth miss", "m"),
+        ("guidance_miss_m", bounds.max_guidance_miss_m, "guidance-relative miss", "m"),
+        ("touchdown_vertical_mps", bounds.max_touchdown_vertical_mps, "touchdown vertical speed", "m/s"),
+        ("touchdown_lateral_mps", bounds.max_touchdown_lateral_mps, "touchdown lateral speed", "m/s"),
+    ):
+        if limit is None:
+            continue
+        value = metrics.get(key)
+        if value is None:
+            failures.append(f"bounds: no {label}")
+        elif value > limit:
+            failures.append(f"bounds: {label} {value:.3f} {unit} > {limit:g} {unit}")
+    return failures
+
+
 def evaluate(
     spec: RunSpec,
     sim_rc: int | None,
@@ -141,6 +272,7 @@ def evaluate(
     criteria: Criteria,
     sim_log_tail: str = "",
     fsw_log_tail: str = "",
+    truth: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score one run. Pure function of the collected outputs (unit tested).
 
@@ -185,8 +317,16 @@ def evaluate(
         whole = flight.get("hover_error_all") or {}
         td = summary.get("touchdown") or {}
         landing = summary.get("landing") or {}
+        bias = (summary.get("dispersions") or {}).get("gnss_position_bias_m")
         metrics.update(
             {
+                "scenario": summary.get("scenario"),
+                # Touched down intact within the vehicle.toml limits and the landing
+                # zone of the target pad; precision_ok adds the [pass.landing] score.
+                "landed_on_target": all(
+                    verdict.get(k) is True for k in ("vehicle_intact", "touchdown_ok", "landing_position_ok")
+                ),
+                "precision_ok": verdict.get("precision_landing_ok") is True,
                 "end": (summary.get("end") or {}).get("kind"),
                 "sim_time_s": summary.get("sim_time_s"),
                 "wall_time_s": summary.get("wall_time_s"),
@@ -205,6 +345,9 @@ def evaluate(
                 "target_pad_id": landing.get("target_pad_id"),
                 "target_pad_name": landing.get("target_pad_name"),
                 "landing_miss_m": landing.get("miss_distance_m"),
+                "guidance_miss_m": guidance_miss(summary),
+                "gnss_bias_horizontal_m": None if bias is None else math.hypot(bias[0], bias[1]),
+                "touchdown_position_m": landing.get("touchdown_position_m"),
                 "landing_scored": landing.get("scored"),
                 "landing_score_ok": landing.get("ok"),
                 "propellant_used_kg": summary.get("propellant_used_kg"),
@@ -214,10 +357,19 @@ def evaluate(
                 "max_round_trip_us": (summary.get("link") or {}).get("max_round_trip_us"),
             }
         )
+    if truth:
+        metrics.update(truth)
     if fsw is not None:
         metrics.update({k: v for k, v in fsw.items() if k != "exit_code"})
         if criteria.max_overruns is not None and fsw["overruns"] > criteria.max_overruns:
             failures.append(f"{fsw['overruns']} fsw overruns (limit {criteria.max_overruns})")
+    if criteria.bounds is not None and summary is not None:
+        name = summary.get("scenario")
+        bounds = criteria.bounds.get(name) if isinstance(name, str) else None
+        if bounds is None:
+            failures.append(f"bounds: none for scenario {name!r}")
+        else:
+            failures.extend(check_bounds(bounds, metrics))
 
     return {
         "name": spec.name,
@@ -247,8 +399,12 @@ AGGREGATES: tuple[tuple[str, str, str, str], ...] = (
     ("touchdown_lateral_mps", "Touchdown lateral speed", "m/s", "{:.3f}"),
     ("touchdown_tilt_deg", "Touchdown tilt", "deg", "{:.2f}"),
     ("touchdown_position_error_m", "Touchdown distance from pad", "m", "{:.3f}"),
-    ("landing_miss_m", "Miss distance from the target pad center", "m", "{:.3f}"),
+    ("landing_miss_m", "Miss distance from the target pad center (truth miss)", "m", "{:.3f}"),
+    ("guidance_miss_m", "Guidance-relative miss, |touchdown + GNSS bias - pad|", "m", "{:.3f}"),
+    ("gnss_bias_horizontal_m", "GNSS horizontal bias (dispersion draw)", "m", "{:.3f}"),
     ("propellant_used_kg", "Propellant used", "kg", "{:.1f}"),
+    ("propellant_land_at_to_touchdown_kg", "Propellant, LAND_AT to touchdown", "kg", "{:.1f}"),
+    ("land_at_to_touchdown_s", "LAND_AT to touchdown", "s", "{:.2f}"),
     ("exec_mean_us", "fsw cycle time, mean", "µs", "{:.1f}"),
     ("exec_p50_us", "fsw cycle time, p50 (bin upper bound)", "µs", "{:.0f}"),
     ("exec_p99_us", "fsw cycle time, p99 (bin upper bound)", "µs", "{:.0f}"),
@@ -279,8 +435,11 @@ def aggregate(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
+    precision = any(r["metrics"].get("guidance_miss_m") is not None and r["metrics"].get("landing_scored")
+                    for r in report["runs"])
+    bounds_file = report["config"].get("bounds")
     lines = [
-        "# SIL hover report",
+        "# SIL report" if precision else "# SIL hover report",
         "",
         f"**{agg['passed']} of {agg['runs']} runs passed.** "
         f"Scenario `{report['config']['scenario']}`, sequence `{report['config']['sequence']}`, "
@@ -292,26 +451,32 @@ def render_markdown(report: dict[str, Any]) -> str:
             if report.get("interrupted")
             else []
         ),
-        "| Seed | Result | Hover err settled max / RMS | Touchdown vertical / lateral | "
-        "Off pad | Propellant | fsw p50 / p99 / p99.9 / max | Overruns |",
+        *([f"Regression bounds from `{bounds_file}` (docs/sil.md).", ""] if bounds_file else []),
+        (
+            "| Seed | Result | Pad | Truth / guidance-relative miss | Touchdown vertical / lateral | "
+            "Propellant LAND_AT → touchdown | fsw p50 / p99 / p99.9 / max | Overruns |"
+            if precision
+            else "| Seed | Result | Hover err settled max / RMS | Touchdown vertical / lateral | "
+            "Off pad | Propellant | fsw p50 / p99 / p99.9 / max | Overruns |"
+        ),
         "|---|---|---|---|---|---|---|---|",
     ]
     for r in report["runs"]:
         m = r["metrics"]
-        lines.append(
-            "| {seed} | {res} | {he} | {td} | {pos} | {prop} | {ex} | {ov} |".format(
-                seed=r["seed"],
-                res="PASS" if r["pass"] else "**FAIL**: " + "; ".join(r["failures"]),
-                he=_pair(m, "hover_error_settled_max_m", "hover_error_settled_rms_m", "{:.3f}", "m"),
-                td=_pair(m, "touchdown_vertical_mps", "touchdown_lateral_mps", "{:.2f}", "m/s"),
-                pos=_one(m, "touchdown_position_error_m", "{:.2f}", "m"),
-                prop=_one(m, "propellant_used_kg", "{:.1f}", "kg"),
-                ex=" / ".join(_one(m, k, "{:.0f}", "") for k in ("exec_p50_us", "exec_p99_us", "exec_p999_us"))
-                + " / "
-                + _one(m, "exec_max_us", "{:.0f}", "µs"),
-                ov=_one(m, "overruns", "{:.0f}", ""),
-            )
-        )
+        ex = (" / ".join(_one(m, k, "{:.0f}", "") for k in ("exec_p50_us", "exec_p99_us", "exec_p999_us"))
+              + " / " + _one(m, "exec_max_us", "{:.0f}", "µs"))
+        res = "PASS" if r["pass"] else "**FAIL**: " + "; ".join(r["failures"])
+        td = _pair(m, "touchdown_vertical_mps", "touchdown_lateral_mps", "{:.2f}", "m/s")
+        ov = _one(m, "overruns", "{:.0f}", "")
+        if precision:
+            cells = (r["seed"], res, m.get("target_pad_name") or "n/a",
+                     _pair(m, "landing_miss_m", "guidance_miss_m", "{:.2f}", "m"), td,
+                     _one(m, "propellant_land_at_to_touchdown_kg", "{:.1f}", "kg"), ex, ov)
+        else:
+            cells = (r["seed"], res, _pair(m, "hover_error_settled_max_m", "hover_error_settled_rms_m", "{:.3f}", "m"),
+                     td, _one(m, "touchdown_position_error_m", "{:.2f}", "m"),
+                     _one(m, "propellant_used_kg", "{:.1f}", "kg"), ex, ov)
+        lines.append("| " + " | ".join(str(c) for c in cells) + " |")
     lines += ["", "## Over all runs", "", "| Metric | min | median | max |", "|---|---|---|---|"]
     for key, label, unit, fmt in AGGREGATES:
         s = agg["stats"].get(key)
@@ -330,6 +495,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             f", and at most {report['config']['max_overruns']} fsw overruns."
             if report["config"]["max_overruns"] is not None
             else ". fsw overruns are reported, not scored: in afap SIL they measure the host."
+        )
+        + (
+            f" Each run is also held to its scenario's regression bounds in `{bounds_file}`."
+            if bounds_file
+            else ""
         ),
         "fsw cycle-time percentiles are upper bounds of 1 µs histogram bins, measured by "
         "hs-fsw from SensorFrame receipt to ActuatorCommand sent.",
@@ -533,10 +703,14 @@ def fly(
             procs.stop(fsw_proc)
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None
     fsw = parse_fsw_output((run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace"))
+    truth = None
+    if summary is not None:
+        truth = truth_metrics(sim_out / "truth.csv", (summary.get("touchdown") or {}).get("tick"))
     result = evaluate(
         spec, sim_rc, fsw_rc, summary, fsw, criteria,
         sim_log_tail=_last_line(run_dir / "sim.log") if sim_rc not in (0, None) else "",
         fsw_log_tail=_last_line(run_dir / "fsw.log") if fsw_rc not in (0, None) else "",
+        truth=truth,
     )
     result["port_base"] = port_base
     result["dir"] = str(run_dir)
@@ -632,6 +806,11 @@ def run_campaign(
             "jobs": jobs,
             "timeout_s": timeout_s,
             "max_overruns": criteria.max_overruns,
+            "bounds": None if criteria.bounds is None else str(criteria.bounds_file or ""),
+            "bounds_table": None if criteria.bounds is None else {
+                k: dataclasses.asdict(v) for k, v in criteria.bounds.items()
+            },
+            "command": criteria.command,
         },
         "host": {"platform": sys.platform, "cpus": os.cpu_count()},
         "interrupted": interrupted,
@@ -681,6 +860,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port-base", type=int, default=41000, help="port base of slot 0 (default: 41000)")
     p.add_argument("--timeout", type=float, default=120.0, help="wall-clock limit per run [s] (default: 120)")
     p.add_argument("--max-overruns", type=int, default=None, help="fail a run with more fsw overruns than this")
+    p.add_argument(
+        "--bounds",
+        type=Path,
+        default=None,
+        help="regression bounds per scenario name, e.g. tools/sil/precision_bounds.toml (docs/sil.md)",
+    )
     p.add_argument("--sim-arg", action="append", default=[], help="extra hs-sim argument (repeatable)")
     p.add_argument("--fsw-arg", action="append", default=[], help="extra hs-fsw argument (repeatable)")
     p.add_argument(
@@ -692,7 +877,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    args = _build_parser().parse_args(None if argv is None else list(argv))
+    argv_list = sys.argv[1:] if argv is None else list(argv)
+    args = _build_parser().parse_args(argv_list)
     try:
         seeds = parse_seeds(args.seeds)
     except ValueError as e:
@@ -721,11 +907,26 @@ def main(argv: Iterable[str] | None = None) -> int:
         fsw_config=args.fsw_config,
         record_sensors=args.record_sensors,
     )
+    bounds = None
+    if args.bounds is not None:
+        try:
+            bounds = load_bounds(args.bounds)
+        except (OSError, ValueError, TypeError, ImportError) as e:
+            print(f"hs-sil: bad --bounds {args.bounds}: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        name = scenario_name(args.scenario)
+        if name not in bounds:
+            print(f"hs-sil: {args.bounds} has no bounds for scenario {name!r}", file=sys.stderr)
+            return EXIT_USAGE
     specs = [RunSpec(seed=s, sim_args=tuple(args.sim_arg), fsw_args=tuple(args.fsw_arg)) for s in seeds]
     args.out.mkdir(parents=True, exist_ok=True)
     _remove_stale_runs(args.out, specs)
+    criteria = Criteria(
+        args.max_overruns, bounds=bounds, bounds_file=args.bounds,
+        command=os.environ.get("HS_SIL_COMMAND") or shlex.join(["tools/sil/hs_sil.py", *argv_list]),
+    )
     report = run_campaign_interruptible(
-        specs, tools, args.out, args.jobs, args.port_base, args.timeout, Criteria(args.max_overruns)
+        specs, tools, args.out, args.jobs, args.port_base, args.timeout, criteria
     )
     (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md = render_markdown(report)

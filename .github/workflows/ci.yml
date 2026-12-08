@@ -157,6 +157,85 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Stage-2 precision landing (docs/sil.md): LAND_AT TP-1 from a hover over LP-1,
+  # flown by hs-fsw against hs-sim. Every run must pass the simulator's verdict
+  # (landing_position_ok and precision_landing_ok on TP-1 included), end with fsw
+  # in LANDED (no HARD_IMPACT) and stay within the regression bounds of
+  # tools/sil/precision_bounds.toml, which say how each bound was derived. The
+  # sim is deterministic per seed, so these seeds give fixed numbers for given
+  # code. Overruns are reported, not gated: they measure the runner. Each
+  # campaign step runs even if an earlier one failed, and the sensor logs go to
+  # the nav cross-check (the divert excites the variant pass's lever arms).
+  sil-precision:
+    name: sil-precision (LAND_AT TP-1, 10 seeds + head/crosswind, bounds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw and hs-sim, fly precision_landing seeds 1-10 (steady 2.2 m/s, Dryden W20 7.7 m/s)
+        run: |
+          scripts/sil.sh --scenario sim/scenarios/precision_landing.toml \
+            --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml \
+            --seeds 1-10 --jobs 4 --out out/sil-precision/precision_landing --record-sensors
+      - name: precision_headwind seeds 1-3 and 6 (6 m/s against the divert, W20 6 m/s)
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/sil.sh --no-build --scenario sim/scenarios/precision_headwind.toml \
+            --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml \
+            --seeds 1-3,6 --jobs 4 --out out/sil-precision/precision_headwind --record-sensors
+      - name: precision_crosswind seeds 1-3 and 6 (6 m/s across the divert, W20 6 m/s)
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/sil.sh --no-build --scenario sim/scenarios/precision_crosswind.toml \
+            --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml \
+            --seeds 1-3,6 --jobs 4 --out out/sil-precision/precision_crosswind --record-sensors
+      - name: Results table and track plot
+        if: ${{ !cancelled() }}
+        run: |
+          dirs=()
+          for s in precision_landing precision_headwind precision_crosswind; do
+            if [ -f "out/sil-precision/$s/report.json" ]; then dirs+=("out/sil-precision/$s"); fi
+          done
+          python3 tools/sil/stage2_table.py "${dirs[@]}" --out out/sil-precision/table.md
+          python3 tools/sil/plot_tracks.py out/sil-precision/precision_landing --out out/sil-precision/tracks.svg
+      - name: Report in the job summary
+        if: always()
+        run: |
+          if [ -f out/sil-precision/table.md ]; then
+            { echo "# SIL precision landing"; echo; cat out/sil-precision/table.md; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          for f in out/sil-precision/*/report.md; do
+            if [ -f "$f" ]; then { echo; cat "$f"; } >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-precision-report
+          path: |
+            out/sil-precision/table.md
+            out/sil-precision/tracks.svg
+            out/sil-precision/*/report.json
+            out/sil-precision/*/report.md
+            out/sil-precision/*/seed-*/sim/summary.json
+            out/sil-precision/*/seed-*/*.log
+            out/sil-precision/*/seed-*/commands.txt
+          if-no-files-found: warn
+      - name: Upload the sensor logs (nav cross-check input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensor-logs-precision
+          path: out/sil-precision/*/seed-*/sim/sensors.hssens
+          if-no-files-found: warn
+          retention-days: 14
+
   # Every navigation filter implementation on the same recorded sensor streams,
   # compared frame by frame (docs/nav.md sections 8.3 and 10.3). The logs come
   # from the SIL jobs: to cross-check another scenario, upload its logs from its
@@ -168,7 +247,7 @@ jobs:
   # reach the Jacobian terms and config keys the first pass cannot.
   nav-crosscheck:
     name: nav cross-check (Python reference vs Rust, docs/nav.md 8.3)
-    needs: [sil-hover]
+    needs: [sil-hover, sil-precision]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

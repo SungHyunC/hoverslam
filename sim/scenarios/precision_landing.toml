@@ -48,8 +48,9 @@ model = "dryden"                    # "none" or "dryden" (MIL-F-8785C, low-altit
 w20_mps = 7.7                       # [m/s] wind speed at 20 ft: MIL-F-8785C "light" (7.7), "moderate" 15.4, "severe" 23.2
 # Deliberate stress level: light turbulence is defined for W20 = 7.7 m/s, three
 # times the 2.24 m/s steady wind above (sigma_u about 1.4 m/s at 20 m against a
-# 2.24 m/s mean). It is harsher than the mean wind implies on purpose; a sweep over
-# mean wind with a matching W20 belongs to the stage-3 integration campaigns.
+# 2.24 m/s mean). It is harsher than the mean wind implies on purpose. The wind
+# variants (precision_headwind.toml, precision_crosswind.toml) and the wind sweep
+# (tools/sil/wind_sweep.py, docs/sil.md) match W20 to the mean wind instead.
 min_airspeed_mps = 1.0              # [m/s] floor of the advection speed (Taylor hypothesis)
 
 [sensors]

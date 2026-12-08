@@ -1,0 +1,115 @@
+# Stage-2 precision landing in a steady 6 m/s crosswind: the precision_landing
+# mission (launch from LP-1, climb to 20 m, LAND_AT TP-1 at T+14 s) with the wind
+# across the divert. The divert runs along (40, 30) m / 50 m = (0.8, 0.6); the
+# wind blows to its right, 6 * (0.6, -0.8) = (3.6, -4.8) m/s.
+#
+# Dryden turbulence only (no Gauss-Markov gusts), with W20 matched to the mean
+# wind as MIL-F-8785C defines it, instead of precision_landing.toml's deliberately
+# harsh light-turbulence W20 of 7.7 m/s on a 2.24 m/s wind.
+#
+# hs-sim --scenario sim/scenarios/precision_crosswind.toml --standalone --seed 7
+# scripts/sil.sh --scenario sim/scenarios/precision_crosswind.toml \
+#   --sequence config/sequences/precision_landing.toml --seeds 1-3
+#
+# Everything except [scenario] and [wind] is precision_landing.toml's; keep the
+# two in step (docs/sil.md). Flown in CI by the sil-precision job with the
+# regression bounds of tools/sil/precision_bounds.toml.
+
+[scenario]
+name = "precision_crosswind"
+description = "precision_landing with a steady 6 m/s crosswind on the divert, Dryden W20 = 6 m/s"
+seed = 1
+duration_s = 120.0                  # [s] hard limit; normally ends 2 s after landing
+settle_time_s = 2.0                 # [s] landed and settled this long ends the run
+
+[mission]
+arm_met_s = 1.0                     # [s]
+launch_met_s = 2.0                  # [s]
+target_altitude_m = 20.0            # [m] base height above the pad
+hover_duration_s = 30.0             # [s] long enough that LAND_AT always comes first
+target_pad_id = 2                   # [-] TP-1 (config/site.toml)
+land_at_met_s = 14.0                # [s] LAND_AT 2 (in HOVER, about 3 s after reaching 20 m)
+climb_rate_mps = 3.0                # [m/s] built-in controller only
+descent_rate_mps = 2.0              # [m/s] built-in controller only
+final_descent_rate_mps = 0.6        # [m/s] built-in controller only
+final_descent_height_m = 3.0        # [m]   built-in controller only
+divert_speed_mps = 4.0              # [m/s] built-in controller only
+terminal_gate_radius_m = 0.3        # [m]   built-in controller only
+
+[initial]
+on_pad = true                       # rest on the legs of LP-1 in static equilibrium
+
+[wind]
+steady_mps = [3.6, -4.8, 0.0]      # [m/s] world E, N, U: 6 m/s across the divert, to its right
+gust_sigma_mps = [0.0, 0.0, 0.0]    # [m/s] off: Dryden below is the only gust model
+gust_time_constant_s = 2.0          # [s]
+
+[wind.turbulence]
+model = "dryden"                    # MIL-F-8785C, low-altitude form
+w20_mps = 6.0                       # [m/s] = the mean wind speed above (MIL-F-8785C: W20 is the mean wind at 20 ft;
+                                    # the steady wind here does not vary with height), so sigma_w = 0.6 m/s and
+                                    # sigma_u about 1.1 m/s at 20 m
+min_airspeed_mps = 1.0              # [m/s] floor of the advection speed (Taylor hypothesis)
+
+[sensors]
+noise_scale = 1.0                   # [-] 0 = perfect sensors
+
+[sensors.imu]
+accel_bias_random_walk_mps2_rts = 1.0e-5   # [m/s^2/sqrt(s)]
+gyro_bias_random_walk_radps_rts = 1.0e-6   # [rad/s/sqrt(s)]
+
+[sensors.gnss]
+latency_s = 0.05                    # [s] measurement to availability
+first_fix_s = 0.0                   # [s]
+
+[sensors.gimbal_resolver]
+sigma_rad = 1.0e-4                  # [rad]
+
+[contact]
+leg_count = 4
+stiffness_npm = 3.0e5               # [N/m] per leg
+damping_nspm = 1.5e4                # [N s/m] per leg
+friction_damping_nspm = 2.0e4       # [N s/m] per leg
+friction_coefficient = 0.8          # [-]
+max_compression_m = 0.15            # [m] gear failure beyond this
+tip_over_tilt_rad = 0.4363323129985824  # [rad] 25 deg
+
+[limits]
+max_horizontal_distance_m = 200.0   # [m] from the launch pad
+max_altitude_m = 200.0              # [m]
+
+[output]
+truth_log_hz = 100                  # [Hz] must divide 1000; 0 disables truth.csv
+
+[pass]
+hover_settle_s = 2.0                # [s] ignore the start of HOVER
+max_hover_altitude_error_m = 0.5    # [m] (LAND_AT ends the hover: only the error counts)
+# max_landing_position_error_m defaults to the target pad's landing_zone_radius_m (3 m for TP-1).
+require_landing = true
+
+[pass.landing]
+max_miss_distance_m = 1.0           # [m] base center from the TP-1 center
+# max_vertical_speed_mps, max_lateral_speed_mps and max_tilt_rad default to
+# [landing] in config/vehicle.toml.
+min_propellant_remaining_kg = 20.0  # [kg]
+
+[standalone]
+controller = "builtin"              # "builtin" or "script"
+
+[lockstep]
+transport_delay_ticks = 0           # [tick] extra actuator delay (ICD 6.2)
+
+[dispersions]
+enabled = true
+dry_mass_kg = { sigma = 8.0, bound = 24.0 }                      # [kg] 1 % of 800 kg
+propellant_kg = { sigma = 4.0, bound = 12.0 }                    # [kg] 1 % of 400 kg
+com_offset_lateral_m = { sigma = 0.01, bound = 0.03 }            # [m] per body axis x, y
+com_offset_axial_m = { sigma = 0.03, bound = 0.09 }              # [m] along body +z
+thrust_bias_fraction = { sigma = 0.01, bound = 0.03 }            # [-] of the thrust
+thrust_misalignment_rad = { sigma = 0.0017, bound = 0.0052 }     # [rad] per axis
+throttle_time_constant_fraction = { dist = "uniform", bound = 0.2 }  # [-] of 0.1 s
+gnss_position_bias_horizontal_m = { sigma = 0.3, bound = 0.9 }   # [m] per axis E, N
+gnss_position_bias_vertical_m = { sigma = 0.5, bound = 1.5 }     # [m]
+altimeter_bias_m = { sigma = 0.02, bound = 0.06 }                # [m]
+chamber_pressure_bias_pa = { sigma = 1.0e4, bound = 3.0e4 }      # [Pa] 0.5 % of full scale
+gimbal_resolver_bias_rad = { sigma = 5.0e-4, bound = 1.5e-3 }    # [rad] per axis

@@ -105,8 +105,10 @@ clamped to the model's range 10 ft ≤ h ≤ 1000 ft:
   a 2.24 m/s steady wind. That is a deliberate stress level: 8785C ties
   light turbulence to a 7.7 m/s wind at 20 ft, so `σ_u ≈ 1.4 m/s` is harsher
   than the mean wind alone implies. They turn the Gauss-Markov gusts off
-  (`gust_sigma_mps = 0`) so only one gust model acts. A sweep over mean wind
-  with a matching W20 belongs to the stage-3 campaigns.
+  (`gust_sigma_mps = 0`) so only one gust model acts. The precision-landing
+  wind variants (`precision_headwind.toml`, `precision_crosswind.toml`) and the
+  wind-envelope sweep (`tools/sil/wind_sweep.py`) set W20 to the mean wind
+  instead ([docs/sil.md](../sil.md)).
 * Axes: u along the horizontal steady-wind direction (world +x if it is
   calm), v horizontal to its left, w up.
 * Spatial to temporal frequency by Taylor's frozen-turbulence hypothesis,

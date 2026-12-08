@@ -173,11 +173,11 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner | 20 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner and stage-2 campaign tools | 39 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 48, including 6 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
-| Navigation cross-check | Python reference vs Rust on the 10 SIL flights and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
-| End to end | 10 SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` |
+| Navigation cross-check | Python reference vs Rust on the 28 SIL flights (hover and precision landing) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
+| End to end | 10 SIL hover flights; 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
 [sim/README.md](sim/README.md), [ground/README.md](ground/README.md).
@@ -201,7 +201,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | [`ground/`](ground) | Ground station, Rust (`hs-ground`), and the web dashboard in `ground/web` |
 | [`interface/`](interface) | `messages.toml`, generated golden vectors, the navigation reference vector |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
-| [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`, Python standard library) |
+| [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`), precision-landing bounds, results table, wind sweep and track plot (Python standard library); [`tools/demo-gif/`](tools/demo-gif) the dashboard demo GIF ([docs/sil.md](docs/sil.md)) |
 | [`tools/nav/`](tools/nav) | Python reference of the navigation filter, its reference vector generator, the flight check and the cross-check driver |
 | [`crates/hs-nav/`](crates/hs-nav), [`tools/nav-replay/`](tools/nav-replay) | Rust navigation filter; `hs-nav-replay` and `hs-nav-compare` for the cross-check |
 | [`crates/hs-site/`](crates/hs-site), [`crates/hs-sensorlog/`](crates/hs-sensorlog) | Site config reader; sensor replay log and nav output formats |
@@ -247,6 +247,16 @@ partial report marks them; the exit code is then 130.
 Every concurrent run gets its own UDP port slot, and `--sim-arg`/`--fsw-arg` pass options
 through to each run, which is the hook for stage 3 dispersions and fault injection
 (`python3 tools/sil/hs_sil.py --help`).
+
+**Stage-2 precision landings** (the `sil-precision` CI job), the regression bounds, the
+results table, the wind-envelope sweep, the track plot and the dashboard demo GIF:
+[docs/sil.md](docs/sil.md).
+
+```sh
+scripts/sil.sh --scenario sim/scenarios/precision_landing.toml \
+  --sequence config/sequences/precision_landing.toml \
+  --bounds tools/sil/precision_bounds.toml --seeds 1-10 --jobs 4 --out out/sil-precision
+```
 
 **Live demo** with the dashboard: [docs/demo.md](docs/demo.md).
 

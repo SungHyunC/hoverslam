@@ -114,6 +114,7 @@ void CascadedEstimator::reset() noexcept {
   mass_kg_ = 0.0;
   model_force_ = Vec3{0.0, 0.0, vehicle_.g0_mps2};
   model_alpha_bias_ = Vec3{};
+  gimbal_bias_rad_ = {0.0, 0.0};
   recovery_s_ = 0.0;
   gates_ = GateStats{};
 }
@@ -227,7 +228,8 @@ void CascadedEstimator::propagate_model(const msgs::SensorFrame& frame, double d
   // that torque predict the body rate; the GNSS-derived acceleration then corrects attitude,
   // rate and a constant angular-acceleration bias (unknown torques such as a CoM offset)
   // through a third-order observer with all poles at -1/kModelObserverT.
-  if (state_.imu_outage_cycles == 0) {
+  const bool outage_start = state_.imu_outage_cycles == 0;
+  if (outage_start) {
     model_alpha_bias_ = Vec3{};
   }
   ++state_.imu_outage_cycles;
@@ -239,11 +241,22 @@ void CascadedEstimator::propagate_model(const msgs::SensorFrame& frame, double d
     if (!is_finite(gimbal)) {
       gimbal = Vec3{};
     }
-    const Vec3 dir{std::sin(gimbal.y) * std::cos(gimbal.x), -std::sin(gimbal.x),
-                   std::cos(gimbal.y) * std::cos(gimbal.x)};
-    const Vec3 thrust = dir * thrust_n_;
+    const auto thrust_at = [this](const Vec3& g) {
+      const Vec3 dir{std::sin(g.y) * std::cos(g.x), -std::sin(g.x), std::cos(g.y) * std::cos(g.x)};
+      return dir * thrust_n_;
+    };
+    const Vec3 thrust = thrust_at(gimbal);
     const Vec3 torque = cross(vehicle_.gimbal_point_body_m, thrust);
     const Vec3 inertia = vehicle_.inertia_at(mass_kg_);
+    if (outage_start) {
+      // The torque of the angle bias the attitude controller has learned (a CoM offset, a
+      // thrust misalignment), which the model does not otherwise know: r_z T beta / I.
+      const Vec3 beta{std::get<0>(gimbal_bias_rad_), std::get<1>(gimbal_bias_rad_), 0.0};
+      const Vec3 offset = cross(vehicle_.gimbal_point_body_m, thrust_at(gimbal + beta)) - torque;
+      if (is_finite(offset)) {
+        model_alpha_bias_ = Vec3{offset.x / inertia.x, offset.y / inertia.y, 0.0};
+      }
+    }
     const Vec3 iw{inertia.x * w.x, inertia.y * w.y, inertia.z * w.z};
     const Vec3 net = torque - cross(w, iw);
     w += (Vec3{net.x / inertia.x, net.y / inertia.y, net.z / inertia.z} + model_alpha_bias_) * dt_s;

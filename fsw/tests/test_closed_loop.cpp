@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -560,6 +561,77 @@ TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
     EXPECT_EQ(std::count(r.modes.begin(), r.modes.end(), FlightMode::kAbort), 1);
     EXPECT_TRUE(fc.estimator().on_backup());
     expect_no_backup_rejections(fc);
+  }
+}
+
+// The backup's IMU-free model starts its angular-acceleration bias from the learned trim
+// (CascadedEstimator::set_gimbal_bias). Without that, a 10 mm CoM offset (the dispersion's 1
+// sigma) made every IMU loss in HOVER or DESCENT a hard landing 15-21 m off the pad.
+TEST_F(ClosedLoop, ImuLossWithA10mmCoMOffsetLandsOnThePad) {
+  for (const auto& [phase, mode, after_s] :
+       {std::tuple{"H+2", FlightMode::kHover, 2.0}, std::tuple{"D+3", FlightMode::kDescent, 3.0}}) {
+    for (const std::uint64_t seed : {1U, 2U, 3U}) {
+      SCOPED_TRACE(phase);
+      SCOPED_TRACE(seed);
+      PlantOptions options;
+      options.noise = true;
+      options.seed = seed;
+      options.com_offset_m = Vec3{0.010, 0.0, 0.0};
+      Plant plant(vehicle, options);
+      FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                        testing::repo_site());
+      const FlightMode loss_mode = mode;
+      const double loss_after_s = after_s;
+      const CycleHook lose = [loss_mode, loss_after_s](Plant& p, const FlightComputer& f) {
+        if (f.mode() == loss_mode && p.time_s() - f.modes().mode_entry_met_s() >= loss_after_s) {
+          p.set_imu_valid(false);
+        }
+      };
+      const FlightResult r = fly(plant, fc, 20.0, 120.0, {}, lose);
+      print(phase, r);
+      ASSERT_TRUE(plant.touched_down());
+      EXPECT_TRUE(fc.faults().active(msgs::FaultCode::kImuInvalid));
+      EXPECT_TRUE(r.landed);
+      EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+      // Measured 0.21-0.64 m off the pad and up to 0.25 m/s lateral (without the seed:
+      // 15-21 m and 3-5 m/s).
+      EXPECT_LT(r.touchdown_offset_m, 1.5);
+      EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
+    }
+  }
+}
+
+// IMU loss with a lateral CoM offset (docs/fsw/README.md, "IMU loss with a lateral CoM
+// offset"): the offset along body x, the IMU lost for good 2 s into HOVER or 3 s into DESCENT.
+// The study behind the table there; run with --gtest_also_run_disabled_tests.
+TEST_F(ClosedLoop, DISABLED_ImuLossCoMOffsetStudy) {
+  for (const auto& [phase, mode, after_s] :
+       {std::tuple{"H+2", FlightMode::kHover, 2.0}, std::tuple{"D+3", FlightMode::kDescent, 3.0}}) {
+    for (const double offset_mm : {0.0, 5.0, 10.0, 15.0, 20.0}) {
+      for (const std::uint64_t seed : {1U, 2U, 3U}) {
+        PlantOptions options;
+        options.noise = true;
+        options.seed = seed;
+        options.com_offset_m = Vec3{offset_mm * 1e-3, 0.0, 0.0};
+        Plant plant(vehicle, options);
+        FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                          testing::repo_site());
+        const FlightMode loss_mode = mode;
+        const double loss_after_s = after_s;
+        const CycleHook lose = [loss_mode, loss_after_s](Plant& p, const FlightComputer& f) {
+          if (f.mode() == loss_mode && p.time_s() - f.modes().mode_entry_met_s() >= loss_after_s) {
+            p.set_imu_valid(false);
+          }
+        };
+        const FlightResult r = fly(plant, fc, 20.0, 120.0, {}, lose);
+        std::printf(
+            "[imu loss %s, %2.0f mm, seed %d] touched down %d, LANDED %d, HARD_IMPACT %d, "
+            "touchdown %.2f m/s vertical %.2f m/s lateral, %.2f m off the pad, max tilt %.1f deg\n",
+            phase, offset_mm, static_cast<int>(seed), plant.touched_down() ? 1 : 0,
+            r.landed ? 1 : 0, count_info(r, msgs::InfoCode::kHardImpact), r.touchdown_vz_mps,
+            r.touchdown_lateral_mps, r.touchdown_offset_m, r.max_tilt_rad * 180.0 / M_PI);
+      }
+    }
   }
 }
 

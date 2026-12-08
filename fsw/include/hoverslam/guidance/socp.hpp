@@ -98,6 +98,11 @@ class SocpSolver {
   static constexpr int kRefinementPasses = 2;
   /// Smallest Cholesky pivot, relative to the largest diagonal entry of the normal matrix.
   static constexpr double kPivotFloor = 1e-15;
+  /// A step that multiplies the primal or dual residual by more than this has lost accuracy.
+  /// Kept steps grow a residual by 0.95x at the median and 15x at the 99th percentile; at
+  /// 100x a kept step cannot take a residual at feas_tol past the planner's 1e-5 dual
+  /// acceptance (pdg_planner.cpp pins kBlowUp * feas_tol below it).
+  static constexpr double kBlowUp = 1e2;
 
   SocpSolver() noexcept = default;
 
@@ -283,6 +288,12 @@ class SocpSolver {
       return status_;
     }
 
+    // The iterate before the step, to fall back on if the step loses accuracy.
+    std::copy_n(x_.begin(), n_, prev_x_.begin());
+    std::copy_n(s_.begin(), m_, prev_s_.begin());
+    std::copy_n(z_.begin(), m_, prev_z_.begin());
+    const double pres_before = pres_;
+    const double dres_before = dres_;
     for (std::size_t j = 0; j < n_; ++j) {
       element(x_, j) += step * element(dx_, j);
     }
@@ -290,11 +301,25 @@ class SocpSolver {
       element(s_, i) += step * element(ds_, i);
       element(z_, i) += step * element(dz_, i);
     }
-    if (!finite(x_.data(), n_) || !finite(s_.data(), m_) || !finite(z_.data(), m_)) {
+    bool lost = !finite(x_.data(), n_) || !finite(s_.data(), m_) || !finite(z_.data(), m_);
+    if (!lost) {
+      update_residuals();
+      // In exact arithmetic a step never increases the residuals (they shrink by
+      // 1 - step (1 - sigma)); a step that multiplies one by more than kBlowUp has lost
+      // accuracy (an ill-conditioned system next to the optimum).
+      lost = !(pres_ <= kBlowUp * std::max(pres_before, settings_.feas_tol)) ||
+             !(dres_ <= kBlowUp * std::max(dres_before, settings_.feas_tol)) ||
+             !std::isfinite(gap_);
+    }
+    if (lost) {
+      // Keep the last iterate, so the caller can still use it if it is accurate enough.
+      std::copy_n(prev_x_.begin(), n_, x_.begin());
+      std::copy_n(prev_s_.begin(), m_, s_.begin());
+      std::copy_n(prev_z_.begin(), m_, z_.begin());
+      update_residuals();
       status_ = SocpStatus::kNumericalError;
       return status_;
     }
-    update_residuals();
     if (converged()) {
       status_ = SocpStatus::kOptimal;
     } else if (iterations_ >= settings_.max_iterations) {
@@ -840,6 +865,9 @@ class SocpSolver {
   std::array<double, MaxVars> x_{};
   std::array<double, MaxRows> s_{};
   std::array<double, MaxRows> z_{};
+  std::array<double, MaxVars> prev_x_{};  ///< The iterate before the last step.
+  std::array<double, MaxRows> prev_s_{};
+  std::array<double, MaxRows> prev_z_{};
   std::array<double, MaxVars> rx_{};
   std::array<double, MaxRows> rz_{};
   std::array<double, MaxRows> wdiag_{};

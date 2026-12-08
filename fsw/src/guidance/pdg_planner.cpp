@@ -17,9 +17,17 @@ namespace {
 constexpr double kInf = std::numeric_limits<double>::infinity();
 /// Golden ratio conjugate, (sqrt(5) - 1) / 2.
 constexpr double kPhi = 0.6180339887498949;
-/// A solve that hit the iteration limit is still used if it is this close to optimal.
+/// A solve that hit the iteration limit or a numerical error is still used if it is this
+/// close to optimal. The dual residual only measures optimality (every plan's constraints are
+/// checked on the trajectory itself, classify()), and next to the optimum it can stall just
+/// above 1e-6 while the primal residual and the gap are at 1e-11 and below.
 constexpr double kAcceptResidual = 1e-6;
+constexpr double kAcceptDualResidual = 1e-5;
 constexpr double kAcceptRelGap = 1e-4;
+// A step the solver keeps (it grew no residual more than kBlowUp-fold, from at least
+// feas_tol) must not by itself take a converging solve past the dual acceptance.
+static_assert(PdgSolver::kBlowUp * SocpSettings{}.feas_tol < kAcceptDualResidual,
+              "a kept step could push the dual residual past the acceptance");
 /// Time-of-flight bracket around the minimum-time estimate t_est:
 /// [kBracketLow t_est, kBracketHigh t_est + kBracketHighOffsetS].
 constexpr double kBracketLow = 0.7;
@@ -96,6 +104,7 @@ void PdgPlanner::start_request(const PdgInput& input, double t0_s, bool tf_ok) n
   search_min_tf_ = 0.0;
   stage_ = Stage::kGolden;
   anchor_tf_ = 0.0;
+  window_ = false;
   probes_ = 0;
   probe_index_ = 0;
   below_cone_ = false;
@@ -143,6 +152,7 @@ void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo
   const bool tf_ok = std::isfinite(tf_lo_s) && std::isfinite(tf_hi_s) && tf_lo_s > 0.0 &&
                      tf_hi_s >= tf_lo_s && std::isfinite(anchor_tf_s) && anchor_tf_s >= 0.0;
   start_request(input, t0_s, tf_ok);
+  window_ = true;
   const int total = std::clamp(evaluations, 1, settings_.golden_evaluations);
   const bool anchored = anchor_tf_s > 0.0 && total >= 2;
   max_evals_ = anchored ? total - 1 : total;
@@ -162,6 +172,7 @@ void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo
 
 bool PdgPlanner::step(int max_units) noexcept {
   last_units_ = 0;
+  last_start_units_ = 0;
   while (phase_ != Phase::kIdle) {
     if (phase_ == Phase::kFinish) {
       complete();
@@ -173,6 +184,7 @@ bool PdgPlanner::step(int max_units) noexcept {
     ++last_units_;
     ++units_;
     if (phase_ == Phase::kStartSolve) {
+      ++last_start_units_;
       begin_solve(tf_eval_);
     } else {
       const bool worked = solver_.status() == SocpStatus::kRunning;
@@ -257,8 +269,8 @@ void PdgPlanner::finish_solve() noexcept {
     // The iterate is kept as long as it is close to optimal.
     const double pc = solver_.primal_cost();
     const double rel_gap = solver_.gap() / std::max(std::abs(pc), 1e-9);
-    if (solver_.primal_residual() < kAcceptResidual && solver_.dual_residual() < kAcceptResidual &&
-        rel_gap < kAcceptRelGap) {
+    if (solver_.primal_residual() < kAcceptResidual &&
+        solver_.dual_residual() < kAcceptDualResidual && rel_gap < kAcceptRelGap) {
       cost = pc;
     }
   }
@@ -353,8 +365,11 @@ bool PdgPlanner::next_probe() noexcept {
 
 void PdgPlanner::next_evaluation() noexcept {
   // Keep the bracket around the lower of the two interior points (ties keep the shorter
-  // time of flight, which is the cheaper direction for a hovering vehicle).
-  if (fc_ <= fd_) {
+  // time of flight, which is the cheaper direction for a hovering vehicle). In a window search
+  // (a re-plan) a failed solve at the shorter point (no cost) keeps the shorter side too: the
+  // failure is no evidence that arriving later is cheaper, and moving the bracket on it made
+  // a re-plan arrive up to 0.8 s later than it needed to (docs/fsw/guidance.md, "Re-plan").
+  if (fc_ <= fd_ || (window_ && !std::isfinite(fc_))) {
     b_ = d_;
     d_ = c_;
     fd_ = fc_;

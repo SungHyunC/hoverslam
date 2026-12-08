@@ -1027,6 +1027,38 @@ TEST(LandAt, ImuLossInDivertOrTerminalDescentAborts) {
   }
 }
 
+// IMU loss 3 s into TERMINAL_DESCENT with a lateral CoM offset along body x (docs/fsw/README.md,
+// "IMU loss with a lateral CoM offset"); the study behind the table there. Run with
+// --gtest_also_run_disabled_tests.
+TEST(LandAt, DISABLED_ImuLossCoMOffsetStudy) {
+  for (const double offset_mm : {0.0, 5.0, 10.0, 15.0, 20.0}) {
+    for (const std::uint64_t seed : {1U, 2U, 3U}) {
+      PlantOptions o;
+      o.noise = true;
+      o.seed = seed;
+      o.wind_mps = Vec3{2.0, 1.0, 0.0};
+      o.com_offset_m = Vec3{offset_mm * 1e-3, 0.0, 0.0};
+      Rig rig(o);
+      double terminal_s = -1.0;
+      const LandRun r = fly_land_at(rig, kTargetPad, [&terminal_s](Rig& g) {
+        if (g.fc->mode() == FlightMode::kTerminalDescent && terminal_s < 0.0) {
+          terminal_s = g.t();
+        }
+        if (terminal_s >= 0.0 && g.t() - terminal_s >= 3.0) {
+          g.frame.imu_valid = false;
+        }
+      });
+      const double miss_m =
+          std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
+      std::printf(
+          "[imu loss TD+3, %2.0f mm, seed %d] LANDED %d, HARD_IMPACT %d, touchdown %.2f m/s "
+          "vertical %.2f m/s lateral, %.2f m from TP-1\n",
+          offset_mm, static_cast<int>(seed), r.landed ? 1 : 0, r.hard_impact ? 1 : 0,
+          r.touchdown_vz_mps, r.touchdown_lat_mps, miss_m);
+    }
+  }
+}
+
 TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
   // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).
@@ -1040,6 +1072,11 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The losses are timed from the TERMINAL_DESCENT entry of the same flight without a loss
   // (test plant, seed 3, wind (2, 1) m/s), so each case stays in its phase when the divert's
   // duration changes.
+  // The +3 s case depends on the plan family the divert flies. With this planner it lands
+  // about 0.3 m from TP-1, but a planner that takes the later family (TERMINAL_DESCENT 0.8 s
+  // later, the vehicle still braking at the loss) has been seen to end it in HARD_IMPACT. A
+  // failure here with a changed touchdown lateral speed is a plan-family change before it is
+  // an estimator regression: check the divert's gate arrival first.
   PlantOptions o;
   o.noise = true;
   o.seed = 3;
@@ -1083,10 +1120,10 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
         std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
     const std::string_view phase = msgs::to_string(x.phase);
     std::printf("[imu loss] TERMINAL_DESCENT %+.0f s (LAND_AT + %.1f s, in %.*s): %s, %.2f m "
-                "from TP-1\n",
+                "from TP-1, touchdown %.2f m/s lateral\n",
                 x.from_terminal_s, terminal_after_s + x.from_terminal_s,
                 static_cast<int>(phase.size()), phase.data(), hard ? "HARD_IMPACT" : "LANDED",
-                miss_m);
+                miss_m, rig.plant->touchdown_lateral());
     EXPECT_EQ(hard, x.hard_impact) << x.from_terminal_s;
     if (!x.hard_impact) {
       EXPECT_LT(miss_m, 1.0) << x.from_terminal_s;

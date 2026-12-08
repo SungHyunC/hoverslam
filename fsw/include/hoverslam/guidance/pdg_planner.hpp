@@ -79,7 +79,9 @@ class PdgPlanner {
   /// `evaluations` solves (at least 1; 1 solves at tf_lo_s). Used by re-plans, which may
   /// arrive later than the plan they replace when the vehicle lags it. With `anchor_tf_s` > 0
   /// the first solve is at that time of flight (a re-plan's time left), and the search uses
-  /// the remaining solves. No upward probes: a rejected re-plan keeps the active plan.
+  /// the remaining solves. No upward probes: a rejected re-plan keeps the active plan. When
+  /// the solve at the shorter interior point fails (no usable iterate), the search keeps the
+  /// shorter side: a failure is no evidence that the later arrival is cheaper.
   void request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
                       int evaluations, double anchor_tf_s = 0.0) noexcept;
   /// Units a window request with `evaluations` solves can take at most.
@@ -100,6 +102,10 @@ class PdgPlanner {
   [[nodiscard]] const PdgSearchSettings& settings() const noexcept { return settings_; }
   /// Work units done in the last step() call.
   [[nodiscard]] int last_step_units() const noexcept { return last_units_; }
+  /// Of those, the units that started a solve (problem build and the solver's initial
+  /// point); the others were interior-point iterations. The two kinds differ in cost, and
+  /// the timing test bounds each.
+  [[nodiscard]] int last_step_start_units() const noexcept { return last_start_units_; }
 
   /// Time-of-flight search bracket for `input` (exposed for tests and the docs).
   [[nodiscard]] std::array<double, 2> bracket(const PdgInput& input) const noexcept;
@@ -158,6 +164,7 @@ class PdgPlanner {
   int iterations_ = 0;
   int units_ = 0;
   int last_units_ = 0;
+  int last_start_units_ = 0;
   std::uint32_t next_id_ = 1;
 
   Phase phase_ = Phase::kIdle;
@@ -167,6 +174,7 @@ class PdgPlanner {
   bool below_cone_ = false;
   bool eval_is_c_ = true;
   bool best_converged_ = false;
+  bool window_ = false;  ///< The request is a window search (a re-plan).
 };
 
 }  // namespace hoverslam::guidance

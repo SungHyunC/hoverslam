@@ -18,6 +18,7 @@
 // The flight computer picks the source every cycle with select(); state() is the picked one.
 // No heap allocation and no exceptions after construction.
 
+#include <array>
 #include <cstdint>
 
 #include "hoverslam/config.hpp"
@@ -56,6 +57,11 @@ class NavEstimator {
   /// Whether IMU_INVALID is active, for the backup's gates (CascadedEstimator::set_imu_lost).
   /// Call before update().
   void set_imu_lost(bool lost) noexcept { backup_.set_imu_lost(lost); }
+  /// The attitude controller's gimbal-angle bias, for the backup's IMU-free model
+  /// (CascadedEstimator::set_gimbal_bias). Call before update().
+  void set_gimbal_bias(const std::array<double, 2>& beta_rad) noexcept {
+    backup_.set_gimbal_bias(beta_rad);
+  }
   /// Picks the source of state(): the backup if `backup` is true or the filter is not usable.
   /// Returns true if the source changed.
   bool select(bool backup) noexcept;

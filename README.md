@@ -144,12 +144,11 @@ The first five rows are `report.md`; the airborne tilt is the largest `tilt_rad`
 run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover (seeds 1 to 10, no CoM
 offset, on the 15-state filter) the trim changes the flight metrics by at most 0.0015 in their units: at
 the precision shown, only seed 6's touchdown lateral speed, from 0.009 to 0.010 m/s (on the
-stage-1 estimator none changed). A known limit,
-with and without the trim: after an IMU loss with a lateral CoM offset of 10 mm or more the
-vehicle does not land on the test plant, and at 5–7 mm only some flights land
-(docs/fsw/README.md, "IMU loss with a lateral CoM offset"). The held trim is never worse
-than a centred gimbal there; the fix belongs to the backup estimator, which flies the
-descent without the IMU.
+stage-1 estimator none changed). After an IMU loss with a lateral CoM offset, the backup
+estimator's IMU-free model starts from the torque of the learned trim: on the test plant a
+loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands in all 45 flights with offsets up to 20 mm, where
+before it landed hard from 5 or 10 mm on
+(docs/fsw/README.md, "IMU loss with a lateral CoM offset").
 
 **Stage-2 precision landing** (LAUNCH from LP-1, LAND_AT TP-1 50 m away, in turbulence
 with every dispersion): `scripts/sil.sh --seeds 1-20 --scenario
@@ -271,7 +270,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 290 CTest cases (2 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 315 CTest cases (5 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |

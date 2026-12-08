@@ -92,6 +92,24 @@ the altimeter samples and 99.7 % of the GNSS fixes it could fuse accepted. A run
 the stated bounds fails CI. Because yaw is unobservable, hs-sim refuses a scenario whose on-pad yaw differs
 from `alignment.initial_yaw_rad` in `config/nav.toml` (docs/nav.md section 7.5).
 
+**Rust navigation filter, cross-checked on the same flights.** The `nav cross-check` job
+replays each recorded sensor stream, and the reference vector's, with the reference
+filter and the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
+compares them frame by frame (docs/nav.md sections 8.3 and 10.3): on all 10 flights
+(3919 to 3923 frames each) and the vector (1049 frames) every record is bit-identical,
+so the largest normalized difference is 0 against a limit of 1e-9. A second pass
+replays the same logs with a variant configuration
+([`tools/nav/testdata/variant`](tools/nav/testdata/variant): off-axis lever arms, every
+value distinct, gates that reject some measurements of every kind), which exercises the
+terms the repository's configuration leaves at zero; it is bit-identical too. Two
+deliberate bugs that the first pass cannot see, a wrong sign in the altimeter's
+lever-arm Jacobian and a ZUPT gate that reads the GNSS velocity threshold, fail the
+second pass on 11 of 11 and 10 of 11 logs. Both replay tools also refuse the five
+malformed logs of [`tools/nav/testdata/conformance`](tools/nav/testdata/conformance) and
+read its truncated one as 7 frames. The Rust filter takes 10 µs per frame on average (p99 21 µs)
+on the development PC, so a 39 s flight replays in 0.05 s; the Python reference takes
+about 4 ms per frame.
+
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
 and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover error
 0.048 m max, touchdown 0.51 m/s, 0.07 m from the pad), commands acked in 7.2 ms and
@@ -108,6 +126,9 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner | 20 | `python3 -m unittest discover -s tools/sil` |
+| Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
+| Navigation reference, flight check, replay tools and cross-check (Python) | 48, including 6 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
+| Navigation cross-check | Python reference vs Rust on the 10 SIL flights and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
 | End to end | 10 SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
@@ -133,7 +154,8 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | [`interface/`](interface) | `messages.toml`, generated golden vectors, the navigation reference vector |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
 | [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`, Python standard library) |
-| [`tools/nav/`](tools/nav) | Python reference of the navigation filter and its reference vector generator |
+| [`tools/nav/`](tools/nav) | Python reference of the navigation filter, its reference vector generator, the flight check and the cross-check driver |
+| [`crates/hs-nav/`](crates/hs-nav), [`tools/nav-replay/`](tools/nav-replay) | Rust navigation filter; `hs-nav-replay` and `hs-nav-compare` for the cross-check |
 | [`crates/hs-site/`](crates/hs-site), [`crates/hs-sensorlog/`](crates/hs-sensorlog) | Site config reader; sensor replay log and nav output formats |
 | [`crates/hs-msgs/`](crates/hs-msgs) | Generated Rust packet codecs |
 | [`config/`](config) | `vehicle.toml` (shared by sim and fsw), `site.toml` (landing pads, read by all three), `nav.toml` (navigation filter tuning), command sequences |

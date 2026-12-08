@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Stage 2 baseline. Specification and Python reference only: no implementation in fsw or Rust yet. |
+| Status | Stage 2 baseline. Specification, Python reference and the Rust implementation ([`crates/hs-nav`](../crates/hs-nav), cross-checked against the reference in CI, section 10.3); no implementation in fsw yet. |
 | Implementations | C++ in fsw (flight), Rust (replay and cross-check), Python reference [`tools/nav/hs_nav_ref.py`](../tools/nav/hs_nav_ref.py) (normative where this text is ambiguous; report the ambiguity) |
 | Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1) |
 | Flight check | [`tools/nav/check_flight.py`](../tools/nav/check_flight.py), run in CI on recorded hs-sim flights (section 11.2) |
@@ -767,11 +767,14 @@ and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
 | covariance | `|a_ij − b_ij| ≤ 1e−9 · √(b_ii b_jj)` |
 
 Before initialization the state and covariance are all zero (section 10.2) and
-compare exactly. A different `nav_status`, `fused_met_us` or count is a
-failure regardless of the numbers: it means a decision differed. Test data
-MUST NOT sit on a decision boundary: every gate `d²`, tilt, range, height,
-speed and stationarity test of the reference vector is at least 1e−6
-(relative) from its limit, which `make_reference_vector.py` checks.
+compare exactly. Equal values always agree (infinities included); a NaN never
+agrees with anything, another NaN included. If the scale (`|b_i| + σ_i` or
+`√(b_ii b_jj)`) is not finite, the values agree only if they are equal. A
+different `nav_status`, `fused_met_us` or count is a failure regardless of the
+numbers: it means a decision differed. Test data MUST NOT sit on a decision
+boundary: every gate `d²`, tilt, range, height, speed and stationarity test of
+the reference vector is at least 1e−6 (relative) from its limit, which
+`make_reference_vector.py` checks.
 
 ## 9. Configuration
 
@@ -887,8 +890,10 @@ Each record is a `u16` length followed by that many bytes: one complete
 `SensorFrame` packet (header, payload, CRC). A reader MUST decode each packet
 with the generated codec, reject a record of length 0 or above 1024, and treat
 a truncated last record as the end of the file (the recorder was stopped). A
-reader SHOULD warn if the hashes in the header differ from the configuration
-it was given.
+record the codec rejects (size, header, CRC, bool range) is an error that stops
+the replay, never a skipped frame, so every implementation sees the same
+frames. A reader SHOULD warn if the hashes in the header differ from the
+configuration it was given.
 
 ### 10.2 Nav output (`.hsnav`)
 
@@ -926,10 +931,84 @@ is an error (the tool failed).
 
 ### 10.3 Replay tools
 
-Both replay tools take a sensor log and the three configuration files and
-write a nav output file; the comparison tool applies section 8.3 to two nav
-output files and reports the first frame and quantity that differ. They are
-stage-2 deliverables of the navigation work, not part of this baseline.
+Each replay tool takes a sensor log and the three configuration files and
+writes a nav output file; the comparison tool applies section 8.3 to two nav
+output files and reports the first frame and quantity that differ.
+
+| Tool | Writes implementation |
+|---|---|
+| `python3 tools/nav/replay_ref.py LOG OUTPUT` ([`tools/nav`](../tools/nav/replay_ref.py)) | 3, the reference filter |
+| `hs-nav-replay LOG OUTPUT` ([`tools/nav-replay`](../tools/nav-replay), filter in [`crates/hs-nav`](../crates/hs-nav)) | 2, Rust |
+| `hs-nav-compare REFERENCE CANDIDATE` ([`tools/nav-replay`](../tools/nav-replay)) | (compares) |
+
+The replay tools take `--vehicle`, `--site` and `--nav` (default
+`config/*.toml`) and `--stats PATH` (timing and final state as JSON). Exit
+code 0: written; 1: the log could not be read (a record section 10.1
+refuses) or the output could not be written; 2: usage or configuration error
+(section 9.2); `replay_ref.py` exits with 3 on an unexpected exception (a
+bug, never a refusal). The output and the stats appear together, only when
+the replay is complete. `hs-nav-compare` uses its first file as `b` of
+section 8.3. It refuses (exit 2) two files whose headers name different
+sensor logs or configuration files, or the same implementation (an
+implementation compared with itself cross-checks nothing;
+`--same-implementation` compares them anyway, as a regression test), warns
+if only their schema hashes differ, and treats a different record count as a
+difference. It prints the first differing frame and quantity and the largest
+normalized difference of each state number and of the covariance (`--json
+PATH` writes them), and exits 0 if the files agree, 1 if not.
+
+The cross-check runs every implementation on the same logs and compares
+every pair, each against the reference and the others against each other:
+
+```
+scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
+scripts/nav-crosscheck.sh --vector --conformance --jobs 4 out/sil
+scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant \
+  --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml out/sil
+```
+
+[`scripts/nav-crosscheck.sh`](../scripts/nav-crosscheck.sh) builds the Rust
+tools and runs [`tools/nav/crosscheck.py`](../tools/nav/crosscheck.py) on every
+`.hssens` under the given files or directories. `--vector` adds the reference
+vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py));
+`--conformance` adds the committed logs of the section 10.1 rules
+([`tools/nav/conformance_logs.py`](../tools/nav/conformance_logs.py)), which
+every implementation must refuse (`testdata/conformance/refuse`: a bad CRC, a
+bool byte of 2, record lengths 0 and 1025, another APID) or read
+(`testdata/conformance/read`: a truncated last record); `--impl NAME=COMMAND`
+adds another replay tool. Such a tool must use the exit codes above and write
+an implementation code of its own: the cross-check requires 3 from the
+reference, 2 from Rust and a different code from every other tool. It writes
+`out/nav-crosscheck/summary.md`, `summary.json` and one comparison report per
+log and pair. Exit code 0: every implementation read every input log and
+refused every log it must refuse, and every pair agrees; 1: a pair differs,
+some implementations refused a log that others read, or one read a log it
+must refuse; 2: a tool failed (another exit code, no output, or a wrong or
+shared implementation code), every implementation refused an input log, or a
+usage error.
+
+**Two configurations.** The cross-check compares the implementations with each
+other, not with the truth, so it can replay a log with any valid
+configuration, and one configuration cannot exercise everything: in
+`config/vehicle.toml` both lever arms lie on the body z axis, so every
+Jacobian term that multiplies their x or y component is exactly zero, and
+several values are shared by more than one key (the three 3-degree-of-freedom
+gates, for one), so a key read in place of another changes nothing. CI
+therefore replays every log twice: with the repository's configuration, and
+with [`tools/nav/testdata/variant`](../tools/nav/testdata/variant)'s
+`vehicle.toml` and `nav.toml`, which put both lever arms off the z axis, give
+every value the filter reads a value of its own and different from the
+repository's (`test_replay_tools.py` checks both), start with a non-zero yaw,
+and tighten the gates so that each one rejects updates in a nominal hover.
+Both replay tools warn that the logs were recorded with another
+`vehicle.toml`; that is expected.
+
+CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
+(artifacts named `sensor-logs-<scenario>`), the first with `--vector
+--conformance` and the second with `--vector`, and before them the
+cross-check's end-to-end tests (`CrosscheckEndToEndTest` in
+[`tools/nav/test_replay_tools.py`](../tools/nav/test_replay_tools.py)) on the
+built tools.
 
 ## 11. Tests
 
@@ -1053,9 +1132,12 @@ The NEES bounds test that the covariance is neither optimistic (the upper
 bounds) nor pessimistic (the lower bounds) for the 9 navigation states. The
 flight check does not test the Jacobians: on a hover, the terms of `F` and
 `H` that lever-arm rotation, tilt and the bias couplings excite are below the
-noise, and only the agreement on the reference vector (section 8.3) covers
-them. The report (`nav_check.json`, with the pooled value) is uploaded with
-the SIL artifacts.
+noise. The cross-check (section 10.3) covers them instead, by comparing the
+implementations: the reference vector excites tilt and the bias couplings,
+and the second pass, with the variant configuration, the terms that multiply
+the x and y components of the lever arms, which `config/vehicle.toml` sets to
+zero in the flights and in the vector alike. The report (`nav_check.json`,
+with the pooled value) is uploaded with the SIL artifacts.
 
 ## 12. Out of scope
 

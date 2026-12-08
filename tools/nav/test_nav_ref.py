@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import sys
 import tomllib
 import unittest
@@ -144,6 +145,58 @@ class Pieces(unittest.TestCase):
         for a, b in zip(nav.x.q, q_true):
             self.assertAlmostEqual(a, b, delta=1e-12)
         self.assertAlmostEqual(nav.x.p[2], p.com_height_above_base_m * ref.rot(q_true)[2][2], places=12)
+
+    def test_extreme_finite_inputs_give_ieee_results_not_exceptions(self):
+        """Section 8.1: NaN or an infinity where Python's math raises, as in C++ and Rust."""
+        self.assertTrue(math.isnan(ref.ieee_sqrt(-1.0)))
+        self.assertEqual(ref.ieee_sqrt(2.0), math.sqrt(2.0))
+        self.assertEqual(math.copysign(1.0, ref.ieee_sqrt(-0.0)), -1.0)
+        self.assertTrue(math.isnan(ref.ieee_sin(math.inf)) and math.isnan(ref.ieee_cos(-math.inf)))
+        self.assertEqual((ref.ieee_sin(0.3), ref.ieee_cos(0.3)), (math.sin(0.3), math.cos(0.3)))
+        self.assertEqual((ref.ieee_div(1.0, 0.0), ref.ieee_div(1.0, -0.0)), (math.inf, -math.inf))
+        self.assertEqual(ref.ieee_div(-2.0, 0.0), -math.inf)
+        self.assertTrue(math.isnan(ref.ieee_div(0.0, 0.0)) and math.isnan(ref.ieee_div(math.nan, 0.0)))
+        self.assertEqual(ref.ieee_div(3.0, 2.0), 1.5)
+        # An invalid operation gives the hardware's NaN (as in C++ and Rust); a NaN argument passes through.
+        bits = lambda x: struct.pack("<d", x)  # noqa: E731
+        hardware_nan = bits(math.inf - math.inf)
+        for result in (ref.ieee_sqrt(-1.0), ref.ieee_sin(math.inf), ref.ieee_cos(-math.inf), ref.ieee_div(0.0, -0.0)):
+            self.assertEqual(bits(result), hardware_nan)
+        payload = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_0123))[0]
+        for result in (ref.ieee_sqrt(payload), ref.ieee_sin(payload), ref.ieee_div(payload, 0.0),
+                       ref.ieee_atan2(payload, 1.0), ref.ieee_atan2(-math.nan, payload)):
+            self.assertEqual(bits(result), bits(payload))
+        self.assertEqual(ref.ieee_atan2(1.0, -2.0), math.atan2(1.0, -2.0))
+        # A finite rotation vector whose norm overflows.
+        self.assertTrue(all(math.isnan(e) for e in ref.qexp([1e300, 0.0, 0.0])))
+        p = params()
+        at_rest = {
+            "imu_valid": True, "imu_specific_force_mps2": [0.0, 0.0, p.g0_mps2],
+            "imu_angular_rate_radps": [0.0, 0.0, 0.0],
+            "gnss_position_m": [0.0] * 3, "gnss_velocity_mps": [0.0] * 3, "gnss_valid": False,
+            "gnss_fix_count": 0, "gnss_time_met_us": 0, "altimeter_range_m": 0.0,
+            "altimeter_valid": False, "altimeter_count": 0, "altimeter_time_met_us": 0,
+        }
+
+        def last_record(frames: int, **changes):
+            nav = ref.NavFilter(p)
+            for n in range(frames):
+                frame = dict(at_rest, tick=10 * n, met_us=10_000 * n)
+                for key, value in changes.items():
+                    frame[key] = value(n)
+                rec = nav.step(frame)
+            return rec
+
+        # A usable gyro sample of 1e300 rad/s after alignment: Exp of an
+        # infinite angle (sin and cos of infinity).
+        start = p.alignment_frames + 2
+        rec = last_record(start + 2 * p.lag_frames,
+                          imu_angular_rate_radps=lambda n: [1e300, 0.0, 0.0] if n >= start else [0.0] * 3)
+        self.assertTrue(math.isnan(rec.state[6]))
+        # A mean specific force of 0 during alignment: levelling divides 0 by 0.
+        rec = last_record(p.alignment_frames, imu_specific_force_mps2=lambda n: [0.0, 0.0, 0.0])
+        self.assertEqual(rec.nav_status, ref.NOMINAL)
+        self.assertTrue(all(math.isnan(e) for e in rec.state[6:10]))
 
     def test_cholesky_failure_and_nan_are_rejections(self):
         x = sample_state()

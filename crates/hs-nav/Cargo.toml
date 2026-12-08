@@ -1,0 +1,26 @@
+[package]
+name = "hs-nav"
+description = "Navigation filter of docs/nav.md (15-state error-state EKF): the Rust implementation, used for replay and the cross-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hs-msgs.workspace = true
+hs-navcfg.workspace = true
+hs-sensorlog.workspace = true
+hs-site.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# tests/no_alloc.rs: counts allocations inside NavFilter::step (warn_debug:
+# count and report instead of aborting the test binary).
+assert_no_alloc = { version = "1.1", features = ["warn_debug"] }
+# float_roundtrip: parse the reference vector's shortest-repr floats to the
+# exact doubles the reference filter used (docs/nav.md section 11.1).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

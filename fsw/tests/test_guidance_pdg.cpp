@@ -374,8 +374,7 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
   std::printf(
       "[guidance timing] %zu plans, %zu units (worst plan %d of %d): unit mean %.1f us median "
       "%.1f us p99 %.1f us max %.1f us; per cycle (%d units) mean %.1f us p99 %.1f us max %.1f us; "
-      "raw unit max "
-      "%.1f us (with host preemption)\n",
+      "raw unit max %.1f us (with host preemption)\n",
       inputs.size(), unit_us.size(), worst_units, PdgSearchSettings{}.max_units(), unit.mean_us,
       unit.median_us, unit.p99_us, unit.max_us, kUnitsPerCycle, cycle.mean_us, cycle.p99_us,
       cycle.max_us, raw.max_us);

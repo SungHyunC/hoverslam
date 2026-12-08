@@ -250,9 +250,8 @@ void print(const char* name, const DivertRun& r) {
       "[%s] plan tf %.2f s, plan propellant %.1f kg, flown %.1f kg; arrival %.2f m horizontal "
       "%.2f m vertical %.2f m/s; hold error max %.2f m; tracking error max %.2f m; max tilt %.1f "
       "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected), gate "
-      "arrival "
-      "moved %+.2f s; gimbal trim max %.3f mrad; guidance per cycle mean %.1f us p99 %.1f us "
-      "max %.1f us\n",
+      "arrival moved %+.2f s; gimbal trim max %.3f mrad; guidance per cycle mean %.1f us p99 "
+      "%.1f us max %.1f us\n",
       name, r.plan_tf_s, r.plan_propellant_kg, r.propellant_kg, r.arrival_horizontal_m,
       r.arrival_vertical_m, r.arrival_speed_mps, r.hold_error_max_m, r.max_tracking_error_m,
       r.max_tilt_rad * 180.0 / M_PI, r.throttle_saturated_cycles, r.throttle_floor_cycles,

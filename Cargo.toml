@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "tools/msggen", "sim", "ground"]
+members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "crates/hs-nav", "tools/msggen", "tools/nav-replay", "sim", "ground"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,8 @@ hs-msgs = { path = "crates/hs-msgs" }
 hs-site = { path = "crates/hs-site" }
 hs-navcfg = { path = "crates/hs-navcfg" }
 hs-sensorlog = { path = "crates/hs-sensorlog" }
+hs-nav = { path = "crates/hs-nav" }
+hs-sim = { path = "sim" }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

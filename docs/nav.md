@@ -767,7 +767,8 @@ and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
 | covariance | `|a_ij − b_ij| ≤ 1e−9 · √(b_ii b_jj)` |
 
 Before initialization the state and covariance are all zero (section 10.2) and
-compare exactly. A different `nav_status`, `fused_met_us` or count is a
+compare exactly. Equal values always agree (infinities included); a NaN never
+agrees with anything, another NaN included. A different `nav_status`, `fused_met_us` or count is a
 failure regardless of the numbers: it means a decision differed. Test data
 MUST NOT sit on a decision boundary: every gate `d²`, tilt, range, height,
 speed and stationarity test of the reference vector is at least 1e−6
@@ -887,8 +888,10 @@ Each record is a `u16` length followed by that many bytes: one complete
 `SensorFrame` packet (header, payload, CRC). A reader MUST decode each packet
 with the generated codec, reject a record of length 0 or above 1024, and treat
 a truncated last record as the end of the file (the recorder was stopped). A
-reader SHOULD warn if the hashes in the header differ from the configuration
-it was given.
+record the codec rejects (size, header, CRC, bool range) is an error that stops
+the replay, never a skipped frame, so every implementation sees the same
+frames. A reader SHOULD warn if the hashes in the header differ from the
+configuration it was given.
 
 ### 10.2 Nav output (`.hsnav`)
 
@@ -926,10 +929,44 @@ is an error (the tool failed).
 
 ### 10.3 Replay tools
 
-Both replay tools take a sensor log and the three configuration files and
-write a nav output file; the comparison tool applies section 8.3 to two nav
-output files and reports the first frame and quantity that differ. They are
-stage-2 deliverables of the navigation work, not part of this baseline.
+Each replay tool takes a sensor log and the three configuration files and
+writes a nav output file; the comparison tool applies section 8.3 to two nav
+output files and reports the first frame and quantity that differ.
+
+| Tool | Writes implementation |
+|---|---|
+| `python3 tools/nav/replay_ref.py LOG OUTPUT` ([`tools/nav`](../tools/nav/replay_ref.py)) | 3, the reference filter |
+| `hs-nav-replay LOG OUTPUT` ([`tools/nav-replay`](../tools/nav-replay), filter in [`crates/hs-nav`](../crates/hs-nav)) | 2, Rust |
+| `hs-nav-compare REFERENCE CANDIDATE` ([`tools/nav-replay`](../tools/nav-replay)) | (compares) |
+
+The replay tools take `--vehicle`, `--site` and `--nav` (default
+`config/*.toml`) and `--stats PATH` (timing and final state as JSON). Exit
+code 0: written; 1: the log could not be read (section 10.1) or the output
+written; 2: usage or configuration error (section 9.2). The output file
+appears only when complete. `hs-nav-compare` uses its first file as `b` of
+section 8.3. It refuses (exit 2) two files whose headers name different
+sensor logs or configuration files, warns if only their schema hashes
+differ, and treats a different record count as a difference. It prints the
+first differing frame and quantity and the largest normalized difference of
+each state number and of the covariance (`--json PATH` writes them), and
+exits 0 if the files agree, 1 if not.
+
+The cross-check runs every implementation on the same logs and compares
+every pair, each against the reference and the others against each other:
+
+```
+scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
+scripts/nav-crosscheck.sh --vector --jobs 4 out/sil
+```
+
+[`scripts/nav-crosscheck.sh`](../scripts/nav-crosscheck.sh) builds the Rust
+tools and runs [`tools/nav/crosscheck.py`](../tools/nav/crosscheck.py) on every
+`.hssens` under the given files or directories; `--vector` adds the reference
+vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py)),
+and `--impl NAME=COMMAND` adds another replay tool. It writes
+`out/nav-crosscheck/summary.md`, `summary.json` and one comparison report per
+log and pair, and exits 1 if a pair differs. CI's `nav cross-check` job runs
+it on the logs of the SIL jobs (artifacts named `sensor-logs-<scenario>`).
 
 ## 11. Tests
 

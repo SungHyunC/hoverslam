@@ -1,0 +1,36 @@
+[package]
+name = "hs-nav-replay"
+description = "Navigation cross-check tools: hs-nav-replay (Rust filter over a sensor replay log) and hs-nav-compare (docs/nav.md section 8.3 on two nav output files)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "hs_nav_replay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hs-nav-replay"
+path = "src/bin/hs-nav-replay.rs"
+
+[[bin]]
+name = "hs-nav-compare"
+path = "src/bin/hs-nav-compare.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hs-msgs.workspace = true
+hs-nav.workspace = true
+hs-navcfg.workspace = true
+hs-sensorlog.workspace = true
+# The strict config/vehicle.toml reader (hs_sim::config::VehicleConfig).
+hs-sim.workspace = true
+hs-site.workspace = true
+# float_roundtrip: exact doubles from JSON (the reference vector in the tests).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

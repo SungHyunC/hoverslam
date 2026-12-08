@@ -99,7 +99,9 @@ flowchart TB
 * **Navigation**: [nav.md](nav.md) specifies the stage-2 filter precisely
   enough for the C++ (fsw) and Rust (replay) implementations to agree to 1e-9.
   `hs-sim --record-sensors` records the `SensorFrame` stream fsw received;
-  both implementations replay it and CI compares their outputs.
+  each implementation replays it (the Python reference, `hs-nav-replay` for
+  the Rust filter in `crates/hs-nav`) and CI's nav cross-check compares their
+  outputs frame by frame (nav.md section 10.3).
 
 ## Repository layout
 
@@ -116,7 +118,10 @@ ground/              ground station (Rust lib + hs-ground binary)
 config/              vehicle.toml, site.toml, nav.toml, command sequences
 crates/hs-site/      site.toml reader (sim, ground)
 crates/hs-sensorlog/ sensor replay log and nav output file formats
-tools/nav/           Python reference navigation filter, reference vector
+crates/hs-nav/       navigation filter of nav.md in Rust (replay and cross-check)
+tools/nav/           Python reference navigation filter, reference vector,
+                     flight check, Python replay and the cross-check driver
+tools/nav-replay/    hs-nav-replay and hs-nav-compare (nav cross-check)
 scripts/             build/test entry points used locally and in CI
 docs/                ICD, architecture, message reference, dev setup
 ```

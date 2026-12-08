@@ -148,3 +148,50 @@ jobs:
             out/sil/seed-*/*.log
             out/sil/seed-*/commands.txt
           if-no-files-found: warn
+      - name: Upload the sensor logs (nav cross-check input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensor-logs-hover
+          path: out/sil/seed-*/sim/sensors.hssens
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Every navigation filter implementation on the same recorded sensor streams,
+  # compared frame by frame (docs/nav.md sections 8.3 and 10.3). The logs come
+  # from the SIL jobs: to cross-check another scenario, upload its logs from its
+  # job as an artifact named sensor-logs-<scenario> and add that job to `needs`;
+  # every .hssens under out/nav-logs is checked. Runs even if a flight failed
+  # its own checks, as long as it recorded logs.
+  nav-crosscheck:
+    name: nav cross-check (Python reference vs Rust, docs/nav.md 8.3)
+    needs: [sil-hover]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Download the recorded sensor logs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sensor-logs-*
+          path: out/nav-logs
+      - name: Replay every log and the reference vector's stream with each filter, compare
+        run: scripts/nav-crosscheck.sh --vector --jobs 4 --out out/nav-crosscheck out/nav-logs
+      - name: Report in the job summary
+        if: always()
+        run: if [ -f out/nav-crosscheck/summary.md ]; then cat out/nav-crosscheck/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload the comparison reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav-crosscheck-report
+          path: |
+            out/nav-crosscheck/summary.md
+            out/nav-crosscheck/summary.json
+            out/nav-crosscheck/**/*.json
+          if-no-files-found: warn

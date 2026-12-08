@@ -200,10 +200,14 @@ TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
   ASSERT_TRUE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kIdle);
   EXPECT_NEAR(r.hover_time_s, 10.0, 0.05);
-  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.051
-  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.021
-  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.116
-  EXPECT_LT(r.est_height_err_max_m, 0.05);  // 0.021 (the 15-state filter: 0.023; stage 1: 0.011)
+  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.051
+  EXPECT_LT(r.hover_err_rms_m, 0.04);     // 0.021
+  EXPECT_LT(r.hover_lateral_max_m, 0.5);  // 0.116
+  // The stage-1 estimator's bound again; it was < 0.05 while the 15-state filter flew this
+  // test. It checks this seed, not the filter's spread: over seeds 1 to 10 the largest error
+  // is 0.008 to 0.034 m, above 0.03 on seeds 3 and 6 (docs/fsw/README.md, below the Hover
+  // demo table).
+  EXPECT_LT(r.est_height_err_max_m, 0.03);  // 0.021 (the 15-state filter: 0.023; stage 1: 0.011)
   EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0033
   expect_soft_touchdown(r);
   EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.007
@@ -225,8 +229,10 @@ TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("wind 3.6 m/s", r);
   ASSERT_TRUE(r.landed);
-  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.052
-  EXPECT_LT(r.hover_lateral_max_m, 0.4);  // 0.079 (the 15-state filter: 0.200; stage 1: 0.145)
+  EXPECT_LT(r.hover_err_max_m, 0.1);  // measured 0.052
+  // The stage-1 estimator's bound again; it was < 0.4 while the 15-state filter flew this test.
+  // Over seeds 1 to 10 the 19-state filter drifts 0.06 to 0.19 m.
+  EXPECT_LT(r.hover_lateral_max_m, 0.3);  // 0.079 (the 15-state filter: 0.200; stage 1: 0.145)
   expect_soft_touchdown(r);
   EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.020
   EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.131
@@ -368,6 +374,8 @@ TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
   const FlightResult on = run(config.attitude.trim_observer_radps, "offset torque, trim");
   // Without the trim: 1.00 m off the pad on the 19-state filter (0.97 m on the 15-state filter,
   // 1.06 m when the stage-1 estimator flew this test); with it 0.11 m (0.12 m on the others).
+  // The bound stays at > 0.8 m instead of the stage-1 estimator's > 1.0 m: the 19-state
+  // filter's 0.9996 m sits on that bound, 0.4 mm short of it.
   EXPECT_GT(off.touchdown_offset_m, 0.8);
   EXPECT_LT(on.touchdown_offset_m, 0.3);
   EXPECT_LT(on.hover_lateral_max_m, 0.5 * off.hover_lateral_max_m);

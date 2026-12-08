@@ -163,24 +163,38 @@ of the target); after that the vehicle holds within a few centimetres. The vehic
 36.8 s after the start (34.8 s after LAUNCH). Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
 one-line summary) and `hs_fsw.sil_smoke`.
 
-Two numbers of these runs got worse when the filter became the flight estimator, and their
-bounds in `test_closed_loop.cpp` were loosened:
+Four test bounds were loosened when the 15-state filter became the flight estimator. On the
+19-state filter two are back at the bounds the stage-1 estimator flew with, and two stay
+loosened:
 
 * **Height-estimate error** (noisy run, the largest |estimate − truth| of the base height while
-  airborne): 0.021 m (0.023 m on the 15-state filter), against 0.011 m with the stage-1
-  estimator; the bound
-  `est_height_err_max_m` went from < 0.03 to < 0.05 m. The largest error comes 0.2 m above
-  the pad, just before the filter fuses its first altimeter sample: below
-  `altimeter.min_range_m` (0.2 m) it has no altimeter, and its height rests on the pad
-  alignment and GNSS. Over seeds 1 to 10 of the wind run it was 0.010 to 0.040 m there on
-  the 15-state filter (stage 1: 0.010 to 0.016 m); once the altimeter is in range it stays under 0.01 m, and over
-  the whole flight its RMS error is lower than the backup's.
-* **Lateral drift in the wind run** (seed 7): 0.200 m on the 15-state filter, against
-  0.145 m; the bound `hover_lateral_max_m` went from < 0.3 to < 0.4 m. Seed 7 was an unlucky
-  seed for that filter rather than a trend: over seeds 1 to 10 it drifted 0.06 to 0.23 m
-  (mean 0.15 m) and stage 1 0.09 to 0.35 m (mean 0.23 m). At the largest drift most of it
-  was the horizontal estimate error, which GNSS noise sets for both estimators (0.11 of the
-  0.20 m on seed 7). The 19-state filter drifts 0.079 m on seed 7.
+  airborne), back at < 0.03 m (`est_height_err_max_m`; < 0.05 m for the 15-state filter):
+  0.021 m, against 0.023 m on the 15-state filter and 0.011 m with the stage-1 estimator. The
+  largest error comes 0.2 m above the pad, just before the filter fuses its first altimeter
+  sample: below `altimeter.min_range_m` (0.2 m) it has no altimeter, and its height rests on
+  the pad alignment and GNSS. Once the altimeter is in range it stays under 0.01 m, and over
+  the whole flight its RMS error is lower than the backup's. The bound checks this seed, not
+  the filter's spread: over seeds 1 to 10 of the wind run (the noisy run on those seeds gives
+  the same) the largest error is 0.008 to 0.034 m, above 0.03 m on seeds 3 and 6, against
+  0.010 to 0.040 m on the 15-state filter and 0.010 to 0.016 m with stage 1.
+* **Lateral drift in the wind run** (seed 7), back at < 0.3 m (`hover_lateral_max_m`; < 0.4 m
+  for the 15-state filter): 0.079 m, against 0.200 m on the 15-state filter and 0.145 m with
+  stage 1. Over seeds 1 to 10 the 19-state filter drifts 0.06 to 0.19 m (mean 0.10 m), the
+  15-state filter 0.06 to 0.23 m (mean 0.15 m) and stage 1 0.09 to 0.35 m (mean 0.23 m):
+  seed 7 was an unlucky seed for the 15-state filter rather than a trend. At that filter's
+  largest drift most of it was the horizontal estimate error, which GNSS noise sets for both
+  estimators (0.11 of the 0.20 m on seed 7).
+* **Gimbal trim** (`ClosedLoop.OffsetTorqueIsTrimmedOut`), stays at > 0.8 m off the pad without
+  the trim, against > 1.0 m with stage 1: the 19-state filter lands 0.9996 m off, 0.4 mm short
+  of the stage-1 bound (0.97 m on the 15-state filter, 1.06 m with stage 1), and 0.11 m off
+  with the trim (**Gimbal trim** under Control).
+* **Diagonal divert** (`GuidanceTracking.DiagonalDivertWithThrustAndIspDispersion`), stays at
+  0.6 m/s and +20 % propellant, against 0.5 m/s and +15 % with stage 1. The 19-state filter's
+  flight is inside the stage-1 bound (0.24 m/s, +13 %), but the re-plan's arrival-time search
+  is as sensitive to its start state as before: on the 15-state filter it reached the gate at
+  0.56 m/s with +19 % ([guidance.md](guidance.md), "The diagonal case and re-plan
+  sensitivity"). A guidance follow-up makes the search less sensitive and restores 0.5 m/s
+  and +15 %.
 
 **Per-cycle execution time** from the stand-in sim (`hs_fsw.sil_smoke`, 3,883 cycles,
 measured from SensorFrame decode to ActuatorCommand sent, including the `sendto` call):

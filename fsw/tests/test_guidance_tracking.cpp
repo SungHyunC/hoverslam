@@ -305,9 +305,10 @@ TEST(GuidanceTracking, DiagonalDivertWithThrustAndIspDispersion) {
   // and 0.02 m/s vertically), and the search settled on an arrival 1.06 s later instead of
   // 0.29 s: a plan that brakes, coasts at the throttle floor and brakes again. The vehicle
   // reached the gate at 0.56 m/s with 58.7 kg flown against the first plan's 49.3 kg. On the
-  // 19-state filter, as on the stage-1 estimator, it arrives at 0.24 m/s with 55.6 kg flown.
-  // The search is as sensitive as before; the bound returns to 0.5 m/s and +15 % once re-plans
-  // are made less sensitive, which is guidance work.
+  // 19-state filter, as on the stage-1 estimator, it arrives at 0.24 m/s with 55.6 kg flown
+  // (+13 %), inside 0.5 m/s and +15 %. The bound stays loosened because the search is as
+  // sensitive as before; a guidance follow-up makes it less sensitive and restores 0.5 m/s
+  // and +15 % here.
   expect_good_divert(r, 0.6, 1.20);
 }
 

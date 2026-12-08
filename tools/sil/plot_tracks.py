@@ -6,9 +6,10 @@ of the runs of one or more hs_sil campaign directories and draws, as SVG:
 
   left:  the truth tracks seen from above, with LP-1 and TP-1 and their landing
          zones (config/site.toml);
-  right: TP-1 close up: the touchdown scatter (truth, and truth + GNSS bias, which
-         is where guidance put the estimate), the scenario's precision-miss
-         circle, the median truth miss and the landing-zone edge.
+  right: TP-1 close up: the touchdown scatter (truth, and fsw's own estimate of the
+         base centre in its first LANDED packet, <run>/fsw_landed.json), the
+         scenario's precision-miss circle, the median truth miss and the
+         landing-zone edge.
 
     tools/sil/plot_tracks.py out/sil-precision --out out/sil-precision/tracks.svg
     tools/sil/plot_tracks.py out/sil-precision --max-runs 20 --title "precision_landing, seeds 1-20"
@@ -105,7 +106,7 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
                  color=svgplot.MUTED)
 
     # Right: TP-1 close up.
-    half = max(1.3, limit * 1.3, max(r["miss"] for r in runs) * 1.15, max(r["gmiss"] for r in runs) * 1.15)
+    half = max(1.3, limit * 1.3, max(r["miss"] for r in runs) * 1.15, max(r["fmiss"] for r in runs) * 1.15)
     bx = svgplot.Axes(c, 690, 60, 400, 420, (tx - half, tx + half), (ty - half, ty + half), equal=True)
     bx.frame("east [m]", "north [m]", f'{target["name"]} close up: touchdowns')
     bx.circle(tx, ty, target["landing_zone_radius_m"], "#888", fill="#f2f2f2")
@@ -115,15 +116,15 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
     bx.marker(tx, ty, svgplot.INK, 4, "x")
     for r in runs:
         tdx, tdy = r["summary"]["landing"]["touchdown_position_m"]
-        gx, gy = tdx + r["bias"][0], tdy + r["bias"][1]
-        bx.line([tdx, gx], [tdy, gy], "#bbbbbb", 0.8)
+        fx, fy = r["fsw"][0], r["fsw"][1]
+        bx.line([tdx, fx], [tdy, fy], "#bbbbbb", 0.8)
     for r in runs:
         tdx, tdy = r["summary"]["landing"]["touchdown_position_m"]
-        bx.marker(tdx + r["bias"][0], tdy + r["bias"][1], gd_col, 3.0, "s", filled=False)
+        bx.marker(r["fsw"][0], r["fsw"][1], gd_col, 3.0, "s", filled=False)
         bx.marker(tdx, tdy, td_col, 3.4)
     svgplot.legend(c, 690, 530, [
         ("truth touchdown", td_col, "o"),
-        ("truth + GNSS bias (guidance-relative)", gd_col, "s"),
+        ("fsw's estimate at LANDED", gd_col, "s"),
     ])
     svgplot.legend(c, 935, 530, [
         (f"median truth miss {med:.2f} m", td_col, "dash"),
@@ -131,8 +132,8 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
     ])
     c.text(690, 566, f"Grey lines join each pair. Truth miss max {max(r['miss'] for r in runs):.2f} m;", 11, "start",
            svgplot.MUTED)
-    c.text(690, 582, f"guidance-relative median {statistics.median(r['gmiss'] for r in runs):.2f} m, "
-           f"max {max(r['gmiss'] for r in runs):.2f} m.", 11, "start", svgplot.MUTED)
+    c.text(690, 582, f"fsw-estimated miss median {statistics.median(r['fmiss'] for r in runs):.2f} m, "
+           f"max {max(r['fmiss'] for r in runs):.2f} m.", 11, "start", svgplot.MUTED)
     c.text(70, 535, f"{len(runs)} runs. Tracks: truth CoM position at {TRACK_HZ:g} Hz.", 11, "start", svgplot.MUTED)
     c.text(70, 551, "Touchdowns: base centre at first contact (summary.json).", 11, "start", svgplot.MUTED)
     c.text(20, 598, command, 10, "start", svgplot.MUTED)
@@ -158,12 +159,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         if landing.get("touchdown_position_m") is None or not (d / "sim" / "truth.csv").is_file():
             print(f"plot_tracks: {d}: no touchdown or no truth.csv, skipped", file=sys.stderr)
             continue
-        bias = hs_sil.gnss_bias(summary)  # "dispersions": null is zero bias; a missing key is not
-        if bias is None:
-            print(f"plot_tracks: {d}: summary.json has no GNSS bias (dispersions), so the "
-                  "guidance-relative touchdown is unknown", file=sys.stderr)
+        landed_file = d / hs_sil.LANDED_STATE
+        if not landed_file.is_file():
+            print(f"plot_tracks: {d}: no {hs_sil.LANDED_STATE} (fsw never reported LANDED, or the run "
+                  "predates it), so fsw's estimated touchdown is unknown", file=sys.stderr)
             return 2
-        tdx, tdy = landing["touchdown_position_m"]
+        fsw_base = json.loads(landed_file.read_text(encoding="utf-8"))["base_m"]
         pad = landing["target_pad_position_m"]
         scen = None
         cmd_file = d / "commands.txt"
@@ -178,9 +179,9 @@ def main(argv: Iterable[str] | None = None) -> int:
             "dir": d,
             "summary": summary,
             "track": read_track(d / "sim" / "truth.csv"),
-            "bias": bias,
+            "fsw": fsw_base,
             "miss": landing["miss_distance_m"],
-            "gmiss": math.hypot(tdx + bias[0] - pad[0], tdy + bias[1] - pad[1]),
+            "fmiss": hs_sil.hypot2(fsw_base[0] - pad[0], fsw_base[1] - pad[1]),
             "wind": wind,
         })
     if not runs:

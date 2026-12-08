@@ -43,6 +43,7 @@ class Canvas:
     def __init__(self, width: int, height: int) -> None:
         self.width, self.height = width, height
         self.parts: list[str] = []
+        self.clips = 0  # clip-path ids, unique within the document
 
     def add(self, s: str) -> None:
         self.parts.append(s)
@@ -79,7 +80,11 @@ class Axes:
             cx, cy = (xlim[0] + xlim[1]) / 2, (ylim[0] + ylim[1]) / 2
             self.xlim = [cx - w / s / 2, cx + w / s / 2]
             self.ylim = [cy - h / s / 2, cy + h / s / 2]
-        canvas.add(f'<defs><clipPath id="clip{id(self)}"><rect x="{x}" y="{y}" width="{w}" height="{h}"/></clipPath></defs>')
+        # A counter, not id(self): Python reuses the id of a collected Axes, and two panels
+        # sharing a clip-path id clip one to the other's rectangle.
+        canvas.clips += 1
+        self.clip_id = f"clip{canvas.clips}"
+        canvas.add(f'<defs><clipPath id="{self.clip_id}"><rect x="{x}" y="{y}" width="{w}" height="{h}"/></clipPath></defs>')
 
     def px(self, v: float) -> float:
         return self.x0 + (v - self.xlim[0]) / (self.xlim[1] - self.xlim[0]) * self.w
@@ -117,7 +122,7 @@ class Axes:
             c.text(self.x0, self.y0 - 10, title, 13, "start", INK, "bold")
 
     def _clip(self) -> str:
-        return f' clip-path="url(#clip{id(self)})"'
+        return f' clip-path="url(#{self.clip_id})"'
 
     def line(self, xs: Iterable[float], ys: Iterable[float], color: str = PALETTE[0], width: float = 1.5,
              dash: str | None = None, opacity: float = 1.0) -> None:

@@ -77,6 +77,7 @@ INFO_CODES = (
 IMPACT_INFO = ("HARD_IMPACT", "IMPACT_SINK_RATE", "IMPACT_HORIZONTAL_SPEED", "IMPACT_TILT", "IMPACT_TIP_OVER")
 GROUND_PORT_OFFSET = 100  # fsw sends TelemetryEvent here (docs/icd.md section 2)
 EVENT_LOG = "events.csv"
+LANDED_STATE = "fsw_landed.json"  # fsw's first LANDED TelemetryState and its base-centre estimate
 
 
 def _name(names: Sequence[str], value: int) -> str:
@@ -128,16 +129,66 @@ def decode_event(datagram: bytes) -> dict[str, Any] | None:
     }
 
 
+# TelemetryState (APID 0x100): 6 B primary + 16 B secondary header, 224 B payload, 2 B CRC.
+# Payload offsets (interface/messages.toml, packed big-endian): mode u8 at 0, active_faults
+# u32 at 1, position_est_m f32[3] at 5, velocity_est_mps f32[3] at 17, attitude_est_q
+# f32[4] (w, x, y, z) at 29.
+_STATE_APID = 0x100
+_STATE_SIZE = 6 + 16 + 224 + 2
+
+
+def _check_header(datagram: bytes, apid: int, size: int) -> bool:
+    if len(datagram) != size:
+        return False
+    word = int.from_bytes(datagram[0:2], "big")
+    if word >> 13 != 0 or (word >> 12) & 1 != 0 or (word >> 11) & 1 != 1 or word & 0x7FF != apid:
+        return False
+    if datagram[2] >> 6 != 0b11 or int.from_bytes(datagram[4:6], "big") != size - 6 - 1:
+        return False
+    return crc16_ccitt_false(datagram[:-2]) == int.from_bytes(datagram[-2:], "big")
+
+
+def decode_state(datagram: bytes) -> dict[str, Any] | None:
+    """The fields of a TelemetryState packet the gate uses, or None for any other or malformed datagram."""
+    if not _check_header(datagram, _STATE_APID, _STATE_SIZE):
+        return None
+    p = datagram[22:-2]
+    return {
+        "tick": int.from_bytes(datagram[6:14], "big"),
+        "met_s": int.from_bytes(datagram[14:22], "big") / 1e6,
+        "mode": _name(FLIGHT_MODES, p[0]),
+        "position_est_m": list(struct.unpack(">3f", p[5:17])),
+        "attitude_est_q": list(struct.unpack(">4f", p[29:45])),
+    }
+
+
+def base_centre(position_com_m: Sequence[float], q_wxyz: Sequence[float], com_height_m: float) -> list[float]:
+    """Base centre (the landing-gear plane's centre) from the CoM and the body-to-world attitude.
+
+    base = p_com + R(q) (0, 0, -h), with h the CoM height above the base (docs/icd.md section 1).
+    R(q) (0, 0, 1) is R's third column. The quaternion is normalised first: it arrives as f32.
+    """
+    w, x, y, z = q_wxyz
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    if not n > 0.0:
+        return [math.nan, math.nan, math.nan]
+    w, x, y, z = w / n, x / n, y / n, z / n
+    col = (2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y))
+    return [position_com_m[i] - com_height_m * col[i] for i in range(3)]
+
+
 class EventListener:
     """Collects fsw's TelemetryEvent packets on a run's ground port, on a thread.
 
     The runner has no ground station, so it binds the ground port itself; fsw sends
-    telemetry there whether or not anyone listens (docs/icd.md section 2). Telemetry
-    state and plan packets arrive on the same port and are discarded.
+    telemetry there whether or not anyone listens (docs/icd.md section 2). Of the
+    telemetry state packets on the same port it keeps the first one in LANDED: fsw's
+    own estimate at touchdown (`first_landed`); plan packets are discarded.
     """
 
     def __init__(self, port: int) -> None:
         self.events: list[dict[str, Any]] = []
+        self.first_landed: dict[str, Any] | None = None
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
@@ -157,8 +208,15 @@ class EventListener:
                 continue
             except OSError:
                 return
-            if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
-                self.events.append(event)
+            self._take(data)
+
+    def _take(self, data: bytes) -> None:
+        if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
+            self.events.append(event)
+        elif len(data) == _STATE_SIZE and (state := decode_state(data)) is not None:
+            # Datagrams on loopback arrive in order; keep the earliest tick in case they do not.
+            if state["mode"] == "LANDED" and (self.first_landed is None or state["tick"] < self.first_landed["tick"]):
+                self.first_landed = state
 
     def close(self) -> list[dict[str, Any]]:
         """Stop after draining what has arrived; the events in arrival order."""
@@ -170,8 +228,7 @@ class EventListener:
                 data = self._sock.recv(2048)
             except OSError:
                 break
-            if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
-                self.events.append(event)
+            self._take(data)
         self._sock.close()
         return self.events
 
@@ -257,7 +314,9 @@ class Bounds:
     # without (docs/sil.md), so the bounds file allows it and the report counts it.
     allowed_faults: tuple[str, ...] | None = None
     max_truth_miss_m: float | None = None  # landing.miss_distance_m
-    max_guidance_miss_m: float | None = None  # |touchdown + GNSS bias - pad|
+    # |fsw's base-centre estimate in its first LANDED telemetry packet - pad|: the miss as
+    # fsw believes it (fsw_miss).
+    max_fsw_miss_m: float | None = None
     max_touchdown_vertical_mps: float | None = None
     max_touchdown_lateral_mps: float | None = None
 
@@ -435,22 +494,40 @@ def hypot2(x: float, y: float) -> float:
     return math.sqrt(x * x + y * y)
 
 
-def guidance_miss(summary: dict[str, Any]) -> float | None:
-    """|touchdown + GNSS horizontal bias - pad|: the miss guidance controls (docs/fsw/guidance.md).
-
-    Guidance puts the estimate on the pad; an estimate that carries the whole GNSS
-    bias puts the truth touchdown off by -bias. fsw's 19-state filter estimates the
-    bias on the launch pad, so with it this also measures that estimate, and
-    precision_bounds.toml leaves it ungated until integration part B replaces it.
-    None when the bias is unknown (gnss_bias).
-    """
-    landing = summary.get("landing") or {}
-    td = landing.get("touchdown_position_m")
-    pad = landing.get("target_pad_position_m")
-    bias = gnss_bias(summary)
-    if td is None or pad is None or bias is None:
+def fsw_landed_base(state: dict[str, Any] | None, com_height_m: float) -> list[float] | None:
+    """fsw's estimate of the base centre [E, N, U] in its first LANDED telemetry packet, or None."""
+    if state is None:
         return None
-    return hypot2(td[0] + bias[0] - pad[0], td[1] + bias[1] - pad[1])
+    return base_centre(state["position_est_m"], state["attitude_est_q"], com_height_m)
+
+
+def fsw_miss(summary: dict[str, Any], base_est: list[float] | None) -> float | None:
+    """|fsw's base-centre estimate at its first LANDED packet - target pad|, horizontal.
+
+    The miss as the flight software believes it (docs/fsw/guidance.md, "Landing accuracy"):
+    guidance flies the estimate onto the pad, so this is the part guidance and control
+    answer for, and the truth miss minus it (roughly) is the navigation error at
+    touchdown. None without a LANDED packet or a target pad.
+    """
+    pad = (summary.get("landing") or {}).get("target_pad_position_m")
+    if base_est is None or pad is None:
+        return None
+    return hypot2(base_est[0] - pad[0], base_est[1] - pad[1])
+
+
+def vehicle_com_height(path: Path) -> float:
+    """geometry.com_height_above_base_m of a vehicle.toml (tomllib when available, else a line scan)."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+
+        return float(tomllib.loads(text)["geometry"]["com_height_above_base_m"])
+    except ImportError:
+        for line in text.splitlines():
+            key, _, rest = line.partition("=")
+            if key.strip() == "com_height_above_base_m":
+                return float(rest.split("#")[0])
+        raise ValueError(f"{path}: no geometry.com_height_above_base_m")
 
 
 def gnss_bias(summary: dict[str, Any]) -> list[float] | None:
@@ -521,16 +598,14 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
             )
     for key, limit, label, unit in (
         ("landing_miss_m", bounds.max_truth_miss_m, "truth miss", "m"),
-        ("guidance_miss_m", bounds.max_guidance_miss_m, "guidance-relative miss", "m"),
+        ("fsw_miss_m", bounds.max_fsw_miss_m, "fsw-estimated miss (first LANDED packet)", "m"),
         ("touchdown_vertical_mps", bounds.max_touchdown_vertical_mps, "touchdown vertical speed", "m/s"),
         ("touchdown_lateral_mps", bounds.max_touchdown_lateral_mps, "touchdown lateral speed", "m/s"),
     ):
         if limit is None:
             continue
         value = metrics.get(key)
-        if key == "guidance_miss_m" and metrics.get("gnss_bias_known") is False:
-            failures.append("bounds: no GNSS bias")
-        elif value is None:
+        if value is None:
             failures.append(f"bounds: no {label}")
         elif not (isinstance(value, (int, float)) and math.isfinite(value) and value <= limit):
             failures.append(f"bounds: {label} {value:.3f} {unit} > {limit:g} {unit}")
@@ -548,6 +623,7 @@ def evaluate(
     fsw_log_tail: str = "",
     truth: dict[str, Any] | None = None,
     events: list[dict[str, Any]] | None = None,
+    fsw_landed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score one run. Pure function of the collected outputs (unit tested).
 
@@ -555,7 +631,8 @@ def evaluate(
     had not exited by then. The log tails (last output line) go into the failure
     text of a process that exited non-zero, so the report says why (for example
     a port already in use). events is fsw's TelemetryEvent stream (None: not
-    collected), gated when the scenario's bounds forbid modes or faults.
+    collected), gated when the scenario's bounds forbid modes or faults. fsw_landed is
+    fsw's first LANDED telemetry state with its base-centre estimate (`base_m`), or None.
     """
     failures: list[str] = []
     if sim_rc is None:
@@ -621,8 +698,9 @@ def evaluate(
                 "target_pad_id": landing.get("target_pad_id"),
                 "target_pad_name": landing.get("target_pad_name"),
                 "landing_miss_m": landing.get("miss_distance_m"),
-                "guidance_miss_m": guidance_miss(summary),
-                "gnss_bias_known": bias is not None,
+                "fsw_miss_m": fsw_miss(summary, None if fsw_landed is None else fsw_landed["base_m"]),
+                "fsw_landed_base_m": None if fsw_landed is None else fsw_landed["base_m"],
+                "fsw_landed_met_s": None if fsw_landed is None else fsw_landed["met_s"],
                 "gnss_bias_horizontal_m": None if bias is None else hypot2(bias[0], bias[1]),
                 "touchdown_position_m": landing.get("touchdown_position_m"),
                 "landing_scored": landing.get("scored"),
@@ -686,7 +764,7 @@ AGGREGATES: tuple[tuple[str, str, str, str], ...] = (
     ("touchdown_tilt_deg", "Touchdown tilt", "deg", "{:.2f}"),
     ("touchdown_position_error_m", "Touchdown distance from pad", "m", "{:.3f}"),
     ("landing_miss_m", "Miss distance from the target pad center (truth miss)", "m", "{:.3f}"),
-    ("guidance_miss_m", "Guidance-relative miss, |touchdown + GNSS bias - pad|", "m", "{:.3f}"),
+    ("fsw_miss_m", "fsw-estimated miss, |fsw's base estimate at LANDED - pad|", "m", "{:.3f}"),
     ("gnss_bias_horizontal_m", "GNSS horizontal bias (dispersion draw)", "m", "{:.3f}"),
     ("propellant_used_kg", "Propellant used", "kg", "{:.1f}"),
     ("propellant_land_at_to_touchdown_kg", "Propellant, LAND_AT to touchdown", "kg", "{:.1f}"),
@@ -721,7 +799,7 @@ def aggregate(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
-    precision = any(r["metrics"].get("guidance_miss_m") is not None and r["metrics"].get("landing_scored")
+    precision = any(r["metrics"].get("target_pad_id") is not None and r["metrics"].get("landing_scored")
                     for r in report["runs"])
     bounds_file = report["config"].get("bounds")
     lines = [
@@ -739,7 +817,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         ),
         *([f"Regression bounds from `{bounds_file}` (docs/sil.md).", ""] if bounds_file else []),
         (
-            "| Seed | Result | Pad | Truth / guidance-relative miss | Touchdown vertical / lateral | "
+            "| Seed | Result | Pad | Truth / fsw-estimated miss | Touchdown vertical / lateral | "
             "Propellant LAND_AT → touchdown | fsw p50 / p99 / p99.9 / max | Overruns |"
             if precision
             else "| Seed | Result | Hover err settled max / RMS | Touchdown vertical / lateral | "
@@ -756,7 +834,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         ov = _one(m, "overruns", "{:.0f}", "")
         if precision:
             cells = (r["seed"], res, m.get("target_pad_name") or "n/a",
-                     _pair(m, "landing_miss_m", "guidance_miss_m", "{:.2f}", "m"), td,
+                     _pair(m, "landing_miss_m", "fsw_miss_m", "{:.2f}", "m"), td,
                      _one(m, "propellant_land_at_to_touchdown_kg", "{:.1f}", "kg"), ex, ov)
         else:
             cells = (r["seed"], res, _pair(m, "hover_error_settled_max_m", "hover_error_settled_rms_m", "{:.3f}", "m"),
@@ -953,6 +1031,7 @@ def fly(
     # cross-checked if this run crashes before writing its own.
     shutil.rmtree(sim_out, ignore_errors=True)
     (run_dir / EVENT_LOG).unlink(missing_ok=True)
+    (run_dir / LANDED_STATE).unlink(missing_ok=True)
     listener = EventListener(port_base + GROUND_PORT_OFFSET)
     fsw_cmd = [
         str(tools.fsw),
@@ -994,6 +1073,11 @@ def fly(
                 procs.stop(fsw_proc)
             events = listener.close()
     write_events(run_dir / EVENT_LOG, events)
+    fsw_landed = None
+    if listener.first_landed is not None:
+        fsw_landed = dict(listener.first_landed,
+                          base_m=fsw_landed_base(listener.first_landed, vehicle_com_height(tools.vehicle)))
+        (run_dir / LANDED_STATE).write_text(json.dumps(fsw_landed, indent=2) + "\n", encoding="utf-8")
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None
     fsw = parse_fsw_output((run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace"))
     truth = None
@@ -1005,6 +1089,7 @@ def fly(
         fsw_log_tail=_last_line(run_dir / "fsw.log") if fsw_rc not in (0, None) else "",
         truth=truth,
         events=events,
+        fsw_landed=fsw_landed,
     )
     result["port_base"] = port_base
     result["dir"] = str(run_dir)

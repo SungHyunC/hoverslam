@@ -3,7 +3,7 @@
 
 Reads the report.json that tools/sil/hs_sil.py (scripts/sil.sh) wrote for each
 campaign and prints, per campaign: runs landed on the target pad, truth miss and
-guidance-relative miss (min / median / max), touchdown speeds, propellant from
+fsw-estimated miss (min / median / max), touchdown speeds, propellant from
 LAND_AT to touchdown and fsw overruns. Below the table it lists the command that
 flew each campaign and the command that generated the table, so the table can be
 reproduced.
@@ -73,7 +73,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
         "precise": precise,
         "pads": pads,
         "truth_miss": _values(runs, "landing_miss_m"),
-        "guidance_miss": _values(runs, "guidance_miss_m"),
+        "fsw_miss": _values(runs, "fsw_miss_m"),
         "vertical": _values(runs, "touchdown_vertical_mps"),
         "lateral": _values(runs, "touchdown_lateral_mps"),
         "propellant": _values(runs, "propellant_land_at_to_touchdown_kg"),
@@ -87,7 +87,7 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
 def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_seed: bool = False) -> str:
     lines = [
         "| Campaign | Seeds | Landed on target | Within 1.0 m | Passed | Truth miss min / med / max | "
-        "Guidance-relative miss min / med / max | Touchdown down med / max | Touchdown lateral med / max | "
+        "fsw-estimated miss min / med / max | Touchdown down med / max | Touchdown lateral med / max | "
         "Propellant LAND_AT → touchdown min / med / max | Overruns (runs), longest cycle |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
@@ -106,7 +106,7 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                 pad=pad,
                 passed=s["passed"],
                 tm=_mmm(s["truth_miss"]),
-                gm=_mmm(s["guidance_miss"]),
+                gm=_mmm(s["fsw_miss"]),
                 vd=f"{statistics.median(vert):.2f} / {max(vert):.2f}" if vert else "n/a",
                 ld=f"{statistics.median(lat):.2f} / {max(lat):.2f}" if lat else "n/a",
                 prop=_mmm(s["propellant"], "{:.1f}"),
@@ -121,8 +121,9 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
         "landing zone. Within 1.0 m: also within the scenario's precision score (`[pass.landing]`, 1.0 m "
         "truth miss). Passed: every check of the campaign, regression bounds and mode gate included. "
         "Truth miss: base centre at touchdown to the target-pad centre (`summary.json` "
-        "`landing.miss_distance_m`). Guidance-relative miss: |touchdown + GNSS horizontal bias − pad|, "
-        "the part guidance controls (docs/fsw/guidance.md). Propellant from the last HOVER sample "
+        "`landing.miss_distance_m`). fsw-estimated miss: fsw's own estimate of the base centre in its "
+        "first LANDED telemetry packet to the target-pad centre, the miss as the flight software believes "
+        "it (docs/fsw/guidance.md). Propellant from the last HOVER sample "
         "before DIVERT to the touchdown tick (`truth.csv`). Overruns are fsw cycles over the 10 ms "
         "budget, summed over the campaign (runs with any), and the longest cycle: in afap SIL they measure "
         "the host (a flight with overruns is bit-identical to one without), so they are reported, and the "
@@ -140,7 +141,7 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                 "",
                 f"### {label}",
                 "",
-                "| Seed | Result | GNSS bias | Truth miss | Guidance-relative miss | Touchdown down / lateral | "
+                "| Seed | Result | GNSS bias | Truth miss | fsw-estimated miss | Touchdown down / lateral | "
                 "Propellant LAND_AT → touchdown | Overruns, longest cycle |",
                 "|---|---|---|---|---|---|---|---|",
             ]
@@ -152,7 +153,7 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                         res="PASS" if r["pass"] else "FAIL: " + "; ".join(r["failures"]),
                         b=_fmt(m.get("gnss_bias_horizontal_m"), "{:.2f} m"),
                         tm=_fmt(m.get("landing_miss_m"), "{:.2f} m"),
-                        gm=_fmt(m.get("guidance_miss_m"), "{:.2f} m"),
+                        gm=_fmt(m.get("fsw_miss_m"), "{:.2f} m"),
                         td=_fmt(m.get("touchdown_vertical_mps"), "{:.2f}")
                         + " / "
                         + _fmt(m.get("touchdown_lateral_mps"), "{:.2f} m/s"),

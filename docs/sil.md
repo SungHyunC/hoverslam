@@ -192,98 +192,68 @@ Every `sil-precision` run must, on top of the simulator's verdict:
   headwind 47 and 37 of 50, crosswind 37 and 46 of 50; it depends on the host's load) and
   no run raised any other fault or entered ABORT. At `--jobs 1` no run overruns. The results
   table reports overruns and the longest cycle;
-* stay within the numeric bounds below: the truth miss and the two touchdown speeds, and
-  the guidance-relative miss until #13 (ungated since: see "On the navigation filter").
+* stay within the four numeric bounds below: the truth miss, the **fsw-estimated miss** and
+  the two touchdown speeds.
 
-Every table must set every key, or name it in an `ungated` list with a comment saying why;
-a missing or unknown key, mode or fault name stops the campaign (exit 2). A non-finite
-value fails its bound, and so does a guidance-relative miss whose run has no GNSS bias in
-`summary.json` (`"dispersions": null` means dispersions are off: zero bias; a missing key
-is missing data).
+The fsw-estimated miss is the miss as fsw believes it: the distance from fsw's own estimate
+of the base centre in its first LANDED telemetry packet (`TelemetryState`, APID 0x100: the
+CoM estimate minus the body axis times `geometry.com_height_above_base_m`) to the target
+pad. The runner keeps that packet from fsw's telemetry stream and writes it to
+`fsw_landed.json` in the run directory; a run without one fails the bound. It replaces the
+guidance-relative miss of the first bounds (|touchdown + GNSS bias − pad|), which assumed
+that the estimate carries the whole GNSS bias and stopped meaning anything once the
+19-state filter estimated the bias on the pad (#16). The truth miss bounds what the
+vehicle did; the fsw-estimated miss bounds what guidance and the touchdown logic did with
+fsw's own picture, so a regression in either shows up in its own number.
 
-Each bound comes from a local campaign of the same scenario, sequence and code (this
-branch on 3aefc69, the gimbal trim): **precision_landing seeds 1-100, each wind variant
-seeds 1-50, all 200 runs landed on TP-1 within the 1.0 m score, every one through
-HOVER > DIVERT > TERMINAL_DESCENT > LANDED**. Margins over the worst run of that
-campaign: the guidance-relative miss and the touchdown speeds get worst × 1.2, rounded up
-to the next 0.05; the truth miss gets worst + 0.10 m, rounded up to the next 0.05 m and
-capped at the scenario's 1.0 m limit. A relative margin would pass the limit there: the
-truth miss was dominated by each seed's GNSS bias draw (σ 0.3 m per axis), which
-navigation did not estimate then, so it was as large as the bias wherever guidance was good.
+Every table must set every key; a missing or unknown key, mode or fault name stops the
+campaign (exit 2). A non-finite value fails its bound.
 
-| Scenario (campaign) | Quantity | Worst in the campaign | Bound | CI seeds: worst |
+**How the bounds are set.** `tools/sil/derive_bounds.py` (Tools, below) derives each bound
+from a local campaign of the same scenario, sequence and code: **precision_landing seeds
+1-100, each wind variant seeds 1-50**, flown without bounds; every run must land on TP-1
+within the 1.0 m score or the derivation stops. The margin rule is the first bounds' (#15)
+over the worst run of the campaign:
+
+* fsw-estimated miss and touchdown speeds: worst × 1.2, rounded up to the next 0.05;
+* truth miss: worst + 0.10 m, rounded up to the next 0.05 m and capped at the scenario's
+  1.0 m limit.
+
+CI and the development host fly every seed byte-identically (Determinism, above), so the
+margins do not have to cover host noise, only real changes: a change that moves a worst
+case by more than its margin is a finding. The same 200 runs are then flown again under
+the bounds file and must all pass (`scripts/stage2-results.sh`, step `precision`).
+
+The bounds, derived by `scripts/stage2-results.sh --write-bounds` on this branch (based on 81f1890); "Before" is the previous file, whose fsw-estimated miss did not exist and whose guidance-relative miss was ungated. The same 200 runs flown again under them: 200 of 200 pass.
+
+| Scenario (seeds) | Quantity | Worst in the campaign | Bound | Before |
 |---|---|---|---|---|
-| `precision_landing` (seeds 1-100) | truth miss | 0.841 m (seed 20) | 0.95 m | 0.796 m (seed 6) |
-| | guidance-relative miss | 0.231 m (seed 78) | 0.30 m, ungated since #13 | 0.207 m (seed 7) |
-| | touchdown down | 0.539 m/s (seed 58) | 0.65 m/s | 0.529 m/s (seed 2) |
-| | touchdown lateral | 0.178 m/s (seed 30) | 0.25 m/s | 0.171 m/s (seed 9) |
-| `precision_headwind` (seeds 1-50) | truth miss | 0.839 m (seed 20) | 0.95 m | 0.776 m (seed 6) |
-| | guidance-relative miss | 0.213 m (seed 7) | 0.30 m, ungated since #13 | 0.161 m (seed 6) |
-| | touchdown down | 0.531 m/s (seed 48) | 0.65 m/s | 0.529 m/s (seed 2) |
-| | touchdown lateral | 0.169 m/s (seed 9) | 0.25 m/s | 0.078 m/s (seed 6) |
-| `precision_crosswind` (seeds 1-50) | truth miss | 0.851 m (seed 20) | 1.0 m (the cap) | 0.766 m (seed 6) |
-| | guidance-relative miss | 0.264 m (seed 9) | 0.35 m, ungated since #13 | 0.173 m (seed 1) |
-| | touchdown down | 0.532 m/s (seed 21) | 0.65 m/s | 0.529 m/s (seed 2) |
-| | touchdown lateral | 0.178 m/s (seed 30) | 0.25 m/s | 0.080 m/s (seed 6) |
+| `precision_landing` (1-100) | truth miss | 0.394 m (seed 25) | 0.5 m | 0.95 m |
+|  | fsw-estimated miss | 0.199 m (seed 25) | 0.25 m | ungated |
+|  | touchdown down | 0.528 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
+|  | touchdown lateral | 0.106 m/s (seed 94) | 0.15 m/s | 0.25 m/s |
+| `precision_headwind` (1-50) | truth miss | 0.300 m (seed 36) | 0.45 m | 0.95 m |
+|  | fsw-estimated miss | 0.185 m (seed 45) | 0.25 m | ungated |
+|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
+|  | touchdown lateral | 0.076 m/s (seed 45) | 0.1 m/s | 0.25 m/s |
+| `precision_crosswind` (1-50) | truth miss | 0.285 m (seed 36) | 0.4 m | 1 m |
+|  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m | ungated |
+|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
+|  | touchdown lateral | 0.077 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
 
-"CI seeds: worst" is from the development host; the CI runner's values are in the
-`sil-precision` job summary (see Determinism above for why they can differ). Seed 6 is in
-the wind CI sets because it was the worst guidance-relative miss of both wind campaigns
-before the gimbal trim. `precision_crosswind`'s truth-miss bound sits at the 1.0 m cap, so
-it adds nothing beyond `precision_landing_ok`. Against the bounds of the first version of
-this file (on 2d43dc9), the trim tightened five: calm guidance-relative 0.35 → 0.30 m and
-lateral 0.30 → 0.25 m/s, headwind truth 1.0 → 0.95 m, guidance-relative 0.40 → 0.30 m and
-lateral 0.30 → 0.25 m/s; the crosswind guidance-relative bound rose from 0.30 to 0.35 m
-(worst 0.223 → 0.264 m, seed 9). The campaigns, as the results table prints them:
-
-| Campaign | Seeds | Landed on target | Within 1.0 m | Passed | Truth miss min / med / max | Guidance-relative miss min / med / max | Touchdown down med / max | Touchdown lateral med / max | Propellant LAND_AT → touchdown min / med / max | Overruns (runs), longest cycle |
-|---|---|---|---|---|---|---|---|---|---|---|
-| Calm | 1-100 | 100/100 on TP-1 | 100/100 | 100/100 | 0.03 / 0.36 / 0.84 m | 0.00 / 0.09 / 0.23 m | 0.52 / 0.54 m/s | 0.09 / 0.18 m/s | 90.0 / 91.5 / 95.3 kg | 130 (46), 42.0 ms |
-| Headwind | 1-50 | 50/50 on TP-1 | 50/50 | 50/50 | 0.06 / 0.33 / 0.84 m | 0.01 / 0.10 / 0.21 m | 0.51 / 0.53 m/s | 0.08 / 0.17 m/s | 90.3 / 91.5 / 96.0 kg | 107 (37), 40.1 ms |
-| Crosswind | 1-50 | 50/50 on TP-1 | 50/50 | 50/50 | 0.04 / 0.33 / 0.85 m | 0.03 / 0.10 / 0.26 m | 0.52 / 0.53 m/s | 0.08 / 0.18 m/s | 90.3 / 91.5 / 95.6 kg | 387 (46), 63.2 ms |
-
-Landed on target: intact, within the vehicle's touchdown limits and inside the target pad's 3 m landing zone. Within 1.0 m: also within the scenario's precision score (`[pass.landing]`, 1.0 m truth miss). Passed: every check of the campaign, regression bounds and mode gate included. Truth miss: base centre at touchdown to the target-pad centre (`summary.json` `landing.miss_distance_m`). Guidance-relative miss: |touchdown + GNSS horizontal bias − pad|, the part guidance controls (docs/fsw/guidance.md). Propellant from the last HOVER sample before DIVERT to the touchdown tick (`truth.csv`). Overruns are fsw cycles over the 10 ms budget, summed over the campaign (runs with any), and the longest cycle: in afap SIL they measure the host (a flight with overruns is bit-identical to one without), so they are reported, and the LOOP_OVERRUN fault they raise is the one fault the bounds allow.
-
-**On the navigation filter (#13).** Since #13 fsw flies the navigation filter, not the
-stage-1 estimator, so every CI seed flies a new trajectory. The bounds above come from the
-stage-1 campaigns and are not re-derived for the filter (stage 2 integration, part B).
-Since #16 the filter has 19 error states: it estimates each seed's GNSS bias on the launch
-pad (docs/nav.md 7.5), so the truth miss no longer follows the bias draw. The
-guidance-relative miss, |touchdown + GNSS bias − pad|, assumes the estimate carries the
-whole bias; on the filter it carries the bias estimate as well, so the three tables of
-`precision_bounds.toml` list `max_guidance_miss_m` as ungated, and part B replaces the
-quantity with |fsw's estimate in the first LANDED packet − pad|. On the development host
-all 18 CI runs on the 19-state filter pass the gate: HOVER > DIVERT > TERMINAL_DESCENT >
-LANDED, no ABORT, no fault, every event delivered. The worst of each quantity, with the
-15-state filter's and the stage-1 value ("CI seeds: worst" above) in brackets. "With `b_p`"
-is |touchdown + GNSS bias − `b_p` − pad|, with the filter's `b_p` at the touchdown tick from
-replaying the recorded sensors through `hs-fsw-nav-replay`: the miss guidance controls on
-the 19-state filter.
-
-| Scenario (CI seeds) | Truth miss | Guidance-relative miss (ungated) | With `b_p` | Touchdown down | Touchdown lateral |
-|---|---|---|---|---|---|
-| `precision_landing` (1-10) | 0.166 m, seed 3 (0.774; 0.796) | 0.762 m, seed 9 (0.186; 0.207) | 0.251 m, seed 9 | 0.521 m/s, seed 5 (0.524; 0.529) | 0.082 m/s, seed 3 (0.098; 0.171) |
-| `precision_headwind` (1-3, 6) | 0.154 m, seed 6 (0.777; 0.776) | 0.646 m, seed 6 (0.137; 0.161) | 0.146 m, seed 6 | 0.525 m/s, seed 2 (0.525; 0.529) | 0.073 m/s, seed 3 (0.089; 0.078) |
-| `precision_crosswind` (1-3, 6) | 0.169 m, seed 3 (0.760; 0.766) | 0.664 m, seed 6 (0.122; 0.173) | 0.131 m, seed 6 | 0.525 m/s, seed 2 (0.524; 0.529) | 0.077 m/s, seed 3 (0.051; 0.080) |
-
-Gated as before, the guidance-relative miss would fail 10 of the 18 runs (0.49-0.76 m
-against 0.30 and 0.35 m) and nothing else would: it follows each seed's bias draw
-(0.07-0.74 m), while the filter's `b_p` is within 0.01-0.23 m of the draw at touchdown and
-the truth miss is 0.03-0.17 m.
-
-**Re-deriving.** After a change that moves the numbers on purpose (the 19-state filter is
-one: part B re-derives the bounds for it), fly the campaigns again with the bounds, read the
-worst cases from the table, apply the same margins and update `precision_bounds.toml`,
-this table and the `derivation` strings. A run that fails the mode or fault gate is a
-finding, not a bound to widen:
+**Re-deriving.** After a change that moves the numbers on purpose, run
+`scripts/stage2-results.sh --write-bounds --only precision`: it flies the campaigns without
+bounds, rewrites the numbers and `derivation` strings of `precision_bounds.toml`, flies
+them again under the new file, and writes the table above to `out/stage2/bounds.md` with
+the previous bounds as a column. A run that fails the mode or fault gate is a finding, not
+a bound to widen. By hand:
 
 ```sh
 seq=config/sequences/precision_landing.toml
-b=tools/sil/precision_bounds.toml
-scripts/sil.sh --scenario sim/scenarios/precision_landing.toml --sequence $seq --bounds $b --seeds 1-100 --jobs 8 --out out/bounds/precision_landing
-scripts/sil.sh --no-build --scenario sim/scenarios/precision_headwind.toml --sequence $seq --bounds $b --seeds 1-50 --jobs 8 --out out/bounds/precision_headwind
-scripts/sil.sh --no-build --scenario sim/scenarios/precision_crosswind.toml --sequence $seq --bounds $b --seeds 1-50 --jobs 8 --out out/bounds/precision_crosswind
-tools/sil/stage2_table.py out/bounds/precision_landing out/bounds/precision_headwind out/bounds/precision_crosswind --per-seed
+for s in precision_landing:1-100 precision_headwind:1-50 precision_crosswind:1-50; do
+  scripts/sil.sh --scenario sim/scenarios/${s%%:*}.toml --sequence $seq --seeds ${s#*:} --jobs 8 --out out/bounds/${s%%:*}
+done
+tools/sil/derive_bounds.py out/bounds/precision_* --write tools/sil/precision_bounds.toml
 ```
 
 ## Wind scenarios
@@ -317,7 +287,7 @@ tools/sil/stage2_table.py "Calm=out/a" "Headwind 6 m/s=out/b"    # labels
 
 One markdown row per campaign (`report.json`): runs landed on the target pad (intact,
 within the touchdown limits and inside its 3 m zone), runs within the 1.0 m precision
-score, runs passed (every check, bounds and mode gate included), truth miss and guidance-relative miss (min / median / max), touchdown vertical and
+score, runs passed (every check, bounds and mode gate included), truth miss and fsw-estimated miss (min / median / max), touchdown vertical and
 lateral speed (median / max), propellant from LAND_AT to touchdown (min / median / max)
 and overruns (total, and runs with any) with the longest fsw cycle. Failed runs are listed with their reasons;
 `--per-seed` adds a table per campaign with every seed and its GNSS bias. It ends with the
@@ -333,10 +303,12 @@ tools/sil/wind_sweep.py --speeds 0,3,6,9,12 --seeds 1-10 --jobs 8 --out out/wind
 For each mean wind speed and direction (`--directions head,cross`) it generates a scenario
 from `precision_landing.toml` with only the wind changed (steady wind, no Gauss-Markov
 gusts, Dryden W20 equal to the mean wind) into `out/wind-sweep/scenarios/`, flies the
-seeds (0 m/s once, shared by both directions) and writes `sweep.md`, `sweep.json` and
-`sweep.svg`: landed fraction, truth miss and guidance-relative miss against wind speed, and
-for every point the touchdown speeds, the largest tilt, the propellant and **why runs
-failed**. A failed run is classified from its summary and truth log: LAND_AT refused (no
+seeds (0 m/s once, shared by both directions) and writes `sweep.md`, `sweep.json` and two
+charts: `sweep-landed.svg`, the runs that pass the landing gate per wind speed stacked with
+the failure categories of the others (one panel per direction), and `sweep-miss.svg`, the
+truth miss per wind speed, median and max over the landed runs. The table adds, for every
+point, the fsw-estimated miss, the touchdown speeds, the largest tilt, the propellant and
+**why runs failed**. A failed run is classified from its summary and truth log: LAND_AT refused (no
 divert, with the distance to the pad and the drift off LP-1 at the LAND_AT time), missed
 the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 `--report-only` re-renders from existing campaigns.
@@ -344,21 +316,25 @@ the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 **Results** on the stage-2 filter (fsw flies the 19-state EKF since #13), fsw judging the
 touchdown at contact with a 5-cycle look-back and the gate failing any HARD_IMPACT or
 IMPACT_* event and accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is
-the CI gate's criteria above, without its regression bounds:
+the CI gate's criteria above, without its regression bounds (draft: the stage-2 results run of
+this branch on 81f1890; `scripts/stage2-results.sh` regenerates it, `out/stage2/wind/`):
 
-| Mean wind (= W20) | Headwind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max | Crosswind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max |
+| Mean wind (= W20) | Headwind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max | Crosswind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max |
 |---|---|---|---|---|---|---|
-| 0 m/s | 10/10 | 0.09 (0.16) / 0.49 (0.75) m | 0.08 m/s | 10/10 | (the same runs) | |
-| 5 m/s | 10/10 | 0.08 (0.15) / 0.49 (0.74) m | 0.07 m/s | 10/10 | 0.09 (0.17) / 0.49 (0.77) m | 0.10 m/s |
-| 10 m/s | 10/10 | 0.10 (0.17) / 0.48 (0.71) m | 0.07 m/s | 10/10 | 0.10 (0.21) / 0.49 (0.83) m | 0.07 m/s |
-| 15 m/s | 10/10 | 0.14 (0.23) / 0.44 (0.70) m | 0.11 m/s | 10/10 | 0.17 (0.28) / 0.52 (0.89) m | 0.09 m/s |
-| 20 m/s | 10/10 | 0.21 (0.32) / 0.37 (0.76) m | 0.18 m/s | 10/10 | 0.25 (0.39) / 0.52 (0.99) m | 0.14 m/s |
-| 25 m/s | 10/10 | 0.31 (0.48) / 0.40 (0.93) m | 0.25 m/s | 10/10 | 0.38 (0.56) / 0.59 (1.10) m | 0.19 m/s |
-| 30 m/s | 10/10 | 0.46 (0.75) / 0.48 (1.18) m | 0.29 m/s | 10/10 | 0.61 (0.79) / 0.71 (1.26) m | 0.30 m/s |
-| 35 m/s | 7/10 | 0.69 (1.05) / 0.62 (1.49) m | 0.47 m/s | 7/10 | 0.61 (1.07) / 1.00 (1.57) m | 0.55 m/s |
-| 40 m/s | 2/10 | 0.75 (1.39) / 0.73 (1.84) m | 0.90 m/s | 4/10 | 0.59 (1.39) / 0.86 (1.72) m | 0.79 m/s |
+| 0 m/s | 10/10 | 0.09 (0.16) / 0.04 (0.12) m | 0.08 m/s | (the same runs) | | |
+| 5 m/s | 10/10 | 0.08 (0.15) / 0.04 (0.07) m | 0.07 m/s | 10/10 | 0.09 (0.17) / 0.05 (0.11) m | 0.08 m/s |
+| 10 m/s | 10/10 | 0.10 (0.17) / 0.05 (0.09) m | 0.07 m/s | 10/10 | 0.10 (0.21) / 0.07 (0.12) m | 0.06 m/s |
+| 15 m/s | 10/10 | 0.14 (0.23) / 0.11 (0.15) m | 0.11 m/s | 10/10 | 0.18 (0.28) / 0.15 (0.22) m | 0.09 m/s |
+| 20 m/s | 10/10 | 0.21 (0.32) / 0.18 (0.29) m | 0.18 m/s | 10/10 | 0.25 (0.39) / 0.23 (0.32) m | 0.14 m/s |
+| 25 m/s | 10/10 | 0.31 (0.48) / 0.26 (0.46) m | 0.25 m/s | 10/10 | 0.42 (0.56) / 0.37 (0.55) m | 0.19 m/s |
+| 30 m/s | 10/10 | 0.50 (0.80) / 0.45 (0.75) m | 0.29 m/s | 10/10 | 0.61 (0.77) / 0.50 (0.70) m | 0.28 m/s |
+| 35 m/s | 7/10 | 0.69 (1.05) / 0.61 (1.02) m | 0.47 m/s | 7/10 | 0.61 (1.07) / 0.51 (1.04) m | 0.55 m/s |
+| 40 m/s | 2/10 | 0.75 (1.39) / 1.01 (1.33) m | 0.90 m/s | 4/10 | 0.62 (1.39) / 0.83 (1.34) m | 0.84 m/s |
 
-Misses are over every run with a touchdown, landed or not. No run sends HARD_IMPACT or an
+Misses are over every run with a touchdown, landed or not; the fsw-estimated miss is fsw's
+base-centre estimate in its first LANDED packet to the pad, so it exists only for runs fsw
+confirmed. It stays below the truth miss up to 35 m/s: the vehicle lands about where fsw
+believes, and the difference is the navigation error. No run sends HARD_IMPACT or an
 IMPACT_* event, and no run enters ABORT. Every failure is the simulator's verdict:
 
 * **a miss over 1 m** (1.02-1.39 m): headwind 35 m/s seeds 1, 5, 7 and 40 m/s seeds 1, 7,
@@ -371,8 +347,7 @@ IMPACT_* event, and no run enters ABORT. Every failure is the simulator's verdic
 On the stage-1 estimator (before #13) the same sweep landed headwind 10/10 up to 30 m/s,
 8/10 at 35 and 4/10 at 40, and crosswind 10/10 up to 25 m/s, 8/10 at 30, 6/10 at 35 and
 5/10 at 40. The filter's GNSS-bias estimate brings the truth miss down (median 0.09 m
-calm, against 0.32 m) and the guidance-relative miss up, since guidance now aims at the
-pad as the filter sees it; at 40 m/s headwind no LAND_AT is refused any more (three were
+calm, against 0.32 m); at 40 m/s headwind no LAND_AT is refused any more (three were
 before). The largest airborne tilt reaches 16.3°, the tracker's 16° limit in DIVERT and
 TERMINAL_DESCENT, so at 35-40 m/s the vehicle runs out of lateral authority against the
 wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height in a 35 m/s wind).
@@ -437,11 +412,66 @@ tools/sil/plot_tracks.py out/sil-precision/precision_landing --max-runs 20 --out
 
 An SVG with two panels: the truth tracks of every run from above with LP-1, TP-1 and
 their 3 m landing zones (and the steady-wind arrow), and a close-up of TP-1 with the
-touchdown scatter (truth, and truth + GNSS bias, joined by a line), the scenario's 1.0 m
-precision circle and the median truth miss. The wind arrow (1.2 m per m/s) points where
-the wind blows to. A run whose `summary.json` has no GNSS bias stops the plot (exit 2):
-`"dispersions": null` is zero bias, a missing key is not. CI writes it for the calm campaign into the
-`sil-precision-report` artifact.
+touchdown scatter (truth, and fsw's own estimate of the base centre in its first LANDED
+packet, `fsw_landed.json`, joined by a line), the scenario's 1.0 m precision circle and the
+median truth miss. The wind arrow (1.2 m per m/s) points where the wind blows to. A run
+without `fsw_landed.json` (fsw never reported LANDED) stops the plot (exit 2). CI writes it
+for the calm campaign into the `sil-precision-report` artifact.
+
+### One flight's divert, nav error and GNSS bias (`plot_flight.py`)
+
+```sh
+scripts/sil.sh --scenario sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml \
+  --seeds 7 --record-sensors --out out/flight
+"$HS_BUILD_ROOT/fsw-sil/hs-fsw-nav-replay" out/flight/seed-0007/sim/sensors.hssens out/flight/seed-0007.hsnav
+tools/sil/plot_flight.py out/flight/seed-0007 --hsnav out/flight/seed-0007.hsnav --out-dir out/flight
+```
+
+Three SVGs of one SIL flight, from its truth log and fsw's own C++ filter replayed over the
+sensors it recorded (bit-identical to the estimate fsw flew on, docs/nav.md 8.3):
+
+* `divert.svg`: the divert from above (truth and estimated base track, LP-1, TP-1, the
+  touchdown) and the altitude against time, shaded by flight mode;
+* `nav-error.svg`: truth minus estimate of the position, east, north and up, with the
+  filter's ±3σ band, from alignment to touchdown, and the share of frames inside the band;
+* `gnss-bias.svg`: the receiver-bias estimate `b_p` with its ±3σ band against the bias the
+  simulator drew for the seed, the LAUNCH time marked; the horizontal error of the estimate
+  at LAUNCH and at touchdown.
+
+### Regression bounds (`derive_bounds.py`)
+
+```sh
+tools/sil/derive_bounds.py out/stage2/precision/precision_landing out/stage2/precision/precision_headwind \
+  out/stage2/precision/precision_crosswind [--write tools/sil/precision_bounds.toml] [--before OLD.toml] [--out bounds.md]
+```
+
+Reads campaigns flown without bounds, refuses any run that did not land on target within
+the precision score, applies the margin rule to the worst run of each quantity (see
+"Precision-landing bounds") and prints the table; `--write` rewrites the four numbers and
+the `derivation` string of each scenario's table in place, and `--before` adds the previous
+bounds as a column.
+
+### Stage-2 results (`scripts/stage2-results.sh`, `stage2_results.py`)
+
+```sh
+scripts/stage2-results.sh --write-bounds          # all steps; --only precision,nav,... for a subset
+```
+
+Every number and figure of the README's stage-2 section comes from this one command, run
+on one host and one commit. It builds the release binaries and then:
+
+| Step | Flies or runs | Writes under `out/stage2/` |
+|---|---|---|
+| `precision` | the bounds campaigns (`precision_landing` seeds 1-100, `precision_headwind` and `precision_crosswind` seeds 1-50) without bounds; derives the bounds (`--write-bounds` writes them into `precision_bounds.toml`); flies the same 200 runs again under the bounds file, which must all pass | `precision/`, `bounds.md`, `precision-gated/`, `table.md` |
+| `nav` | the reference filter against truth on the 200 flights (`tools/nav/check_flight.py --campaign dispersed`) | `nav_check.json` |
+| `ci` | the CI SIL campaigns (hover, dispersed, the 18 precision runs under the bounds, the 21 sensor-fault flights) and the navigation cross-check of their 62 logs, the synthetic log and the reference vector in both configurations, with fsw's C++ filter | `ci/`, `crosscheck-default/`, `crosscheck-variant/` |
+| `timing` | the 18 precision runs one at a time (`--jobs 1`) for the cycle times; fsw's allocation and stack tests (`hs_fsw_alloc_test`, release) | `timing/` |
+| `wind` | the wind sweep, 0-40 m/s in 5 m/s steps, head- and crosswind, seeds 1-10 | `wind/` |
+| `figures` | the track plot, `plot_flight.py` on `precision_landing` seed 7, the two sweep charts and the demo GIF (seed 7) | `figures/` |
+| `summary` | `tools/sil/stage2_results.py`: every number the README quotes, with the commit, host and toolchains | `results.md`, `results.json` |
+
+Exit 0 means every step ran and every gate passed. It takes about 40 min with `--jobs 8` on
+the development host; most of it is the Python reference filter in `nav` and `ci`.
 
 ### Demo GIF (`tools/demo-gif/`)
 

@@ -294,12 +294,14 @@ class SocpSolver {
     std::copy_n(z_.begin(), m_, prev_z_.begin());
     const double pres_before = pres_;
     const double dres_before = dres_;
+    // step_scale_ is 1 except in a test (set_step_scale_for_test); a product with 1 is exact.
+    const double taken = step * step_scale_;
     for (std::size_t j = 0; j < n_; ++j) {
-      element(x_, j) += step * element(dx_, j);
+      element(x_, j) += taken * element(dx_, j);
     }
     for (std::size_t i = 0; i < m_; ++i) {
-      element(s_, i) += step * element(ds_, i);
-      element(z_, i) += step * element(dz_, i);
+      element(s_, i) += taken * element(ds_, i);
+      element(z_, i) += taken * element(dz_, i);
     }
     bool lost = !finite(x_.data(), n_) || !finite(s_.data(), m_) || !finite(z_.data(), m_);
     if (!lost) {
@@ -337,6 +339,11 @@ class SocpSolver {
     }
     return status_;
   }
+
+  /// Test hook: every step the solver takes is multiplied by `scale` (1, the default, in
+  /// flight). A test sets it to force a step that loses accuracy and checks that the step is
+  /// undone (`GuidanceSocp.AStepThatBlowsUpAResidualIsUndone`).
+  void set_step_scale_for_test(double scale) noexcept { step_scale_ = scale; }
 
   [[nodiscard]] SocpStatus status() const noexcept { return status_; }
   [[nodiscard]] int iterations() const noexcept { return iterations_; }
@@ -898,6 +905,7 @@ class SocpSolver {
   double dres_ = 0.0;
   double h_norm_ = 1.0;
   double c_norm_ = 1.0;
+  double step_scale_ = 1.0;
 };
 
 }  // namespace hoverslam::guidance

@@ -101,5 +101,115 @@ TEST(GuidanceSocp, IterationLimitIsHonoured) {
   EXPECT_TRUE(std::isfinite(s->x()[0]) && std::isfinite(s->x()[1]));
 }
 
+// The undo of a step that loses accuracy (docs/fsw/guidance.md, Solver). A test hook scales
+// one step 1e4-fold, as a step computed from an ill-conditioned system next to the optimum
+// can be wrong by orders of magnitude; the residuals then grow far more than kBlowUp-fold. The
+// solver must put back the iterate from before the step, bit for bit, with its residuals, and
+// stop with kNumericalError, so the planner can still judge that iterate.
+TEST(GuidanceSocp, AStepThatBlowsUpAResidualIsUndone) {
+  // The mixed problem above: an infeasible start, so the residuals before the step are well
+  // above feas_tol and a blown-up step is measured against them, not against the floor.
+  const auto load = [](SmallSolver& s) {
+    const std::array<std::size_t, 1> dims{3};
+    ASSERT_TRUE(s.reset(3, 2, dims));
+    s.g(0, 0) = 1.0;
+    s.h(0) = 1.0;
+    s.g(1, 1) = 1.0;
+    s.h(1) = 1.0;
+    s.g(2, 2) = -1.0;
+    s.g(3, 0) = -1.0;
+    s.h(3) = -3.0;
+    s.g(4, 1) = -1.0;
+    s.h(4) = -4.0;
+    s.c(2) = 1.0;
+  };
+  constexpr int kStepsBefore = 2;
+  auto s = std::make_unique<SmallSolver>();
+  auto ref = std::make_unique<SmallSolver>();  // the same solve without the hook
+  load(*s);
+  load(*ref);
+  ASSERT_EQ(s->start(SocpSettings{}), SocpStatus::kRunning);
+  ASSERT_EQ(ref->start(SocpSettings{}), SocpStatus::kRunning);
+  for (int i = 0; i < kStepsBefore; ++i) {
+    ASSERT_EQ(s->iterate(), SocpStatus::kRunning);
+    ASSERT_EQ(ref->iterate(), SocpStatus::kRunning);
+  }
+  const std::size_t n = s->num_vars();
+  const std::size_t m = s->num_rows();
+  const std::array<double, 3> x0{s->x()[0], s->x()[1], s->x()[2]};
+  std::array<double, 5> s0{};
+  std::array<double, 5> z0{};
+  std::array<double, 3> rx0{};
+  std::array<double, 5> rz0{};
+  ASSERT_EQ(n, x0.size());
+  ASSERT_EQ(m, s0.size());
+  for (std::size_t i = 0; i < m; ++i) {
+    s0.at(i) = s->s()[i];
+    z0.at(i) = s->z()[i];
+    rz0.at(i) = s->primal_residual_vector()[i];
+  }
+  for (std::size_t j = 0; j < n; ++j) {
+    rx0.at(j) = s->dual_residual_vector()[j];
+  }
+  const double pres0 = s->primal_residual();
+  const double dres0 = s->dual_residual();
+  const double gap0 = s->gap();
+  // The case is meaningful: residuals that kBlowUp is measured against, not the floor.
+  ASSERT_GT(std::max(pres0, dres0), 1e3 * SocpSettings{}.feas_tol);
+
+  // Without the hook the same step is kept and moves the iterate.
+  EXPECT_EQ(ref->iterate(), SocpStatus::kRunning);
+  EXPECT_NE(ref->x()[0], x0[0]);
+
+  s->set_step_scale_for_test(1e4);
+  EXPECT_EQ(s->iterate(), SocpStatus::kNumericalError);
+  // The iterate before the step, bit for bit, and its residuals.
+  for (std::size_t j = 0; j < n; ++j) {
+    EXPECT_EQ(s->x()[j], x0.at(j)) << "x[" << j << "]";
+    EXPECT_EQ(s->dual_residual_vector()[j], rx0.at(j)) << "rx[" << j << "]";
+  }
+  for (std::size_t i = 0; i < m; ++i) {
+    EXPECT_EQ(s->s()[i], s0.at(i)) << "s[" << i << "]";
+    EXPECT_EQ(s->z()[i], z0.at(i)) << "z[" << i << "]";
+    EXPECT_EQ(s->primal_residual_vector()[i], rz0.at(i)) << "rz[" << i << "]";
+  }
+  EXPECT_EQ(s->primal_residual(), pres0);
+  EXPECT_EQ(s->dual_residual(), dres0);
+  EXPECT_EQ(s->gap(), gap0);
+  // The solve is over: a further call does no work and changes nothing.
+  s->set_step_scale_for_test(1.0);
+  EXPECT_EQ(s->iterate(), SocpStatus::kNumericalError);
+  EXPECT_EQ(s->x()[0], x0[0]);
+  EXPECT_EQ(s->iterations(), kStepsBefore + 1);
+}
+
+// A step that grows a residual less than kBlowUp-fold is kept: the undo is a bound on lost
+// accuracy, not a demand that every step shrink the residuals.
+TEST(GuidanceSocp, AStepThatGrowsAResidualLessThanTheLimitIsKept) {
+  auto s = std::make_unique<SmallSolver>();
+  const std::array<std::size_t, 1> dims{3};
+  ASSERT_TRUE(s->reset(3, 2, dims));
+  s->g(0, 0) = 1.0;
+  s->h(0) = 1.0;
+  s->g(1, 1) = 1.0;
+  s->h(1) = 1.0;
+  s->g(2, 2) = -1.0;
+  s->g(3, 0) = -1.0;
+  s->h(3) = -3.0;
+  s->g(4, 1) = -1.0;
+  s->h(4) = -4.0;
+  s->c(2) = 1.0;
+  ASSERT_EQ(s->start(SocpSettings{}), SocpStatus::kRunning);
+  ASSERT_EQ(s->iterate(), SocpStatus::kRunning);
+  ASSERT_EQ(s->iterate(), SocpStatus::kRunning);
+  const double pres0 = s->primal_residual();
+  // A step taken 3 times over grows the primal residual (1 - 3 step (1 - sigma)) about
+  // 2-fold, well inside the limit.
+  s->set_step_scale_for_test(3.0);
+  EXPECT_EQ(s->iterate(), SocpStatus::kRunning);
+  EXPECT_GT(s->primal_residual(), pres0);
+  EXPECT_LE(s->primal_residual(), SmallSolver::kBlowUp * pres0);
+}
+
 }  // namespace
 }  // namespace hoverslam::guidance

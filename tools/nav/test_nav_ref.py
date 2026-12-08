@@ -12,6 +12,7 @@ import sys
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -358,6 +359,112 @@ class Pieces(unittest.TestCase):
         self.assertEqual(c[6][7], 0.01)  # attitude cross terms kept
         self.assertEqual(c[ref.BP][ref.BP], 0.04)  # the bias block is kept
         self.assertEqual((nav.invalid, nav.confirm, nav.counts[ref.NAV_RESETS]), (True, 0, 1))
+
+
+def bits(values) -> bytes:
+    """The IEEE 754 bit patterns of the floats, so that signed zeros and NaN payloads compare too."""
+    return struct.pack(f"<{len(values)}d", *values)
+
+
+def flat(m) -> list:
+    return [e for row in m for e in row]
+
+
+def record_bits(rec: ref.NavRecord):
+    return (rec.tick, rec.met_us, rec.nav_status, rec.fused_met_us, tuple(rec.counts),
+            bits(rec.state), bits(rec.covariance))
+
+
+def at_rest_frames(p: ref.Params, frames: int, start: int, **after_start) -> list:
+    """The vehicle at rest on the pad, with the given IMU values from frame `start` on."""
+    out = []
+    for n in range(frames):
+        frame = {
+            "tick": 10 * n, "met_us": 10_000 * n,
+            "imu_valid": True, "imu_specific_force_mps2": [0.0, 0.0, p.g0_mps2],
+            "imu_angular_rate_radps": [0.0, 0.0, 0.0],
+            "gnss_position_m": [0.0] * 3, "gnss_velocity_mps": [0.0] * 3, "gnss_valid": False,
+            "gnss_fix_count": 0, "gnss_time_met_us": 0, "altimeter_range_m": 0.0,
+            "altimeter_valid": False, "altimeter_count": 0, "altimeter_time_met_us": 0,
+        }
+        if n >= start:
+            frame.update(after_start)
+        out.append(frame)
+    return out
+
+
+class StructuralZeros(unittest.TestCase):
+    """The products skip structural zeros only where every sum stays bit-identical (section 8.1)."""
+
+    def test_every_element_outside_a_pattern_is_zero(self):
+        p, x = params(), sample_state()
+        w = [0.2, -0.1, 0.05]
+        _, rb, f, dq = ref.propagate_state(x, [0.5, -0.3, 11.0], w, 0.01, p.g0_mps2)
+        cases = [
+            ("F", ref.transition_matrix(rb, f, dq, 0.01), ref.F_ROWS),
+            ("H of the GNSS position", ref.h_gnss_position(p, x)[1], ref.H_GNSS_POSITION_ROWS),
+            ("H of the GNSS velocity", ref.h_gnss_velocity(p, x, w)[1], ref.H_POINT_VELOCITY_ROWS),
+            ("H of the ZUPT", ref.h_zupt(p, x, w)[1], ref.H_POINT_VELOCITY_ROWS),
+            ("H of the altimeter", ref.h_altimeter(p, x)[1], ref.H_ALTIMETER_ROWS),
+        ]
+        for name, m, rows in cases:
+            self.assertEqual(len(m), len(rows), name)
+            for i, (row, ks) in enumerate(zip(m, rows)):
+                self.assertEqual(list(ks), sorted(set(ks)), f"{name}, row {i}: ascending, no repeats")
+                for j, e in enumerate(row):
+                    if j not in ks:
+                        self.assertEqual(e, 0.0, f"{name}[{i}][{j}]")
+
+    def test_a_product_is_the_full_sum_bit_for_bit(self):
+        """Also with an infinity or a NaN in a factor, where a skipped term would be NaN."""
+        p, x = params(), sample_state()
+        _, rb, f, dq = ref.propagate_state(x, [0.5, -0.3, 11.0], [0.2, -0.1, 0.05], 0.01, p.g0_mps2)
+        fm = ref.transition_matrix(rb, f, dq, 0.01)
+        cov = [[math.sin(1.0 + 19 * i + j) for j in range(ref.N)] for i in range(ref.N)]
+        for bad in (None, math.inf, math.nan):
+            c = [row[:] for row in cov]
+            if bad is not None:
+                c[ref.TH][0] = bad  # meets a structural zero in every row of F but the attitude rows
+            full = (ref.matmul(fm, c), ref.matmul(c, ref.transpose(fm)))
+            skip = (ref.matmul(fm, c, a_rows=ref.F_ROWS), ref.matmul(c, ref.transpose(fm), b_cols=ref.F_ROWS))
+            for s, u in zip(skip, full):
+                self.assertEqual(bits(flat(s)), bits(flat(u)), bad)
+            if bad is not None:
+                # What the finiteness check prevents: skipping 0 * c[TH][0] would leave
+                # a finite value where the full sum is NaN.
+                self.assertTrue(math.isnan(full[0][ref.BA][0]))
+                self.assertTrue(math.isfinite(ref._matmul_rows(fm, ref.F_ROWS, c)[ref.BA][0]))
+        with self.assertRaises(ValueError):
+            ref.matmul(fm, fm, a_rows=ref.F_ROWS, b_cols=ref.F_ROWS)
+
+    def test_runs_are_bit_identical_with_and_without_the_skip(self):
+        """The vector's frames, and extreme inputs that put an infinity or a NaN into the covariance."""
+        doc = json.loads(VECTOR.read_text(encoding="utf-8"))
+        p = ref.Params.from_dict(doc["params"])
+        start, n = p.alignment_frames + 2, p.alignment_frames + 4 * p.lag_frames
+        runs = {
+            "the vector": (doc["frames"], False),
+            # The attitude becomes NaN (Exp of an infinite angle), then F and P.
+            "a gyro sample of 1e300 rad/s": (
+                at_rest_frames(p, n, start, imu_angular_rate_radps=[1e300, 0.0, 0.0]), True),
+            # F stays finite; F P Fᵀ overflows to infinities in P.
+            "a specific force of 1e300 m/s²": (
+                at_rest_frames(p, n, start, imu_specific_force_mps2=[1e300, 0.0, 0.0]), True),
+        }
+        for name, (frames, extreme) in runs.items():
+            records = ref.run(p, frames)
+            skip = [record_bits(r) for r in records]
+            with mock.patch.object(ref, "SKIP_STRUCTURAL_ZEROS", False):
+                full = [record_bits(r) for r in ref.run(p, frames)]
+            self.assertEqual(len(skip), len(frames))
+            for a, b in zip(skip, full):
+                self.assertEqual(a, b, f"{name}, tick {b[0]}")
+            if extreme:
+                self.assertFalse(all(math.isfinite(e) for e in records[-1].covariance), name)
+                # Without the finiteness check the skip would change the records.
+                with mock.patch.object(ref, "_finite_matrix", lambda m: True):
+                    unchecked = [record_bits(r) for r in ref.run(p, frames)]
+                self.assertNotEqual(unchecked, full, name)
 
 
 class ReferenceVector(unittest.TestCase):

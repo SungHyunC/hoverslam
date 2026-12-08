@@ -864,7 +864,12 @@ The flight check (section 11.2) bounds the tilt by RMS and the yaw by
   `(XY)_ij = Σ_k X_ik·Y_kj`; a product with a transpose reads the other
   matrix's elements, it does not change the order of the sum. An
   implementation MAY skip a term that is a structural zero of `F`, `H` or a
-  skew matrix (adding `±0` changes at most the sign of a zero result).
+  skew matrix. With a finite other factor the term is `±0`, and adding `±0`
+  to a sum that starts at 0.0 changes nothing. With an infinity or a NaN
+  there the term is NaN, and skipping it can leave a finite value where the
+  full sum is NaN. The Python reference skips the structural zeros of `F`,
+  `H`, `A` (section 6.2) and `G` (section 6.3) only when both factors are
+  finite, so each of its products is the full sum bit for bit.
 * Expressions are evaluated as written in this document, left to right, with
   the grouping shown; a division is a division (`/ c`, `/ n`, `/ L_ii`), never a
   multiplication by a precomputed reciprocal.

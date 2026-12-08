@@ -768,6 +768,54 @@ TEST(LandAt, PropellantLowInTerminalDescentChangesNothing) {
   EXPECT_LT(r.miss_m, 1.0);
 }
 
+TEST(LandAt, ALateDivertThatKeepsTheReserveRaisesNoPropellantLow) {
+  // The review's repro (S8): LAND_AT from the 20 m hover at 935, 930 and 925 kg (seed 3,
+  // wind (2, 1) m/s). The plans end near the 875 kg floor; the terminal descent's requirement
+  // falls with the profile's time to go, so the landing keeps the reserve without raising
+  // PROPELLANT_LOW, and the vehicle can launch again.
+  const VehicleConfig v = with_propellant(200.0);
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 3;
+  o.wind_mps = Vec3{2.0, 1.0, 0.0};
+  for (const double mass_kg : {935.0, 930.0, 925.0}) {
+    Rig rig(o, v, {}, v);
+    rig.climb_and_hover(0.0);
+    ASSERT_TRUE(run_until(rig, [&] { return rig.fc->mass_kg() <= mass_kg; }, 60.0)) << mass_kg;
+    ASSERT_EQ(rig.fc->mode(), FlightMode::kHover) << mass_kg;
+    ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck) << mass_kg;
+    bool terminal = false;
+    ASSERT_TRUE(run_until(
+        rig,
+        [&] {
+          terminal = terminal || rig.fc->mode() == FlightMode::kTerminalDescent;
+          return rig.fc->mode() == FlightMode::kIdle;
+        },
+        90.0))
+        << mass_kg;
+    const double left_kg = rig.plant->mass() - v.dry_mass_kg;
+    const double miss_m =
+        std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
+    std::printf("[late divert] LAND_AT at %.0f kg: landed %.2f m from TP-1 with %.1f kg left\n",
+                mass_kg, miss_m, left_kg);
+    EXPECT_TRUE(terminal) << mass_kg;
+    EXPECT_LT(miss_m, 1.0) << mass_kg;
+    EXPECT_GT(left_kg, v.propellant_reserve_kg) << mass_kg;
+    EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty()) << mass_kg;
+    EXPECT_FALSE(rig.fc->faults().active(msgs::FaultCode::kPropellantLow)) << mass_kg;
+    for (const msgs::TelemetryEvent& e : rig.events) {
+      EXPECT_FALSE(e.kind == msgs::EventKind::kFaultRaised &&
+                   e.fault == msgs::FaultCode::kPropellantLow)
+          << mass_kg;
+    }
+    // Nothing latched: the vehicle launches again from TP-1.
+    ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+              msgs::EventKind::kCmdAck);
+    rig.run_for(0.5);
+    EXPECT_EQ(rig.send(launch(++rig.seq)).kind, msgs::EventKind::kCmdAck) << mass_kg;
+  }
+}
+
 TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
   Rig rig;
   rig.climb_and_hover();

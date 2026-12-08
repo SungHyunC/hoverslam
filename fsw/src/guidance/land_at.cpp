@@ -62,15 +62,16 @@ std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& ve
   if (!valid_pdg_input(lim, in)) {
     return kPdgInvalidInput;
   }
-  if (mass_kg <= lim.min_final_mass_kg) {
-    return kPdgPropellant;
-  }
   std::uint8_t reasons = 0;
   // A first plan must start inside the glide-slope cone over the gate: the planner refuses
   // a start below it with the same test (a policy refusal, not a feasibility bound).
   if (glide_slope_deficit_m(lim, position_m, in.target_position_m) >
       config_.divert.search.glide_slope_tol_m) {
     reasons |= kPdgGlideSlope;
+  }
+  if (mass_kg <= lim.min_final_mass_kg) {
+    // At the floor already: the bounds below need a start above it.
+    return static_cast<std::uint8_t>(reasons | kPdgPropellant);
   }
   // Time bound. With thrust T <= T_max and mass m >= m_min, the horizontal acceleration is
   // at most T_max sin(theta) / m_min; the vertical one at most T_max / m_min - g upward and,
@@ -133,30 +134,46 @@ void LandAtGuidance::cancel() noexcept {
   time_to_go_s_ = 0.0;
 }
 
+namespace {
+
+/// One step of the terminal-descent profile: the descent-rate reference follows
+/// descent_gain_per_s x height between touchdown_speed_mps and descent_speed_mps, changing by
+/// at most descent_accel_mps2.
+double profile_step(const LandAtConfig& c, double h, double vz, double dt) noexcept {
+  const double speed = std::clamp(c.descent_gain_per_s * std::max(h, 0.0), c.touchdown_speed_mps,
+                                  c.descent_speed_mps);
+  const double dv_max = c.descent_accel_mps2 * dt;
+  return std::clamp(-speed - vz, -dv_max, dv_max);
+}
+
+}  // namespace
+
 double LandAtGuidance::descend_profile(double dt) noexcept {
-  const double speed = std::clamp(config_.descent_gain_per_s * std::max(height_ref_, 0.0),
-                                  config_.touchdown_speed_mps, config_.descent_speed_mps);
-  const double dv_max = config_.descent_accel_mps2 * dt;
-  const double dv = std::clamp(-speed - vz_ref_, -dv_max, dv_max);
+  const double dv = profile_step(config_, height_ref_, vz_ref_, dt);
   vz_ref_ += dv;
   height_ref_ += vz_ref_ * dt;
   return dv / dt;
 }
 
-double LandAtGuidance::profile_time_from(double height_m, double vz_mps) const noexcept {
-  // Integrates the same profile until the reference reaches the ground.
+double descent_profile_time_s(const LandAtConfig& config, double height_m, double vz_mps) noexcept {
+  // Integrates the profile of LandAtGuidance::descend_profile until the reference reaches
+  // the ground.
   double h = height_m;
   double v = vz_mps;
   double t = 0.0;
+  if (!std::isfinite(h) || !std::isfinite(v)) {
+    return 0.0;
+  }
   while (h > 0.0 && t < kMaxProfileS) {
-    const double speed = std::clamp(config_.descent_gain_per_s * std::max(h, 0.0),
-                                    config_.touchdown_speed_mps, config_.descent_speed_mps);
-    const double dv_max = config_.descent_accel_mps2 * kProfileStepS;
-    v += std::clamp(-speed - v, -dv_max, dv_max);
+    v += profile_step(config, h, v, kProfileStepS);
     h += v * kProfileStepS;
     t += kProfileStepS;
   }
   return t;
+}
+
+double LandAtGuidance::profile_time_from(double height_m, double vz_mps) const noexcept {
+  return descent_profile_time_s(config_, height_m, vz_mps);
 }
 
 LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& position_m,

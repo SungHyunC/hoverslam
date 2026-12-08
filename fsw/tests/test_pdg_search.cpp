@@ -8,6 +8,7 @@
 // docs: run it with --gtest_also_run_disabled_tests.
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -93,7 +94,19 @@ struct Case {
   double base_height;
   Vec3 v;
   double mass;
+  bool absolute = false;  ///< Use `position` and `gate` (CoM, world) instead of the line to TP-1.
+  Vec3 position{};
+  Vec3 gate{};
 };
+
+/// A start given as an absolute CoM state and gate (the review's cases).
+Case absolute_case(const Vec3& position, const Vec3& v, double mass, const Vec3& gate) {
+  Case k{0.0, 0.0, v, mass};
+  k.absolute = true;
+  k.position = position;
+  k.gate = gate;
+  return k;
+}
 
 struct Tally {
   int cases = 0;                  ///< Starts inside the cone.
@@ -107,7 +120,11 @@ Tally compare(const guidance::LandAtConfig& c, const std::vector<Case>& cases, d
   auto planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
   Tally t;
   for (const Case& k : cases) {
-    const PdgInput in = start_at(c, k.distance, k.base_height, k.v, k.mass);
+    PdgInput in = start_at(c, k.distance, k.base_height, k.v, k.mass);
+    if (k.absolute) {
+      in.position_m = k.position;
+      in.target_position_m = k.gate;
+    }
     if (guidance::glide_slope_deficit_m(c.divert.limits, in.position_m, in.target_position_m) >
         c.divert.search.glide_slope_tol_m) {
       continue;  // below the cone: refused by policy, not a search question
@@ -152,6 +169,14 @@ std::vector<Case> small_grid() {
   cases.push_back({30.0, 20.0, Vec3{2.4, 1.8, -1.0}, 1100.0});   // moving away, sinking
   cases.push_back({20.0, 15.0, Vec3{0.0, 3.0, 0.5}, 1000.0});    // crossing, climbing
   cases.push_back({5.0, 10.0, Vec3{-1.0, 0.0, -1.5}, 1000.0});   // near and low
+  // Moving starts near the gate from the second review (S9): the search of 0d86751 refused
+  // them (0x22, 0x22, 0x20) although a 0.5 s scan finds 62, 68 and 66 valid times of flight.
+  cases.push_back(absolute_case(Vec3{0.392, -3.353, 25.750}, Vec3{4.695, -3.181, -0.076}, 1094.9,
+                                Vec3{0.0, 0.0, 11.0}));
+  cases.push_back(absolute_case(Vec3{40.433, 35.719, 12.292}, Vec3{-2.476, -4.569, -1.647}, 1132.5,
+                                Vec3{40.0, 30.0, 11.0}));
+  cases.push_back(absolute_case(Vec3{13.398, 48.339, 19.885}, Vec3{-1.389, -3.059, 2.263}, 1160.1,
+                                Vec3{17.929, 49.380, 11.0}));
   return cases;
 }
 
@@ -162,7 +187,7 @@ TEST(GuidanceSearch, FindsAValidPlanWheneverAScanOfTheTimeOfFlightDoes) {
       "[search] %d starts inside the cone, %d with a valid plan in the scan, %d refused "
       "by the planner; worst propellant above the scan's best %.2f %%\n",
       t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
-  EXPECT_GE(t.scan_valid, 10);
+  EXPECT_GE(t.scan_valid, 13);
   EXPECT_EQ(t.refused, 0);
   // A 0.5 s scan is coarse; the search is not worse than it by more than a little.
   EXPECT_LT(t.worst_excess_pct, 2.0);
@@ -193,6 +218,31 @@ TEST(GuidanceSearch, AStartBelowTheConeIsRefusedWithoutASolve) {
   EXPECT_TRUE(run(*planner).feasible);
   planner->request(just_below, 0.0);
   EXPECT_EQ(run(*planner).reasons, guidance::kPdgGlideSlope);
+}
+
+TEST(GuidanceSearch, AStartBelowTheConeAtTheFloorReportsBothReasons) {
+  // Below the cone and at or under the final-mass floor: the planner and the LAND_AT check
+  // both name both causes (GLIDE_SLOPE | PROPELLANT), without a solve.
+  const guidance::LandAtConfig c = flight_config();
+  const VehicleConfig v = testing::repo_vehicle();
+  const guidance::LandAtGuidance land_at(c, v.max_thrust_n, v.throttle_min, v.throttle_max);
+  auto planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
+  constexpr std::uint8_t kBoth = guidance::kPdgGlideSlope | guidance::kPdgPropellant;
+  for (const double mass_kg : {c.divert.limits.min_final_mass_kg, 860.0}) {
+    const PdgInput in = start_at(c, 80.0, 20.0, Vec3{}, mass_kg);
+    planner->request(in, 0.0);
+    const PdgPlan& p = run(*planner);
+    EXPECT_EQ(p.reasons, kBoth) << mass_kg;
+    EXPECT_EQ(p.solves, 0) << mass_kg;
+    EXPECT_EQ(land_at.check_target(in.position_m, in.velocity_mps, mass_kg, kPad), kBoth)
+        << mass_kg;
+  }
+  // Inside the cone at the floor: PROPELLANT alone.
+  const PdgInput inside = start_at(c, 50.0, 20.0, Vec3{}, 860.0);
+  planner->request(inside, 0.0);
+  EXPECT_EQ(run(*planner).reasons, guidance::kPdgPropellant);
+  EXPECT_EQ(land_at.check_target(inside.position_m, inside.velocity_mps, 860.0, kPad),
+            guidance::kPdgPropellant);
 }
 
 /// Flies a divert open loop (the estimate follows the plan exactly) and, at the first

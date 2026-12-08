@@ -68,8 +68,8 @@ TEST(App, BadSiteIsExitTwo) {
   std::ostringstream err;
   const std::string vehicle = repo("config/vehicle.toml");
   const std::string config = repo("fsw/config/fsw.toml");
-  const std::array<std::string_view, 7> args{"--vehicle", vehicle,  "--config", config,
-                                             "--site",    vehicle,  "--dry-run"};
+  const std::array<std::string_view, 7> args{"--vehicle", vehicle, "--config", config,
+                                             "--site",    vehicle, "--dry-run"};
   EXPECT_EQ(hoverslam::run(args, out, err), ExitCode::kUsage);
   EXPECT_NE(err.str().find("'site' is missing"), std::string::npos) << err.str();
 }
@@ -79,8 +79,8 @@ TEST(App, BadNavIsExitTwo) {
   std::ostringstream err;
   const std::string vehicle = repo("config/vehicle.toml");
   const std::string config = repo("fsw/config/fsw.toml");
-  const std::array<std::string_view, 7> args{"--vehicle", vehicle,  "--config", config,
-                                             "--nav",     vehicle,  "--dry-run"};
+  const std::array<std::string_view, 7> args{"--vehicle", vehicle, "--config", config,
+                                             "--nav",     vehicle, "--dry-run"};
   EXPECT_EQ(hoverslam::run(args, out, err), ExitCode::kUsage);
   EXPECT_NE(err.str().find("'nav' is missing"), std::string::npos) << err.str();
 }

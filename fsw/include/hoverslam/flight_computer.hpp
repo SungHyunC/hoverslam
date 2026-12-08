@@ -112,8 +112,8 @@ class FlightComputer {
   /// Horizontal distance from the position estimate to the nearest pad centre, and whether
   /// it is within that pad's landing zone plus the launch margin.
   /// Propellant PROPELLANT_LOW requires in `mode` (reserve included), kg.
-  [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s,
-                                            double height_m) const noexcept;
+  [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s, double height_m,
+                                            double vz_mps) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
   /// Speed, tilt and tip-over checks of the touchdown; returns false for an out-of-limits
   /// impact (the vehicle is then not reported LANDED).

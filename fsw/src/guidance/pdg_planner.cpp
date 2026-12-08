@@ -101,22 +101,23 @@ void PdgPlanner::start_request(const PdgInput& input, double t0_s, bool tf_ok) n
   below_cone_ = false;
   hi_cap_ = settings_.tf_max_s;
   phase_ = Phase::kStartSolve;
-  if (!input_ok_ || input.mass_kg <= limits_.min_final_mass_kg) {
-    // Invalid, or already at the reserve: nothing to solve.
+  if (!input_ok_) {
+    phase_ = Phase::kFinish;  // nothing to solve
+    return;
+  }
+  // A first plan (cone from the first node) must start inside the cone: climbing into it
+  // takes a long, high and expensive trajectory, so it is refused as a matter of policy.
+  below_cone_ = input.glide_slope_from_s <= 0.0 &&
+                glide_slope_deficit_m(limits_, input.position_m, input.target_position_m) >
+                    settings_.glide_slope_tol_m;
+  if (below_cone_ || input.mass_kg <= limits_.min_final_mass_kg) {
+    // Below the cone, or already at the floor: nothing to solve (complete() reports both).
     phase_ = Phase::kFinish;
     return;
   }
   const double alpha = 1.0 / (limits_.isp_s * limits_.g0_mps2);
   hi_cap_ =
       std::min(settings_.tf_max_s, 0.98 * (input.mass_kg - 1.0) / (alpha * limits_.thrust_max_n));
-  // A first plan (cone from the first node) must start inside the cone: climbing into it
-  // takes a long, high and expensive trajectory, so it is refused as a matter of policy.
-  if (input.glide_slope_from_s <= 0.0 &&
-      glide_slope_deficit_m(limits_, input.position_m, input.target_position_m) >
-          settings_.glide_slope_tol_m) {
-    below_cone_ = true;
-    phase_ = Phase::kFinish;
-  }
 }
 
 void PdgPlanner::request(const PdgInput& input, double t0_s, double fixed_tf_s) noexcept {
@@ -385,12 +386,11 @@ void PdgPlanner::complete() noexcept {
     p.reasons = kPdgInvalidInput;
     return;
   }
-  if (input_.mass_kg <= limits_.min_final_mass_kg) {
-    p.reasons = kPdgPropellant;
-    return;
-  }
-  if (below_cone_) {
-    p.reasons = kPdgGlideSlope;
+  // Every refusal that applies: a start below the cone at or under the floor gets both bits.
+  const bool at_floor = input_.mass_kg <= limits_.min_final_mass_kg;
+  if (at_floor || below_cone_) {
+    p.reasons = static_cast<std::uint8_t>((at_floor ? kPdgPropellant : 0U) |
+                                          (below_cone_ ? kPdgGlideSlope : 0U));
     return;
   }
   const bool valid = std::isfinite(best_cost_);

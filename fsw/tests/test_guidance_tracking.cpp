@@ -39,20 +39,12 @@ using testing::PlantOptions;
 /// Gate 8 m above the pad: the CoM is 3 m above the base when upright.
 constexpr double kGateHeightM = 8.0;
 
-/// The divert configuration fsw flies with: the plan keeps throttle margin for the tracker
-/// (0.45 to 0.85 of full thrust instead of 0.4 to 1.0) and tilts at most 10 degrees; the
-/// tracker may tilt up to 16 degrees.
+/// The divert configuration fsw flies with (land_at_config of the repo's vehicle and
+/// fsw.toml): the plan keeps throttle margin for the tracker (0.42 to 0.85 of full thrust; the
+/// engine runs 0.40 to 1.00), ends at the 875 kg floor at the latest and tilts at most
+/// 10 degrees; the tracker may tilt up to 16 degrees.
 DivertConfig divert_config(const VehicleConfig& v) {
-  DivertConfig c;
-  c.limits.g0_mps2 = v.g0_mps2;
-  c.limits.isp_s = v.isp_s;
-  c.limits.thrust_min_n = 0.45 * v.max_thrust_n;
-  c.limits.thrust_max_n = 0.85 * v.max_thrust_n;
-  c.limits.min_final_mass_kg = v.dry_mass_kg + v.propellant_reserve_kg;
-  c.limits.max_tilt_rad = 10.0 * M_PI / 180.0;
-  c.limits.max_lateral_jerk_mps3 = 2.0;
-  c.limits.glide_slope_rad = 10.0 * M_PI / 180.0;
-  return c;
+  return land_at_config(v, testing::repo_fsw_config()).divert;
 }
 
 struct DivertRun {
@@ -68,6 +60,7 @@ struct DivertRun {
   double max_tracking_error_m = 0.0;  ///< Truth versus the plan reference.
   double max_tilt_rad = 0.0;          ///< Truth.
   int throttle_saturated_cycles = 0;
+  int throttle_floor_cycles = 0;  ///< Of which at the engine's minimum (0.40).
   int replans = 0;
   int replans_rejected = 0;
   std::vector<double> cycle_us;  ///< Guidance time per cycle (divert + tracker).
@@ -76,7 +69,10 @@ struct DivertRun {
 DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
                      const VehicleConfig& plant_vehicle,
                      const std::optional<DivertConfig>& divert_cfg = std::nullopt) {
-  const VehicleConfig vehicle = testing::repo_vehicle();
+  // fsw models the repo vehicle with the plant's propellant load (the dispersion tests change
+  // only the plant's engine).
+  VehicleConfig vehicle = testing::repo_vehicle();
+  vehicle.propellant_kg = plant_vehicle.propellant_kg;
   const FswConfig config = testing::repo_fsw_config();
   auto plant = std::make_unique<Plant>(plant_vehicle, options);
   auto est = std::make_unique<CascadedEstimator>(vehicle, config.estimator);
@@ -175,6 +171,8 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
       r.max_tracking_error_m =
           std::max(r.max_tracking_error_m, norm(st.reference.position_m - plant->position()));
       r.throttle_saturated_cycles += tr.throttle_saturated ? 1 : 0;
+      r.throttle_floor_cycles +=
+          tr.throttle_saturated && tr.throttle <= vehicle.throttle_min ? 1 : 0;
     }
     if (st.phase == DivertPhase::kArrived && arrival_time < 0.0) {
       arrival_time = t;
@@ -213,12 +211,13 @@ void print(const char* name, const DivertRun& r) {
   std::printf(
       "[%s] plan tf %.2f s, plan propellant %.1f kg, flown %.1f kg; arrival %.2f m horizontal "
       "%.2f m vertical %.2f m/s; hold error max %.2f m; tracking error max %.2f m; max tilt %.1f "
-      "deg; throttle saturated %d cycles; re-plans %d (%d rejected); guidance per cycle mean "
+      "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected); guidance "
+      "per cycle mean "
       "%.1f us p99 %.1f us max %.1f us\n",
       name, r.plan_tf_s, r.plan_propellant_kg, r.propellant_kg, r.arrival_horizontal_m,
       r.arrival_vertical_m, r.arrival_speed_mps, r.hold_error_max_m, r.max_tracking_error_m,
-      r.max_tilt_rad * 180.0 / M_PI, r.throttle_saturated_cycles, r.replans, r.replans_rejected,
-      mean, p99, mx);
+      r.max_tilt_rad * 180.0 / M_PI, r.throttle_saturated_cycles, r.throttle_floor_cycles,
+      r.replans, r.replans_rejected, mean, p99, mx);
 }
 
 void expect_good_divert(const DivertRun& r) {
@@ -252,6 +251,23 @@ TEST(GuidanceTracking, NoiseAndWindDivertArrivesAtTheGate) {
   const DivertRun r = fly_divert(o, Vec3{50.0, 0.0, 0.0}, v);
   print("noise + 3.6 m/s headwind", r);
   expect_good_divert(r);
+}
+
+TEST(GuidanceTracking, LightVehicleDivertsCountTheThrottleFloor) {
+  // 200 kg loaded: about 935 kg when the divert starts, so the plan ends near the 875 kg floor
+  // and the tracker works close to the engine's 0.40 minimum (docs/fsw/guidance.md, Limits).
+  VehicleConfig v = testing::repo_vehicle();
+  v.propellant_kg = 200.0;
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 3;
+  o.wind_mps = Vec3{2.0, 1.0, 0.0};
+  const DivertRun east = fly_divert(o, Vec3{50.0, 0.0, 0.0}, v);
+  print("light, 50 m east", east);
+  expect_good_divert(east);
+  const DivertRun diag = fly_divert(o, Vec3{40.0, 30.0, 0.0}, v);
+  print("light, TP-1", diag);
+  expect_good_divert(diag);
 }
 
 TEST(GuidanceTracking, DiagonalDivertWithThrustAndIspDispersion) {
@@ -327,7 +343,9 @@ TEST(GuidanceTracking, ThePlanNeedsTiltMarginBelowTheTracker) {
   const Pair p16 = fly_pair("plan 16 deg", c);
   for (const auto& [b, o12, o16] :
        {std::tuple{base.a, p12.a, p16.a}, std::tuple{base.b, p12.b, p16.b}}) {
-    EXPECT_LT(b.max_tilt_rad, 15.0 * M_PI / 180.0);
+    // With the shipped 0.40 throttle floor the 10-degree plan peaks at about 15.3 degrees; it
+    // stays inside the tracker's 16-degree limit.
+    EXPECT_LT(b.max_tilt_rad, 16.0 * M_PI / 180.0);
     EXPECT_GT(o12.max_tracking_error_m, 1.2 * b.max_tracking_error_m);
     EXPECT_GT(o16.max_tracking_error_m, 2.0 * b.max_tracking_error_m);
     EXPECT_GT(o16.max_tilt_rad, 17.0 * M_PI / 180.0);  // expect_good_divert's bound

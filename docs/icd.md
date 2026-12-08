@@ -444,8 +444,10 @@ like any other.
   From a 20 m hover this limits `LAND_AT` to pads within about 68 m.
 * **The vehicle must be heavy enough to plan with.** The plan must end at the
   gate with the propellant for the terminal descent and the reserve: final
-  mass at least (dry + reserve) / (1 − 10 s / Isp), 875 kg for the shipped
-  vehicle. A lighter start is nacked with the propellant bit (0x08). Inside
+  mass at least (dry + reserve) / (1 − t / Isp), t the terminal profile's time
+  from the gate plus a margin (about 10 s), 875 kg for the shipped vehicle. A
+  lighter start is nacked with the propellant bit (0x08), together with the
+  glide-slope bit when it is also below the cone. Inside
   the cone, a divert from rest plans at every start down to 950 kg; below
   that some starts are refused by the plan after the ack (docs/fsw/guidance.md).
 * **The plan stays below the highest point `LAUNCH` may reach**: 50 m base
@@ -597,10 +599,15 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 
 Events that cause **no** transition, so that every case is decided:
 
-* `PROPELLANT_LOW` in `DESCENT`, `TERMINAL_DESCENT` or `ABORT`: the vehicle is
-  already landing; the fault is raised and nothing else changes.
-  `TERMINAL_DESCENT` keeps descending onto the target pad (fsw evaluates the
-  stage-1 requirement there, from the current height).
+* `PROPELLANT_LOW` in `TERMINAL_DESCENT`: the vehicle is already landing; the
+  fault is raised and nothing else changes, the descent onto the target pad goes
+  on. fsw evaluates it there against reserve + the terminal profile's propellant
+  from the current height and sink rate, the same profile the plan's final-mass
+  floor pays for (docs/fsw/guidance.md), so a divert that keeps the reserve does
+  not raise it.
+* `PROPELLANT_LOW` in `DESCENT` or `ABORT`: not evaluated there. A fault raised
+  before stays active (fsw latches it for the rest of the run, and it blocks
+  `LAUNCH` and `LAND_AT`, section 8.1); nothing else changes.
 * `nav_status` `DEGRADED` in `ASCENT`, `HOVER`, `DESCENT`, `TERMINAL_DESCENT`
   or `ABORT`: flight continues on the drifting estimate (nav.md section 7.3).
   Only `DIVERT`, which has the furthest to fly on it, gives up the target.

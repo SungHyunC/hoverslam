@@ -45,6 +45,12 @@ struct LandAtConfig {
   double off_pad_height_m = 0.2;  ///< Integrators run only above this base height.
 };
 
+/// Time the terminal-descent profile of `config` takes from a base height and vertical speed
+/// to the ground, s (the profile alone, without tracking lag). Used for time_to_go and for
+/// the propellant the terminal descent needs.
+[[nodiscard]] double descent_profile_time_s(const LandAtConfig& config, double height_m,
+                                            double vz_mps) noexcept;
+
 /// Why DIVERT gave up (TelemetryEvent.value of DIVERT_ABANDONED, docs/icd.md section 7.1).
 enum class AbandonReason : std::uint8_t {
   kNone = 0,

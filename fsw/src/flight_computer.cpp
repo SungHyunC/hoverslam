@@ -28,10 +28,18 @@ constexpr double kNominalDtS = 0.01;
 constexpr double kMaxDtS = 0.1;
 /// Time added to the height-based descent-time estimate for the flare and touchdown.
 constexpr double kDescentMarginS = 6.0;
-/// DIVERT's propellant check counts this much of kDescentMarginS for the terminal descent;
-/// the rest (2 s of hover flow, about 8 kg) is what the flight may burn above the plan
-/// before PROPELLANT_LOW ends the divert. The plan itself keeps the whole margin (S3).
-constexpr double kDivertCheckMarginS = 4.0;
+/// The terminal descent from the gate takes the profile's own time (descent_profile_time_s:
+/// 7.8 s from 8 m) plus this margin. The plan's final-mass floor pays for it (S3): with the
+/// 7.8 s profile that is 10 s of hover flow, as the stage-1 rule from the gate.
+constexpr double kTerminalMarginS = 2.2;
+/// DIVERT and TERMINAL_DESCENT check this much of kTerminalMarginS: the rest (1.2 s of hover
+/// flow, about 4 kg) is what the flight may burn above the plan before PROPELLANT_LOW is
+/// raised. In TERMINAL_DESCENT the requirement then falls with the profile's time to go, so a
+/// plan that ends at the floor reaches touchdown with the reserve and without the fault.
+constexpr double kLandAtCheckMarginS = 1.0;
+/// DIVERT while the first plan is computed (hover held): the stage-1 rule from the current
+/// height with this margin.
+constexpr double kDivertHoldMarginS = 4.0;
 /// Number of engine time constants after ignition before the pressure check applies.
 constexpr double kSettleTimeConstants = 5.0;
 /// Below this measured throttle the engine is not burning (the minimum running throttle is
@@ -67,13 +75,6 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   lim.isp_s = v.isp_s;
   lim.thrust_min_n = c.divert.plan_throttle_min * v.max_thrust_n;
   lim.thrust_max_n = c.divert.plan_throttle_max * v.max_thrust_n;
-  // The plan ends at the gate, so its final mass must still pay for the terminal descent: the
-  // stage-1 PROPELLANT_LOW requirement evaluated at the gate, reserve + hover flow x
-  // (gate height / descent speed + margin), with the hover flow m / Isp at the final mass m.
-  const double terminal_s =
-      (c.divert.gate_height_m / c.guidance.descent_speed_mps) + kDescentMarginS;
-  lim.min_final_mass_kg =
-      (v.dry_mass_kg + v.propellant_reserve_kg) / (1.0 - (terminal_s / v.isp_s));
   // The plan stays below the highest point LAUNCH may reach.
   lim.max_position_z_m = static_cast<double>(kMaxTargetAltitudeM) + v.com_height_above_base_m;
   lim.max_tilt_rad = c.divert.plan_max_tilt_rad;
@@ -94,6 +95,13 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   l.descent_gain_per_s = c.guidance.descent_gain_per_s;
   l.touchdown_speed_mps = c.guidance.touchdown_speed_mps;
   l.descent_accel_mps2 = c.guidance.descent_accel_mps2;
+  // The plan ends at the gate, so its final mass must still pay for the terminal descent:
+  // reserve + hover flow x (the profile's time from the gate + margin), with the hover flow
+  // m / Isp at the final mass m.
+  const double terminal_s =
+      guidance::descent_profile_time_s(l, c.divert.gate_height_m, 0.0) + kTerminalMarginS;
+  lim.min_final_mass_kg =
+      (v.dry_mass_kg + v.propellant_reserve_kg) / (1.0 - (terminal_s / v.isp_s));
   return l;
 }
 
@@ -120,23 +128,31 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
   output_.mode = FlightMode::kBoot;
 }
 
-double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s,
-                                            double height_m) const noexcept {
+double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s, double height_m,
+                                            double vz_mps) const noexcept {
   const double hover_flow_kgps = mass_kg_ / vehicle_.isp_s;  // m g / (Isp g0) with g = g0
-  const double descent_s = std::max(height_m, 0.0) / config_.guidance.descent_speed_mps;
+  const guidance::LandAtConfig& lc = land_at_.config();
   double plan_kg = 0.0;
   if (mode == FlightMode::kDivert && land_at_.plan_propellant_left_kg(met_s, plan_kg)) {
-    // DIVERT with a plan: the rest of the plan, then the terminal descent from the gate.
-    // The plan's final-mass floor holds kDescentMarginS of hover flow for the terminal
-    // descent; this check counts kDivertCheckMarginS of it, so burning more than the
-    // difference above the plan (between re-plans, or after rejected ones) raises the fault.
-    const double gate_s = config_.divert.gate_height_m / config_.guidance.descent_speed_mps;
+    // DIVERT with a plan: the rest of the plan, then the terminal descent from the gate. The
+    // plan's final-mass floor holds kTerminalMarginS of hover flow beyond the profile; this
+    // check counts kLandAtCheckMarginS of it, so burning more than the difference above the
+    // plan (between re-plans, or after rejected ones) raises the fault.
     return vehicle_.propellant_reserve_kg + plan_kg +
-           (hover_flow_kgps * (gate_s + kDivertCheckMarginS));
+           (hover_flow_kgps * (land_at_.terminal_duration_s() + kLandAtCheckMarginS));
   }
-  // ASCENT, HOVER, TERMINAL_DESCENT, and DIVERT while the first plan is computed: the
-  // stage-1 requirement, descending from here (in DIVERT the hover is held meanwhile).
-  const double margin_s = mode == FlightMode::kDivert ? kDivertCheckMarginS : kDescentMarginS;
+  if (mode == FlightMode::kTerminalDescent) {
+    // The profile's own time to go from here: the requirement falls as the descent burns, so
+    // it agrees with the floor the plan ended at (no fault on a landing that keeps the reserve).
+    return vehicle_.propellant_reserve_kg +
+           (hover_flow_kgps *
+            (guidance::descent_profile_time_s(lc, std::max(height_m, 0.0), vz_mps) +
+             kLandAtCheckMarginS));
+  }
+  // ASCENT, HOVER, and DIVERT while the first plan is computed: the stage-1 requirement,
+  // descending from here (in DIVERT the hover is held meanwhile).
+  const double descent_s = std::max(height_m, 0.0) / config_.guidance.descent_speed_mps;
+  const double margin_s = mode == FlightMode::kDivert ? kDivertHoldMarginS : kDescentMarginS;
   return vehicle_.propellant_reserve_kg + (hover_flow_kgps * (descent_s + margin_s));
 }
 
@@ -310,7 +326,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   fi.expected_throttle = expected_throttle_;
   fi.measured_throttle = measured_throttle;
   fi.propellant_kg = mass_kg_ - vehicle_.dry_mass_kg;
-  fi.propellant_needed_kg = propellant_needed_kg(now_mode, met_s, height);
+  fi.propellant_needed_kg = propellant_needed_kg(now_mode, met_s, height, vz);
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
   faults_.update(fi, events_);
 

@@ -25,7 +25,7 @@ model):
 | 3 | 0.041 / 0.013 m | 0.047 m | 0.510 / 0.037 m/s | 0.08 m | 0.08° | 42.7 / 69 / 145 µs | 14.7 / 31 / 104 µs | PASS |
 | 4 | 0.035 / 0.010 m | 0.042 m | 0.509 / 0.009 m/s | 0.11 m | 0.08° | 42.4 / 65 / 166 µs | 14.5 / 31 / 132 µs | PASS |
 | 5 | 0.043 / 0.014 m | 0.049 m | 0.515 / 0.010 m/s | 0.29 m | 0.13° | 43.7 / 76 / 151 µs | 15.0 / 37 / 75 µs | PASS |
-| 6 | 0.040 / 0.013 m | 0.046 m | 0.510 / 0.009 m/s | 0.10 m | 0.05° | 43.7 / 74 / 158 µs | 15.0 / 36 / 86 µs | PASS |
+| 6 | 0.040 / 0.013 m | 0.046 m | 0.510 / 0.010 m/s | 0.10 m | 0.05° | 43.7 / 74 / 158 µs | 15.0 / 36 / 86 µs | PASS |
 | 7 | 0.038 / 0.012 m | 0.043 m | 0.510 / 0.019 m/s | 0.11 m | 0.07° | 42.4 / 64 / 134 µs | 14.4 / 30 / 96 µs | PASS |
 | 8 | 0.045 / 0.015 m | 0.050 m | 0.510 / 0.025 m/s | 0.06 m | 0.03° | 42.8 / 65 / 108 µs | 14.6 / 31 / 66 µs | PASS |
 | 9 | 0.041 / 0.013 m | 0.048 m | 0.516 / 0.015 m/s | 0.23 m | 0.16° | 44.2 / 77 / 155 µs | 15.4 / 38 / 94 µs | PASS |
@@ -36,6 +36,15 @@ model):
 36.77 s after start, and has 0 clamped commands, 0 retransmissions and 0 overruns; each 39 s
 flight takes 0.39 to 0.41 s of wall time. Both processes exit 0. The cycle is timed from
 SensorFrame receipt to ActuatorCommand sent; percentiles are upper edges of 1 µs bins.
+
+The flight columns were flown after this branch's rebase onto the gimbal trim (`3aefc69`).
+The trim moved them by at most 0.0015 in their units; at the precision shown only seed 6's
+touchdown lateral speed changed (0.009 to 0.010 m/s). The timing columns and the wall time
+are from the run before the rebase. The same command after it, while another job kept the
+PC at a load average of 10 to 25, measured a cycle mean of 44.0 to 46.2 µs (p99 74 to
+89 µs, max 126 to 336 µs), a filter step mean of 15.2 to 15.9 µs (p99 33 to 46 µs), 0
+overruns and 0.40 to 0.42 s of wall time per flight. The trim's observer adds about 20
+floating-point operations per cycle; the slower times are consistent with the host load.
 
 The same seeds on the stage-1 estimator (main before the filter flew, same machine, one run
 at a time): settled hover error 0.042 to 0.051 m max, whole HOVER 0.051 to 0.061 m, touchdown
@@ -156,7 +165,10 @@ measured from SensorFrame decode to ActuatorCommand sent, including the `sendto`
 
 Of that, the filter step: mean 15.0 µs, p99 ≤ 35 µs, max 143 µs; over the 378 steps that
 fused a GNSS fix, mean 29.3 µs, p99 ≤ 49 µs, max 58 µs. Lockstep round trip seen by the
-stand-in sim: p50 95 µs, p99 131 µs.
+stand-in sim: p50 95 µs, p99 131 µs. These were measured before this branch's rebase onto
+the gimbal trim. After it, at a load average of 10 to 25 from another job, the same test
+measured a mean of 44.8 µs (p99 ≤ 78 µs, max 1251 µs, 0 overruns) and a filter step mean of
+15.4 µs.
 
 **No heap allocation in the cycle**: `NoAllocation.TenThousandLockstepCyclesAllocateNothing`
 replaces the global `operator new` with a counting hook and flies 10,000 lockstep cycles
@@ -181,34 +193,44 @@ with one abort and one `IMU_DEGRADED` event. The vehicle lands in LANDED in ever
 
 | Case | Max tilt | Touchdown vertical / lateral | Off pad |
 |---|---|---|---|
-| Seeds 3, 11, 42 | 0.5 to 0.8° | 0.50 to 0.54 m/s / 0.07 to 0.10 m/s | 0.1 to 0.4 m |
-| Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.7° | 0.50 to 0.53 m/s / 0.02 to 0.13 m/s | 0.1 to 0.4 m |
-| 3.6 m/s wind | 0.4° | 0.53 m/s / 0.06 m/s | 0.1 m |
-| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.8° | 0.53 m/s / 0.32 m/s | 3.2 m |
+| Seeds 3, 11, 42 | 0.6 to 0.9° | 0.51 to 0.55 m/s / 0.09 to 0.11 m/s | 0.1 to 0.3 m |
+| Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.8° | 0.51 to 0.53 m/s / 0.04 to 0.12 m/s | 0.1 to 0.3 m |
+| 3.6 m/s wind | 0.5° | 0.54 m/s / 0.06 m/s | 0.2 m |
+| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.8° | 0.54 m/s / 0.23 m/s | 3.3 m |
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED. The
-torque row is with the held gimbal trim; on `main` (centred gimbal) it was 3.5°, 0.36 m/s and
-3.6 m.
+table is with the held gimbal trim. Without a CoM offset the trim is near zero and the first
+three rows are as with a centred gimbal; the torque row with a centred gimbal (this branch
+before the trim) was 3.5°, 0.29 m/s and 3.7 m, and on the stage-1 estimator (`main`) 3.8°,
+0.32 m/s and 3.2 m with the trim and 3.5°, 0.36 m/s and 3.6 m without it.
 
 **IMU loss with a lateral CoM offset is a known limit.** The table covers a 5 mm offset
-only. The review's sweep on the test plant (seeds 1–10, `main` against the held trim
-against a centred gimbal) found:
-- 5 mm, loss 2 s into HOVER: 9/10 land on `main`, with the held trim and with a centred
-  gimbal; the held trim drifts 2.9 m against 3.1–3.3 m. Loss 3 s into DESCENT: 0/10 in
-  every build.
-- 7 mm: 4/10 on `main` and centred, 8/10 with the held trim (loss at H+2 s); 7/10 against
-  9/10 at H+5 s.
-- 10 mm and more (the sim's 1σ is 10 mm per axis): 0/10 in every build, about 3–4 m/s
-  lateral at touchdown, 14–22 m off the pad; at the 30 mm bound the vehicle tumbles.
-- LAND_AT, loss in TERMINAL_DESCENT with 5 or 10 mm: 0/10 in every build.
+only. A sweep on the test plant (seeds 1–10, the offset along body x; landed means LANDED
+without HARD_IMPACT), with the held trim against a centred gimbal (the trim observer off):
+- 5 mm, IMU lost 2 s into HOVER: 7/10 land either way, 2.8–3.5 m off the pad with the held
+  trim against 3.2–3.9 m centred; lost 5 s into HOVER, 7/10 against 6/10; lost 3 s into
+  DESCENT, 0/10 either way.
+- 7 mm: 7/10 against 6/10 (H+2 s), 9/10 against 8/10 (H+5 s), 0/10 (D+3 s).
+- 10 mm (the sim's 1σ is 10 mm per axis): 0/10 either way at every loss time; lost in
+  HOVER, 2.7–4.0 m/s lateral at touchdown and 16–22 m off the pad with the held trim
+  (3.6–4.6 m/s and 20–25 m centred).
+- LAND_AT to TP-1 (wind (2, 1) m/s), IMU lost 3 s into TERMINAL_DESCENT with 5 or 10 mm:
+  0/10 either way, up to 1.08 and 1.70 m/s lateral with the held trim (0.95 and 1.81 m/s
+  centred).
+
+The review's sweep on the stage-1 estimator (`main`) found the same picture: at 5 mm 9/10
+in every build; at 7 mm 4/10 centred against 8/10 with the held trim (H+2 s) and 7/10
+against 9/10 (H+5 s); at 10 mm and more 0/10 (at the 30 mm bound the vehicle tumbles); 0/10
+for a loss in DESCENT or in LAND_AT's TERMINAL_DESCENT.
 
 So the held trim is never worse than a centred gimbal, and often better, but neither
-fixes it. The cause is the estimator's IMU-free model: it restarts its angular-acceleration
+fixes it. The cause is the backup estimator's IMU-free model: it restarts its angular-acceleration
 bias at zero at the outage, so it treats the trimmed gimbal torque as unbalanced and has to
 re-learn the offset over its 3 s observer. Seeding that bias with the learned trim
-(r_z T β̂ / I) turned 0/10 into 9–10/10 landings at 10 mm in the review's scratch build. That
-change is in the estimator, which PR #13 replaces, so it is a follow-up after #13 merges
-(Limits).
+(r_z T β̂ / I) turned 0/10 into 9–10/10 landings at 10 mm in the review's scratch build. The
+IMU-free model is the backup estimator's, which flies every descent without the IMU (Source
+selection), so the change is still needed with the navigation filter; it is a follow-up after
+PR #13 merges (Limits).
 
 **Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
 within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
@@ -216,7 +238,7 @@ constraint they break, and closed-loop diverts on the test plant arriving within
 0.21 m/s (one dispersed case at 0.56 m/s, guidance.md). Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
 [guidance.md](guidance.md).
 
-**Tests**: 276 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Tests**: 288 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test); the two `GuidanceSearchSurvey` grids
 are disabled. They pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
 g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI version) reports nothing with the
@@ -388,16 +410,18 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s).
   `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
   3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.8 s after LAND_AT). Lost 9, 6 and 3 s
-  before it, in DIVERT, the vehicle lands hard 47.7, 17.3 and 1.8 m from TP-1. Lost 3 and
+  before it, in DIVERT, the vehicle lands hard 47.55, 17.29 and 1.77 m from TP-1. Lost 3 and
   5 s after it, settled over the pad, it lands 0.29 and 0.08 m from the centre. From the
   last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
-  divert: touchdowns there measured up to 0.62 m/s lateral, and either outcome occurs. A
+  divert: touchdowns there measured up to 0.66 m/s lateral, and either outcome occurs. A
   redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
   IMU loss mid-divert is a hard landing.
-* **IMU loss with a lateral CoM offset of 7–10 mm or more does not land** (stage 1 and
-  LAND_AT alike, on `main` too; see "IMU loss with a lateral CoM offset" above). The
-  follow-up, after PR #13 replaces the estimator: seed the IMU-free model's
-  angular-acceleration bias with the learned trim (r_z T β̂ / I) when the outage starts.
+* **IMU loss with a lateral CoM offset of 10 mm or more does not land.** At 5–7 mm a loss
+  in HOVER lands in 4 to 9 of 10 flights, and a loss in DESCENT or in LAND_AT's
+  TERMINAL_DESCENT in none (on the filter and on `main`'s stage-1 estimator, with and
+  without the trim; see "IMU loss with a lateral CoM offset" above). The follow-up, after
+  PR #13 merges: seed the backup estimator's IMU-free angular-acceleration bias with the
+  learned trim (r_z T β̂ / I) when the outage starts.
 * **The trim is not in telemetry.** The ground cannot yet see the learned β̂; a
   `TelemetryState` field or an info event at HOVER start needs a msggen change (follow-up).
 * The guidance limits (latency, below-cone starts, timing measured on a development host)
@@ -456,7 +480,7 @@ What it does is specified in docs/nav.md; in short:
   biases. On the sim's `hover_dispersed` scenario, whose dispersion draw includes both, the
   vehicle flies fine (seeds 1 to 10 all land within the limits, every frame NOMINAL, no
   reset), but the filter is confidently wrong by the bias: `tools/nav/check_flight.py` fails
-  all 10 flights, with a pooled mean NEES of 258 (bound [5.5, 13]; 37 to 475 per flight), 73
+  all 10 flights, with a pooled mean NEES of 258 (bound [5.5, 13]; 37 to 475 per flight), 74
   to 94 % of frames above the 99.9 % chi-square bound, and an RMS position error of 0.11 to
   0.66 m (nav.md §11.2, "Which flights the check can pass"). The 19-state filter, which adds
   GNSS position and altimeter bias states, addresses it; until then the flight check runs on
@@ -701,11 +725,17 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
   - the trim of a 10 mm offset is 4.0 mrad at 8–20 kN and through a divert;
   - with ω_o = 0 the loop is the plain PD.
 
-  On the test plant, a hover with that torque lands 1.06 m off the pad without the trim and
-  0.12 m off with it. Against hs-sim, `hover_dispersed` seeds 1–20 land 0.05 / 0.14 / 0.45 m from
-  LP-1 (min / median / max), against 0.11 / 0.57 / 1.12 m without the trim; the largest
-  airborne tilt rises from 1.61° to 2.13° because the body now leans by the trim angle
-  (README "Results" has the full before/after tables and commands).
+  On the test plant, a hover with that torque lands 0.97 m off the pad without the trim and
+  0.12 m off with it (1.06 and 0.12 m on the stage-1 estimator). Against hs-sim, on the
+  stage-1 estimator, `hover_dispersed` seeds 1–20 landed 0.05 / 0.14 / 0.45 m from LP-1
+  (min / median / max) with the trim, against 0.11 / 0.57 / 1.12 m without it, and the
+  largest airborne tilt rose from 1.61° to 2.13° because the body now leans by the trim
+  angle. On the filter with the trim they land 0.01 / 0.21 / 0.80 m from LP-1 (largest
+  airborne tilt 1.95°). That distance includes the seed's GNSS bias, which the stage-1
+  estimator's hold point cancels and the filter's does not (README "Results"). Corrected
+  for the bias, |touchdown + bias|, the filter lands 0.06 / 0.20 / 0.46 m from the pad
+  with the trim (seeds 1–10: 0.11 / 0.24 / 0.46 m), against 0.25 / 0.62 / 1.33 m without it
+  (seeds 1–10, this branch before the trim).
 * **Guidance**: ASCENT holds the reference on the pad for a 0.8 s spool-up while ignition
   completes, then climbs on a trapezoid (2.5 m/s, 1 m/s²). The discrete braking law never
   overshoots the target. DESCENT commands v_z = −clamp(0.5·h, 0.5, 2.0) m/s, rate-limited

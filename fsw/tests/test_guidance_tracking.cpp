@@ -78,8 +78,9 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   vehicle.propellant_kg = plant_vehicle.propellant_kg;
   // The gimbal trim is off: these flights measure the divert guidance and tracker, and which
   // re-plan sequence a flight takes is sensitive to differences far below anything the trim
-  // learns without a CoM offset (a 0.003 mrad trim at the handoff moved the diagonal flight's
-  // propellant from 55.5 to 57.5 kg). The trim through a divert is covered by
+  // learns without a CoM offset (on the stage-1 estimator a 0.003 mrad trim at the handoff
+  // moved the diagonal flight's propellant from 55.5 to 57.5 kg; on the filter the trim moves
+  // it from 58.7 to 55.6 kg). The trim through a divert is covered by
   // LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert and the SIL campaigns.
   FswConfig config = testing::repo_fsw_config();
   config.attitude.trim_observer_radps = 0.0;

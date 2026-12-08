@@ -357,8 +357,8 @@ TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
     options.seed = 7;
     options.disturbance_torque_nm = torque;
     Plant plant(vehicle, options);
-    CascadedEstimator est(vehicle, c.estimator);
-    FlightComputer fc(vehicle, c, est, sequence, testing::repo_site());
+    FlightComputer fc(vehicle, c, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
     const FlightResult r = fly(plant, fc, 20.0, 90.0);
     print(name, r);
     EXPECT_TRUE(r.landed) << name;
@@ -366,7 +366,9 @@ TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
   };
   const FlightResult off = run(0.0, "offset torque, no trim");
   const FlightResult on = run(config.attitude.trim_observer_radps, "offset torque, trim");
-  EXPECT_GT(off.touchdown_offset_m, 1.0);
+  // Without the trim: 0.97 m off the pad on the navigation filter (1.06 m when the stage-1
+  // estimator flew this test); with it 0.12 m on either.
+  EXPECT_GT(off.touchdown_offset_m, 0.8);
   EXPECT_LT(on.touchdown_offset_m, 0.3);
   EXPECT_LT(on.hover_lateral_max_m, 0.5 * off.hover_lateral_max_m);
   // The body leans by the trim angle (0.6 deg here) so that the thrust is vertical, plus the
@@ -397,8 +399,8 @@ TEST_F(ClosedLoop, TrimLearnsOnlyAirborneAndThrusting) {
     // Thrust lever (0, 0, rz) - c: the trim about body x is c_y / rz, about y -c_x / rz.
     const std::array<double, 2> needed{options.com_offset_m.y / rz, -options.com_offset_m.x / rz};
     Plant plant(vehicle, options);
-    CascadedEstimator est(vehicle, config.estimator);
-    FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
     msgs::SensorFrame frame = plant.sense();
     FlightMode last_mode = FlightMode::kIdle;
     std::array<double, 2> last_trim{};

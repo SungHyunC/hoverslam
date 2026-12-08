@@ -44,7 +44,7 @@ class FlightComputer {
   /// `sequence` entries must outlive it too (they are read, never copied). `site` is copied
   /// (its pads are the targets of LAND_AT and the launch positions LAUNCH accepts).
   FlightComputer(const VehicleConfig& vehicle, const FswConfig& config, StateEstimator& estimator,
-                 std::span<const SequenceEntry> sequence, const SiteConfig& site);
+                 std::span<const SequenceEntry> sequence, SiteConfig site);
 
   /// Runs one GNC cycle on `frame` (header `meta`) and returns the actuator command.
   [[nodiscard]] msgs::ActuatorCommand step(const msgs::SensorFrame& frame,

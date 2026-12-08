@@ -128,9 +128,9 @@ class PdgPlanner {
   // Best solve so far.
   double best_cost_ = 0.0;
   double best_tf_ = 0.0;
+  PdgTrajectory best_;     ///< Trajectory of the best solve.
+  PdgTrajectory scratch_;  ///< Trajectory of the solve just finished.
   bool best_converged_ = false;
-  PdgTrajectory best_;       ///< Trajectory of the best solve.
-  PdgTrajectory scratch_;    ///< Trajectory of the solve just finished.
   bool lossy_seen_ = false;  ///< A solve violated the true thrust bounds (not lossless).
   double lossy_cost_ = 0.0;
   PdgTrajectory lossy_;  ///< Least-cost lossy solve (only to classify an infeasible target).

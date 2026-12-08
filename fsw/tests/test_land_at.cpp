@@ -319,6 +319,37 @@ TEST(LandAt, WindNoiseAndDispersionsLandOnThePad) {
   EXPECT_LT(percentile(misses, 1.0), 1.0);
 }
 
+/// A constant GNSS position bias is invisible to the filter (docs/nav.md 7.4): guidance puts
+/// the estimate on the pad, so the vehicle lands off the pad by the bias. Two bounds, as in
+/// docs/fsw/guidance.md: the guidance-relative miss (truth plus bias, minus the pad) is
+/// guidance's own error and is bounded tightly; the truth miss is bounded with margin over
+/// the SIL seeds (largest 0.87 m with the sim's 0.3 m per axis bias dispersion).
+TEST(LandAt, GnssBiasMovesTheTouchdownAndNothingElse) {
+  const std::array<Vec3, 4> biases{
+      {{0.31, -0.53, 0.52}, {-0.6, 0.4, -0.3}, {0.15, 0.7, 0.0}, {-0.45, -0.45, 1.0}}};
+  std::vector<double> guidance_misses;
+  for (std::size_t i = 0; i < biases.size(); ++i) {
+    PlantOptions o;
+    o.noise = true;
+    o.seed = 200 + i;
+    o.wind_mps = Vec3{2.0, 1.0, 0.0};
+    o.gnss_bias_m = biases[i];
+    Rig rig(o);
+    const LandRun r = fly_land_at(rig, kTargetPad);
+    ASSERT_TRUE(r.landed);
+    const Vec3 p = rig.plant->position();
+    const double guidance_miss = std::hypot(p.x + biases[i].x - 40.0, p.y + biases[i].y - 30.0);
+    const double bias_h = std::hypot(biases[i].x, biases[i].y);
+    std::printf("[gnss bias %.2f m] truth miss %.2f m, guidance-relative miss %.2f m\n", bias_h,
+                r.miss_m, guidance_miss);
+    EXPECT_LT(guidance_miss, 0.3);
+    EXPECT_LT(r.miss_m, 1.2);
+    EXPECT_NEAR(r.miss_m, bias_h, 0.3);  // the truth miss is the bias
+    guidance_misses.push_back(guidance_miss);
+  }
+  EXPECT_LT(percentile(guidance_misses, 0.5), 0.2);
+}
+
 TEST(LandAt, ReturnToTheLaunchPadAndRelaunchFromTheTarget) {
   // LAND_AT names the launch pad too; and LAUNCH from the target pad is allowed.
   Rig rig;
@@ -343,7 +374,7 @@ TEST(LandAt, TelemetryAndPlanWhileDiverting) {
   EXPECT_EQ(s.target_pad_id, kTargetPad);
   EXPECT_EQ(s.guidance_plan_id, 0U);
   EXPECT_EQ(s.guidance_status, msgs::GuidanceStatus::kNone);
-  EXPECT_GT(s.time_to_go_s, 0.0F);
+  EXPECT_EQ(s.time_to_go_s, 0.0F);
   msgs::GuidancePlan plan{};
   EXPECT_FALSE(rig.fc->guidance_plan(plan));
   while (rig.fc->telemetry().guidance_plan_id == 0 && rig.t() < 60.0) {

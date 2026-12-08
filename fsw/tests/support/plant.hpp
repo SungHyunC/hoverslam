@@ -27,6 +27,7 @@ struct PlantOptions {
   Vec3 wind_mps{};               ///< Constant wind (world frame) for the drag model.
   Vec3 initial_rate_radps{};     ///< Initial body rate (disturbance tests).
   Vec3 disturbance_torque_nm{};  ///< Constant body torque fsw does not model (CoM offset).
+  Vec3 gnss_bias_m{};            ///< Constant GNSS position bias (unobservable to the filter).
 };
 
 class Plant {
@@ -76,7 +77,8 @@ class Plant {
     if (tick_ % fix_period_ticks == 0 && gnss_enabled_) {
       const Vec3 lever = v_.gnss_antenna_body_m;
       const Vec3& s = v_.gnss_position_sigma_m;
-      gnss_pos_ = position_ + rotate(attitude_, lever) + Vec3{noise(s.x), noise(s.y), noise(s.z)};
+      gnss_pos_ = position_ + rotate(attitude_, lever) + options_.gnss_bias_m +
+                  Vec3{noise(s.x), noise(s.y), noise(s.z)};
       gnss_vel_ =
           velocity_ + rotate(attitude_, cross(omega_, lever)) + noise3(v_.gnss_velocity_sigma_mps);
       ++fix_count_;

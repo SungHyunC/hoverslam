@@ -59,7 +59,7 @@ class CommandHandler {
                               msgs::NackReason::kStaleSequence);
         continue;
       }
-      CommandOutcome outcome{validate_arguments(cmd), 0.0F};
+      CommandOutcome outcome{.reason = validate_arguments(cmd), .value = 0.0F};
       if (outcome.reason == msgs::NackReason::kNone) {
         if constexpr (std::is_same_v<decltype(execute(cmd)), CommandOutcome>) {
           outcome = execute(cmd);

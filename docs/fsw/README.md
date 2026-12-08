@@ -189,24 +189,52 @@ INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
 1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
 not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
-(critical), 10 DIVERT_ABANDONED (stage 2, not sent yet).
+(critical), 10 DIVERT_ABANDONED (value: reason code, ICD §7.1).
 
-### Stage-2 interface stubs
+### Stage 2: LAND_AT
 
 Protocol 3 adds `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes and the navigation and
-guidance telemetry (ICD §7–§9). Until the stage-2 filter ([docs/nav.md](../nav.md)) and
-divert guidance land, fsw:
+guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent guidance of
+[guidance.md](guidance.md) (design, verification and the measured numbers):
 
-* validates `LAND_AT` (`pad_id` ≥ 1, other arguments 0, mode ASCENT or HOVER) and then nacks
-  it `NOT_IMPLEMENTED`; the climb or hover and its timer carry on. `pad_id` on any other
-  opcode is `BAD_ARGUMENT`. Sequence files accept `opcode = "LAND_AT"` with `pad_id`.
-* never enters DIVERT or TERMINAL_DESCENT, but handles them everywhere a mode is switched on
-  (airborne, ABORT accepted, abort faults, touchdown from TERMINAL_DESCENT, propellant-low
-  descent from DIVERT), falling back to the vertical-descent guidance.
-* reports `nav_status` (UNINITIALIZED in BOOT, then NOMINAL, DEGRADED in the IMU-loss mode),
-  zero sigmas, biases and counters (not provided by the stage-1 estimator), guidance status
-  NONE, no target pad and no plan; it sends no `GuidancePlan`.
-* is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
+* **Commands** (ICD §7.1 order): after the mode check, `LAUNCH` and `LAND_AT` are refused
+  `FAULT_ACTIVE` while any fault is active (value: the fault mask). `LAUNCH` then needs
+  `nav_status` NOMINAL and the position estimate within a pad's landing zone plus
+  `[divert] launch_pad_margin_m` (1 m) of its centre (`NAV_NOT_READY`, value: distance to the
+  nearest pad). `LAND_AT` needs a pad of `config/site.toml` (`UNKNOWN_PAD`), NOMINAL nav, and
+  a target that passes guidance's necessary checks (`TARGET_UNREACHABLE`, value: the reason
+  bits). An accepted `LAND_AT` ends the climb or hover and its timer and enters DIVERT. A
+  `Command` with an undefined opcode is nacked `UNKNOWN_OPCODE` by the executive.
+* **DIVERT** holds the hover where `LAND_AT` was accepted until the first plan is ready
+  (0.36 s), then flies it, re-planning every 2 s, to a gate 8 m above the pad.
+  → TERMINAL_DESCENT when the vehicle is within 1 m of the gate and slower than 0.5 m/s.
+  → DESCENT with `DIVERT_ABANDONED` when the first plan is infeasible (1) or failed (2),
+  `nav_status` is DEGRADED (3), or the gate is not captured within 10 s of the plan's end
+  (4); with `PROPELLANT_DESCENT` on PROPELLANT_LOW. → ABORT on an abort fault or
+  `nav_status` INVALID. DESCENT starts from the measured state, so the vehicle stops and
+  lands where it is.
+* **TERMINAL_DESCENT** descends vertically onto the pad with the stage-1 descent profile
+  (2 m/s, 0.5 m/s for the last metre) while the tracker, its wind integrator carried over,
+  nulls the horizontal error over the pad centre. Touchdown is assessed as in DESCENT
+  (HARD_IMPACT kept). PROPELLANT_LOW and nav DEGRADED change nothing there.
+* **Telemetry**: `target_pad_id` (kept after landing until the next `LAUNCH`),
+  `guidance_status` (NONE while the first plan is computed), `guidance_plan_id`,
+  `time_to_go_s`, the predicted touchdown, and `GuidancePlan` at 2 Hz while a plan exists.
+* **`nav_status`**: until the stage-2 filter reports one, fsw derives it (UNINITIALIZED in
+  BOOT, DEGRADED in the IMU-loss mode, else NOMINAL); `FlightComputer::inject_nav_status`
+  lets the tests drive the nav-status rules.
+* `config/sequences/divert_demo.toml`: ARM at T+1 s, LAUNCH 20 m at T+2 s, LAND_AT TP-1
+  (pad 2) at T+16 s, about 3 s into the hover.
+
+| Tests | File |
+|---|---|
+| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
+| `GuidanceTracking.*`: the divert alone, and why each tracker workaround is needed | `fsw/tests/test_guidance_tracking.cpp` |
+| `ModeMachineTest.*`: the command matrix with DIVERT and TERMINAL_DESCENT, the DIVERT transitions | `fsw/tests/test_flight_mode_machine.cpp` |
+| `ExecutiveTest.UnknownOpcode...`: the UNKNOWN_OPCODE nack | `fsw/tests/test_executive.cpp` |
+| `NoAllocation.LandAtFlightAllocatesNothing`: the divert-demo flight through the executive | `fsw/tests/test_no_alloc.cpp` |
+
+fsw is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
 
 ### Touchdown assessment
 
@@ -329,9 +357,10 @@ sample dropouts every second.
 * `config/vehicle.toml` (shared with the sim): read strictly. Every key is required, and
   unknown keys, wrong types and out-of-range values are rejected with the dotted key name.
 * `config/site.toml` (shared with the sim and ground): the landing pads, read strictly with
-  the checks of ICD §11.2. Stage 2 loads and prints it; guidance will use it for `LAND_AT`.
-* `fsw/config/fsw.toml`: gains, guidance profile, touchdown and fault thresholds, and
-  executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
+  the checks of ICD §11.2. Its pads are the targets of `LAND_AT` and the positions `LAUNCH`
+  accepts.
+* `fsw/config/fsw.toml`: gains, guidance profile, `LAND_AT` guidance (`[divert]`), touchdown
+  and fault thresholds, and executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
   this file, and a test keeps the two in sync.
 
 ## Build, test, run

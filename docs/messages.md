@@ -276,10 +276,10 @@ Why a command was rejected. Encoded as `u8`.
 | 3 | `STALE_SEQUENCE` | `StaleSequence` | cmd_seq is lower than the last processed sequence number. |
 | 4 | `QUEUE_FULL` | `QueueFull` | Command queue overflow; retry later. |
 | 5 | `UNKNOWN_OPCODE` | `UnknownOpcode` | opcode is not a CommandOpcode this fsw knows (the event echoes the raw value). |
-| 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it yet. |
+| 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed). |
 | 7 | `UNKNOWN_PAD` | `UnknownPad` | LAND_AT: pad_id is not a pad of config/site.toml. |
-| 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits). |
-| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad. |
+| 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits. |
+| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]). |
 | 10 | `FAULT_ACTIVE` | `FaultActive` | LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults. |
 
 ### CommandSource
@@ -349,7 +349,7 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
 | 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
 | 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
-| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]. |
+| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1). |
 | 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]. |
 
 ### NavStatus
@@ -370,7 +370,7 @@ Outcome of the latest powered-divert guidance solve. Encoded as `u8`.
 
 | Value | Name | Rust | Description |
 |---|---|---|---|
-| 0 | `NONE` | `None` | No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan. |
+| 0 | `NONE` | `None` | No plan: not in DIVERT or TERMINAL_DESCENT, or DIVERT is holding the hover while the first plan is computed. |
 | 1 | `SOLVED` | `Solved` | The latest solve converged; its plan is flown. |
 | 2 | `SUBOPTIMAL` | `Suboptimal` | The latest solve stopped at its iteration or time limit with a feasible plan, which is flown. |
 | 3 | `INFEASIBLE` | `Infeasible` | The latest solve found no feasible trajectory; the previous plan, if any, is still flown. |

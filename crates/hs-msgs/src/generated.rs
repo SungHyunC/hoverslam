@@ -195,13 +195,13 @@ pub enum NackReason {
     QueueFull = 4,
     /// opcode is not a CommandOpcode this fsw knows (the event echoes the raw value).
     UnknownOpcode = 5,
-    /// The opcode is defined but this fsw build does not execute it yet.
+    /// The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed).
     NotImplemented = 6,
     /// LAND_AT: pad_id is not a pad of config/site.toml.
     UnknownPad = 7,
-    /// LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
+    /// LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
     TargetUnreachable = 8,
-    /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad.
+    /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]).
     NavNotReady = 9,
     /// LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
     FaultActive = 10,
@@ -599,7 +599,7 @@ pub enum InfoCode {
     HardImpact = 8,
     /// IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
-    /// DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+    /// DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
     DivertAbandoned = 10,
     /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
     NavReset = 11,
@@ -750,7 +750,7 @@ impl WireEnum for NavStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(u8)]
 pub enum GuidanceStatus {
-    /// No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan.
+    /// No plan: not in DIVERT or TERMINAL_DESCENT, or DIVERT is holding the hover while the first plan is computed.
     #[default]
     None = 0,
     /// The latest solve converged; its plan is flown.

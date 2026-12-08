@@ -14,6 +14,9 @@
 namespace hoverslam::guidance {
 namespace {
 
+/// Plan reasons that mean the solver, not the target, failed.
+constexpr std::uint8_t kSolverReasons = kPdgSolverFailure | kPdgInvalidInput;
+
 /// Below this acceleration a direction gives no time bound (0 is a valid lower bound).
 constexpr double kMinBoundAccel = 1e-6;
 /// Step of the terminal-profile time estimate.
@@ -43,9 +46,8 @@ LandAtGuidance::LandAtGuidance(const LandAtConfig& config, double max_thrust_n, 
       divert_(config.divert),
       tracker_(config.tracker, config.divert.limits.g0_mps2, max_thrust_n, throttle_min,
                throttle_max),
-      g0_(config.divert.limits.g0_mps2) {
-  terminal_duration_s_ = profile_time_from(config_.gate_height_m, 0.0);
-}
+      g0_(config.divert.limits.g0_mps2),
+      terminal_duration_s_(profile_time_from(config.gate_height_m, 0.0)) {}
 
 std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& velocity_mps,
                                           double mass_kg,
@@ -153,8 +155,7 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
     }
     if (st.failed) {
       const PdgPlan* p = divert_.last_completed();
-      const bool solver =
-          p == nullptr || (p->reasons & (kPdgSolverFailure | kPdgInvalidInput)) != 0;
+      const bool solver = p == nullptr || (p->reasons & kSolverReasons) != 0;
       cmd.abandon = solver ? AbandonReason::kSolverFailure : AbandonReason::kInfeasible;
     }
     ref = st.reference;
@@ -206,7 +207,7 @@ msgs::GuidanceStatus LandAtGuidance::status() const noexcept {
   if (p->feasible) {
     return p->converged ? msgs::GuidanceStatus::kSolved : msgs::GuidanceStatus::kSuboptimal;
   }
-  if ((p->reasons & (kPdgSolverFailure | kPdgInvalidInput)) != 0) {
+  if ((p->reasons & kSolverReasons) != 0) {
     return msgs::GuidanceStatus::kFailed;
   }
   return msgs::GuidanceStatus::kInfeasible;

@@ -79,10 +79,10 @@ variants = [
   { name = "STALE_SEQUENCE", value = 3, doc = "cmd_seq is lower than the last processed sequence number." },
   { name = "QUEUE_FULL", value = 4, doc = "Command queue overflow; retry later." },
   { name = "UNKNOWN_OPCODE", value = 5, doc = "opcode is not a CommandOpcode this fsw knows (the event echoes the raw value)." },
-  { name = "NOT_IMPLEMENTED", value = 6, doc = "The opcode is defined but this fsw build does not execute it yet." },
+  { name = "NOT_IMPLEMENTED", value = 6, doc = "The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed)." },
   { name = "UNKNOWN_PAD", value = 7, doc = "LAND_AT: pad_id is not a pad of config/site.toml." },
-  { name = "TARGET_UNREACHABLE", value = 8, doc = "LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits)." },
-  { name = "NAV_NOT_READY", value = 9, doc = "LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad." },
+  { name = "TARGET_UNREACHABLE", value = 8, doc = "LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits." },
+  { name = "NAV_NOT_READY", value = 9, doc = "LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m])." },
   { name = "FAULT_ACTIVE", value = 10, doc = "LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults." },
 ]
 
@@ -152,7 +152,7 @@ variants = [
   { name = "PROPELLANT_DESCENT", value = 7, doc = "Descent started early on low propellant. value: propellant remaining [kg]." },
   { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]." },
   { name = "IMU_DEGRADED", value = 9, doc = "IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]." },
-  { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]." },
+  { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1)." },
   { name = "NAV_RESET", value = 11, doc = "The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]." },
 ]
 
@@ -173,7 +173,7 @@ name = "GuidanceStatus"
 repr = "u8"
 doc = "Outcome of the latest powered-divert guidance solve."
 variants = [
-  { name = "NONE", value = 0, doc = "No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan." },
+  { name = "NONE", value = 0, doc = "No plan: not in DIVERT or TERMINAL_DESCENT, or DIVERT is holding the hover while the first plan is computed." },
   { name = "SOLVED", value = 1, doc = "The latest solve converged; its plan is flown." },
   { name = "SUBOPTIMAL", value = 2, doc = "The latest solve stopped at its iteration or time limit with a feasible plan, which is flown." },
   { name = "INFEASIBLE", value = 3, doc = "The latest solve found no feasible trajectory; the previous plan, if any, is still flown." },

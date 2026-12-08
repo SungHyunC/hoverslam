@@ -12,6 +12,7 @@ direction and throttle that the stage-1 attitude controller and engine already t
 | Planner | `guidance/pdg_planner.hpp` | Time-of-flight search over solves; splits the work across cycles |
 | Divert manager | `guidance/divert.hpp` | Hold, first plan, re-plans, the reference for the current time |
 | Tracker | `guidance/tracker.hpp` | Reference to thrust direction and throttle |
+| LAND_AT guidance | `guidance/land_at.hpp` | Acceptance check, DIVERT (hold, plan, gate), TERMINAL_DESCENT, abandon, telemetry |
 | Offline reference | `tools/guidance-ref` | The same problem solved with Clarabel; writes `fsw/tests/data/guidance_reference.toml` |
 
 Everything onboard is sized at compile time: no heap, no exceptions, bounded loops,
@@ -151,8 +152,10 @@ Work bound: 10 evaluations × (1 + 40) units = **410 units per plan**. The rando
 ### Time budget
 
 The fsw cycle is 10 ms; a stage-1 cycle takes about 30 µs. The planner runs inside the
-cycle, at most `units_per_cycle` = 4 units per cycle, so it never adds more than four
-units' worth of time to any cycle. `GuidancePdg.WorkUnitAndPerCycleTimesAreBoundedAndReported`
+cycle with a fixed number of units per cycle, so it never adds more than that many units'
+worth of time to any cycle: **12** (`first_plan_units_per_cycle`) for the first plan, while
+DIVERT holds the hover and nothing else is being planned, and **4** (`units_per_cycle`)
+for re-plans while a plan is flown. `GuidancePdg.WorkUnitAndPerCycleTimesAreBoundedAndReported`
 times every unit of 116 complete plans (the 16 reference cases and 100 random ones). The
 unit sequence is deterministic, so it runs three times and keeps each unit's fastest time,
 which removes preemption by the host OS; the raw maximum is printed too.
@@ -168,13 +171,20 @@ that is the host, not the code (the same unit's fastest of three runs is never a
 0.25 ms). The test asserts the per-cycle maximum stays under 5 ms in release builds.
 
 Planning latency follows from the work bound, not from how fast a given solve converges:
-the first plan starts ⌈410/4⌉ + 1 = 104 cycles (1.04 s) after the divert begins, and a
-re-plan (4 solves, 164 units) starts 42 cycles (0.42 s) after it is requested. The
-latency is fixed, so the plan start time is known in advance and the state at that time
-can be predicted.
+the first plan starts ⌈410/12⌉ + 1 = 36 cycles (**0.36 s**) after the divert begins (with
+4 units per cycle it was 104 cycles, 1.04 s), and a re-plan (4 solves, 164 units) starts
+42 cycles (0.42 s) after it is requested. The latency is fixed, so the plan start time is
+known in advance and the state at that time can be predicted.
 
-The budget is met with a large margin (under 10 % of the cycle in the worst measured
-cycle), so the E-guidance fallback the design allowed for was not needed and was not built.
+12 units at the worst measured unit time (0.29 ms in the latest run of the timing test:
+mean 178 µs, p99 253 µs) add at most 3.5 ms to a cycle, for 0.36 s. That leaves more than
+6 ms of the 10 ms cycle for the rest of the GNC step, the stage-2 navigation filter
+included. Measured in the SIL flights (below; whole fsw cycle, SensorFrame in to
+ActuatorCommand out): p99 ≤ 0.8–1.1 ms, maximum 3.0–3.8 ms per run with one 9.2 ms host
+outlier in ten runs, no overrun. The 4-unit re-plan cycles stay under 1.1 ms.
+
+The budget is met with a large margin, so the E-guidance fallback the design allowed for
+was not needed and was not built.
 If a slower processor needed one, the place for it is `DivertGuidance`: fly a closed-form
 law while the first plan is computed.
 
@@ -183,8 +193,10 @@ law while the first plan is computed.
 `DivertGuidance` runs a divert:
 
 1. **Hold.** On `begin()` the vehicle holds its current point while the first plan is
-   computed, and that plan starts from the hold point at rest, at the fixed latency, with the
-   mass reduced by the hover propellant over the latency.
+   computed (0.36 s), and that plan starts from the hold point at rest, at the fixed latency,
+   with the mass reduced by the hover propellant over the latency. The hover is held until
+   the plan is ready: in the closed-loop flights the vehicle moves less than 0.03 m
+   meanwhile (`LandAt.*`, "hold drift").
 2. **Track.** The reference is the active plan sampled at the current time. Its horizontal
    thrust feedforward is sampled **0.7 s ahead** (`thrust_lead_s`): the attitude loop needs
    about that long to turn the vehicle, and without the lead the vehicle lagged the plan by
@@ -218,14 +230,117 @@ loop's bandwidth.
 
 ## Flight configuration
 
-| Setting | Value | Why |
-|---|---|---|
-| Plan thrust band | 0.45 – 0.85 of max thrust | throttle margin for the tracker (engine range 0.40 – 1.00) |
-| Plan tilt | 10° | the tracker may tilt to 16°; at 12° the margin was too small to correct the lag |
-| Tracker tilt | 16° | below the 20° ATTITUDE_LIMIT fault |
-| Glide slope | 10° | |
-| Thrust-direction rate | 2 m/s³ | the attitude loop's turn rate |
-| Planner work | 4 units per cycle | 0.6 ms mean added per cycle while planning |
+`[divert]` in `fsw/config/fsw.toml`:
+
+| Setting | Key | Value | Why |
+|---|---|---|---|
+| Plan thrust band | `plan_throttle_min`, `plan_throttle_max` | 0.45 – 0.85 of max thrust | throttle margin for the tracker (engine range 0.40 – 1.00) |
+| Plan tilt | `plan_max_tilt_rad` | 10° | the tracker may tilt to 16°; at 12° the margin was too small to correct the lag (below) |
+| Tracker tilt | `tracker_max_tilt_rad` | 16° | below the 20° ATTITUDE_LIMIT fault |
+| Glide slope | `glide_slope_rad` | 10° | |
+| Thrust-direction rate | `max_lateral_jerk_mps3` | 2 m/s³ | the attitude loop's turn rate (below) |
+| Horizontal thrust lead | `thrust_lead_s` | 0.7 s | the attitude loop's lag (below) |
+| Planner work | `units_per_cycle` | 4 units per cycle | re-plans; 0.7 ms mean added per cycle |
+| First-plan work | `first_plan_units_per_cycle` | 12 units per cycle | 0.36 s latency; at most 3.5 ms added per cycle while the hover is held |
+| Re-plan period | `replan_period_s` | 2 s | |
+| Gate | `gate_height_m`, `gate_radius_m`, `gate_speed_mps` | 8 m above the pad; within 1 m and 0.5 m/s | DIVERT → TERMINAL_DESCENT |
+| Gate timeout | `gate_timeout_s` | 10 s after the plan ends | else DIVERT_ABANDONED (4) |
+| Launch-pad margin | `launch_pad_margin_m` | 1 m beyond the landing zone | LAUNCH position check (ICD §8.1) |
+
+## Tracking: why each workaround is there
+
+The plan is fuel-optimal for a point mass; the vehicle turns its thrust with an attitude
+loop that needs about 0.7 s to follow a new direction. Three settings bridge the gap. Each
+test below flies two divert scenarios (50 m east with noise and a 3.6 m/s wind against the
+divert; diagonal, noise-free) with one workaround removed and compares them with the
+shipped configuration (`fsw/tests/test_guidance_tracking.cpp`):
+
+| Configuration | Max tracking error | Arrival speed at the gate | Hold error after arrival | Max tilt |
+|---|---|---|---|---|
+| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.23 / 1.16 m | 0.09 / 0.09 m/s | 0.75 / 0.83 m | 14.5° / 13.6° |
+| No rate limit | 3.08 / 2.95 m | 0.54 / 0.49 m/s | 1.17 / 1.36 m | 15.9° / 15.9° |
+| No thrust lead | 1.30 / 1.30 m | 0.47 / 0.48 m/s | 1.41 / 1.52 m | 15.0° / 14.9° |
+| Plan tilt 12° | 1.59 / 1.54 m | 0.30 / 0.26 m/s | 0.85 / 1.03 m | 15.2° / 14.7° |
+| Plan tilt 16° (no margin) | 2.64 / 2.57 m | 0.52 / 0.52 m/s | 1.26 / 1.07 m | 17.8° / 17.2° |
+
+* **Thrust-direction rate limit, 2 m/s³** (`WithoutTheJerkLimitThePlanCannotBeFollowed`):
+  without it the optimum swings the thrust faster than the vehicle can turn; the tracking
+  error more than doubles and the vehicle reaches the gate at the gate's capture speed.
+* **0.7 s horizontal thrust lead** (`WithoutTheThrustLeadTheVehicleOvershootsTheGate`):
+  without it the braking tilt comes late; the arrival speed is five times higher and the
+  vehicle overshoots the gate by twice as much.
+* **10° plan tilt under a 16° tracker tilt** (`ThePlanNeedsTiltMarginBelowTheTracker`): with
+  less margin the tracker has no tilt left to correct the lag; at 16° the vehicle tilts past
+  17°, 3° from the ATTITUDE_LIMIT fault.
+
+## LAND_AT in the flight computer
+
+`LandAtGuidance` (`guidance/land_at.hpp`) is what the flight computer flies in DIVERT and
+TERMINAL_DESCENT. Mode rules and telemetry are in docs/icd.md §7–§9 and docs/fsw/README.md.
+
+### Accepting LAND_AT
+
+The command is acked or nacked in the cycle it arrives, but the first plan takes 0.36 s, so
+the acceptance check (`check_target`) uses **necessary conditions only**: bounds that every
+feasible trajectory satisfies, so it never refuses a target the full plan could reach.
+A target it passes may still be infeasible; DIVERT then ends in DIVERT_ABANDONED (below).
+With the plan's limits (thrust T_min…T_max, tilt θ, final mass m_min = dry + reserve) and
+the current CoM state r0, v0, m0, target r_g = pad + (0, 0, gate height + CoM height), v_g = 0:
+
+1. **Input.** Finite, in range (the planner's own input check): else `kPdgInvalidInput`.
+   m0 ≤ m_min: `kPdgPropellant`.
+2. **Time of flight.** Horizontally the thrust acceleration is at most
+   A_h = T_max sin θ / m_min, so covering the horizontal distance D with the current
+   horizontal speed v_h (counted as if it pointed at the target) takes at least
+   t_h = (√(v_h² + 2 A_h D) − v_h) / A_h. Vertically the same with
+   A_up = T_max / m_min − g upward and A_dn = g − T_min cos θ / m0 downward (no bound when
+   it is not positive). t_min = max(t_h, t_v) above the search's longest time of flight
+   (60 s): `kPdgUnreachable`.
+3. **Propellant.** Over any tf ≥ t_min, ∫‖u‖ dt ≥ ∫u_z dt = (v_g,z − v0,z) + g tf, and
+   ‖u‖ ≥ T_min / m0 since m ≤ m0. With L the larger of the two at t_min, the final mass
+   is at most m0 exp(−L / (Isp g0)); below m_min: `kPdgPropellant`.
+
+Every bound only gets looser from the current state to the state the plan actually starts
+from (at rest after the hold, lighter by the hover propellant), so the check stays
+necessary for that plan too. The glide slope is not checked: the start point is exempt from
+the cone, and a sound bound for it would need the whole trajectory. That is the case the
+fast check passes and the plan refuses: a pad 100 m away from a 20 m hover is below the
+gate's 10° cone (`LandAt.PlanInfeasibleAfterTheFastCheckAbandonsAndDescendsWhereItIs`).
+The nack's `value` carries the reason bits.
+
+### DIVERT
+
+1. Hold the hover while the first plan is computed (12 units per cycle, 0.36 s); status
+   NONE, no plan id.
+2. Fly the plan to the gate, 8 m above the pad at rest, re-planning every 2 s (above). The
+   attitude controller's tilt limit is the tracker's 16° in DIVERT and TERMINAL_DESCENT.
+3. Gate captured (plan ended, within 1 m horizontally of the gate, slower than 0.5 m/s):
+   → TERMINAL_DESCENT.
+4. Abandon → DESCENT with DIVERT_ABANDONED and the reason in the value: 1 the first plan
+   is infeasible, 2 its solver failed or its input was invalid, 3 nav DEGRADED (decided by
+   the flight computer), 4 the gate is not captured within 10 s of the plan's end. A
+   rejected re-plan is not an abandon: the active plan is kept. DESCENT starts from the
+   measured state, so the vehicle stops and lands where it is.
+
+### TERMINAL_DESCENT
+
+The reference descends vertically over the pad centre with the stage-1 DESCENT profile
+(rate 0.5/s × height, at most 2 m/s, 0.5 m/s for the last metre, 1 m/s² rate limit) from the
+height and sink rate at the gate. The same tracker follows it, so the horizontal error at
+the gate (0.7–0.9 m in the flights below) is nulled on the way down, and its wind
+integrator, carried over from DIVERT, keeps the vehicle over the pad. Integrators stop
+below 0.2 m base height. Touchdown is assessed as in DESCENT, HARD_IMPACT included.
+
+### Telemetry
+
+`guidance_status` is the status of the latest completed solve (SOLVED when it converged,
+SUBOPTIMAL when accepted near-converged, INFEASIBLE, or FAILED for a solver failure or
+invalid input), NONE while the first plan is computed and outside the two modes.
+`guidance_plan_id` increments with every plan adopted. `time_to_go_s` is the plan's time
+left plus the terminal descent from the gate (11.6 s from 8 m), or the profile's time left
+in TERMINAL_DESCENT. The predicted touchdown is the plan's end point over the pad.
+`GuidancePlan` carries nodes 0, 2, …, 20 of the plan as base-centre positions and the
+touchdown point on the pad at the end, 12 points; times are from the plan's start.
 
 ## Verification
 
@@ -296,12 +411,77 @@ The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17�
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
 within −10 %/+15 % of the first plan. No throttle saturation occurred.
 
+**LAND_AT through the flight computer** (`LandAt.*`, `fsw/tests/test_land_at.cpp`): the
+complete flight computer on the test plant, ARM, LAUNCH to 20 m, 3 s of HOVER, LAND_AT TP-1
+(50 m away at E 40, N 30) until IDLE on the pad. Truth miss is the base centre to the pad
+centre at touchdown.
+
+| Flight | Miss | Gate miss | Touchdown down / lateral | Propellant (LAND_AT to touchdown) | First plan | Hover drift meanwhile | LAND_AT to touchdown | Max tilt |
+|---|---|---|---|---|---|---|---|---|
+| Noise-free | 0.05 m | 0.79 m | 0.51 / 0.10 m/s | 90.2 kg | 0.35 s | 0.00 m | 20.6 s | 13.8° |
+| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.06 m | 0.86 m | 0.51 / 0.17 m/s | 91.7 kg | 0.35 s | 0.02 m | 20.6 s | 13.5° |
+| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.15 m | 0.80 m | 0.53 / 0.06 m/s | 89.1 kg | 0.35 s | 0.01 m | 20.7 s | 14.0° |
+| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.11 m | 0.81 m | 0.50 / 0.14 m/s | 91.6 kg | 0.35 s | 0.00 m | 20.5 s | 13.7° |
+| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.05 m | 0.70 m | 0.54 / 0.11 m/s | 89.0 kg | 0.35 s | 0.01 m | 20.7 s | 14.0° |
+| TP-1 back to LP-1, noise-free | 0.05 m | 0.75 m | 0.51 / 0.07 m/s | 80.1 kg | 0.35 s | 0.00 m | 21.0 s | 15.6° |
+
+The tests require a landing on the pad without HARD_IMPACT through DIVERT and
+TERMINAL_DESCENT, miss < 1 m each and median < 0.3 m, touchdown within the `vehicle.toml`
+limits, tilt < 17°, the first plan within 0.5 s and less than 0.3 m of drift meanwhile.
+
+**GNSS position bias.** A constant GNSS bias is invisible to the filter (docs/nav.md §7.4).
+Guidance puts the *estimate* on the pad, so the vehicle lands off the pad by the bias. Two
+numbers are therefore reported: the **guidance-relative miss** (truth base position plus the
+GNSS bias, minus the pad: guidance's own error) and the **truth miss** (from the pad
+centre), which navigation limits. `LandAt.GnssBiasMovesTheTouchdownAndNothingElse` flies
+four biases of 0.6–0.7 m: truth miss 0.65–0.91 m, guidance-relative miss 0.03–0.20 m. It
+bounds the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the truth miss
+at 1.2 m. A pad-survey correction of the GNSS fixes belongs to navigation and is not part
+of guidance.
+
+**SIL against hs-sim with turbulence and dispersions.** `hs-fsw --sequence
+config/sequences/divert_demo.toml` against `hs-sim` with the stage-2 sim
+(`SungHyunC/sim-stage2`, merged locally, not on main yet: light Dryden turbulence,
+W20 = 7.7 m/s, steady wind (2, 1) m/s with 1 m/s gusts, and every per-seed dispersion:
+mass, CoM, thrust bias and misalignment, throttle lag, sensor biases, **GNSS position bias
+0.3 m per axis 1σ**), seeds 1–10, afap pacing, one run at a time. The scenario is the sim's
+`hover_dispersed.toml` with the hover not scored and the landing scored against TP-1 from
+the sim's truth. All 10 runs land on TP-1 through DIVERT and TERMINAL_DESCENT:
+
+| Seed | Truth miss (GNSS bias limited) | Guidance-relative miss | GNSS horizontal bias | Touchdown down / lateral | Tilt | Propellant LAND_AT to touchdown / whole flight | Cycle p99 / max |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.58 m | 0.04 m | 0.61 m | 0.51 / 0.14 m/s | 0.09° | 94.0 / 158.7 kg | 1.10 / 9.22 ms |
+| 2 | 0.17 m | 0.09 m | 0.19 m | 0.52 / 0.13 m/s | 0.06° | 88.9 / 152.7 kg | 0.87 / 3.00 ms |
+| 3 | 0.08 m | 0.12 m | 0.15 m | 0.52 / 0.22 m/s | 0.58° | 94.9 / 160.0 kg | 1.00 / 3.17 ms |
+| 4 | 0.13 m | 0.05 m | 0.16 m | 0.52 / 0.10 m/s | 0.79° | 90.1 / 155.1 kg | 0.83 / 3.76 ms |
+| 5 | 0.34 m | 0.07 m | 0.41 m | 0.51 / 0.14 m/s | 0.33° | 97.1 / 161.7 kg | 1.00 / 3.29 ms |
+| 6 | 0.87 m | 0.20 m | 0.72 m | 0.51 / 0.13 m/s | 0.70° | 98.7 / 163.9 kg | 0.93 / 3.11 ms |
+| 7 | 0.38 m | 0.16 m | 0.51 m | 0.51 / 0.12 m/s | 0.51° | 98.9 / 163.8 kg | 0.98 / 3.12 ms |
+| 8 | 0.54 m | 0.13 m | 0.64 m | 0.52 / 0.17 m/s | 0.13° | 98.4 / 163.4 kg | 1.01 / 3.27 ms |
+| 9 | 0.57 m | 0.18 m | 0.74 m | 0.52 / 0.09 m/s | 0.66° | 89.5 / 154.1 kg | 0.95 / 3.03 ms |
+| 10 | 0.25 m | 0.23 m | 0.07 m | 0.52 / 0.03 m/s | 0.78° | 90.9 / 156.0 kg | 1.05 / 3.23 ms |
+| **Median / max** | **0.36 / 0.87 m** | **0.12 / 0.23 m** | 0.46 / 0.74 m | 0.52 / 0.22 m/s (max) | | 94.4 / 163.9 kg (max) | |
+
+The truth miss follows the GNSS bias seed by seed; what guidance controls, the
+guidance-relative miss, is 0.12 m median and 0.23 m worst. Touchdown is at 0.51–0.52 m/s
+(limit 2.0) and at most 0.22 m/s lateral (limit 0.5). The first plan starts 0.36 s after
+LAND_AT; LAND_AT to touchdown takes 20.5–22.6 s. The divert climbs to a 27.3–27.8 m apex:
+the fuel-optimal path with the 0.45 minimum throttle lofts before it descends to the gate.
+The same 10 seeds with `sim/scenarios/hover.toml` and `hover_demo.toml` (the CI `sil-hover`
+job) give numbers identical to main's.
+
 ## Limits
 
 * **Discretization.** 20 intervals; the last is vertical. Constraints hold at the nodes
   (glide slope) or over each interval (thrust, tilt), not between nodes for the glide slope.
-* **Fixed latency.** The first plan starts 1.04 s after the divert begins, whatever the
+* **Fixed latency.** The first plan starts 0.36 s after the divert begins, whatever the
   problem; the vehicle hovers meanwhile.
+* **Necessary-only acceptance.** LAND_AT is acked on necessary conditions; a target below
+  the glide-slope cone is found infeasible only by the full plan, and ends in
+  DIVERT_ABANDONED.
+* **GNSS bias.** The landing is as accurate as the position estimate: a constant GNSS
+  offset moves the touchdown by the offset. The truth miss in the SIL is the dispersion's
+  0.3 m per axis, not guidance.
 * **Re-plans cost propellant.** A re-plan that has to arrive later than the plan it replaces
   flies longer: the flown propellant is 10–12 % above the first plan in the closed-loop tests.
 * **The lead and gains are tuned** to this vehicle's attitude loop (inertia, gimbal limits

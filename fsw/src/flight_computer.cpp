@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <utility>
 
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
@@ -86,7 +87,7 @@ bool is_land_at_mode(FlightMode mode) noexcept {
 
 FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& config,
                                StateEstimator& estimator, std::span<const SequenceEntry> sequence,
-                               const SiteConfig& site)
+                               SiteConfig site)
     : vehicle_(vehicle),
       config_(config),
       estimator_(&estimator),
@@ -100,7 +101,7 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                 vehicle.throttle_max),
       attitude_(config.attitude, vehicle),
-      site_(site),
+      site_(std::move(site)),
       land_at_(land_at_config(vehicle, config), vehicle.max_thrust_n, vehicle.throttle_min,
                vehicle.throttle_max),
       mass_kg_(vehicle.wet_mass_kg()) {
@@ -152,7 +153,7 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
   const bool launch = cmd.opcode == msgs::CommandOpcode::kLaunch;
   const bool land_at = cmd.opcode == msgs::CommandOpcode::kLandAt;
   if (!modes_.valid_in_mode(cmd.opcode)) {
-    return {NackReason::kInvalidInMode, 0.0F};
+    return {.reason = NackReason::kInvalidInMode, .value = 0.0F};
   }
   const NavState& nav = estimator_->state();
   const Pad* pad = nullptr;
@@ -160,30 +161,31 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
     // docs/icd.md section 7.1: FAULT_ACTIVE, then NAV_NOT_READY for LAUNCH; UNKNOWN_PAD,
     // NAV_NOT_READY and TARGET_UNREACHABLE for LAND_AT.
     if (faults_.active_mask() != 0) {
-      return {NackReason::kFaultActive, static_cast<float>(faults_.active_mask())};
+      const auto mask = static_cast<float>(faults_.active_mask());
+      return {.reason = NackReason::kFaultActive, .value = mask};
     }
     if (land_at) {
       pad = site_.pad(cmd.pad_id);
       if (pad == nullptr) {
-        return {NackReason::kUnknownPad, 0.0F};
+        return {.reason = NackReason::kUnknownPad, .value = 0.0F};
       }
     }
     if (nav_status() != msgs::NavStatus::kNominal) {
-      return {NackReason::kNavNotReady, 0.0F};
+      return {.reason = NackReason::kNavNotReady, .value = 0.0F};
     }
     if (launch) {
       // A GNSS offset already present on the pad is invisible to the filter (docs/nav.md
       // section 7.4); a position estimate off every pad is the symptom.
       double distance = 0.0;
       if (!on_a_pad(distance)) {
-        return {NackReason::kNavNotReady, static_cast<float>(distance)};
+        return {.reason = NackReason::kNavNotReady, .value = static_cast<float>(distance)};
       }
     }
     if (land_at) {
       const std::uint8_t reasons =
           land_at_.check_target(nav.position_m, nav.velocity_mps, mass_kg_, pad->position_m);
       if (reasons != 0) {
-        return {NackReason::kTargetUnreachable, static_cast<float>(reasons)};
+        return {.reason = NackReason::kTargetUnreachable, .value = static_cast<float>(reasons)};
       }
     }
   }
@@ -196,7 +198,7 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
     land_cmd_ = guidance::LandAtCommand{};
     land_at_.begin(cmd.pad_id, pad->position_m, nav.position_m, mass_kg_, met_s);
   }
-  return {reason, 0.0F};
+  return {.reason = reason, .value = 0.0F};
 }
 
 void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexcept {
@@ -510,7 +512,10 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   t.target_pad_id = target_pad_id_;
   t.guidance_status = land_at_.status();
   t.guidance_plan_id = land_at_.plan_id();
-  t.time_to_go_s = land_at_.active() ? static_cast<float>(land_at_.time_to_go_s()) : 0.0F;
+  // 0 while there is no plan (status NONE, docs/icd.md section 7).
+  t.time_to_go_s = t.guidance_status != msgs::GuidanceStatus::kNone
+                       ? static_cast<float>(land_at_.time_to_go_s())
+                       : 0.0F;
   Vec3 touchdown;
   t.predicted_touchdown_valid = land_at_.predicted_touchdown(touchdown);
   if (t.predicted_touchdown_valid) {

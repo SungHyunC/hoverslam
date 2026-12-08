@@ -99,7 +99,10 @@ class SocpSolver {
   /// Smallest Cholesky pivot, relative to the largest diagonal entry of the normal matrix.
   static constexpr double kPivotFloor = 1e-15;
   /// A step that multiplies the primal or dual residual by more than this has lost accuracy.
-  static constexpr double kBlowUp = 1e3;
+  /// Kept steps grow a residual by 0.95x at the median and 15x at the 99th percentile; at
+  /// 100x a kept step cannot take a residual at feas_tol past the planner's 1e-5 dual
+  /// acceptance (pdg_planner.cpp pins kBlowUp * feas_tol below it).
+  static constexpr double kBlowUp = 1e2;
 
   SocpSolver() noexcept = default;
 

@@ -1072,6 +1072,11 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The losses are timed from the TERMINAL_DESCENT entry of the same flight without a loss
   // (test plant, seed 3, wind (2, 1) m/s), so each case stays in its phase when the divert's
   // duration changes.
+  // The +3 s case depends on the plan family the divert flies. With this planner it lands
+  // about 0.3 m from TP-1, but a planner that takes the later family (TERMINAL_DESCENT 0.8 s
+  // later, the vehicle still braking at the loss) has been seen to end it in HARD_IMPACT. A
+  // failure here with a changed touchdown lateral speed is a plan-family change before it is
+  // an estimator regression: check the divert's gate arrival first.
   PlantOptions o;
   o.noise = true;
   o.seed = 3;
@@ -1115,10 +1120,10 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
         std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
     const std::string_view phase = msgs::to_string(x.phase);
     std::printf("[imu loss] TERMINAL_DESCENT %+.0f s (LAND_AT + %.1f s, in %.*s): %s, %.2f m "
-                "from TP-1\n",
+                "from TP-1, touchdown %.2f m/s lateral\n",
                 x.from_terminal_s, terminal_after_s + x.from_terminal_s,
                 static_cast<int>(phase.size()), phase.data(), hard ? "HARD_IMPACT" : "LANDED",
-                miss_m);
+                miss_m, rig.plant->touchdown_lateral());
     EXPECT_EQ(hard, x.hard_impact) << x.from_terminal_s;
     if (!x.hard_impact) {
       EXPECT_LT(miss_m, 1.0) << x.from_terminal_s;

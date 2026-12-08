@@ -304,7 +304,7 @@ CI.
 within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
 constraint they break, and closed-loop diverts on the test plant arriving within 0.32 m and
 0.24 m/s (guidance.md). Planning adds at most 12 solver units to a cycle while it computes the
-first plan, and 4 (0.69 ms measured) during a re-plan. See
+first plan, and 4 (0.71 ms measured) during a re-plan. See
 [guidance.md](guidance.md).
 
 **Tests**: 315 CTest cases (GoogleTest, the allocation test binary, `--help` and

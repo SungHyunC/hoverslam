@@ -24,6 +24,10 @@ constexpr double kPhi = 0.6180339887498949;
 constexpr double kAcceptResidual = 1e-6;
 constexpr double kAcceptDualResidual = 1e-5;
 constexpr double kAcceptRelGap = 1e-4;
+// A step the solver keeps (it grew no residual more than kBlowUp-fold, from at least
+// feas_tol) must not by itself take a converging solve past the dual acceptance.
+static_assert(PdgSolver::kBlowUp * SocpSettings{}.feas_tol < kAcceptDualResidual,
+              "a kept step could push the dual residual past the acceptance");
 /// Time-of-flight bracket around the minimum-time estimate t_est:
 /// [kBracketLow t_est, kBracketHigh t_est + kBracketHighOffsetS].
 constexpr double kBracketLow = 0.7;
@@ -168,6 +172,7 @@ void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo
 
 bool PdgPlanner::step(int max_units) noexcept {
   last_units_ = 0;
+  last_start_units_ = 0;
   while (phase_ != Phase::kIdle) {
     if (phase_ == Phase::kFinish) {
       complete();
@@ -179,6 +184,7 @@ bool PdgPlanner::step(int max_units) noexcept {
     ++last_units_;
     ++units_;
     if (phase_ == Phase::kStartSolve) {
+      ++last_start_units_;
       begin_solve(tf_eval_);
     } else {
       const bool worked = solver_.status() == SocpStatus::kRunning;

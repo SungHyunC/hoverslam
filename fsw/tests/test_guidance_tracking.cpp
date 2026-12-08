@@ -335,18 +335,42 @@ struct Spread {
   int failed = 0;
 };
 
-Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps, const DivertConfig& c) {
+/// The flights the perturbation is applied to.
+struct PerturbScenario {
+  const char* name;
+  Vec3 pad_xy;
+  Vec3 wind_mps;
+  double thrust_scale;
+  double isp_scale;
+};
+
+/// 0: the diagonal case (DiagonalDivertWithThrustAndIspDispersion). 1: TP-1 (40, 30) m with a
+/// 6 m/s wind across the divert. 2: TP-1 with a 5 m/s headwind.
+PerturbScenario perturb_scenario(int index) {
+  switch (index) {
+    case 1:
+      return {"TP-1, 6 m/s crosswind", Vec3{40.0, 30.0, 0.0}, Vec3{-3.6, 4.8, 0.0}, 1.0, 1.0};
+    case 2:
+      return {"TP-1, 5 m/s headwind", Vec3{40.0, 30.0, 0.0}, Vec3{-4.0, -3.0, 0.0}, 1.0, 1.0};
+    default:
+      return {"diagonal", Vec3{-35.0, 35.0, 0.0}, Vec3{2.0, 2.0, 0.0}, 0.97, 0.98};
+  }
+}
+
+Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps, const DivertConfig& c,
+                     int scenario = 0) {
+  const PerturbScenario sc = perturb_scenario(scenario);
   VehicleConfig v = testing::repo_vehicle();
-  v.max_thrust_n *= 0.97;
-  v.isp_s *= 0.98;
+  v.max_thrust_n *= sc.thrust_scale;
+  v.isp_s *= sc.isp_scale;
   PlantOptions o;
   o.noise = true;
   o.seed = 11;
-  o.wind_mps = Vec3{2.0, 2.0, 0.0};
+  o.wind_mps = sc.wind_mps;
   Spread s;
   for (int i = 0; i < draws; ++i) {
     const ReplanPerturbation perturb{sigma_mps, first_seed + static_cast<std::uint32_t>(i)};
-    const DivertRun r = fly_divert(o, Vec3{-35.0, 35.0, 0.0}, v, c, perturb);
+    const DivertRun r = fly_divert(o, sc.pad_xy, v, c, perturb);
     if (r.failed || !r.arrived) {
       ++s.failed;
       continue;
@@ -373,8 +397,8 @@ Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps, cons
 }
 
 /// A few of the study's draws, in CI. Before the solver kept its last accurate iterate and
-/// accepted a dual residual up to 1e-5, draws 1000 and 1009 (of the first ten) took another
-/// plan family: the gate arrival moved 0.18 s further and the flight burnt 0.7 kg more.
+/// accepted a dual residual up to 1e-5, one of the first ten (1004) took another plan family
+/// on main (#22's tree): the gate arrival moved further and the flight burnt more.
 TEST(GuidanceTracking, ReplanChoiceIgnoresCmPerSecondStateErrors) {
 #ifdef NDEBUG
   constexpr int kDraws = 10;
@@ -391,7 +415,9 @@ TEST(GuidanceTracking, ReplanChoiceIgnoresCmPerSecondStateErrors) {
 }
 
 /// The study quoted in the docs: HS_REPLAN_DRAWS flights (default 100) from seed
-/// HS_REPLAN_FIRST (1000) with HS_REPLAN_SIGMA m/s per axis (0.03). Run with
+/// HS_REPLAN_FIRST (1000) with HS_REPLAN_SIGMA m/s per axis (0.03), on scenario
+/// HS_REPLAN_SCENARIO (0, see perturb_scenario). A draw is off the family when its gate
+/// arrival moved more than 0.05 s away from the unperturbed flight's. Run with
 /// --gtest_also_run_disabled_tests.
 TEST(GuidanceTracking, DISABLED_ReplanPerturbationStudy) {
   const auto env = [](const char* name, double fallback) {
@@ -399,9 +425,19 @@ TEST(GuidanceTracking, DISABLED_ReplanPerturbationStudy) {
     return value != nullptr ? std::strtod(value, nullptr) : fallback;
   };
   const DivertConfig c = divert_config(testing::repo_vehicle());
+  const int scenario = static_cast<int>(env("HS_REPLAN_SCENARIO", 0.0));
+  const Spread nominal = fly_perturbed(1, 0, 0.0, c, scenario);
+  ASSERT_EQ(nominal.moved_s.size(), 1U);
   const Spread s = fly_perturbed(static_cast<int>(env("HS_REPLAN_DRAWS", 100.0)),
                                  static_cast<std::uint32_t>(env("HS_REPLAN_FIRST", 1000.0)),
-                                 env("HS_REPLAN_SIGMA", 0.03), c);
+                                 env("HS_REPLAN_SIGMA", 0.03), c, scenario);
+  int off = 0;
+  for (const double m : s.moved_s) {
+    off += std::abs(m - nominal.moved_s.front()) > 0.05 ? 1 : 0;
+  }
+  std::printf("[perturbed, %s] family %+.2f s: %d of %zu flights off it, %d failed\n",
+              perturb_scenario(scenario).name, nominal.moved_s.front(), off, s.moved_s.size(),
+              s.failed);
   EXPECT_EQ(s.failed, 0);
 }
 

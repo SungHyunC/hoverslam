@@ -102,6 +102,10 @@ class PdgPlanner {
   [[nodiscard]] const PdgSearchSettings& settings() const noexcept { return settings_; }
   /// Work units done in the last step() call.
   [[nodiscard]] int last_step_units() const noexcept { return last_units_; }
+  /// Of those, the units that started a solve (problem build and the solver's initial
+  /// point); the others were interior-point iterations. The two kinds differ in cost, and
+  /// the timing test bounds each.
+  [[nodiscard]] int last_step_start_units() const noexcept { return last_start_units_; }
 
   /// Time-of-flight search bracket for `input` (exposed for tests and the docs).
   [[nodiscard]] std::array<double, 2> bracket(const PdgInput& input) const noexcept;
@@ -160,6 +164,7 @@ class PdgPlanner {
   int iterations_ = 0;
   int units_ = 0;
   int last_units_ = 0;
+  int last_start_units_ = 0;
   std::uint32_t next_id_ = 1;
 
   Phase phase_ = Phase::kIdle;

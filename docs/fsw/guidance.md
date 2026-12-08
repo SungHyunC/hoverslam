@@ -148,11 +148,15 @@ method of the CVXOPT cone solvers (Vandenberghe 2010) without equality constrain
   < 1e-5 and a relative gap < 1e-4. The dual residual only measures optimality (every plan's
   constraints are checked on the trajectory itself), and next to the optimum it can stall
   just above 1e-6 while the primal residual and the gap are at 1e-11 and below;
-* a step that multiplies the primal or dual residual by more than 1000 has lost accuracy (in
-  exact arithmetic a step never increases them): it is undone and the solve stops with a
-  numerical error, so the last accurate iterate is kept. Before this, such a step next to
-  the optimum left an iterate with a primal residual of 1e123, and a solve that had
-  converged was thrown away (Re-plan sensitivity, below).
+* a step that multiplies the primal or dual residual by more than 100 (`kBlowUp`) has lost
+  accuracy (in exact arithmetic a step never increases them): it is undone and the solve
+  stops with a numerical error, so the last accurate iterate is kept. Before this, such a
+  step next to the optimum left an iterate with a primal residual of 1e123, and a solve that
+  had converged was thrown away (Re-plan sensitivity, below). Kept steps grow a residual by
+  0.95x at the median and 15x at the 99th percentile. The limit was 1000 at first; then
+  1000 × `feas_tol` (1e-8) equalled the 1e-5 dual acceptance, so a kept step could take a
+  converging solve past it, and the solve was lost when the next step failed. At 100 a
+  `static_assert` in `pdg_planner.cpp` keeps `kBlowUp` × `feas_tol` below the acceptance.
 
 The solver is a state machine: `start()` and each `iterate()` are one unit of work each.
 The cost of a unit depends only on the dimensions and the sparsity pattern, not on the
@@ -215,21 +219,26 @@ times every unit of 116 complete plans (the 16 reference cases and 100 random on
 unit sequence is deterministic, so it runs three times and keeps each unit's fastest time,
 which removes preemption by the host OS; the raw maximum is printed too.
 
-| Measured on the development host | Mean | p99 | Max |
-|---|---|---|---|
-| One unit (a problem build or one interior-point iteration) | 155 µs | 174 µs | 205 µs |
-| Added to a cycle while a plan is in progress (4 units) | 613 µs | 653 µs | 685 µs |
-| Whole guidance step per cycle in the closed-loop flights (divert manager + tracker, every cycle, planning or not; wall clock) | 42 µs | 640–680 µs | 720–860 µs |
+| Measured on the development host | Mean | Median | p99 | Max |
+|---|---|---|---|---|
+| One unit (a problem build or one interior-point iteration) | 179 µs | 179 µs | 195 µs | 279 µs |
+| One start unit (problem build and the solver's initial point; 965 of 20,499) | | 193 µs | 209 µs | 257 µs |
+| One iteration unit (19,534) | | 179 µs | 192 µs | 279 µs |
+| Added to a cycle while a plan is in progress (4 units) | 708 µs | | 748 µs | 849 µs |
+| Whole guidance step per cycle in the closed-loop flights (divert manager + tracker, every cycle, planning or not; wall clock) | 55–59 µs | | 850–1,120 µs | 2.2–3.4 ms |
 
-The raw unit maximum, with preemption, was 2.3 ms in this run and up to 4.7 ms in others;
-that is the host, not the code (the same unit's fastest of three runs is never above
-0.25 ms). The test asserts the work, which does not depend on the host: a `step(n)` does at
+The unit times vary by about 5 % between runs on this host (171–179 µs median). The raw
+unit maximum, with preemption, was 0.7–1.4 ms in these runs and up to 5.7 ms in others, and
+the closed-loop maxima are wall clock with the same preemption; that is the host, not the
+code (the same unit's fastest of three runs is never above 0.3 ms). The test asserts the work, which does not depend on the host: a `step(n)` does at
 most n units (unit by unit and in cycles of 4), a plan at most 615, and the unit sequence is
 the same on every repeat. The time is bounded only through the **median** fastest-of-three
-unit, in release builds, against the 400 µs unit the config check assumes
-(`kPlannerUnitBoundUs`, below): a unit's work depends only on the problem's dimensions, so
-the median is its compute time (168 µs here, 2.4 times below), and a shared runner that
-preempts a few units does not move it. The slowest 4-unit cycle, which was the bound
+time of each kind of unit, start and iteration, in release builds, against the 400 µs unit
+the config check assumes (`kPlannerUnitBoundUs`, below): a unit's work depends only on the
+problem's dimensions, so the median is its compute time (193 and 179 µs here, about 2 times
+below), and a shared runner that preempts a few units does not move it. The median is per
+kind because only about 1 unit in 21 starts a solve: the overall median is an iteration's,
+and a start unit made 3 times slower (531 µs) passed it; it fails the per-kind bound. The slowest 4-unit cycle, which was the bound
 before (under 5 ms) and once read 5.08 ms on a loaded host, is the host's scheduling: it is
 printed, not asserted.
 
@@ -304,23 +313,39 @@ law while the first plan is computed.
    the old 1e-6 acceptance. The failed solve was then treated as infinitely expensive, and
    the search either took a longer point (+0.18 s) or moved its bracket to later arrivals
    (+0.47 to +0.76 s). Whether a solve fails at that knife edge is what a few cm/s changes.
-   The three fixes (the undone step, the 1e-5 dual acceptance and the failed-solve rule)
-   remove it. The study (`GuidanceTracking.DISABLED_ReplanPerturbationStudy`) flies the
-   diagonal case 100 times with an independent N(0, 3 cm/s) error per axis on the velocity
-   the divert manager sees, every cycle, so every re-plan starts from a different state:
+   With the three fixes (the undone step, the 1e-5 dual acceptance and the failed-solve
+   rule) no draw measured so far leaves the family. The study
+   (`GuidanceTracking.DISABLED_ReplanPerturbationStudy`) flies the diagonal case with an
+   independent N(0, 3 cm/s) error per axis on the velocity the divert manager sees, every
+   cycle, so every re-plan starts from a different state. On today's tree (the SIL and these
+   tests are bit-identical across hosts), draws 1000–1099:
 
    | Diagonal case, 100 draws, 3 cm/s per axis | Gate arrival moved over 4 re-plans | Flown propellant | Arrival speed |
    |---|---|---|---|
-   | `main` | +1.17 s in 92, +1.35 s in 5, +1.64 s in 1, +1.93 s in 2 | 55.5–59.0 kg | 0.15–0.57 m/s |
+   | `main` | +1.17 s in 94, +1.64 s in 1, +1.93 s in 4, +2.11 s in 1 | 55.5–59.7 kg | 0.15–0.57 m/s |
    | This change | +1.17 s in 100 | 55.5–55.6 kg | 0.15–0.31 m/s |
 
-   Seeds 2000–2099 at 3 cm/s and 3000–3099 at 5 cm/s give the same single family (55.5–55.6 kg,
-   0.11–0.36 m/s). The undone step alone leaves 2 of the 100 draws outside the family, with
-   the failed-solve rule 1, and with the 1e-5 dual acceptance none (also without the rule,
-   which stays as the defence for a solve that fails for another reason). A tf hysteresis (keep the earlier arrival unless a later
+   Off the family, out of the draws flown (`HS_REPLAN_SCENARIO`, `HS_REPLAN_DRAWS`,
+   `HS_REPLAN_FIRST`; 3 cm/s, draws from 1000):
+
+   | Scenario | This change | `main` |
+   |---|---|---|
+   | Diagonal case, 300 draws | 0 | 24 (up to +2.40 s, 61.1 kg, 0.57 m/s) |
+   | TP-1 (40, 30) m, 6 m/s wind across the divert, 200 draws | 0 | 12 (up to +1.93 s, 58.2 kg) |
+   | TP-1, 5 m/s headwind, 200 draws | 0 | 16 (up to +1.93 s, 57.9 kg) |
+
+   Each fix was also measured alone, before #22 (sqrt instead of hypot) and with the undo limit at
+   1000: the undone step alone left 2 of 100 diagonal draws outside the family, with the
+   failed-solve rule 1, and with the 1e-5 dual acceptance none (also without the rule,
+   which stays as the defence for a solve that fails for another reason). An independent
+   review at that limit found 2 of 1,200 draws off the family (a kept 822–913x step left a
+   dual residual of 1.9–2.7e-5 for the next step's failure to restore), and none on today's
+   tree; the limit is now 100 (Solver). A tf hysteresis (keep the earlier arrival unless a later
    one saves more than 0.5 kg) was tried first and changed nothing: the flips were never a
    near-tie of two costs. `GuidanceTracking.ReplanChoiceIgnoresCmPerSecondStateErrors` flies
-   the first ten draws in CI (two of which left the family on `main`).
+   the first ten draws in CI (one of which, 1004, leaves the family on `main`). Ten draws
+   catch a return to `main`'s behaviour only about 60 % of the time; deterministic tests of
+   the three mechanisms are a follow-up (#24).
 
    *Evaluating tf = T itself* (`replan_solve_at_time_left`: the first solve at T, the
    search over the rest) and a window reaching below T ([T − 0.5, T + 1.5 s],
@@ -335,7 +360,7 @@ law while the first plan is computed.
    | [T − 0.5, T + 1.5 s] | 92.1 (85.6–111.7) kg, median 88.8 | 20.80 (19.36–25.36) s | 0.29 m/s | 0.79 (1.35) m | 0.33 m |
 
    These three rows were flown before the re-plan fix below; with it the shipped window flies
-   90.5–92.6 kg (median 91.4 kg) from LAND_AT to touchdown on the same seeds and today's sim
+   90.8–92.6 kg (median 91.4 kg) from LAND_AT to touchdown on the same seeds and today's sim
    (`sil-precision`). Solving at T costs about 1.4 kg and 0.3 s on average. The window below T saves about
    3 kg at the median, but an earlier tf asks a lagging vehicle to catch up harder, and in
    2 of 10 seeds the tracker cannot: those flights take 23.0 and 25.4 s and burn 101.8 and

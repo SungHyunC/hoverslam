@@ -286,7 +286,9 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
   // assumes (kPlannerUnitBoundUs): a unit's work depends only on the problem's dimensions,
   // so the median of the fastest-of-three times is the unit's compute time, which a loaded
   // host cannot move by much, while the slowest cycle (a sum of four units, any one of them
-  // preempted) is the host's scheduling and is only reported.
+  // preempted) is the host's scheduling and is only reported. The median is taken per kind
+  // of unit: about 1 unit in 20 starts a solve (problem build and initial point) and the rest
+  // are iterations, so the overall median is an iteration's and would not see a slow start.
   constexpr int kUnitsPerCycle = 4;
   auto planner = std::make_unique<PdgPlanner>(suite().limits, PdgWeights{}, PdgSearchSettings{});
   std::vector<PdgInput> inputs;
@@ -314,6 +316,7 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
   constexpr int kRepeats = 3;
   std::vector<double> raw_us;
   std::vector<double> unit_us;
+  std::vector<bool> unit_starts;       // whether each unit started a solve
   std::vector<std::size_t> cycle_end;  // index one past each cycle's last unit
   int worst_units = 0;
   for (int rep = 0; rep < kRepeats; ++rep) {
@@ -327,12 +330,15 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
           done = planner->step(1);
           const auto t1 = std::chrono::steady_clock::now();
           ASSERT_LE(planner->last_step_units(), 1);
+          const bool starts = planner->last_step_start_units() == 1;
           const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
           raw_us.push_back(us);
           if (rep == 0) {
             unit_us.push_back(us);
+            unit_starts.push_back(starts);
           } else {
             ASSERT_LT(n, unit_us.size());
+            ASSERT_EQ(unit_starts[n], starts) << "the unit sequence must not change";
             unit_us[n] = std::min(unit_us[n], us);
           }
           ++n;
@@ -368,8 +374,17 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
     cycle_us.push_back(sum);
     begin = end;
   }
+  std::vector<double> start_us;
+  std::vector<double> iterate_us;
+  for (std::size_t i = 0; i < unit_us.size(); ++i) {
+    (unit_starts[i] ? start_us : iterate_us).push_back(unit_us[i]);
+  }
+  ASSERT_FALSE(start_us.empty());
+  ASSERT_FALSE(iterate_us.empty());
   const TimingStats raw = stats_of(raw_us);
   const TimingStats unit = stats_of(unit_us);
+  const TimingStats start = stats_of(start_us);
+  const TimingStats iterate = stats_of(iterate_us);
   const TimingStats cycle = stats_of(cycle_us);
   std::printf(
       "[guidance timing] %zu plans, %zu units (worst plan %d of %d): unit mean %.1f us median "
@@ -378,11 +393,17 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
       inputs.size(), unit_us.size(), worst_units, PdgSearchSettings{}.max_units(), unit.mean_us,
       unit.median_us, unit.p99_us, unit.max_us, kUnitsPerCycle, cycle.mean_us, cycle.p99_us,
       cycle.max_us, raw.max_us);
+  std::printf(
+      "[guidance timing] by kind: %zu start units median %.1f us p99 %.1f us max %.1f us; %zu "
+      "iteration units median %.1f us p99 %.1f us max %.1f us\n",
+      start_us.size(), start.median_us, start.p99_us, start.max_us, iterate_us.size(),
+      iterate.median_us, iterate.p99_us, iterate.max_us);
   EXPECT_LE(worst_units, PdgSearchSettings{}.max_units());
 #ifdef NDEBUG
-  // About 170 us on the development host, 2.4 times below the 400 us: the bound fails if a
-  // unit's work grows by that much, not when a shared runner preempts a few units.
-  EXPECT_LT(unit.median_us, kPlannerUnitBoundUs);
+  // Each kind's median against the 400 us every unit is assumed to fit in: the bound fails
+  // if either kind's work grows past it, not when a shared runner preempts a few units.
+  EXPECT_LT(start.median_us, kPlannerUnitBoundUs);
+  EXPECT_LT(iterate.median_us, kPlannerUnitBoundUs);
 #endif
 }
 

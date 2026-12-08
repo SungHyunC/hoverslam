@@ -105,8 +105,8 @@ TEST(CommandArguments, LandAtNamesAPadAndNothingElse) {
   EXPECT_EQ(validate_arguments(c), NackReason::kNone) << "existence is the mode machine's job";
   c.target_altitude_m = 5.0F;
   EXPECT_EQ(validate_arguments(c), NackReason::kBadArgument);
-  for (const auto op :
-       {CommandOpcode::kNoop, CommandOpcode::kArm, CommandOpcode::kDisarm, CommandOpcode::kAbort}) {
+  for (const auto op : {CommandOpcode::kNoop, CommandOpcode::kArm, CommandOpcode::kDisarm,
+                        CommandOpcode::kAbort}) {
     msgs::Command other = make(1, op);
     other.pad_id = 1;
     EXPECT_EQ(validate_arguments(other), NackReason::kBadArgument) << msgs::to_string(op);
@@ -285,9 +285,8 @@ TEST(CommandSequence, CursorReleasesEntriesByMet) {
 TEST(CommandSequence, LandAtTakesAPadId) {
   std::vector<SequenceEntry> s;
   const auto error = load_command_sequence(
-      write_temp("land_at",
-                 "[[command]]\nmet_us = 5\ncmd_seq = 1\nopcode = \"LAND_AT\"\n"
-                 "pad_id = 2\n"),
+      write_temp("land_at", "[[command]]\nmet_us = 5\ncmd_seq = 1\nopcode = \"LAND_AT\"\n"
+                            "pad_id = 2\n"),
       s);
   ASSERT_FALSE(error.has_value()) << *error;
   ASSERT_EQ(s.size(), 1U);

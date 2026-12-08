@@ -15,7 +15,7 @@ msgs::NackReason validate_arguments(const msgs::Command& cmd) noexcept {
   // exists is checked by the mode machine (UNKNOWN_PAD), not here.
   if (cmd.opcode == msgs::CommandOpcode::kLandAt) {
     return cmd.pad_id != 0 && alt == 0.0F && dur == 0.0F ? msgs::NackReason::kNone
-                                                         : msgs::NackReason::kBadArgument;
+                                                          : msgs::NackReason::kBadArgument;
   }
   if (cmd.pad_id != 0) {
     return msgs::NackReason::kBadArgument;

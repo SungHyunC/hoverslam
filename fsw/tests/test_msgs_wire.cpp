@@ -20,10 +20,8 @@ TEST(Wire, CrcCatalogueCheckValue) {
 }
 
 TEST(Wire, HeaderLayout) {
-  const msgs::Command cmd{.cmd_seq = 7,
-                          .opcode = msgs::CommandOpcode::kLaunch,
-                          .target_altitude_m = 20.0F,
-                          .hover_duration_s = 10.0F};
+  const msgs::Command cmd{.cmd_seq = 7, .opcode = msgs::CommandOpcode::kLaunch,
+                          .target_altitude_m = 20.0F, .hover_duration_s = 10.0F};
   const auto bytes = msgs::encode(cmd, {.seq_count = 0x3FFF, .tick = 1, .met_us = 1000});
   // version 0, type TC, secondary header present, APID 0x180.
   EXPECT_EQ(bytes[0], 0x19);
@@ -49,10 +47,8 @@ TEST(Wire, BadEnumIsRejected) {
 // TelemetryEvent is enum_decode = "open" (docs/icd.md section 7): an undefined
 // code from a newer sender decodes, keeps its raw value and re-encodes as is.
 TEST(Wire, OpenMessageKeepsOutOfRangeEnum) {
-  const msgs::TelemetryEvent sent{.event_id = 4,
-                                  .kind = msgs::EventKind::kInfo,
-                                  .code = msgs::InfoCode::kImuDegraded,
-                                  .value = 1.5F};
+  const msgs::TelemetryEvent sent{.event_id = 4, .kind = msgs::EventKind::kInfo,
+                                  .code = msgs::InfoCode::kImuDegraded, .value = 1.5F};
   for (const std::uint32_t raw : {12U, 255U, 0xFFFFFFFFU}) {
     auto bytes = msgs::encode(sent, {});
     const std::size_t at = bytes.size() - msgs::kCrcSize - 4 - 4;  // code before value

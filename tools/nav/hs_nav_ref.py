@@ -14,12 +14,20 @@ square root, sine, cosine and atan2 of the filter, and every division whose
 divisor an input can make zero, goes through the ieee_* helpers below, so that
 an extreme but finite input gives the IEEE 754 result (NaN or an infinity) as
 in C++ and Rust instead of a Python exception or a NaN of Python's own.
+
+The one concession to speed: the large matrix products skip the terms whose
+factor is a structural zero of F, H, the reset Jacobian G or I - KH, and only
+when both factors are finite. Every skipped term is then exactly ±0, which
+does not change a sum that starts from 0.0, so each product is bit-identical
+to the full sum (see matmul).
 """
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
+from itertools import chain
 
 # NavStatus values (interface/messages.toml).
 UNINITIALIZED = 0
@@ -132,9 +140,53 @@ def transpose(a):
     return [list(col) for col in zip(*a)]
 
 
-def matmul(a, b):
+# The tests turn this off to compare the skip with the full sums.
+SKIP_STRUCTURAL_ZEROS = True
+
+
+def _finite_matrix(m) -> bool:
+    return all(map(math.isfinite, chain.from_iterable(m)))
+
+
+def matmul(a, b, a_rows=None, b_cols=None):
+    """a b with (ab)_ij = Σ_k a_ik b_kj, each sum from 0.0 in ascending k (section 8.1).
+
+    `a_rows[i]` lists, ascending, the k where a_ik is not a structural zero of
+    `a` (a zero its construction puts there, never one the data give);
+    `b_cols[j]` lists the k where b_kj is not one. Give at most one of them.
+    The other terms are skipped, but only if `a` and `b` are both finite.
+    Then each skipped term is ±0, and adding ±0 to a sum that starts from 0.0
+    changes nothing (it never makes the sum −0), so the result is the full
+    sum bit for bit. With an infinity or a NaN in either factor a skipped term
+    could be 0·inf or 0·NaN, which is NaN, so the full sums are used.
+    """
+    if a_rows is not None and b_cols is not None:
+        raise ValueError("matmul: give the structure of one factor, not both")
+    structured = a_rows is not None or b_cols is not None
+    if structured and SKIP_STRUCTURAL_ZEROS and _finite_matrix(a) and _finite_matrix(b):
+        if a_rows is not None:
+            return _matmul_rows(a, a_rows, b)
+        # a b = (bᵀ aᵀ)ᵀ: the same products (x·y = y·x exactly), added in the same order.
+        return transpose(_matmul_rows(transpose(b), b_cols, transpose(a)))
     bt = transpose(b)
     return [[dot(row, col) for col in bt] for row in a]
+
+
+def _matmul_rows(a, a_rows, b):
+    """a b adding, for row i, only the terms of the k in a_rows[i].
+
+    Row i of the product is built as Σ_k a_ik·(row k of b), k ascending, so
+    each element still receives its terms one at a time from 0.0 in
+    ascending k (section 8.1).
+    """
+    out = []
+    for row, ks in zip(a, a_rows):
+        acc = [0.0] * len(b[0])
+        for k in ks:
+            x = row[k]
+            acc = [s + x * y for s, y in zip(acc, b[k])]
+        out.append(acc)
+    return out
 
 
 def matvec(a, x):
@@ -558,6 +610,16 @@ def propagate_state(x: State, f_meas, w_meas, dt: float, g0: float):
     return State(p1, v1, q1, list(x.ba), list(x.bg), list(x.bp), x.bh), rb, f, dq
 
 
+# The columns of each row of F that are not structural zeros, ascending
+# (transition_matrix writes no other element of the identity it starts from).
+F_ROWS = tuple(
+    [(P_ + i, V_ + i) for i in range(3)]
+    + [(V_ + i, TH, TH + 1, TH + 2, BA, BA + 1, BA + 2) for i in range(3)]
+    + [(TH, TH + 1, TH + 2, BG + i) for i in range(3)]
+    + [(i,) for i in range(BA, N)]
+)
+
+
 def transition_matrix(rb, f, dq, dt: float):
     """Error-state transition F (section 3.3)."""
     fm = eye(N)
@@ -589,7 +651,7 @@ def propagate(p: Params, x: State, cov, f_meas, w_meas, dt: float):
     """One propagation step of state and covariance (section 3)."""
     x1, rb, f, dq = propagate_state(x, f_meas, w_meas, dt, p.g0_mps2)
     fm = transition_matrix(rb, f, dq, dt)
-    c1 = matmul(matmul(fm, cov), transpose(fm))
+    c1 = matmul(matmul(fm, cov, a_rows=F_ROWS), transpose(fm), b_cols=F_ROWS)
     qd = process_noise(p, dt)
     for i in range(N):
         c1[i][i] += qd[i]
@@ -604,6 +666,13 @@ def interval_s(t1_us: int, t0_us: int) -> float:
 # --------------------------------------------------------------------------
 # Measurement models (section 5).
 # --------------------------------------------------------------------------
+
+
+# The columns of each row of an H that are not structural zeros, ascending
+# (the h_* functions start from zeros and write only these).
+H_GNSS_POSITION_ROWS = tuple((P_ + i, TH, TH + 1, TH + 2, BP + i) for i in range(3))
+H_POINT_VELOCITY_ROWS = tuple((V_ + i, TH, TH + 1, TH + 2, BG, BG + 1, BG + 2) for i in range(3))
+H_ALTIMETER_ROWS = ((P_ + 2, TH, TH + 1, TH + 2, BH),)
 
 
 def h_gnss_position(p: Params, x: State):
@@ -680,17 +749,39 @@ def base_height_m(p: Params, x: State) -> float:
 # --------------------------------------------------------------------------
 
 
-def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = "gate"):
+# The columns of each row of the reset Jacobian G (section 6.3) that are not
+# structural zeros: the identity, and the attitude block.
+G_ROWS = tuple((TH, TH + 1, TH + 2) if TH <= i < TH + 3 else (i,) for i in range(N))
+
+
+@functools.lru_cache(maxsize=None)
+def _gain_structure(h_rows):
+    """From the rows of H (an H_*_ROWS): the rows of each column of H, and the rows of A = I - KH.
+
+    Column j of K H has only structural zeros when no row of H has j, so A
+    keeps the identity there (section 6.2, step 3).
+    """
+    support = set(chain.from_iterable(h_rows))
+    h_cols = tuple(tuple(l for l, row in enumerate(h_rows) if j in row) for j in range(N))
+    a_rows = tuple(tuple(sorted(support | {i})) for i in range(N))
+    return h_cols, a_rows
+
+
+def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = "gate", h_rows=None):
     """Gated Joseph-form update. Returns (state, cov, accepted).
 
     `trace`, if a list, receives (kind, d2, gate) once the factorization
     succeeded: for the boundary check of the reference vector generator
     (section 8.3) and the flight check's innovation statistic (section 11.2).
+    `h_rows`, if given, is the structure of `hm` (the H_*_ROWS of its
+    measurement model): the products with H and A = I - KH then skip their
+    structural zeros (matmul).
     """
+    h_cols, a_rows = (None, None) if h_rows is None else _gain_structure(h_rows)
     m = len(z)
     y = [z[i] - h[i] for i in range(m)]
-    pht = matmul(cov, transpose(hm))  # N x m
-    s = matmul(hm, pht)
+    pht = matmul(cov, transpose(hm), b_cols=h_rows)  # N x m; column l of Hᵀ is row l of H
+    s = matmul(hm, pht, a_rows=h_rows)
     for i in range(m):
         s[i][i] += rdiag[i]
     lo = cholesky(s)
@@ -706,7 +797,7 @@ def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = 
         return x, cov, False
     k = [backward(lo, forward(lo, row)) for row in pht]  # K = P H^T S^-1, row by row
     dx = matvec(k, y)
-    a = matmul(k, hm)
+    a = matmul(k, hm, b_cols=h_cols)
     for i in range(N):
         for j in range(N):
             a[i][j] = (1.0 if i == j else 0.0) - a[i][j]
@@ -717,7 +808,7 @@ def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = 
             for l in range(m):
                 t += k[i][l] * rdiag[l] * k[j][l]
             krk[i][j] = t
-    c1 = matmul(matmul(a, cov), transpose(a))
+    c1 = matmul(matmul(a, cov, a_rows=a_rows), transpose(a), b_cols=a_rows)
     for i in range(N):
         for j in range(N):
             c1[i][j] += krk[i][j]
@@ -728,7 +819,7 @@ def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = 
     for i in range(3):
         for j in range(3):
             g[TH + i][TH + j] -= hs[i][j]
-    c2 = symmetrize(matmul(matmul(g, c1), transpose(g)))
+    c2 = symmetrize(matmul(matmul(g, c1, a_rows=G_ROWS), transpose(g), b_cols=G_ROWS))
     return x1, c2, True
 
 
@@ -955,7 +1046,7 @@ class NavFilter:
         r = [s * s for s in p.gnss_position_sigma_m]
         self.x, self.cov, ok = update(
             self.x, self.cov, e.gnss["position"], h, hm, r, p.gnss_position_chi2, self.trace,
-            "gnss_position",
+            "gnss_position", H_GNSS_POSITION_ROWS,
         )
         if ok:
             self.counts[GNSS_POS_ACCEPTED] += 1
@@ -984,7 +1075,7 @@ class NavFilter:
         r = [p.gnss_velocity_sigma_mps * p.gnss_velocity_sigma_mps] * 3
         self.x, self.cov, ok = update(
             self.x, self.cov, e.gnss["velocity"], h, hm, r, p.gnss_velocity_chi2, self.trace,
-            "gnss_velocity",
+            "gnss_velocity", H_POINT_VELOCITY_ROWS,
         )
         self.counts[GNSS_VEL_ACCEPTED if ok else GNSS_VEL_REJECTED] += 1
 
@@ -1005,7 +1096,7 @@ class NavFilter:
                 r = [p.altimeter_sigma_m * p.altimeter_sigma_m]
                 self.x, self.cov, ok = update(
                     self.x, self.cov, [e.altimeter], [h], hm, r, p.altimeter_chi2, self.trace,
-                    "altimeter",
+                    "altimeter", H_ALTIMETER_ROWS,
                 )
                 self.counts[ALT_ACCEPTED if ok else ALT_REJECTED] += 1
                 if ok:
@@ -1028,7 +1119,8 @@ class NavFilter:
             h, hm = h_zupt(p, self.x, e.imu_w)
             r = [p.zupt_sigma_mps * p.zupt_sigma_mps] * 3
             self.x, self.cov, ok = update(
-                self.x, self.cov, [0.0, 0.0, 0.0], h, hm, r, p.zupt_chi2, self.trace, "zupt"
+                self.x, self.cov, [0.0, 0.0, 0.0], h, hm, r, p.zupt_chi2, self.trace, "zupt",
+                H_POINT_VELOCITY_ROWS,
             )
             self.counts[ZUPT_ACCEPTED if ok else ZUPT_REJECTED] += 1
 

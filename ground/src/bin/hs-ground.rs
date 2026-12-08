@@ -165,6 +165,12 @@ struct WebArgs {
     /// hs-ground itself is always allowed.
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+    /// Extra host name the dashboard may be reached by (the Host header), for
+    /// example a LAN name when --http-host is 0.0.0.0. Repeatable. Loopback
+    /// names, the --http-host address and the --allow-origin hosts are always
+    /// accepted; any other Host gets 403 (DNS rebinding).
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
 }
 
 fn parse_opcode_arg(s: &str) -> Result<CommandOpcode, String> {
@@ -365,7 +371,8 @@ async fn start_server(handle: StationHandle, web: &WebArgs, port: u16) -> anyhow
     let listener = server::bind(addr)
         .await
         .with_context(|| format!("bind dashboard {addr}"))?;
-    let app = server::router(handle, Some(&web_dir), &web.allow_origins);
+    let access = server::Access::new(Some(web.http_host), &web.allow_origins, &web.allow_hosts);
+    let app = server::router(handle, Some(&web_dir), access);
     tracing::info!("dashboard: http://{addr}/");
     tokio::spawn(async move {
         if let Err(e) = server::serve(listener, app).await {

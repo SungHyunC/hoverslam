@@ -1,16 +1,21 @@
-//! Recording and command-history writes on a dedicated thread.
+//! Recording and command-history writes on dedicated threads.
 //!
 //! The station core is the single hot path for telemetry and the command
-//! retry timers, so it must never wait on the disk. It hands records and
-//! history lines to a [`FileSink`] over a bounded channel; a plain OS thread
-//! does the blocking `std::fs` writes. If the disk stalls long enough to fill
-//! the queue ([`QUEUE_CAPACITY`], minutes of telemetry), further records are
-//! dropped and counted instead of blocking ingest; the count is logged and
-//! reported when the sink closes.
+//! retry timers, so it must never wait on the disk. It hands records to a
+//! [`FileSink`] over a bounded channel; a plain OS thread does the blocking
+//! `std::fs` writes. If the disk stalls long enough to fill the queue
+//! ([`QUEUE_CAPACITY`], minutes of telemetry), further records are dropped
+//! and counted instead of blocking ingest; the count is logged and reported
+//! when the sink closes.
+//!
+//! Command-history lines (what was uplinked, operator acknowledgements) go to
+//! a second thread over an unbounded channel and are never dropped: they come
+//! a few per minute, so even a disk stalled for hours holds them in memory,
+//! and a full telemetry queue cannot push them out.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -19,7 +24,7 @@ use tokio::sync::oneshot;
 use crate::recording::RecordWriter;
 use crate::telemetry::Source;
 
-/// Jobs queued before records are dropped: about 10 minutes at 50 Hz state
+/// Records queued before records are dropped: about 10 minutes at 50 Hz state
 /// plus events and truth.
 pub const QUEUE_CAPACITY: usize = 65_536;
 
@@ -40,37 +45,167 @@ impl Durable for BufWriter<File> {
 
 impl Durable for Vec<u8> {}
 
-enum Job {
-    Record {
-        rx: Duration,
-        source: Source,
-        bytes: Vec<u8>,
-    },
-    History(String),
+enum Job<T> {
+    Write(T),
     Flush,
-    Finish(oneshot::Sender<SinkReport>),
+    Finish(oneshot::Sender<Written>),
 }
 
-/// What the sink wrote, reported when it closes.
+struct RecordJob {
+    rx: Duration,
+    source: Source,
+    bytes: Vec<u8>,
+}
+
+/// What one writer thread wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Written {
+    items: u64,
+    errors: u64,
+}
+
+/// What the sink wrote and dropped, reported when it closes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SinkReport {
     /// Records written to the recording.
     pub records: u64,
+    /// Records dropped because the recording queue was full.
+    pub records_dropped: u64,
+    /// Command-history lines written.
+    pub history_lines: u64,
+    /// Command-history lines lost (only if the history thread died).
+    pub history_dropped: u64,
     /// Write, flush or sync errors.
     pub errors: u64,
 }
 
-/// Handle to the writer thread.
+/// Handle to the writer threads.
 #[derive(Debug)]
 pub struct FileSink {
-    tx: SyncSender<Job>,
+    records: Option<Writer<SyncSender<Job<RecordJob>>>>,
+    history: Option<Writer<Sender<Job<String>>>>,
+    records_dropped: u64,
+    history_dropped: u64,
+}
+
+#[derive(Debug)]
+struct Writer<S> {
+    tx: S,
     thread: Option<JoinHandle<()>>,
-    dropped: u64,
+}
+
+/// Sending side of a writer queue.
+trait Queue<T>: Send {
+    /// Sends without blocking; gives the job back if the queue is full.
+    fn offer(&self, job: Job<T>) -> Result<(), Option<Job<T>>>;
+}
+
+impl<T: Send> Queue<T> for SyncSender<Job<T>> {
+    fn offer(&self, job: Job<T>) -> Result<(), Option<Job<T>>> {
+        match self.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(j)) => Err(Some(j)),
+            Err(TrySendError::Disconnected(_)) => Err(None),
+        }
+    }
+}
+
+impl<T: Send> Queue<T> for Sender<Job<T>> {
+    fn offer(&self, job: Job<T>) -> Result<(), Option<Job<T>>> {
+        self.send(job).map_err(|_| None)
+    }
+}
+
+impl<S> Writer<S> {
+    /// Queues `Finish`, waits for the thread's answer without blocking the
+    /// async runtime, and joins it.
+    async fn finish<T>(mut self) -> Written
+    where
+        S: Queue<T>,
+    {
+        let (tx, rx) = oneshot::channel();
+        let mut job = Job::Finish(tx);
+        loop {
+            match self.tx.offer(job) {
+                Ok(()) => break,
+                Err(Some(j)) => {
+                    job = j;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(None) => return Written::default(),
+            }
+        }
+        let written = rx.await.unwrap_or_default();
+        if let Some(t) = self.thread.take() {
+            // The thread has answered and is returning.
+            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        }
+        written
+    }
+}
+
+fn spawn_writer<T: Send + 'static, W: Durable>(
+    name: &str,
+    rx: Receiver<Job<T>>,
+    out: W,
+    what: &'static str,
+    mut write: impl FnMut(&mut W, T) -> io::Result<()> + Send + 'static,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut out = Some(out);
+            let mut done = Written::default();
+            while let Ok(job) = rx.recv() {
+                let Some(w) = out.as_mut() else { break };
+                match job {
+                    Job::Write(item) => match write(w, item) {
+                        Ok(()) => done.items += 1,
+                        Err(e) => fail(what, "write", e, &mut done),
+                    },
+                    Job::Flush => {
+                        if let Err(e) = w.flush() {
+                            fail(what, "flush", e, &mut done);
+                        }
+                    }
+                    Job::Finish(reply) => {
+                        if let Some(mut w) = out.take() {
+                            if let Err(e) = w.sync() {
+                                fail(what, "close", e, &mut done);
+                            }
+                        }
+                        let _ = reply.send(done);
+                        return;
+                    }
+                }
+            }
+        })
+        .ok()
+}
+
+/// Adapter so the recorder's own buffering is flushed and synced by the
+/// generic writer loop.
+struct Recorder<R: Durable>(RecordWriter<R>);
+
+impl<R: Durable> Write for Recorder<R> {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("use RecordWriter::write"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<R: Durable> Durable for Recorder<R> {
+    fn sync(&mut self) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.get_mut().sync()
+    }
 }
 
 impl FileSink {
-    /// Starts the writer thread with a queue of `capacity` jobs. Returns
-    /// `None` if there is nothing to write.
+    /// Starts the writer threads; the recording queue holds `capacity`
+    /// records. Returns `None` if there is nothing to write.
     pub fn spawn<R: Durable, H: Durable>(
         recorder: Option<RecordWriter<R>>,
         history: Option<H>,
@@ -79,141 +214,114 @@ impl FileSink {
         if recorder.is_none() && history.is_none() {
             return None;
         }
-        let (tx, rx) = sync_channel(capacity);
-        let thread = std::thread::Builder::new()
-            .name("hs-ground-files".into())
-            .spawn(move || writer(rx, recorder, history))
-            .ok()?;
+        let records = recorder.and_then(|r| {
+            let (tx, rx) = sync_channel(capacity);
+            let thread = spawn_writer(
+                "hs-ground-rec",
+                rx,
+                Recorder(r),
+                "recording",
+                |w: &mut Recorder<R>, j: RecordJob| w.0.write(j.rx, j.source, &j.bytes),
+            )?;
+            Some(Writer {
+                tx,
+                thread: Some(thread),
+            })
+        });
+        let history = history.and_then(|h| {
+            let (tx, rx) = channel();
+            let thread = spawn_writer(
+                "hs-ground-history",
+                rx,
+                h,
+                "command history",
+                |w: &mut H, line: String| writeln!(w, "{line}"),
+            )?;
+            Some(Writer {
+                tx,
+                thread: Some(thread),
+            })
+        });
         Some(Self {
-            tx,
-            thread: Some(thread),
-            dropped: 0,
+            records,
+            history,
+            records_dropped: 0,
+            history_dropped: 0,
         })
     }
 
-    fn push(&mut self, job: Job) {
-        match self.tx.try_send(job) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.dropped += 1;
-                if self.dropped.is_power_of_two() {
-                    tracing::error!(
-                        "disk too slow: file queue full, {} writes dropped so far",
-                        self.dropped
-                    );
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => self.dropped += 1,
-        }
-    }
-
-    /// Queues one recorded datagram. Never blocks.
+    /// Queues one recorded datagram. Never blocks; drops (and counts) it if
+    /// the disk is too slow.
     pub fn record(&mut self, rx: Duration, source: Source, bytes: &[u8]) {
-        self.push(Job::Record {
+        let Some(w) = &self.records else { return };
+        let job = Job::Write(RecordJob {
             rx,
             source,
             bytes: bytes.to_vec(),
         });
+        if w.tx.offer(job).is_err() {
+            self.records_dropped += 1;
+            if self.records_dropped.is_power_of_two() {
+                tracing::error!(
+                    "disk too slow: recording queue full, {} records dropped so far",
+                    self.records_dropped
+                );
+            }
+        }
     }
 
-    /// Queues one command-history line (without the newline). Never blocks.
+    /// Queues one command-history line (without the newline). Never blocks
+    /// and never drops it while the history thread runs.
     pub fn history(&mut self, line: String) {
-        self.push(Job::History(line));
+        let Some(w) = &self.history else { return };
+        if w.tx.offer(Job::Write(line)).is_err() {
+            self.history_dropped += 1;
+            tracing::error!("command history writer stopped; line lost");
+        }
     }
 
-    /// Asks the thread to flush its buffers. Never blocks.
+    /// Asks the threads to flush their buffers. Never blocks; a flush that
+    /// does not fit in a full recording queue is skipped.
     pub fn flush(&mut self) {
-        self.push(Job::Flush);
+        if let Some(w) = &self.records {
+            let _ = w.tx.offer(Job::Flush);
+        }
+        if let Some(w) = &self.history {
+            let _ = w.tx.offer(Job::Flush);
+        }
     }
 
-    /// Writes dropped because the queue was full.
-    pub fn dropped(&self) -> u64 {
-        self.dropped
+    /// Records dropped because the queue was full.
+    pub fn records_dropped(&self) -> u64 {
+        self.records_dropped
     }
 
     /// Writes everything queued, syncs and closes the files, and stops the
-    /// thread. Waits without blocking the async runtime.
+    /// threads. Waits without blocking the async runtime.
     pub async fn finish(mut self) -> SinkReport {
-        let (tx, rx) = oneshot::channel();
-        // A blocking send would stall the runtime if the queue is full; wait
-        // for room asynchronously instead.
-        let mut job = Job::Finish(tx);
-        loop {
-            match self.tx.try_send(job) {
-                Ok(()) => break,
-                Err(TrySendError::Full(j)) => {
-                    job = j;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                Err(TrySendError::Disconnected(_)) => return SinkReport::default(),
-            }
+        let mut report = SinkReport {
+            records_dropped: self.records_dropped,
+            history_dropped: self.history_dropped,
+            ..Default::default()
+        };
+        if let Some(w) = self.records.take() {
+            let done = w.finish::<RecordJob>().await;
+            report.records = done.items;
+            report.errors += done.errors;
         }
-        let report = rx.await.unwrap_or_default();
-        if let Some(t) = self.thread.take() {
-            // The thread has answered and is returning.
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
+        if let Some(w) = self.history.take() {
+            let done = w.finish::<String>().await;
+            report.history_lines = done.items;
+            report.errors += done.errors;
         }
         report
     }
 }
 
-fn fail(what: &str, e: io::Error, report: &mut SinkReport) {
-    report.errors += 1;
-    if report.errors.is_power_of_two() {
-        tracing::error!("{what} failed: {e} ({} errors)", report.errors);
-    }
-}
-
-fn writer<R: Durable, H: Durable>(
-    rx: Receiver<Job>,
-    mut recorder: Option<RecordWriter<R>>,
-    mut history: Option<H>,
-) {
-    let mut report = SinkReport::default();
-    while let Ok(job) = rx.recv() {
-        match job {
-            Job::Record { rx, source, bytes } => {
-                if let Some(r) = recorder.as_mut() {
-                    match r.write(rx, source, &bytes) {
-                        Ok(()) => report.records += 1,
-                        Err(e) => fail("recording write", e, &mut report),
-                    }
-                }
-            }
-            Job::History(line) => {
-                if let Some(h) = history.as_mut() {
-                    if let Err(e) = writeln!(h, "{line}") {
-                        fail("command history write", e, &mut report);
-                    }
-                }
-            }
-            Job::Flush => {
-                if let Some(r) = recorder.as_mut() {
-                    if let Err(e) = r.flush() {
-                        fail("recording flush", e, &mut report);
-                    }
-                }
-                if let Some(h) = history.as_mut() {
-                    if let Err(e) = h.flush() {
-                        fail("command history flush", e, &mut report);
-                    }
-                }
-            }
-            Job::Finish(done) => {
-                if let Some(r) = recorder.take() {
-                    if let Err(e) = r.into_inner().and_then(|mut w| w.sync()) {
-                        fail("recording close", e, &mut report);
-                    }
-                }
-                if let Some(mut h) = history.take() {
-                    if let Err(e) = h.sync() {
-                        fail("command history close", e, &mut report);
-                    }
-                }
-                let _ = done.send(report);
-                return;
-            }
-        }
+fn fail(what: &str, op: &str, e: io::Error, done: &mut Written) {
+    done.errors += 1;
+    if done.errors.is_power_of_two() {
+        tracing::error!("{what} {op} failed: {e} ({} errors)", done.errors);
     }
 }
 
@@ -262,17 +370,19 @@ mod tests {
         };
         let rec = RecordWriter::new(gate.clone(), header).unwrap();
         gate.set(false);
-        let mut sink = FileSink::spawn(Some(rec), None::<Vec<u8>>, 8).unwrap();
+        let hist = Gate::default();
+        hist.set(true);
+        let mut sink = FileSink::spawn(Some(rec), Some(hist.clone()), 8).unwrap();
 
-        // The disk is stalled: 100 records and history lines are queued or
-        // dropped, but every call returns at once.
+        // The recording disk is stalled: 100 records are queued or dropped,
+        // but every call returns at once, and no history line is lost.
         let t0 = std::time::Instant::now();
         for i in 0..100u64 {
             sink.record(Duration::from_millis(i), Source::Telemetry, &[i as u8; 20]);
             sink.history(format!("line {i}"));
         }
         assert!(t0.elapsed() < Duration::from_millis(200));
-        assert!(sink.dropped() > 150, "the 8-slot queue overflowed");
+        assert!(sink.records_dropped() > 85, "the 8-slot queue overflowed");
 
         // The disk recovers: everything that was queued is written, in order.
         gate.set(true);
@@ -284,6 +394,35 @@ mod tests {
         assert_eq!(got.len() as u64, written);
         assert!(got.windows(2).all(|w| w[0].rx < w[1].rx));
         assert_eq!(report.errors, 0);
+        assert_eq!(report.records_dropped, 100 - written);
+        assert_eq!((report.history_lines, report.history_dropped), (100, 0));
+        let lines = String::from_utf8(hist.data.lock().unwrap().clone()).unwrap();
+        assert_eq!(lines.lines().count(), 100);
+        assert_eq!(lines.lines().last(), Some("line 99"));
+    }
+
+    /// History lines are never dropped, even while their own disk stalls.
+    #[tokio::test]
+    async fn history_waits_for_a_stalled_disk() {
+        let hist = Gate::default();
+        let mut sink =
+            FileSink::spawn(None::<RecordWriter<Vec<u8>>>, Some(hist.clone()), 1).unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..1000 {
+            sink.history(format!("{{\"cmd_seq\":{i}}}"));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(200), "never blocks");
+        hist.set(true);
+        let report = sink.finish().await;
+        assert_eq!((report.history_lines, report.history_dropped), (1000, 0));
+        let newlines = hist
+            .data
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        assert_eq!(newlines, 1000);
     }
 
     #[tokio::test]

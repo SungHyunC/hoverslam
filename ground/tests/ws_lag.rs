@@ -67,7 +67,10 @@ async fn lagged_client_gets_command_state_again() {
     };
     let listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let http = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, server::router(handle, None, &[])));
+    tokio::spawn(server::serve(
+        listener,
+        server::router(handle, None, server::Access::default()),
+    ));
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{http}/ws"))
         .await

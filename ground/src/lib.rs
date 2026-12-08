@@ -18,6 +18,7 @@ pub mod fake;
 pub mod filesink;
 pub mod link;
 pub mod naverr;
+pub mod navlatch;
 pub mod ports;
 pub mod recording;
 pub mod replay;

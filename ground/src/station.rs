@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::command::{CommandError, CommandManager, CommandRecord, CommandRequest, RetryPolicy};
 use crate::filesink::{FileSink, QUEUE_CAPACITY};
+use crate::navlatch::{Episode, InvalidLatch};
 use crate::recording::RecordWriter;
 use crate::telemetry::{Decoded, Processor, Source, Update};
 
@@ -69,6 +70,14 @@ pub enum Input {
         /// Time of submission since start.
         now: Duration,
     },
+    /// An operator acknowledged the ended NAV_INVALID episodes. The reply is
+    /// the remaining list (an ongoing episode, if any).
+    NavAck {
+        /// Who acknowledged (free text from the request, optional).
+        by: Option<String>,
+        /// Where to reply.
+        reply: oneshot::Sender<Vec<Episode>>,
+    },
     /// Clock tick.
     Tick(Duration),
     /// Finalize files and stop the core; acknowledged once everything is
@@ -91,10 +100,26 @@ pub enum Outbound<'a> {
         /// What is being replayed or where the recording goes.
         recording: Option<String>,
         /// The test site: pads for the map and the LAND_AT picker.
-        site: SiteView,
+        site: &'a SiteView,
+        /// NAV_INVALID episodes not yet acknowledged (and an ongoing one).
+        nav_episodes: &'a [Episode],
     },
     /// A command changed state.
     Command(&'a CommandRecord),
+    /// The NAV_INVALID episode list changed (started, ended, acknowledged).
+    NavEpisodes {
+        /// Same as `hello.nav_episodes`.
+        episodes: &'a [Episode],
+    },
+    /// Command-history line: an operator acknowledged NAV_INVALID episodes.
+    NavAck {
+        /// Station time, s.
+        rx_s: f64,
+        /// Who, as given in the request.
+        by: Option<&'a str>,
+        /// The episodes acknowledged.
+        episodes: &'a [Episode],
+    },
 }
 
 /// The site file as the dashboard needs it (config/site.toml).
@@ -149,8 +174,10 @@ pub struct Shared {
     pub commands: Vec<CommandRecord>,
     /// Latest statistics JSON.
     pub stats: Option<Arc<str>>,
-    /// Hello message JSON.
+    /// Hello message JSON (rebuilt when the NAV_INVALID episodes change).
     pub hello: Option<Arc<str>>,
+    /// NAV_INVALID episodes not yet acknowledged.
+    pub nav_episodes: Vec<Episode>,
 }
 
 /// Handles for talking to a running core.
@@ -185,6 +212,17 @@ impl StationHandle {
             return Err(CommandError::UplinkDisabled);
         }
         rx.await.unwrap_or(Err(CommandError::UplinkDisabled))
+    }
+
+    /// Acknowledges the ended NAV_INVALID episodes; returns what is left, or
+    /// `None` if the core has stopped.
+    pub async fn nav_ack(&self, by: Option<String>) -> Option<Vec<Episode>> {
+        let (tx, rx) = oneshot::channel();
+        self.input
+            .send(Input::NavAck { by, reply: tx })
+            .await
+            .ok()?;
+        rx.await.ok()
     }
 
     /// Asks the core to flush and close its files and stop, and waits until
@@ -266,6 +304,15 @@ struct Core {
     last_stats: Option<Duration>,
     last_flush: Duration,
     now: Duration,
+    hello: HelloInfo,
+    latch: InvalidLatch,
+}
+
+/// The fixed part of the hello message.
+struct HelloInfo {
+    mode: StationMode,
+    recording: Option<String>,
+    site: SiteView,
 }
 
 fn to_json<T: Serialize>(v: &T) -> Arc<str> {
@@ -276,17 +323,12 @@ fn to_json<T: Serialize>(v: &T) -> Arc<str> {
 
 impl Core {
     fn new(cfg: CoreConfig, out: broadcast::Sender<Arc<str>>, shared: Arc<Mutex<Shared>>) -> Self {
-        let hello = to_json(&Outbound::Hello {
+        let hello = HelloInfo {
             mode: cfg.mode,
-            schema_hash: format!("0x{:016X}", hs_msgs::SCHEMA_HASH),
-            protocol_version: hs_msgs::PROTOCOL_VERSION,
             recording: cfg.recording_label.clone(),
             site: SiteView::from(&cfg.site),
-        });
-        if let Ok(mut s) = shared.lock() {
-            s.hello = Some(hello);
-        }
-        Self {
+        };
+        let core = Self {
             mode: cfg.mode,
             processor: Processor::with_vehicle(cfg.los_timeout, cfg.vehicle),
             commands: CommandManager::new(cfg.policy),
@@ -298,7 +340,37 @@ impl Core {
             last_stats: None,
             last_flush: Duration::ZERO,
             now: Duration::ZERO,
+            hello,
+            latch: InvalidLatch::default(),
+        };
+        core.store_hello();
+        core
+    }
+
+    /// Rebuilds the hello message with the current episode list.
+    fn store_hello(&self) {
+        let episodes = self.latch.episodes();
+        let hello = to_json(&Outbound::Hello {
+            mode: self.hello.mode,
+            schema_hash: format!("0x{:016X}", hs_msgs::SCHEMA_HASH),
+            protocol_version: hs_msgs::PROTOCOL_VERSION,
+            recording: self.hello.recording.clone(),
+            site: &self.hello.site,
+            nav_episodes: episodes,
+        });
+        if let Ok(mut s) = self.shared.lock() {
+            s.hello = Some(hello);
+            s.nav_episodes = episodes.to_vec();
         }
+    }
+
+    /// The episode list changed: new hello for later clients, and a
+    /// `nav_episodes` message for the connected ones.
+    fn publish_episodes(&self) {
+        self.store_hello();
+        let _ = self.out.send(to_json(&Outbound::NavEpisodes {
+            episodes: self.latch.episodes(),
+        }));
     }
 
     async fn run(mut self, mut input: mpsc::Receiver<Input>) {
@@ -317,15 +389,22 @@ impl Core {
     /// Flushes and closes the recording and the command history.
     async fn finish(&mut self) {
         if let Some(f) = self.files.take() {
-            let dropped = f.dropped();
-            let report = f.finish().await;
-            if report.errors == 0 && dropped == 0 {
-                tracing::info!("recording closed: {} records", report.records);
+            let r = f.finish().await;
+            if r.errors == 0 && r.records_dropped == 0 && r.history_dropped == 0 {
+                tracing::info!(
+                    "files closed: {} records, {} command-history lines",
+                    r.records,
+                    r.history_lines
+                );
             } else {
                 tracing::error!(
-                    "recording closed: {} records, {} write errors, {dropped} writes dropped                      (disk too slow)",
-                    report.records,
-                    report.errors
+                    "files closed: {} records written, {} dropped (disk too slow); \
+                     {} command-history lines written, {} lost; {} write errors",
+                    r.records,
+                    r.records_dropped,
+                    r.history_lines,
+                    r.history_dropped,
+                    r.errors
                 );
             }
         }
@@ -428,6 +507,15 @@ impl Core {
                 for u in &updates {
                     self.publish_update(u);
                 }
+                if let Some(Decoded::State(s, m)) = &decoded {
+                    let invalid = s.nav_status.known() == Some(hs_msgs::NavStatus::Invalid);
+                    if self
+                        .latch
+                        .on_state(m.met_us as f64 * 1e-6, rx.as_secs_f64(), invalid)
+                    {
+                        self.publish_episodes();
+                    }
+                }
                 if self.mode == StationMode::Replay {
                     return;
                 }
@@ -479,6 +567,28 @@ impl Core {
                         let _ = reply.send(Err(e));
                     }
                 }
+            }
+            Input::NavAck { by, reply } => {
+                let acked = self.latch.acknowledge();
+                if !acked.is_empty() {
+                    tracing::info!(
+                        "NAV_INVALID: {} episode(s) acknowledged{}",
+                        acked.len(),
+                        by.as_deref()
+                            .map(|b| format!(" by {b}"))
+                            .unwrap_or_default()
+                    );
+                    let line = to_json(&Outbound::NavAck {
+                        rx_s: self.now.as_secs_f64(),
+                        by: by.as_deref(),
+                        episodes: &acked,
+                    });
+                    if let Some(f) = self.files.as_mut() {
+                        f.history(line.to_string());
+                    }
+                    self.publish_episodes();
+                }
+                let _ = reply.send(self.latch.episodes().to_vec());
             }
             // Handled in `run` before dispatch.
             Input::Shutdown(done) => {

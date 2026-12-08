@@ -264,7 +264,7 @@ enum class FaultCode : std::uint16_t {
   kLoopOverrun = 6,  ///< GNC cycle exceeded its time budget.
   kLockstepLost = 7,  ///< No SensorFrame from the simulator within the timeout.
   kPropellantLow = 8,  ///< Estimated propellant below the landing reserve.
-  kNavInvalid = 9,  ///< nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID.
+  kNavInvalid = 9,  ///< nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID.
 };
 
 /// True if `value` is a defined FaultCode enumerator.
@@ -313,9 +313,9 @@ enum class InfoCode : std::uint32_t {
   kHoverStart = 6,  ///< Hover timer started. value: hover duration [s].
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
   kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
-  kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+  kImuDegraded = 9,  ///< IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
   kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
-  kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
+  kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
 };
 
 /// True if `value` is a defined InfoCode enumerator.

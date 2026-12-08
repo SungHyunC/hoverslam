@@ -30,8 +30,8 @@ class ExecutiveTest : public ::testing::Test {
   VehicleConfig vehicle = testing::repo_vehicle();
   FswConfig config = testing::repo_fsw_config();
   std::vector<SequenceEntry> sequence;
-  CascadedEstimator estimator{vehicle, config.estimator};
-  FlightComputer fc{vehicle, config, estimator, sequence, testing::repo_site()};
+  FlightComputer fc{vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site()};
   FakeClock clock;
   FakeTransport transport{clock};
   Executive exec{fc, transport, clock, config.executive};
@@ -361,7 +361,8 @@ TEST_F(ExecutiveTest, HandshakeTimeoutExitsThree) {
 
 TEST_F(ExecutiveTest, LockstepLossSafesEngineAndExitsFour) {
   const std::vector<SequenceEntry> demo = testing::hover_demo_sequence();
-  FlightComputer flying{vehicle, config, estimator, demo, testing::repo_site()};
+  FlightComputer flying{vehicle, config, testing::repo_nav_params(vehicle), demo,
+                        testing::repo_site()};
   Executive e{flying, transport, clock, config.executive};
   transport.inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
   ASSERT_FALSE(e.poll_once().has_value());

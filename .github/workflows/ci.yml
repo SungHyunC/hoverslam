@@ -320,15 +320,16 @@ jobs:
           retention-days: 14
 
   # Every navigation filter implementation on the same recorded sensor streams,
-  # compared frame by frame (docs/nav.md sections 8.3 and 10.3). The logs come
-  # from the SIL jobs: to cross-check another scenario, upload its logs from its
-  # job as an artifact named sensor-logs-<scenario> and add it to the matrix's
-  # `logs` with its expected log count. Runs even if a flight failed its own
-  # checks, as long as it recorded logs. Each log is replayed twice: with the
-  # repository's configuration (pass default), and with the variant of
-  # tools/nav/testdata/variant (pass variant), whose off-axis lever arms and
-  # distinct values reach the Jacobian terms and config keys the first pass
-  # cannot. The Python reference takes about 13 s per precision log, so the
+  # compared frame by frame (docs/nav.md sections 8.3 and 10.3): the Python
+  # reference, the Rust filter and fsw's C++ filter (hs-fsw-nav-replay, the code
+  # fsw flies). The logs come from the SIL jobs: to cross-check another scenario,
+  # upload its logs from its job as an artifact named sensor-logs-<scenario> and
+  # add it to the matrix's `logs` with its expected log count. Runs even if a
+  # flight failed its own checks, as long as it recorded logs. Each log is
+  # replayed twice: with the repository's configuration (pass default), and with
+  # the variant of tools/nav/testdata/variant (pass variant), whose off-axis lever
+  # arms and distinct values reach the Jacobian terms and config keys the first
+  # pass cannot. The Python reference takes about 13 s per precision log, so the
   # passes and log sets run as six parallel cells; the reference vector, the
   # section 10.1 conformance logs and the end-to-end tests run once, in the hover
   # cells. The dispersed logs (10 of hover_dispersed.toml and 3 with a 30 s pad
@@ -376,14 +377,23 @@ jobs:
       - name: Build hs-nav-replay and hs-nav-compare (release)
         id: build
         run: . scripts/env.sh && cargo build --release --locked -p hs-nav-replay
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw-nav-replay (the filter fsw flies, release)
+        id: build-cpp
+        run: |
+          cmake -S fsw -B "$HS_BUILD_ROOT/fsw-nav-replay" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHS_BUILD_TESTS=OFF
+          cmake --build "$HS_BUILD_ROOT/fsw-nav-replay" --target hs_fsw_nav_replay
       - name: Cross-check end-to-end tests (exit codes, refusals, implementation codes)
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.pass == 'default' && matrix.logs == 'hover' }}
         run: HS_NAV_BIN="$HS_BUILD_ROOT/target/release" python3 -m unittest discover -s tools/nav -p test_replay_tools.py -k CrosscheckEndToEndTest -v
       - name: Replay the ${{ matrix.logs }} logs with each filter (${{ matrix.pass }} config), compare
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.build-cpp.outcome == 'success' }}
         run: |
           scripts/nav-crosscheck.sh --no-build --expect-logs ${{ matrix.expect }} ${{ matrix.checks }} \
-            --jobs 4 --out out/nav-crosscheck ${{ matrix.config }} out/nav-logs/${{ matrix.logs }}
+            --jobs 4 --out out/nav-crosscheck ${{ matrix.config }} \
+            --impl "cpp=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
+            out/nav-logs/${{ matrix.logs }}
       - name: Label the summary
         if: always()
         run: |

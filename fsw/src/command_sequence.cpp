@@ -45,7 +45,7 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
   for (const auto& [key, value] : table) {
     const std::string_view k = key.str();
     if (k != "met_us" && k != "cmd_seq" && k != "opcode" && k != "target_altitude_m" &&
-        k != "hover_duration_s" && k != "pad_id") {
+        k != "hover_duration_s" && k != "pad_id" && k != "wait_nav_nominal") {
       return "unknown key '" + std::string(k) + "'";
     }
   }
@@ -87,6 +87,14 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
     }
     cmd.pad_id = static_cast<std::uint8_t>(*v);
   }
+  bool wait_nav_nominal = false;
+  if (const toml::node* wait = table.get("wait_nav_nominal"); wait != nullptr) {
+    const std::optional<bool> v = wait->value_exact<bool>();
+    if (!v.has_value()) {
+      return std::string("'wait_nav_nominal' must be true or false");
+    }
+    wait_nav_nominal = *v;
+  }
   if (cmd.opcode == msgs::CommandOpcode::kLaunch &&
       (table.get("target_altitude_m") == nullptr || table.get("hover_duration_s") == nullptr)) {
     return std::string("LAUNCH needs target_altitude_m and hover_duration_s");
@@ -95,6 +103,7 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
     return std::string("arguments out of range or not allowed for ") + *name;
   }
   out.met_us = static_cast<std::uint64_t>(*met);
+  out.wait_nav_nominal = wait_nav_nominal;
   out.command = cmd;
   return std::nullopt;
 }

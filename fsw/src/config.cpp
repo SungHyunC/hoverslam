@@ -283,6 +283,8 @@ void read_fsw(Section& root, FswConfig& c) {
   est.number("initial_position_sigma_m", c.estimator.initial_position_sigma_m, 1e-6);
   est.number("initial_velocity_sigma_mps", c.estimator.initial_velocity_sigma_mps, 1e-6);
   est.number("altimeter_min_cos_tilt", c.estimator.altimeter_min_cos_tilt, 0.0, 1.0);
+  est.number("gnss_gate_chi2", c.estimator.gnss_gate_chi2, 1.0);
+  est.number("altimeter_gate_chi2", c.estimator.altimeter_gate_chi2, 1.0);
   est.finish();
 
   Section att = root.sub("attitude");

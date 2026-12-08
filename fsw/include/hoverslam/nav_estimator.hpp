@@ -1,0 +1,75 @@
+#pragma once
+
+// The flight estimator (docs/fsw/README.md, Estimation).
+//
+// The error-state EKF of docs/nav.md (nav::NavFilter) is the primary estimate: guidance and
+// control fly on its output whenever it is usable (NOMINAL or DEGRADED). The stage-1
+// CascadedEstimator runs beside it on every frame as an independent backup, for the cases in
+// which the filter's estimate must not or cannot be used (docs/icd.md section 9.1):
+//
+//   * the fallback descent: the IMU lost in flight (IMU_INVALID) or the filter INVALID;
+//   * the touchdown zone of a descent flown on the backup (FlightComputer::backup_required);
+//   * on the pad until the filter has aligned (UNINITIALIZED, ALIGNING).
+//
+// While the IMU is usable the backup gates its GNSS position and altimeter measurements
+// (CascadedEstimator), so the sensor fault that made the filter INVALID does not pull it too.
+//
+// The flight computer picks the source every cycle with select(); state() is the picked one.
+// No heap allocation and no exceptions after construction.
+
+#include <cstdint>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/cycle_stats.hpp"
+#include "hoverslam/estimator.hpp"
+#include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+
+namespace hoverslam {
+
+class NavEstimator {
+ public:
+  NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& backup,
+               const nav::Params& params) noexcept;
+
+  /// Thrust and mass for the backup's IMU-free model (see StateEstimator). Call before update().
+  void set_thrust_estimate(double thrust_n, double mass_kg) noexcept {
+    backup_.set_thrust_estimate(thrust_n, mass_kg);
+  }
+  /// Steps the filter and the backup on one SensorFrame (`meta`: its header).
+  void update(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta, double dt_s) noexcept;
+  /// Picks the source of state(): the backup if `backup` is true or the filter is not usable.
+  /// Returns true if the source changed.
+  bool select(bool backup) noexcept;
+
+  /// The estimate guidance and control use.
+  [[nodiscard]] const NavState& state() const noexcept {
+    return on_backup_ ? backup_.state() : output_;
+  }
+  [[nodiscard]] bool on_backup() const noexcept { return on_backup_; }
+  /// Initialized and valid: NOMINAL or DEGRADED (docs/nav.md section 7.3).
+  [[nodiscard]] bool filter_usable() const noexcept;
+  [[nodiscard]] msgs::NavStatus status() const noexcept { return filter_.status(); }
+  /// The filter's output record of the last frame (docs/nav.md sections 4.5 and 10.2).
+  [[nodiscard]] const nav::Record& record() const noexcept { return filter_.record(); }
+  [[nodiscard]] const nav::NavFilter& filter() const noexcept { return filter_; }
+  /// The filter's output as a NavState (zero and not initialized before alignment).
+  [[nodiscard]] const NavState& filter_state() const noexcept { return output_; }
+  [[nodiscard]] const NavState& backup_state() const noexcept { return backup_.state(); }
+  [[nodiscard]] const GateStats& backup_gates() const noexcept { return backup_.gate_stats(); }
+  /// Wall time of the filter step (nav::NavFilter::step) per frame; diagnostics only.
+  [[nodiscard]] const CycleStats& filter_time() const noexcept { return filter_time_; }
+  /// filter_time() of the steps that fused a GNSS fix (a position or velocity update, or a
+  /// reset: docs/nav.md sections 4.4 and 7.4), the most expensive ones; diagnostics only.
+  [[nodiscard]] const CycleStats& filter_gnss_time() const noexcept { return filter_gnss_time_; }
+
+ private:
+  nav::NavFilter filter_;
+  CascadedEstimator backup_;
+  NavState output_;
+  CycleStats filter_time_;
+  CycleStats filter_gnss_time_;
+  bool on_backup_ = true;
+};
+
+}  // namespace hoverslam

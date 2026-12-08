@@ -100,7 +100,8 @@ flowchart TB
   enough for the C++ (fsw) and Rust (replay) implementations to agree to 1e-9.
   `hs-sim --record-sensors` records the `SensorFrame` stream fsw received;
   each implementation replays it (the Python reference, `hs-nav-replay` for
-  the Rust filter in `crates/hs-nav`) and CI's nav cross-check compares their
+  the Rust filter in `crates/hs-nav`, `hs-fsw-nav-replay` for fsw's C++
+  filter, the one that flies) and CI's nav cross-check compares their
   outputs frame by frame (nav.md section 10.3).
 
 ## Repository layout

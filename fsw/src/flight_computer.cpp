@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -16,6 +17,8 @@
 #include "hoverslam/guidance/land_at.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/nav_estimator.hpp"
 
 namespace hoverslam {
 namespace {
@@ -52,6 +55,9 @@ constexpr double kTouchdownZoneM = 1.0;
 /// vehicle is lying over by more than about 60 degrees.
 constexpr double kTipOverMarginM = 2.5;
 constexpr int kTipOverFixes = 3;
+/// NAV_RESET: the first reset of an INVALID episode, then at most one event per this period.
+/// A receiver that stays offset is reset at every fix (10 Hz); nav_resets counts them all.
+constexpr double kNavResetEventPeriodS = 1.0;
 
 ModeTimings mode_timings(const FswConfig& c) noexcept {
   ModeTimings t;
@@ -106,11 +112,11 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
 }
 
 FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& config,
-                               StateEstimator& estimator, std::span<const SequenceEntry> sequence,
+                               const nav::Params& nav, std::span<const SequenceEntry> sequence,
                                SiteConfig site)
     : vehicle_(vehicle),
       config_(config),
-      estimator_(&estimator),
+      estimator_(vehicle, config.estimator, nav),
       sequence_(sequence),
       modes_(mode_timings(config)),
       faults_(config.faults,
@@ -157,7 +163,7 @@ double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s, doubl
 }
 
 double FlightComputer::height_m() const noexcept {
-  const NavState& nav = estimator_->state();
+  const NavState& nav = estimator_.state();
   // Height of the landing-gear base: CoM height minus the CoM offset along the body axis.
   return nav.position_m.z - (vehicle_.com_height_above_base_m * body_z_in_world(nav.attitude).z);
 }
@@ -179,14 +185,11 @@ msgs::NavStatus FlightComputer::nav_status() const noexcept {
   if (nav_status_override_.has_value()) {
     return *nav_status_override_;
   }
-  if (modes_.mode() == FlightMode::kBoot) {
-    return msgs::NavStatus::kUninitialized;
-  }
-  return imu_degraded_ ? msgs::NavStatus::kDegraded : msgs::NavStatus::kNominal;
+  return estimator_.status();
 }
 
 bool FlightComputer::on_a_pad(double& distance_m) const noexcept {
-  const Vec3& p = estimator_->state().position_m;
+  const Vec3& p = estimator_.state().position_m;
   bool on_pad = false;
   distance_m = std::numeric_limits<double>::infinity();
   for (const Pad& pad : site_.pads) {
@@ -203,7 +206,7 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
   if (!modes_.valid_in_mode(cmd.opcode)) {
     return {.reason = NackReason::kInvalidInMode, .value = 0.0F};
   }
-  const NavState& nav = estimator_->state();
+  const NavState& nav = estimator_.state();
   const Pad* pad = nullptr;
   if (launch || land_at) {
     // docs/icd.md section 7.1: FAULT_ACTIVE, then NAV_NOT_READY for LAUNCH; UNKNOWN_PAD,
@@ -252,8 +255,11 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
 
 void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexcept {
   // Sequence entries go through the same queue and handler as uplink commands. Push them
-  // one at a time so a long burst can never overflow the queue.
-  for (auto due = sequence_.next_due(met_us); due.has_value(); due = sequence_.next_due(met_us)) {
+  // one at a time so a long burst can never overflow the queue. An entry marked
+  // wait_nav_nominal waits for the status of the last cycle to be NOMINAL.
+  const bool nav_nominal = estimator_.status() == msgs::NavStatus::kNominal;
+  for (auto due = sequence_.next_due(met_us, nav_nominal); due.has_value();
+       due = sequence_.next_due(met_us, nav_nominal)) {
     if (commands_.queued() == CommandHandler::kQueueCapacity) {
       commands_.process([&](const msgs::Command& c) { return execute_command(c, met_s); }, events_);
     }
@@ -296,17 +302,19 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // 1. Commands.
   process_commands(meta.met_us, met_s);
 
-  // 2. Estimation.
+  // 2. Estimation. The navigation filter and the stage-1 backup both step on the frame. The
+  // filter is the source unless it is not usable (aligning, INVALID) or backup_required()
+  // (docs/icd.md section 9.1).
   const bool new_fix = frame.gnss_valid && frame.gnss_fix_count != last_fix_count_;
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;
   }
-  // Actuator model for the estimator, used while the IMU is out.
-  estimator_->set_thrust_estimate(burning ? thrust_est_n_ : 0.0, mass_kg_);
-  estimator_->update(frame, dt);
-  const NavState& nav = estimator_->state();
-  const double height = height_m();
-  const double vz = nav.velocity_mps.z;
+  // Actuator model for the backup, used while the IMU is out.
+  estimator_.set_thrust_estimate(burning ? thrust_est_n_ : 0.0, mass_kg_);
+  estimator_.update(frame, meta, dt);
+  const bool on_backup_before = estimator_.on_backup();
+  estimator_.select(backup_required());
+  report_nav_resets(met_s);
 
   // 3. Fault detection.
   FaultInputs fi;
@@ -319,14 +327,16 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
               is_finite(Vec3::from(frame.imu_angular_rate_radps));
   fi.new_gnss_fix = new_fix;
   fi.altimeter_valid = frame.altimeter_valid;
-  fi.height_m = height;
-  fi.tilt_rad = tilt_angle(nav.attitude);
+  fi.height_m = height_m();
+  fi.tilt_rad = tilt_angle(estimator_.state().attitude);
+  fi.nav_invalid = estimator_.status() == msgs::NavStatus::kInvalid;
   fi.engine_on_cmd = output_.engine_on;
   fi.engine_on_time_s = engine_on_time_s_;
   fi.expected_throttle = expected_throttle_;
   fi.measured_throttle = measured_throttle;
   fi.propellant_kg = mass_kg_ - vehicle_.dry_mass_kg;
-  fi.propellant_needed_kg = propellant_needed_kg(now_mode, met_s, height, vz);
+  fi.propellant_needed_kg =
+      propellant_needed_kg(now_mode, met_s, fi.height_m, estimator_.state().velocity_mps.z);
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
   faults_.update(fi, events_);
 
@@ -336,13 +346,22 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
                           before == FlightMode::kTerminalDescent;
   const bool airborne = FlightModeMachine::is_airborne(before);
 
-  // IMU lost in flight: from now on the gimbal stays centred (see control()).
+  // IMU lost in flight: the fallback descent on the backup's IMU-free estimate (see control()).
   const bool imu_invalid = faults_.active(msgs::FaultCode::kImuInvalid);
   if (imu_invalid && !imu_degraded_ && airborne) {
     events_.info(msgs::InfoCode::kImuDegraded, msgs::Severity::kCritical,
-                 static_cast<float>(height));
+                 static_cast<float>(fi.height_m));
   }
   imu_degraded_ = imu_invalid && (airborne || imu_degraded_);
+
+  // From here on, the source for the rest of the cycle. A change in flight restarts the ABORT
+  // references from the new estimate (5. Guidance).
+  estimator_.select(backup_required());
+  const bool source_changed = estimator_.on_backup() != on_backup_before;
+  const NavState& nav = estimator_.state();
+  const double height = height_m();
+  const double vz = nav.velocity_mps.z;
+  const double tilt = tilt_angle(nav.attitude);
 
   // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
   // stays in ABORT with the engine off and a HARD_IMPACT event.
@@ -352,7 +371,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
                                    approach_vz_max_ > vehicle_.max_touchdown_speed_mps;
   const bool tipped_over = descending && tipped_fixes_ >= kTipOverFixes;
   if (!crashed_ &&
-      (fast_ground_contact || tipped_over || (touchdown && !touchdown_in_limits(fi.tilt_rad)))) {
+      (fast_ground_contact || tipped_over || (touchdown && !touchdown_in_limits(tilt)))) {
     crashed_ = true;
     touchdown = false;
     events_.info(msgs::InfoCode::kHardImpact, msgs::Severity::kCritical,
@@ -406,8 +425,12 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     touchdown_.reset();
   }
 
-  // 5. Guidance.
-  guidance_out_ = guidance_.update(mode, entered, met_s - modes_.mode_entry_met_s(),
+  // 5. Guidance. When the source changes in ABORT (the fallback descent starts or ends; the
+  // faults behind it abort, so no other airborne mode can see a change once the filter has
+  // flown), the ABORT profile restarts from the new estimate as on entry: bumplessly, holding
+  // the horizontal position where it changed (docs/icd.md section 9.1).
+  const bool restart = entered || (source_changed && mode == FlightMode::kAbort);
+  guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
                                    modes_.target_altitude_m(), height, vz, nav.position_m, dt);
   if (is_land_at_mode(mode)) {
     land_cmd_ =
@@ -426,7 +449,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 
 void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
                                   double height) noexcept {
-  const NavState& nav = estimator_->state();
+  const NavState& nav = estimator_.state();
   if (!descending) {
     approach_vz_max_ = 0.0;
     approach_lateral_max_ = 0.0;
@@ -442,6 +465,20 @@ void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, 
     tipped_fixes_ =
         std::isfinite(antenna_z) && antenna_z < upright_m - kTipOverMarginM ? tipped_fixes_ + 1 : 0;
   }
+}
+
+bool FlightComputer::backup_required() const noexcept {
+  if (imu_degraded_) {
+    return true;
+  }
+  // A descent on the backup does not return to the filter in the touchdown zone. Below the
+  // altimeter's minimum range nothing but GNSS can refuse a reset of the filter (docs/nav.md
+  // section 7.4), so a receiver that stays offset is confirmed there, and switching to it
+  // would put the vehicle on the ground metres above it with the engine running.
+  const FlightMode m = modes_.mode();
+  const bool descending =
+      m == FlightMode::kDescent || m == FlightMode::kAbort || m == FlightMode::kTerminalDescent;
+  return descending && estimator_.on_backup() && height_m() < kTouchdownZoneM;
 }
 
 bool FlightComputer::touchdown_in_limits(double tilt_rad) const noexcept {
@@ -462,7 +499,7 @@ void FlightComputer::control(double dt) noexcept {
     attitude_.reset_trim();
     return;
   }
-  const NavState& nav = estimator_->state();
+  const NavState& nav = estimator_.state();
   // The gimbal trim learns only in flight: off the pad (no ground reaction torque), with the
   // engine thrusting and the attitude observable. Otherwise it is held (and still applied).
   // guidance_out_.integrate is guidance's off-pad test (base above 0.2 m) in every mode.
@@ -508,6 +545,23 @@ void FlightComputer::control(double dt) noexcept {
   output_.gimbal_angle_cmd_rad = a.gimbal_rad;
 }
 
+void FlightComputer::report_nav_resets(double met_s) noexcept {
+  const std::uint32_t resets =
+      element(estimator_.record().counts, static_cast<std::size_t>(nav::Counter::kNavResets));
+  const bool reset = resets != nav_resets_;  // at most one per frame (docs/nav.md 4.2, 7.4)
+  nav_resets_ = resets;
+  if (reset && (!reset_reported_ || met_s - reset_event_met_s_ >= kNavResetEventPeriodS)) {
+    events_.info(msgs::InfoCode::kNavReset, msgs::Severity::kWarning,
+                 static_cast<float>(estimator_.filter().last_reset_shift_m()));
+    reset_reported_ = true;
+    reset_event_met_s_ = met_s;
+  }
+  // A reset leaves the filter INVALID until it is confirmed: the episode ends with INVALID.
+  if (estimator_.status() != msgs::NavStatus::kInvalid) {
+    reset_reported_ = false;
+  }
+}
+
 void FlightComputer::update_engine_model(double dt) noexcept {
   if (!output_.engine_on) {
     engine_on_time_s_ = 0.0;
@@ -531,7 +585,10 @@ msgs::ActuatorCommand FlightComputer::safe_command() const noexcept {
 }
 
 msgs::TelemetryState FlightComputer::telemetry() const noexcept {
-  const NavState& nav = estimator_->state();
+  // The state fsw flies on (the filter's output, or the backup's in the fallback descent and
+  // before alignment), and the filter's status, uncertainty, biases and counters.
+  const NavState& nav = estimator_.state();
+  const nav::Record& rec = estimator_.record();
   msgs::TelemetryState t{};
   t.mode = modes_.mode();
   t.active_faults = faults_.active_mask();
@@ -555,10 +612,35 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   t.overruns = timing_.overruns;
   t.last_cmd_seq = commands_.last_uplink_seq();
   t.events_dropped = events_.dropped();
-  // Stage-2 navigation and guidance fields (docs/icd.md section 7). The stage-1 estimator has
-  // no covariance, bias states or measurement gating, so the sigmas, biases and counts stay at
-  // their "not provided" value of zero and no plan exists (guidance_status NONE, pad 0).
+  // Navigation fields (docs/icd.md section 7, docs/nav.md section 2): the filter's status
+  // (or a test's injected one) and its uncertainty, biases and counters, cast to f32. Zero
+  // until the filter has aligned.
   t.nav_status = nav_status();
+  const auto sigma = [&rec](std::size_t k) {
+    return static_cast<float>(std::sqrt(rec.covariance(k, k)));
+  };
+  for (std::size_t i = 0; i < 3; ++i) {
+    element(t.position_sigma_m, i) = sigma(nav::kPos + i);
+    element(t.velocity_sigma_mps, i) = sigma(nav::kVel + i);
+    element(t.attitude_sigma_rad, i) = sigma(nav::kAtt + i);
+    element(t.accel_bias_est_mps2, i) = static_cast<float>(element(rec.state.ba, i));
+    element(t.gyro_bias_est_radps, i) = static_cast<float>(element(rec.state.bg, i));
+  }
+  const auto count = [&rec](nav::Counter c) {
+    return element(rec.counts, static_cast<std::size_t>(c));
+  };
+  t.gnss_pos_accepted = count(nav::Counter::kGnssPosAccepted);
+  t.gnss_pos_rejected = count(nav::Counter::kGnssPosRejected);
+  t.gnss_vel_accepted = count(nav::Counter::kGnssVelAccepted);
+  t.gnss_vel_rejected = count(nav::Counter::kGnssVelRejected);
+  t.altimeter_accepted = count(nav::Counter::kAltimeterAccepted);
+  t.altimeter_rejected = count(nav::Counter::kAltimeterRejected);
+  t.gnss_late = count(nav::Counter::kGnssLate);
+  t.altimeter_late = count(nav::Counter::kAltimeterLate);
+  t.zupt_accepted = count(nav::Counter::kZuptAccepted);
+  t.zupt_rejected = count(nav::Counter::kZuptRejected);
+  t.nav_resets = count(nav::Counter::kNavResets);
+  // Guidance fields (docs/icd.md section 7).
   t.target_pad_id = target_pad_id_;
   t.guidance_status = land_at_.status();
   t.guidance_plan_id = land_at_.plan_id();

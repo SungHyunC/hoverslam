@@ -1,7 +1,8 @@
-// Closed-loop divert against fsw's own models: the stage-1 flight computer flies the test
-// plant to a hover; then the divert manager (planner + re-planning), the plan tracker and
-// fsw's attitude controller fly a 50 m divert to the gate 8 m above the target pad, with fsw's
-// estimator and mass model in the loop. The printed lines are quoted in docs/fsw/guidance.md.
+// Closed-loop divert against fsw's own models: the flight computer flies the test plant to a
+// hover; then the divert manager (planner + re-planning), the plan tracker and fsw's attitude
+// controller fly a 50 m divert to the gate 8 m above the target pad, with fsw's estimator (the
+// navigation filter) and mass model in the loop. The printed lines are quoted in
+// docs/fsw/guidance.md.
 
 #include <algorithm>
 #include <chrono>
@@ -26,6 +27,8 @@
 #include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/nav_estimator.hpp"
 #include "support/plant.hpp"
 #include "support/repo_config.hpp"
 
@@ -81,10 +84,13 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   FswConfig config = testing::repo_fsw_config();
   config.attitude.trim_observer_radps = 0.0;
   auto plant = std::make_unique<Plant>(plant_vehicle, options);
-  auto est = std::make_unique<CascadedEstimator>(vehicle, config.estimator);
+  // fsw's estimator for stage 2: a copy of the flight computer's, stepped beside it on the same
+  // frames from the start (the navigation filter, with the stage-1 estimator as its backup).
+  const nav::Params nav_params = testing::repo_nav_params(vehicle);
+  auto est = std::make_unique<NavEstimator>(vehicle, config.estimator, nav_params);
   const std::vector<SequenceEntry> no_sequence;
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, *est, no_sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, no_sequence,
+                                             testing::repo_site());
 
   // --- Stage 1: ARM, LAUNCH to 20 m with a long hover, fly until 3 s into HOVER. ---
   msgs::Command arm{};
@@ -104,6 +110,8 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
     if (std::abs(plant->time_s() - 2.0) < 1e-9) {
       fc->enqueue_uplink(launch);
     }
+    est->update(frame, plant->meta(), 0.01);
+    est->select(false);
     const msgs::ActuatorCommand cmd = fc->step(frame, plant->meta());
     while (fc->events().pop().has_value()) {
     }
@@ -147,7 +155,8 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
         vehicle.max_thrust_n;
     mass -= thrust / (vehicle.isp_s * vehicle.g0_mps2) * dt;
     est->set_thrust_estimate(thrust, mass);
-    est->update(frame, dt);
+    est->update(frame, plant->meta(), dt);
+    est->select(false);
     const NavState& nav = est->state();
 
     const auto c0 = std::chrono::steady_clock::now();

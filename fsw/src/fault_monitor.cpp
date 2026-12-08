@@ -1,5 +1,6 @@
 #include "hoverslam/fault_monitor.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -16,6 +17,8 @@ using msgs::Severity;
 
 /// Clear time for faults whose condition is instantaneous.
 constexpr double kDefaultClearS = 0.5;
+/// Saturation of the consecutive-cycle counters (about 1.4 years at 100 Hz).
+constexpr std::uint32_t kMaxCycleCount = 0xFFFF'FFFFU;
 
 [[nodiscard]] constexpr std::uint32_t bit(FaultCode code) noexcept {
   return fault_bit(code);
@@ -99,6 +102,13 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
   evaluate(FaultCode::kPropellantLow,
            in.propellant_check && in.propellant_kg < in.propellant_needed_kg, 0.0, 1.0e9, dt,
            Severity::kWarning, static_cast<float>(in.propellant_kg), events);
+
+  // The filter's own divergence detection (docs/nav.md section 7.4) is the persistence: raised
+  // in the cycle the status becomes INVALID, cleared in the cycle it leaves it (ICD 7.1).
+  nav_invalid_cycles_ =
+      in.nav_invalid ? std::min(nav_invalid_cycles_, kMaxCycleCount - 1U) + 1U : 0U;
+  evaluate(FaultCode::kNavInvalid, in.nav_invalid, 0.0, 0.0, dt, Severity::kCritical,
+           static_cast<float>(nav_invalid_cycles_), events);
 }
 
 }  // namespace hoverslam

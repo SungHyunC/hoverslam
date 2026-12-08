@@ -309,6 +309,8 @@ TEST(FswConfig, DefaultsMatchTheShippedFile) {
   EXPECT_EQ(file.divert.first_plan_units_per_cycle, defaults.divert.first_plan_units_per_cycle);
   EXPECT_DOUBLE_EQ(file.divert.replan_period_s, defaults.divert.replan_period_s);
   EXPECT_DOUBLE_EQ(file.divert.launch_pad_margin_m, defaults.divert.launch_pad_margin_m);
+  EXPECT_DOUBLE_EQ(file.estimator.gnss_gate_chi2, defaults.estimator.gnss_gate_chi2);
+  EXPECT_DOUBLE_EQ(file.estimator.altimeter_gate_chi2, defaults.estimator.altimeter_gate_chi2);
 }
 
 TEST(FswConfig, RejectsAnEmptyPlanThrottleBand) {

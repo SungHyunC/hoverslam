@@ -93,6 +93,10 @@ void AxisKalman::update_velocity(double measured, double var) noexcept {
   pvv_ = pvv;
 }
 
+double AxisKalman::position_innovation_var(double var) const noexcept {
+  return ppp_ + std::max(var, kMinVariance);
+}
+
 // --- CascadedEstimator ---------------------------------------------------------------------
 
 CascadedEstimator::CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept
@@ -111,6 +115,7 @@ void CascadedEstimator::reset() noexcept {
   model_force_ = Vec3{0.0, 0.0, vehicle_.g0_mps2};
   model_alpha_bias_ = Vec3{};
   recovery_s_ = 0.0;
+  gates_ = GateStats{};
 }
 
 void CascadedEstimator::initialize(const msgs::SensorFrame& frame) noexcept {
@@ -145,7 +150,7 @@ void CascadedEstimator::initialize(const msgs::SensorFrame& frame) noexcept {
   axis_x_.reset(position.x, velocity.x, pv, vv);
   axis_y_.reset(position.y, velocity.y, pv, vv);
   axis_z_.reset(position.z, velocity.z, pv, vv);
-  apply_altimeter(frame);
+  apply_altimeter(frame, false);  // no prior to judge it by
   state_.initialized = true;
 }
 
@@ -171,10 +176,11 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
     axis_z_.predict(accel.z, dt_s, q);
     state_.accel_world_mps2 = accel;
 
+    // The gates run only on an IMU prediction (class comment).
     if (new_fix) {
-      apply_gnss(frame);
+      apply_gnss(frame, imu);
     }
-    apply_altimeter(frame);
+    apply_altimeter(frame, imu);
   }
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;
@@ -287,7 +293,7 @@ void CascadedEstimator::update_reference_accel(const msgs::SensorFrame& frame,
   since_last_fix_s_ = 0.0;
 }
 
-void CascadedEstimator::apply_gnss(const msgs::SensorFrame& frame) noexcept {
+void CascadedEstimator::apply_gnss(const msgs::SensorFrame& frame, bool gate) noexcept {
   const Vec3 pos = Vec3::from(frame.gnss_position_m);
   const Vec3 vel = Vec3::from(frame.gnss_velocity_mps);
   if (!is_finite(pos) || !is_finite(vel)) {
@@ -298,16 +304,33 @@ void CascadedEstimator::apply_gnss(const msgs::SensorFrame& frame) noexcept {
   const Vec3 com_pos = pos - rotate(q, lever);
   const Vec3 com_vel = vel - rotate(q, cross(state_.body_rate_radps, lever));
   const Vec3& ps = vehicle_.gnss_position_sigma_m;
+  const Vec3 pv{square(ps.x), square(ps.y), square(ps.z)};
   const double vv = square(vehicle_.gnss_velocity_sigma_mps);
-  axis_x_.update_position(com_pos.x, square(ps.x));
-  axis_y_.update_position(com_pos.y, square(ps.y));
-  axis_z_.update_position(com_pos.z, square(ps.z));
+  bool use_position = true;
+  if (gate) {
+    // The axes are independent filters, so d^2 is the sum of the per-axis terms.
+    const double d2 =
+        (square(com_pos.x - axis_x_.position()) / axis_x_.position_innovation_var(pv.x)) +
+        (square(com_pos.y - axis_y_.position()) / axis_y_.position_innovation_var(pv.y)) +
+        (square(com_pos.z - axis_z_.position()) / axis_z_.position_innovation_var(pv.z));
+    ++gates_.gnss_tested;
+    gates_.gnss_max_d2 = std::max(gates_.gnss_max_d2, d2);
+    use_position = d2 <= config_.gnss_gate_chi2;
+    if (!use_position) {
+      ++gates_.gnss_rejected;
+    }
+  }
+  if (use_position) {
+    axis_x_.update_position(com_pos.x, pv.x);
+    axis_y_.update_position(com_pos.y, pv.y);
+    axis_z_.update_position(com_pos.z, pv.z);
+  }
   axis_x_.update_velocity(com_vel.x, vv);
   axis_y_.update_velocity(com_vel.y, vv);
   axis_z_.update_velocity(com_vel.z, vv);
 }
 
-void CascadedEstimator::apply_altimeter(const msgs::SensorFrame& frame) noexcept {
+void CascadedEstimator::apply_altimeter(const msgs::SensorFrame& frame, bool gate) noexcept {
   const double range = frame.altimeter_range_m;
   const double cos_tilt = body_z_in_world(state_.attitude).z;
   if (!frame.altimeter_valid || !std::isfinite(range) || range < 0.0 ||
@@ -318,7 +341,17 @@ void CascadedEstimator::apply_altimeter(const msgs::SensorFrame& frame) noexcept
   // range * cos(tilt). Remove the mount lever arm to get the CoM height.
   const double mount_dz = rotate(state_.attitude, vehicle_.altimeter_mount_body_m).z;
   const double com_z = (range * cos_tilt) - mount_dz;
-  axis_z_.update_position(com_z, square(vehicle_.altimeter_sigma_m));
+  const double var = square(vehicle_.altimeter_sigma_m);
+  if (gate) {
+    const double d2 = square(com_z - axis_z_.position()) / axis_z_.position_innovation_var(var);
+    ++gates_.altimeter_tested;
+    gates_.altimeter_max_d2 = std::max(gates_.altimeter_max_d2, d2);
+    if (!(d2 <= config_.altimeter_gate_chi2)) {
+      ++gates_.altimeter_rejected;
+      return;
+    }
+  }
+  axis_z_.update_position(com_z, var);
 }
 
 }  // namespace hoverslam

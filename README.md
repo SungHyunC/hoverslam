@@ -48,7 +48,8 @@ Details: [docs/architecture.md](docs/architecture.md),
 
 Stage 1 works end to end: the C++ flight software flies the Rust-simulated hopper to
 20 m, hovers for 10 s and lands on the pad, the ground station shows it live, and CI
-flies it on every push.
+flies it on every push. Since stage 2 it flies on the navigation filter of
+[docs/nav.md](docs/nav.md), with the stage-1 estimator kept as its backup.
 
 **SIL hover, seeds 1 to 10** (`scripts/sil.sh --seeds 1-10 --jobs 4`: `hs-fsw --sequence
 config/sequences/hover_demo.toml` against `hs-sim --pacing afap`, wind 2.2 m/s steady
@@ -57,29 +58,45 @@ with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
 | Metric | min | median | max | Limit |
 |---|---|---|---|---|
 | Runs passed | | | **10 of 10** | |
-| Hover altitude error, after 2 s settling (max) | 0.042 m | 0.045 m | 0.051 m | 0.5 m |
-| Hover altitude error, after 2 s settling (RMS) | 0.012 m | 0.014 m | 0.017 m | |
-| Hover altitude error, whole HOVER segment (max) | 0.051 m | 0.057 m | 0.061 m | |
-| Time in HOVER | 10.00 s | 10.00 s | 10.01 s | 10 s commanded |
-| Touchdown vertical speed | 0.507 m/s | 0.511 m/s | 0.517 m/s | 2.0 m/s |
-| Touchdown lateral speed | 0.008 m/s | 0.029 m/s | 0.047 m/s | 0.5 m/s |
-| Touchdown tilt | 0.06° | 0.12° | 0.24° | 10° |
-| Touchdown distance from pad center | 0.08 m | 0.11 m | 0.38 m | 2.0 m |
+| Hover altitude error, after 2 s settling (max) | 0.035 m | 0.041 m | 0.045 m | 0.5 m |
+| Hover altitude error, after 2 s settling (RMS) | 0.010 m | 0.013 m | 0.015 m | |
+| Hover altitude error, whole HOVER segment (max) | 0.042 m | 0.047 m | 0.050 m | |
+| Time in HOVER | 10.00 s | 10.00 s | 10.00 s | 10 s commanded |
+| Touchdown vertical speed | 0.509 m/s | 0.510 m/s | 0.516 m/s | 2.0 m/s |
+| Touchdown lateral speed | 0.009 m/s | 0.013 m/s | 0.037 m/s | 0.5 m/s |
+| Touchdown tilt | 0.01° | 0.08° | 0.16° | 10° |
+| Touchdown distance from pad center | 0.05 m | 0.11 m | 0.29 m | 2.0 m |
 | Propellant used (of 400 kg) | 154.9 kg | 154.9 kg | 155.0 kg | |
-| fsw cycle time, mean | 26 µs | 27 µs | 28 µs | 10 ms cycle |
-| fsw cycle time, p99 / p99.9 | 34 / 49 µs | 37 / 60 µs | 44 / 80 µs | |
-| fsw cycle time, max | 64 µs | 109 µs | 159 µs | |
+| fsw cycle time, mean | 42 µs | 43 µs | 44 µs | 10 ms cycle |
+| fsw cycle time, p99 / p99.9 | 64 / 80 µs | 68 / 106 µs | 77 / 162 µs | |
+| fsw cycle time, max | 108 µs | 151 µs | 601 µs | |
+| of which the navigation filter step, mean / p99 | 14.4 / 30 µs | 14.7 / 33 µs | 15.4 / 38 µs | |
 | fsw overruns, lockstep retransmissions | 0 | 0 | 0 | |
 
 The flight metrics are deterministic per seed: bit-identical between runs on the same
 machine and toolchain, and equal to CI's at the precision shown (across machines they
-differ by floating-point rounding, about 1e-14 relative). The cycle times are
-from WSL 2 on the development PC (AMD Ryzen 7 7800X3D) with four runs in parallel; they
-are measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the
-percentiles are upper edges of 1 µs histogram bins. They vary from run to run with host
-load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw budget is
-10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
-is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
+differ by floating-point rounding, about 1e-14 relative). The cycle times are from WSL 2
+on the development PC (AMD Ryzen 7 7800X3D) with one run at a time (`--jobs 1`); they are
+measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the percentiles
+are upper edges of 1 µs histogram bins. They vary from run to run with host load: with
+four runs in parallel the mean is 44 to 53 µs, and one such run had a 5.1 ms maximum from
+WSL scheduling (the fsw budget is 10 ms). Each 39 s flight takes about 0.4 s of wall time
+in lockstep, about 100x real time. The per-seed table is in the `sil-hover` job summary
+and the `sil-hover-report` artifact of every CI run.
+
+**Stage 2 against stage 1, same seeds.** With the navigation filter flying instead of the
+stage-1 estimator, the hover error after settling is at most 0.045 m (stage 1: 0.051 m),
+0.050 m over the whole HOVER segment (0.061 m), and the vehicle lands at most 0.29 m from
+the pad center (0.38 m). Guidance, control, the simulator, the seeds and the sensor noise
+are the same, so the gain comes from the estimate that guidance and control hold. The
+filter estimates attitude, position, velocity and the IMU biases with one covariance and
+fuses each GNSS fix at the epoch it was measured; the stage-1 estimator has no bias states,
+corrects its attitude with a fixed gain and applies a fix when it arrives. These runs do
+not separate the contributions of those differences. The touchdown speed is set by the
+guidance's final 0.5 m/s descent and does not change. Each
+cycle costs about 13 µs more: on this machine, one run at a time, stage 1 takes 28 to
+32 µs on average (p99 40 to 52 µs), and the filter step takes about 15 µs. The stage-1
+estimator still runs every cycle as the filter's backup.
 
 **Dispersed hover, seeds 1 to 20** (`scripts/sil.sh --seeds 1-20 --scenario
 sim/scenarios/hover_dispersed.toml`: the same mission in Dryden turbulence with every
@@ -139,6 +156,8 @@ tilt 0.25 to 0.41 mrad, the unobservable yaw within 0.054 rad of truth, and over
 the altimeter samples and 99.7 % of the GNSS fixes it could fuse accepted. A run outside
 the stated bounds fails CI. Because yaw is unobservable, hs-sim refuses a scenario whose on-pad yaw differs
 from `alignment.initial_yaw_rad` in `config/nav.toml` (docs/nav.md section 7.5).
+fsw flies the C++ implementation of this filter, which reproduces the reference bit for
+bit on these flights, so these are also the errors of the estimate fsw flew on.
 
 **Sensor biases.** The filter has 19 error states: besides position, velocity,
 attitude and the IMU biases it estimates the receiver's position bias and the
@@ -156,10 +175,21 @@ checks that the filter follows a receiver drifting 0.02 m/s. Over 30 seeds each:
 | `precision_landing`: touchdown horizontal nav error, median / max | 0.363 / 0.920 m | 0.084 / 0.205 m |
 | 30 s pad hold: runs going `INVALID` after lift-off | 13 of 30 | 0 of 30 |
 
-**Rust navigation filter, cross-checked on the same flights.** The `nav cross-check` job
-replays each recorded sensor stream, and the reference vector's, with the reference
-filter and the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
-compares them frame by frame (docs/nav.md sections 8.3 and 10.3): on all 41 flights
+**Sensor faults in hover** ([`fsw/tests/sil_faults.py`](fsw/tests/sil_faults.py): hs-sim
+and hs-fsw with a relay between them that corrupts what fsw receives from 2 s into HOVER,
+seeds 1 to 3). A GNSS receiver jump of (15, 0, 8) m, for 3 s or for good, or an altimeter
+that reads 8 m long, makes the filter `INVALID` within 0.5 s. fsw aborts and flies the
+fallback descent on the stage-1 estimator, whose innovation gates keep the bad fixes or
+samples out (docs/icd.md section 9.1). All 9 flights land upright (LANDED, no
+HARD_IMPACT) at 0.51 to 0.54 m/s, at most 0.03 m/s lateral, 0.03 to 0.33 m from where
+the abort began. After the 3 s jump the filter recovers 2.9 s after it became `INVALID`
+and the descent finishes on it. Details: [docs/fsw/README.md](docs/fsw/README.md).
+
+**Rust and C++ navigation filters, cross-checked on the same flights.** The `nav
+cross-check` job replays each recorded sensor stream, and the reference vector's, with the
+reference filter, the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
+fsw's C++ filter, the one that flies ([`fsw/src/nav`](fsw/src/nav), `hs-fsw-nav-replay`),
+and compares every pair frame by frame (docs/nav.md sections 8.3 and 10.3): on all 41 flights
 (the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3912 to
 6726, and the 18 precision landings, 3692 to 3793) and the vector (1049 frames) every
 record is bit-identical,
@@ -172,7 +202,7 @@ Deliberate bugs that the first pass cannot see fail the second: a wrong sign in 
 altimeter's lever-arm Jacobian and a ZUPT gate that reads the GNSS velocity threshold on
 11 of 11 and 10 of 11 logs (the 10 hover flights and the vector), and the altimeter bias
 sigma read from the altimeter noise sigma (both 0.02 m in `config/`) on 24 of 24 (the 23
-flights and the vector), from the first frame after alignment. Both replay tools also refuse the five
+flights and the vector), from the first frame after alignment. All three replay tools also refuse the five
 malformed logs of [`tools/nav/testdata/conformance`](tools/nav/testdata/conformance) and
 read its truncated one as 7 frames. The Rust filter takes 10 µs per frame on average (p99 21 µs)
 on the development PC, so a 39 s flight replays in 0.05 s; the Python reference takes
@@ -196,7 +226,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | SIL runner and stage-2 campaign tools | 52 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 61, including 7 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
-| Navigation cross-check | Python reference vs Rust on the 41 SIL flights (10 hover, 13 dispersed, 18 precision landings) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
+| Navigation cross-check | Python reference, Rust and fsw's C++ on the 41 SIL flights (10 hover, 13 dispersed, 18 precision landings) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
 | End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),

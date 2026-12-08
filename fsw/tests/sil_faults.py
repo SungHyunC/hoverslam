@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""SIL sensor-fault cases: hs-sim and hs-fsw with hs-fsw-fault-relay between them.
+
+Each case flies the hover demo (config/sequences/hover_demo.toml, sim/scenarios/hover.toml)
+and injects a sensor fault 2 s into HOVER through the relay (fsw/tests/fault_relay.cpp):
+
+    receiver-jump-3s         every GNSS fix measured in a 3 s window is off by (15, 0, 8) m
+    receiver-jump-permanent  the same offset for the rest of the flight
+    altimeter-plus-8m        every altimeter sample from then on reads 8 m long
+
+The fault makes the navigation filter INVALID; fsw aborts into the fallback descent on the
+gated backup estimator (docs/icd.md section 9.1). Per case the script reports the touchdown
+speeds (hs-sim's assessment), the horizontal distance from where the abort began to where
+the vehicle touched down (hs-sim's truth.csv), whether fsw sent HARD_IMPACT, and fsw's
+NAV_INVALID, NAV_RESET and backup-gate numbers.
+
+hs-sim records the frames it sends, before the relay changes them, so each run directory also
+gets <case>-seed-<n>.hssens: hs-sim's log header and the frames fsw received (the relay's
+--record), for the replay tools (docs/nav.md section 10.3).
+
+    python3 fsw/tests/sil_faults.py --fsw BUILD/hs-fsw --sim TARGET/release/hs-sim \\
+        --relay BUILD/tests/hs-fsw-fault-relay [--seeds 1-3] [--out out/sil-faults]
+
+Exit code 0: every case touched down inside hs-sim's limits without HARD_IMPACT; 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+CASES = {
+    "receiver-jump-3s": ["--gnss-offset", "15,0,8", "--duration-s", "3"],
+    "receiver-jump-permanent": ["--gnss-offset", "15,0,8", "--duration-s", "inf"],
+    "altimeter-plus-8m": ["--altimeter-offset", "8", "--duration-s", "inf"],
+}
+ABORT = 7  # FlightMode.ABORT in truth.csv's mode column (interface/messages.toml)
+SENSOR_LOG_HEADER = 64  # bytes (docs/nav.md section 10.1)
+
+_GATES_RE = re.compile(
+    r"backup gates rejected GNSS (?P<gnss>\d+) of (?P<gnss_n>\d+) \(max d2 (?P<gnss_d2>[\d.]+)\), "
+    r"altimeter (?P<alt>\d+) of (?P<alt_n>\d+) \(max d2 (?P<alt_d2>[\d.]+)\)"
+)
+_FILTER_RE = re.compile(
+    r"nav filter step mean (?P<mean>[\d.]+) us, p99 <= (?P<p99>\d+) us, max (?P<max>\d+) us, "
+    r"final status (?P<status>\w+), resets (?P<resets>\d+)"
+)
+
+
+def parse_seeds(text: str) -> list[int]:
+    seeds: list[int] = []
+    for part in text.split(","):
+        lo, _, hi = part.partition("-")
+        seeds += list(range(int(lo), int(hi or lo) + 1))
+    return seeds
+
+
+def run_case(args: argparse.Namespace, case: str, seed: int, slot: int) -> dict:
+    run_dir = args.out / f"{case}-seed-{seed:04d}"
+    sim_out = run_dir / "sim"
+    sim_out.mkdir(parents=True, exist_ok=True)
+    for stale in (sim_out / "summary.json", run_dir / "relay.json"):
+        stale.unlink(missing_ok=True)
+    sim_base = args.port_base + 400 * slot
+    fsw_base = sim_base + 200
+    fsw_cmd = [
+        str(args.fsw),
+        "--vehicle", str(ROOT / "config/vehicle.toml"),
+        "--config", str(ROOT / "fsw/config/fsw.toml"),
+        "--sequence", str(ROOT / "config/sequences/hover_demo.toml"),
+        "--port-base", str(fsw_base),
+    ]
+    relay_cmd = [
+        str(args.relay),
+        "--sim-port-base", str(sim_base),
+        "--fsw-port-base", str(fsw_base),
+        "--after-hover-s", "2",
+        "--out", str(run_dir / "relay.json"),
+        "--record", str(run_dir / "relay-records.bin"),
+        *CASES[case],
+    ]
+    sim_cmd = [
+        str(args.sim),
+        "--scenario", str(ROOT / "sim/scenarios/hover.toml"),
+        "--vehicle", str(ROOT / "config/vehicle.toml"),
+        "--seed", str(seed),
+        "--pacing", "afap",
+        "--port-base", str(sim_base),
+        "--out-dir", str(sim_out),
+        "--no-truth-udp",
+        "--record-sensors", str(sim_out / "sensors.hssens"),
+    ]
+    with open(run_dir / "fsw.log", "wb") as fsw_log, open(run_dir / "sim.log", "wb") as sim_log, open(
+        run_dir / "relay.log", "wb"
+    ) as relay_log:
+        fsw = subprocess.Popen(fsw_cmd, stdout=fsw_log, stderr=subprocess.STDOUT)
+        relay = subprocess.Popen(relay_cmd, stdout=relay_log, stderr=subprocess.STDOUT)
+        time.sleep(0.2)  # both bound before the sim says hello
+        sim = subprocess.Popen(sim_cmd, stdout=sim_log, stderr=subprocess.STDOUT)
+        try:
+            sim.wait(timeout=args.timeout_s)
+            fsw.wait(timeout=10)
+            relay.wait(timeout=30)
+        finally:
+            for p in (sim, fsw, relay):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+    sim_log, records = sim_out / "sensors.hssens", run_dir / "relay-records.bin"
+    if sim_log.is_file() and records.is_file():
+        header = sim_log.read_bytes()[:SENSOR_LOG_HEADER]
+        (run_dir / f"{run_dir.name}.hssens").write_bytes(header + records.read_bytes())
+        records.unlink()
+    return score(case, seed, run_dir)
+
+
+def score(case: str, seed: int, run_dir: Path) -> dict:
+    sim_out = run_dir / "sim"
+    summary = json.loads((sim_out / "summary.json").read_text(encoding="utf-8"))
+    relay = json.loads((run_dir / "relay.json").read_text(encoding="utf-8"))
+    fsw_log = (run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace")
+    td = summary.get("touchdown") or {}
+    abort_xy = touchdown_xy = None
+    with open(sim_out / "truth.csv", newline="", encoding="utf-8") as f:
+        last = None
+        for row in csv.DictReader(f):
+            last = row
+            if abort_xy is None and int(row["mode"]) == ABORT:
+                abort_xy = (float(row["pos_x_m"]), float(row["pos_y_m"]))
+            if td and touchdown_xy is None and int(row["tick"]) >= int(td["tick"]):
+                touchdown_xy = (float(row["pos_x_m"]), float(row["pos_y_m"]))
+        if touchdown_xy is None and last is not None:
+            touchdown_xy = (float(last["pos_x_m"]), float(last["pos_y_m"]))
+    events = relay.get("events", [])
+
+    def first(kind: str, fault: str) -> float | None:
+        return next((e["met_s"] for e in events if e["kind"] == kind and e["fault"] == fault), None)
+
+    gates = _GATES_RE.search(fsw_log)
+    filt = _FILTER_RE.search(fsw_log)
+    result = {
+        "case": case,
+        "seed": seed,
+        "sim_pass": bool((summary.get("pass") or {}).get("overall", summary.get("pass"))),
+        "end": (summary.get("end") or {}).get("kind"),
+        "touchdown_vertical_mps": td.get("vertical_speed_mps"),
+        "touchdown_lateral_mps": td.get("lateral_speed_mps"),
+        "touchdown_ok": bool(td) and td.get("vertical_ok") and td.get("lateral_ok") and td.get("tilt_ok"),
+        "abort_to_touchdown_m": (
+            math.hypot(touchdown_xy[0] - abort_xy[0], touchdown_xy[1] - abort_xy[1])
+            if abort_xy and touchdown_xy
+            else None
+        ),
+        "hard_impact": sum(1 for e in events if e["kind"] == "INFO" and e["code"] == "HARD_IMPACT"),
+        "touchdown_event": sum(1 for e in events if e["kind"] == "INFO" and e["code"] == "TOUCHDOWN"),
+        "fault_start_met_s": relay.get("fault_start_met_s"),
+        "nav_invalid_raised_met_s": first("FAULT_RAISED", "NAV_INVALID"),
+        "nav_invalid_cleared_met_s": first("FAULT_CLEARED", "NAV_INVALID"),
+        "nav_reset_events": sum(1 for e in events if e["kind"] == "INFO" and e["code"] == "NAV_RESET"),
+        "nav_resets": (relay.get("final") or {}).get("nav_resets"),
+        "final_mode": (relay.get("final") or {}).get("mode"),
+        "backup_gnss_rejected": int(gates["gnss"]) if gates else None,
+        "backup_altimeter_rejected": int(gates["alt"]) if gates else None,
+        "filter_step_mean_us": float(filt["mean"]) if filt else None,
+    }
+    return result
+
+
+def fmt(v, digits: int = 2) -> str:
+    if v is None:
+        return "-"
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, float):
+        return f"{v:.{digits}f}"
+    return str(v)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--fsw", type=Path, required=True)
+    p.add_argument("--sim", type=Path, required=True)
+    p.add_argument("--relay", type=Path, required=True)
+    p.add_argument("--seeds", default="1")
+    p.add_argument("--cases", default=",".join(CASES))
+    p.add_argument("--out", type=Path, default=ROOT / "out/sil-faults")
+    p.add_argument("--port-base", type=int, default=43100)
+    p.add_argument("--timeout-s", type=float, default=300.0)
+    args = p.parse_args()
+    cases = args.cases.split(",")
+    unknown = [c for c in cases if c not in CASES]
+    if unknown:
+        p.error(f"unknown case(s) {unknown}; known: {list(CASES)}")
+    results = []
+    slot = 0
+    for seed in parse_seeds(args.seeds):
+        for case in cases:
+            results.append(run_case(args, case, seed, slot))
+            slot += 1
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(
+        "| Case | Seed | Touchdown vertical [m/s] | lateral [m/s] | Abort start to touchdown [m] | "
+        "HARD_IMPACT | NAV_INVALID raised / cleared [s] | NAV_RESET events / resets | "
+        "Backup rejected GNSS / altimeter | Final mode |"
+    )
+    print("|---|---:|---:|---:|---:|---|---|---|---|---|")
+    for r in results:
+        print(
+            f"| {r['case']} | {r['seed']} | {fmt(r['touchdown_vertical_mps'])} | "
+            f"{fmt(r['touchdown_lateral_mps'])} | {fmt(r['abort_to_touchdown_m'])} | "
+            f"{'yes' if r['hard_impact'] else 'no'} | {fmt(r['nav_invalid_raised_met_s'])} / "
+            f"{fmt(r['nav_invalid_cleared_met_s'])} | {r['nav_reset_events']} / {fmt(r['nav_resets'])} | "
+            f"{fmt(r['backup_gnss_rejected'])} / {fmt(r['backup_altimeter_rejected'])} | {r['final_mode']} |"
+        )
+    ok = all(r["touchdown_ok"] and not r["hard_impact"] for r in results)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

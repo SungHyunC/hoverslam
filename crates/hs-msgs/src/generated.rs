@@ -505,7 +505,7 @@ pub enum FaultCode {
     LockstepLost = 7,
     /// Estimated propellant below the landing reserve.
     PropellantLow = 8,
-    /// nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID.
+    /// nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID.
     NavInvalid = 9,
 }
 
@@ -597,11 +597,11 @@ pub enum InfoCode {
     PropellantDescent = 7,
     /// Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
     HardImpact = 8,
-    /// IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
+    /// IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
     /// DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
     DivertAbandoned = 10,
-    /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
+    /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
     NavReset = 11,
 }
 

@@ -1,0 +1,93 @@
+#include "hoverslam/nav_estimator.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <tuple>
+
+#include "hoverslam/config.hpp"
+#include "hoverslam/estimator.hpp"
+#include "hoverslam/linalg.hpp"
+#include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+
+namespace hoverslam {
+namespace {
+
+/// The 100 Hz cycle: a filter step longer than this counts as an overrun in filter_time().
+constexpr std::uint64_t kCycleNs = 10'000'000;
+
+/// The counters a fused GNSS fix moves (docs/nav.md sections 4.4, 6.4 and 7.4).
+constexpr std::array<nav::Counter, 5> kGnssFusionCounters{
+    nav::Counter::kGnssPosAccepted, nav::Counter::kGnssPosRejected,
+    nav::Counter::kGnssVelAccepted, nav::Counter::kGnssVelRejected, nav::Counter::kNavResets};
+
+/// True if a filter step between the two counter snapshots fused a GNSS fix.
+[[nodiscard]] bool gnss_fused(const nav::Counts& before, const nav::Counts& after) noexcept {
+  return std::ranges::any_of(kGnssFusionCounters, [&](nav::Counter c) {
+    const auto i = static_cast<std::size_t>(c);
+    return element(after, i) != element(before, i);
+  });
+}
+
+/// 1-sigma of error states first .. first + 2: square roots of the covariance diagonal.
+[[nodiscard]] Vec3 sigma(const nav::Covariance& p, std::size_t first) noexcept {
+  return Vec3{std::sqrt(p(first, first)), std::sqrt(p(first + 1, first + 1)),
+              std::sqrt(p(first + 2, first + 2))};
+}
+
+}  // namespace
+
+NavEstimator::NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& backup,
+                           const nav::Params& params) noexcept
+    : filter_(params),
+      backup_(vehicle, backup),
+      filter_time_(kCycleNs),
+      filter_gnss_time_(kCycleNs) {}
+
+void NavEstimator::update(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta,
+                          double dt_s) noexcept {
+  using Clock = std::chrono::steady_clock;
+  backup_.update(frame, dt_s);
+  const nav::Counts before = filter_.record().counts;
+  const Clock::time_point t0 = Clock::now();
+  const nav::Record& r = filter_.step(nav::make_frame(frame, meta));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0);
+  const auto ns = static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed.count()));
+  filter_time_.record(ns);
+  if (gnss_fused(before, r.counts)) {
+    filter_gnss_time_.record(ns);
+  }
+  if (!filter_.initialized()) {
+    output_ = NavState{};
+    return;
+  }
+  const nav::State& x = r.state;
+  output_.position_m = Vec3::from(x.p);
+  output_.velocity_mps = Vec3::from(x.v);
+  output_.attitude = Quat{std::get<0>(x.q), std::get<1>(x.q), std::get<2>(x.q), std::get<3>(x.q)};
+  // The rate the last usable IMU sample measured, less the estimated gyro bias (docs/nav.md
+  // section 3.1, step 1).
+  output_.body_rate_radps = Vec3::from(filter_.last_angular_rate()) - Vec3::from(x.bg);
+  output_.accel_world_mps2 = Vec3::from(filter_.output_accel());
+  output_.position_sigma_m = sigma(r.covariance, nav::kPos);
+  output_.velocity_sigma_mps = sigma(r.covariance, nav::kVel);
+  output_.imu_outage_cycles = filter_.imu_hold();
+  output_.initialized = true;
+}
+
+bool NavEstimator::filter_usable() const noexcept {
+  const msgs::NavStatus s = filter_.status();
+  return s == msgs::NavStatus::kNominal || s == msgs::NavStatus::kDegraded;
+}
+
+bool NavEstimator::select(bool backup) noexcept {
+  const bool before = on_backup_;
+  on_backup_ = backup || !filter_usable();
+  return on_backup_ != before;
+}
+
+}  // namespace hoverslam

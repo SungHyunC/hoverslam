@@ -34,6 +34,7 @@
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
 #include "hoverslam/guidance/tracker.hpp"
+#include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
@@ -136,9 +137,8 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -200,9 +200,8 @@ TEST(NoAllocation, LandAtFlightAllocatesNothing) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -288,16 +287,16 @@ void tally_events(const FakeTransport& t, std::size_t from, EventTally& tally) {
 // Review request: the off-nominal paths must be allocation-free too. One counted run drives
 // short IMU dropouts, a permanent IMU loss in hover (IMU_INVALID, degraded descent), uplink
 // errors (duplicate, stale, invalid in mode, QUEUE_FULL), duplicate and stale SensorFrames, an
-// operator ABORT on a second flight, an engine failure and hard impact on a third, and a
-// SimShutdown with its acknowledgement.
+// operator ABORT on a second flight with a receiver jump and an altimeter offset in its
+// descent (NAV_INVALID, the gated backup, NAV_RESET), an engine failure and hard impact on a
+// third, and a SimShutdown with its acknowledgement.
 TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   // --- init (allocation allowed) ---
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -359,7 +358,8 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
           uplink(s, msgs::CommandOpcode::kNoop);  // the ninth is QUEUE_FULL
         }
         break;
-      // Flight 2: ARM, LAUNCH, operator ABORT on the way up.
+      // Flight 2: ARM, LAUNCH, operator ABORT on the way up; in the descent the receiver jumps
+      // and the altimeter reads 8 m long (NAV_INVALID, the gated backup, NAV_RESET).
       case 3600:
         uplink(20, msgs::CommandOpcode::kArm);
         break;
@@ -378,6 +378,14 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
         break;
       default:
         break;
+    }
+    if (i == 4400) {
+      plant->set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+      plant->set_altimeter_offset(8.0);
+    }
+    if (i == 5200) {  // on the pad: the filter recovers before flight 3
+      plant->set_gnss_offset(Vec3{});
+      plant->set_altimeter_offset(0.0);
     }
     if (i == 6700) {
       plant->set_engine_failed(true);
@@ -443,6 +451,9 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   EXPECT_EQ(nack(msgs::NackReason::kQueueFull), 1);
   EXPECT_EQ(info(msgs::InfoCode::kImuDegraded), 1);
   EXPECT_EQ(info(msgs::InfoCode::kHardImpact), 1);
+  EXPECT_GE(info(msgs::InfoCode::kNavReset), 2);  // flight 1 (IMU back) and flight 2
+  EXPECT_GT(fc->estimator().backup_gates().gnss_rejected, 0U);
+  EXPECT_GT(fc->estimator().backup_gates().altimeter_rejected, 0U);
   EXPECT_GE(info(msgs::InfoCode::kTouchdown), 2);  // flight 1 (degraded) and flight 2 (abort)
   EXPECT_TRUE(saw_abort);
   EXPECT_TRUE(saw_landed_after_abort);

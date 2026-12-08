@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Stage 2 baseline. Specification, Python reference and the Rust implementation ([`crates/hs-nav`](../crates/hs-nav), cross-checked against the reference in CI, section 10.3); no implementation in fsw yet. |
+| Status | Stage 2 baseline. Specification, Python reference, the Rust implementation ([`crates/hs-nav`](../crates/hs-nav)) and the C++ implementation in fsw ([`fsw/src/nav`](../fsw/src/nav), the flight estimator), both cross-checked against the reference in CI (section 10.3). |
 | Implementations | C++ in fsw (flight), Rust (replay and cross-check), Python reference [`tools/nav/hs_nav_ref.py`](../tools/nav/hs_nav_ref.py) (normative where this text is ambiguous; report the ambiguity) |
 | Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1) |
 | Flight check | [`tools/nav/check_flight.py`](../tools/nav/check_flight.py), run in CI on recorded hs-sim flights (section 11.2) |
@@ -731,18 +731,19 @@ altimeter rejection in between; a GNSS or altimeter rejection before that
 drops the confirmation, and the next usable fix resets again. A receiver that
 stays offset is therefore never confirmed while the altimeter sees the
 ground if the offset has a vertical component larger than the altimeter
-gate: the filter stays `INVALID` and resets at every fix (and fsw sends
-`NAV_RESET` each time). A horizontal-only offset is confirmed after
+gate: the filter stays `INVALID` and resets at every fix (and `nav_resets`
+counts each one). A horizontal-only offset is confirmed after
 `confirm_fixes` fixes, and nothing in stage 2 detects it (single receiver).
 The attitude floor of step 5 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
-INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
+INFO `NAV_RESET` when `nav_resets` increments, at most once per second within
+an `INVALID` episode (icd.md section 7.1).
 
 **Trade-offs.**
 
 * The altimeter rule cannot tell which sensor is wrong. An altimeter fault
   with a healthy receiver also ends in `INVALID`, after
   `altimeter_reject_limit` samples, and stays there until the altimeter
-  agrees again (every reset is refused by it), so fsw flies the IMU-loss
+  agrees again (every reset is refused by it), so fsw flies the fallback
   descent (icd.md section 9.1). Telling a bad altimeter from a bad receiver
   is fault-isolation work for stage 3.
 * `altimeter_reject_limit` = 20 (200 ms): over the 10 `sil-hover` seeds every
@@ -1095,6 +1096,7 @@ output files and reports the first frame and quantity that differ.
 |---|---|
 | `python3 tools/nav/replay_ref.py LOG OUTPUT` ([`tools/nav`](../tools/nav/replay_ref.py)) | 3, the reference filter |
 | `hs-nav-replay LOG OUTPUT` ([`tools/nav-replay`](../tools/nav-replay), filter in [`crates/hs-nav`](../crates/hs-nav)) | 2, Rust |
+| `hs-fsw-nav-replay LOG OUTPUT` (built with fsw, [`fsw/src/nav`](../fsw/src/nav), the filter fsw flies) | 1, fsw C++ |
 | `hs-nav-compare REFERENCE CANDIDATE` ([`tools/nav-replay`](../tools/nav-replay)) | (compares) |
 
 The replay tools take `--vehicle`, `--site` and `--nav` (default
@@ -1118,8 +1120,10 @@ every pair, each against the reference and the others against each other:
 
 ```
 scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
-scripts/nav-crosscheck.sh --vector --conformance --jobs 4 out/sil
-scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant \
+scripts/fsw.sh release   # builds hs-fsw-nav-replay in $HS_BUILD_ROOT/fsw-release
+fsw="$HOME/.cache/hoverslam/fsw-release/hs-fsw-nav-replay"   # the default HS_BUILD_ROOT
+scripts/nav-crosscheck.sh --vector --conformance --jobs 4 --impl "cpp=$fsw" out/sil
+scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant --impl "cpp=$fsw" \
   --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml out/sil
 ```
 
@@ -1156,7 +1160,7 @@ with [`tools/nav/testdata/variant`](../tools/nav/testdata/variant)'s
 every value the filter reads a value of its own and different from the
 repository's (`test_replay_tools.py` checks both), start with a non-zero yaw,
 and tighten the gates so that each one rejects updates in a nominal hover.
-Both replay tools warn that the logs were recorded with another
+The replay tools warn that the logs were recorded with another
 `vehicle.toml`; that is expected.
 
 CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
@@ -1426,9 +1430,9 @@ artifacts.
 * fsw's response to `nav_status` (refusing `LAUNCH` and `LAND_AT`, the
   `NAV_INVALID` fault and its descent) is part of the interface, icd.md
   sections 8.1 and 9.1, not of the filter.
-* The stage-1 cascaded estimator stays in fsw until the stage-2 filter replaces
-  it; until then the navigation fields of `TelemetryState` carry their "not
-  provided" values (icd.md section 7).
+* The stage-1 cascaded estimator stays in fsw as the filter's backup, for the
+  fallback descent of icd.md section 9.1; the navigation fields of
+  `TelemetryState` are always the filter's (icd.md section 7).
 * `b_p`, `b_h` and their sigmas are not in `TelemetryState` and not shown by
   the ground station; adding them is a protocol change. The nav output file
   (section 10.2) has them.

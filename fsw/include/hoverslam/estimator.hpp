@@ -61,6 +61,8 @@ class AxisKalman {
   void update_position(double measured, double var) noexcept;
   /// Scalar velocity measurement with variance `var`.
   void update_velocity(double measured, double var) noexcept;
+  /// Innovation variance of a position measurement with variance `var`.
+  [[nodiscard]] double position_innovation_var(double var) const noexcept;
 
   [[nodiscard]] double position() const noexcept { return p_; }
   [[nodiscard]] double velocity() const noexcept { return v_; }
@@ -75,6 +77,16 @@ class AxisKalman {
   double pvv_ = 1.0;  ///< var(v)
 };
 
+/// Innovation-gate statistics of CascadedEstimator since its last reset (diagnostics).
+struct GateStats {
+  std::uint32_t gnss_tested = 0;    ///< GNSS position fixes tested against the gate.
+  std::uint32_t gnss_rejected = 0;  ///< ... and not used.
+  double gnss_max_d2 = 0.0;         ///< Largest d^2 tested.
+  std::uint32_t altimeter_tested = 0;
+  std::uint32_t altimeter_rejected = 0;
+  double altimeter_max_d2 = 0.0;
+};
+
 /// Stage-1 estimator.
 ///
 /// Attitude: gyro integration (quaternion exponential map) with a complementary correction
@@ -86,6 +98,13 @@ class AxisKalman {
 /// Translation: one AxisKalman per world axis. Prediction uses the specific force rotated
 /// to the world frame plus gravity; GNSS position and velocity (lever-arm corrected) and the
 /// tilt-compensated altimeter are the measurements.
+///
+/// Gates: in a cycle with a usable IMU sample, a GNSS position fix whose innovation is beyond
+/// a chi-square gate on the filter's own variances (3 degrees of freedom) is not used, nor is
+/// such an altimeter sample (1 degree of freedom), so a receiver or altimeter fault does not
+/// pull the estimate. GNSS velocity is not gated. In a cycle without a usable IMU sample (a
+/// dropout, IMU loss) every measurement is used: the actuator-model prediction is too rough
+/// to judge them.
 class CascadedEstimator final : public StateEstimator {
  public:
   CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept;
@@ -100,6 +119,8 @@ class CascadedEstimator final : public StateEstimator {
 
   /// Diagnostics for tests: whether the last update applied the gravity correction.
   [[nodiscard]] bool attitude_corrected() const noexcept { return corrected_; }
+  /// Innovation-gate statistics since the last reset.
+  [[nodiscard]] const GateStats& gate_stats() const noexcept { return gates_; }
 
  private:
   void initialize(const msgs::SensorFrame& frame) noexcept;
@@ -107,8 +128,9 @@ class CascadedEstimator final : public StateEstimator {
   void propagate_model(const msgs::SensorFrame& frame, double dt_s) noexcept;
   [[nodiscard]] Vec3 tilt_error(const Vec3& force_body) noexcept;
   void update_reference_accel(const msgs::SensorFrame& frame, double dt_s) noexcept;
-  void apply_gnss(const msgs::SensorFrame& frame) noexcept;
-  void apply_altimeter(const msgs::SensorFrame& frame) noexcept;
+  /// `gate`: test the position fix against the innovation gate first.
+  void apply_gnss(const msgs::SensorFrame& frame, bool gate) noexcept;
+  void apply_altimeter(const msgs::SensorFrame& frame, bool gate) noexcept;
 
   VehicleConfig vehicle_;
   EstimatorConfig config_;
@@ -127,6 +149,7 @@ class CascadedEstimator final : public StateEstimator {
   std::uint32_t last_fix_count_ = 0;
   bool have_fix_ = false;
   bool corrected_ = false;
+  GateStats gates_;
 };
 
 }  // namespace hoverslam

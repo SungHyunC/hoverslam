@@ -1,13 +1,15 @@
-// End-to-end flights: the complete flight computer (estimator, modes, guidance, control,
-// FDIR) against the test plant, commanded by the hover-demo sequence file. These are the
-// stage-1 acceptance numbers quoted in docs/fsw/README.md.
+// End-to-end flights: the complete flight computer (navigation filter and backup estimator,
+// modes, guidance, control, FDIR) against the test plant, commanded by the hover-demo
+// sequence file. These are the acceptance numbers quoted in docs/fsw/README.md.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -18,6 +20,7 @@
 #include "hoverslam/flight_computer.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
 #include "support/plant.hpp"
 #include "support/repo_config.hpp"
 
@@ -43,7 +46,11 @@ struct FlightResult {
   double landed_time_s = -1.0;
   std::vector<FlightMode> modes;             ///< Distinct modes in visiting order.
   std::vector<msgs::TelemetryEvent> events;  ///< Every event the flight computer emitted.
+  std::vector<double> event_met_s;           ///< MET of the cycle that emitted each event.
   bool landed = false;
+  bool aborted = false;
+  Vec3 abort_position;           ///< True CoM position in the cycle ABORT began.
+  double abort_lateral_m = 0.0;  ///< Horizontal distance from there to where the vehicle ended.
 };
 
 /// Called before every cycle, e.g. to inject sensor failures into the plant.
@@ -68,9 +75,14 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
     const FlightMode mode = fc.mode();
     while (const std::optional<msgs::TelemetryEvent> e = fc.events().pop()) {
       r.events.push_back(*e);
+      r.event_met_s.push_back(plant.time_s());
     }
     if (r.modes.empty() || r.modes.back() != mode) {
       r.modes.push_back(mode);
+    }
+    if (mode == FlightMode::kAbort && !r.aborted) {
+      r.aborted = true;
+      r.abort_position = plant.position();
     }
     const double h = plant.base_height();
     if (mode == FlightMode::kHover) {
@@ -104,6 +116,10 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
   r.touchdown_vz_mps = plant.touchdown_speed();
   r.touchdown_lateral_mps = plant.touchdown_lateral();
   r.touchdown_offset_m = std::hypot(plant.position().x, plant.position().y);
+  if (r.aborted) {
+    r.abort_lateral_m = std::hypot(plant.position().x - r.abort_position.x,
+                                   plant.position().y - r.abort_position.y);
+  }
   r.propellant_used_kg = start_mass - plant.mass();
   return r;
 }
@@ -124,6 +140,24 @@ void expect_soft_touchdown(const FlightResult& r) {
   EXPECT_LT(r.touchdown_vz_mps, 0.65);
 }
 
+/// The backup estimator rejected no measurement (its gates are loose enough for nominal
+/// flight, docs/fsw/README.md).
+void expect_no_backup_rejections(const FlightComputer& fc) {
+  const GateStats& g = fc.estimator().backup_gates();
+  EXPECT_EQ(g.gnss_rejected, 0U) << "max d2 " << g.gnss_max_d2;
+  EXPECT_EQ(g.altimeter_rejected, 0U) << "max d2 " << g.altimeter_max_d2;
+}
+
+/// filter_gnss_time() holds the filter steps that fused a GNSS fix: one per 10 Hz fix once the
+/// filter has aligned (docs/nav.md section 4.4), so about one step in ten.
+void expect_gnss_steps_timed(const FlightComputer& fc) {
+  const NavEstimator& estimator = fc.estimator();
+  const std::uint64_t all = estimator.filter_time().count();
+  const std::uint64_t gnss = estimator.filter_gnss_time().count();
+  EXPECT_GT(gnss, all / 20) << gnss << " of " << all;
+  EXPECT_LT(gnss, all / 5) << gnss << " of " << all;
+}
+
 class ClosedLoop : public ::testing::Test {
  protected:
   VehicleConfig vehicle = testing::repo_vehicle();
@@ -133,8 +167,8 @@ class ClosedLoop : public ::testing::Test {
 
 TEST_F(ClosedLoop, HoverDemoNoiseFree) {
   Plant plant(vehicle, PlantOptions{});
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("noise-free", r);
   const std::vector<FlightMode> expected{
@@ -159,23 +193,25 @@ TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
   options.noise = true;
   options.seed = 42;
   Plant plant(vehicle, options);
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("noisy", r);
   ASSERT_TRUE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kIdle);
   EXPECT_NEAR(r.hover_time_s, 10.0, 0.05);
-  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.048
-  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.020
-  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.249
-  EXPECT_LT(r.est_height_err_max_m, 0.03);  // 0.011
-  EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0040
+  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.047
+  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.019
+  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.180
+  EXPECT_LT(r.est_height_err_max_m, 0.05);  // 0.023 (the stage-1 estimator: 0.011)
+  EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0035
   expect_soft_touchdown(r);
-  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.026
-  EXPECT_LT(r.touchdown_offset_m, 0.4);     // 0.163
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.013
+  EXPECT_LT(r.touchdown_offset_m, 0.4);     // 0.069
   EXPECT_LT(plant.touchdown_tilt(), 0.01);
   EXPECT_EQ(fc.faults().active_mask(), 0U);
+  expect_no_backup_rejections(fc);
+  expect_gnss_steps_timed(fc);
 }
 
 TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
@@ -184,24 +220,25 @@ TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
   options.seed = 7;
   options.wind_mps = Vec3{3.0, -2.0, 0.0};
   Plant plant(vehicle, options);
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("wind 3.6 m/s", r);
   ASSERT_TRUE(r.landed);
-  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.047
-  EXPECT_LT(r.hover_lateral_max_m, 0.3);  // 0.145
+  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.049
+  EXPECT_LT(r.hover_lateral_max_m, 0.4);  // 0.200
   expect_soft_touchdown(r);
-  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.030
-  EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.138
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.016
+  EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.151
+  expect_no_backup_rejections(fc);
 }
 
 TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
   PlantOptions options;
   options.noise = true;
   Plant plant(vehicle, options);
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   msgs::Command abort{};
   abort.cmd_seq = 1;
   abort.opcode = msgs::CommandOpcode::kAbort;
@@ -217,8 +254,8 @@ TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
 
 TEST_F(ClosedLoop, GnssLossInHoverTriggersAbortAndLanding) {
   Plant plant(vehicle, PlantOptions{});
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   FlightResult r;
   msgs::SensorFrame frame = plant.sense();
   bool aborted = false;
@@ -250,8 +287,8 @@ TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
   VehicleConfig light = vehicle;
   light.propellant_kg = 250.0;  // Not enough for a 60 s hover plus the descent.
   Plant plant(light, PlantOptions{});
-  CascadedEstimator est(light, config.estimator);
-  FlightComputer fc(light, config, est, long_hover, testing::repo_site());
+  FlightComputer fc(light, config, testing::repo_nav_params(light), long_hover,
+                    testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 120.0);
   print("propellant", r);
   ASSERT_TRUE(r.landed);
@@ -267,6 +304,28 @@ int count_info(const FlightResult& r, msgs::InfoCode code) {
   return static_cast<int>(std::count_if(r.events.begin(), r.events.end(), [&](const auto& e) {
     return e.kind == msgs::EventKind::kInfo && e.code == code;
   }));
+}
+
+int count_fault(const FlightResult& r, msgs::EventKind kind, msgs::FaultCode fault) {
+  return static_cast<int>(std::count_if(r.events.begin(), r.events.end(), [&](const auto& e) {
+    return e.kind == kind && e.fault == fault;
+  }));
+}
+
+/// MET of the first event that `match` accepts, or -1.
+double first_event_met(const FlightResult& r,
+                       const std::function<bool(const msgs::TelemetryEvent&)>& match) {
+  for (std::size_t i = 0; i < r.events.size(); ++i) {
+    if (match(r.events[i])) {
+      return r.event_met_s[i];
+    }
+  }
+  return -1.0;
+}
+
+std::uint32_t nav_resets(const FlightComputer& fc) {
+  return element(fc.estimator().record().counts,
+                 static_cast<std::size_t>(nav::Counter::kNavResets));
 }
 
 bool visited(const FlightResult& r, FlightMode mode) {
@@ -456,8 +515,8 @@ TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
     options.wind_mps = c.wind_mps;
     options.disturbance_torque_nm = c.disturbance_torque_nm;
     Plant plant(truth, options);
-    CascadedEstimator est(vehicle, config.estimator);
-    FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
     const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu_in_hover(2.0));
     print(c.name, r);
     ASSERT_TRUE(plant.touched_down());
@@ -470,6 +529,19 @@ TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
     EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
     EXPECT_LT(plant.touchdown_tilt(), vehicle.max_touchdown_tilt_rad);
     EXPECT_LT(r.max_tilt_rad, vehicle.max_touchdown_tilt_rad);
+    // The filter's IMU hold makes it INVALID in the cycle IMU_INVALID is raised (docs/nav.md
+    // section 7.4): both faults are reported, and they make one abort and one descent.
+    const double imu_met = first_event_met(r, [](const msgs::TelemetryEvent& e) {
+      return e.kind == msgs::EventKind::kFaultRaised && e.fault == msgs::FaultCode::kImuInvalid;
+    });
+    const double nav_met = first_event_met(r, [](const msgs::TelemetryEvent& e) {
+      return e.kind == msgs::EventKind::kFaultRaised && e.fault == msgs::FaultCode::kNavInvalid;
+    });
+    EXPECT_GT(imu_met, 0.0);
+    EXPECT_DOUBLE_EQ(nav_met, imu_met);
+    EXPECT_EQ(std::count(r.modes.begin(), r.modes.end(), FlightMode::kAbort), 1);
+    EXPECT_TRUE(fc.estimator().on_backup());
+    expect_no_backup_rejections(fc);
   }
 }
 
@@ -478,8 +550,8 @@ TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
   options.noise = true;
   options.seed = 5;
   Plant plant(vehicle, options);
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   // Every second, the IMU drops out for 1 to 9 consecutive samples (always below the
   // 10-sample persistence), through ascent, hover and descent.
   const CycleHook dropouts = [](Plant& p, const FlightComputer&) {
@@ -500,12 +572,108 @@ TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
   EXPECT_LT(r.touchdown_vz_mps, 0.65);
 }
 
+/// Applies a sensor fault from `after_s` seconds into HOVER for `duration_s` (`apply` is
+/// called every cycle with whether the fault is active).
+CycleHook fault_in_hover(double after_s, double duration_s,
+                         std::function<void(Plant&, bool)> apply) {
+  return [after_s, duration_s, apply = std::move(apply), start = -1.0](
+             Plant& plant, const FlightComputer& fc) mutable {
+    if (start < 0.0 && fc.mode() == FlightMode::kHover &&
+        plant.time_s() - fc.modes().mode_entry_met_s() >= after_s) {
+      start = plant.time_s();
+    }
+    apply(plant, start >= 0.0 && plant.time_s() - start < duration_s);
+  };
+}
+
+struct SensorFaultCase {
+  const char* name;
+  Vec3 gnss_offset_m;         ///< Receiver position error while the fault is active.
+  double altimeter_offset_m;  ///< Altimeter range error while the fault is active.
+  double duration_s;
+  bool recovers;  ///< The filter is valid again before touchdown.
+  double max_abort_lateral_m;
+};
+
+// docs/icd.md section 9.1: a sensor fault that makes the filter INVALID aborts into the
+// fallback descent on the backup estimator, whose gates reject the faulty sensor, so the
+// vehicle comes down where the abort began (measured 0.01 to 0.22 m away). When the filter
+// is valid again (the transient jump) the descent continues on it, holding the position
+// where it resumed.
+TEST_F(ClosedLoop, SensorFaultsInHoverAbortOnTheGatedBackup) {
+  constexpr double kForever = std::numeric_limits<double>::infinity();
+  const std::vector<SensorFaultCase> cases{
+      {"receiver jump (15, 0, 8) m for 3 s", Vec3{15.0, 0.0, 8.0}, 0.0, 3.0, true, 1.0},
+      {"receiver jump (15, 0, 8) m, permanent", Vec3{15.0, 0.0, 8.0}, 0.0, kForever, false, 1.0},
+      {"altimeter +8 m, permanent", Vec3{}, 8.0, kForever, false, 1.0},
+  };
+  for (const SensorFaultCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 42;
+    Plant plant(vehicle, options);
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {},
+                               fault_in_hover(2.0, c.duration_s, [&c](Plant& p, bool active) {
+                                 p.set_gnss_offset(active ? c.gnss_offset_m : Vec3{});
+                                 p.set_altimeter_offset(active ? c.altimeter_offset_m : 0.0);
+                               }));
+    print(c.name, r);
+    const double cleared = first_event_met(r, [](const msgs::TelemetryEvent& e) {
+      return e.kind == msgs::EventKind::kFaultCleared && e.fault == msgs::FaultCode::kNavInvalid;
+    });
+    std::printf("  [%s] NAV_INVALID cleared at %.2f s\n", c.name, cleared);
+    const GateStats& gates = fc.estimator().backup_gates();
+    std::printf("  [%s] abort began %.2f m from where the vehicle ended; NAV_RESET events %d, "
+                "resets %u; backup rejected GNSS %u, altimeter %u\n",
+                c.name, r.abort_lateral_m, count_info(r, msgs::InfoCode::kNavReset),
+                nav_resets(fc), gates.gnss_rejected, gates.altimeter_rejected);
+    ASSERT_TRUE(plant.touched_down());
+    EXPECT_TRUE(r.aborted);
+    EXPECT_TRUE(r.landed);
+    EXPECT_EQ(std::count(r.modes.begin(), r.modes.end(), FlightMode::kAbort), 1);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kNavInvalid), 1);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kImuInvalid), 0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kImuDegraded), 0);  // not the IMU
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    expect_soft_touchdown(r);
+    EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
+    EXPECT_LT(r.max_tilt_rad, vehicle.max_touchdown_tilt_rad);
+    EXPECT_LT(r.abort_lateral_m, c.max_abort_lateral_m);
+    if (c.recovers) {
+      EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultCleared, msgs::FaultCode::kNavInvalid), 1);
+      EXPECT_FALSE(fc.estimator().on_backup());
+    }
+    // The backup rejected the faulty sensor and nothing else.
+    if (c.gnss_offset_m.x != 0.0) {
+      EXPECT_GT(gates.gnss_rejected, 0U);
+    }
+    EXPECT_EQ(gates.altimeter_rejected > 0U, c.altimeter_offset_m != 0.0);
+    // NAV_RESET (docs/icd.md section 7.1): the first reset of the INVALID episode, then at
+    // most one a second; nav_resets counts every reset.
+    double last = -kForever;
+    int events = 0;
+    for (std::size_t i = 0; i < r.events.size(); ++i) {
+      if (r.events[i].kind == msgs::EventKind::kInfo &&
+          r.events[i].code == msgs::InfoCode::kNavReset) {
+        EXPECT_GE(r.event_met_s[i] - last, 1.0 - 1e-9) << "at " << r.event_met_s[i];
+        last = r.event_met_s[i];
+        ++events;
+      }
+    }
+    EXPECT_GE(events, 1);
+    EXPECT_GT(nav_resets(fc), static_cast<std::uint32_t>(events));
+  }
+}
+
 TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {
   // The engine dies in hover: ENGINE_PRESSURE, ABORT, and a 20 m fall. fsw must not call
   // that a landing.
   Plant plant(vehicle, PlantOptions{});
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   const CycleHook engine_failure = [](Plant& p, const FlightComputer& f) {
     if (f.mode() == FlightMode::kHover && p.time_s() - f.modes().mode_entry_met_s() >= 2.0) {
       p.set_engine_failed(true);
@@ -530,8 +698,7 @@ TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {
   options.noise = true;
   options.seed = 9;
   Plant plant(vehicle, options);
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, {}, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), {}, testing::repo_site());
   for (int i = 0; i < 60'000; ++i) {
     plant.advance(fc.step(plant.sense(), plant.meta()));
   }
@@ -542,8 +709,8 @@ TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {
 
 TEST_F(ClosedLoop, MassEstimateTracksTheBurn) {
   Plant plant(vehicle, PlantOptions{});
-  CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   ASSERT_TRUE(r.landed);
   EXPECT_NEAR(fc.mass_kg(), plant.mass(), 0.5);

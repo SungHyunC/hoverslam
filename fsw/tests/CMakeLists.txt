@@ -19,6 +19,7 @@ add_executable(hs_fsw_tests
   test_linalg.cpp
   test_msgs_golden.cpp
   test_msgs_wire.cpp
+  test_nav_filter.cpp
   test_udp_transport.cpp)
 target_include_directories(hs_fsw_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hs_fsw_tests PRIVATE hs_fsw_core hs_msgs tomlplusplus::tomlplusplus GTest::gtest_main)
@@ -36,6 +37,7 @@ gtest_discover_tests(hs_fsw_alloc_test DISCOVERY_TIMEOUT 30 NO_PRETTY_TYPES)
 
 # The executable must start and exit cleanly.
 add_test(NAME hs_fsw.help COMMAND hs_fsw --help)
+add_test(NAME hs_fsw_nav_replay.help COMMAND hs_fsw_nav_replay --help)
 add_test(NAME hs_fsw.dry_run
   COMMAND hs_fsw --vehicle ${HS_REPO_ROOT}/config/vehicle.toml
                  --config ${HS_REPO_ROOT}/fsw/config/fsw.toml
@@ -47,6 +49,13 @@ set_target_properties(hs_fsw_fake_sim PROPERTIES OUTPUT_NAME hs-fsw-fake-sim)
 target_include_directories(hs_fsw_fake_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hs_fsw_fake_sim PRIVATE hs_fsw_core hs_msgs)
 hs_set_warnings(hs_fsw_fake_sim)
+
+# Sensor-fault injection between hs-sim and hs-fsw for SIL runs (see fault_relay.cpp and
+# sil_faults.py).
+add_executable(hs_fsw_fault_relay fault_relay.cpp)
+set_target_properties(hs_fsw_fault_relay PROPERTIES OUTPUT_NAME hs-fsw-fault-relay)
+target_link_libraries(hs_fsw_fault_relay PRIVATE hs_msgs)
+hs_set_warnings(hs_fsw_fault_relay)
 
 add_test(NAME hs_fsw.sil_smoke
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/sil_smoke.sh $<TARGET_FILE:hs_fsw>

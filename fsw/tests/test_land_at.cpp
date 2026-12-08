@@ -63,7 +63,6 @@ struct Rig {
   FswConfig config = testing::repo_fsw_config();
   SiteConfig site = testing::repo_site();
   std::unique_ptr<Plant> plant;
-  std::unique_ptr<CascadedEstimator> est;
   std::unique_ptr<FlightComputer> fc;
   msgs::SensorFrame frame{};
   std::vector<msgs::TelemetryEvent> events;
@@ -79,9 +78,11 @@ struct Rig {
       vehicle = *fc_vehicle;
     }
     plant = std::make_unique<Plant>(plant_vehicle.value_or(vehicle), options);
-    est = std::make_unique<CascadedEstimator>(vehicle, config.estimator);
     const std::vector<SequenceEntry> none;
-    fc = std::make_unique<FlightComputer>(vehicle, config, *est, none, site);
+    // The filter aligns on the repository's launch pad, where the plant starts, whatever
+    // `site` the flight computer is given.
+    fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle), none,
+                                          site);
     frame = plant->sense();
   }
 

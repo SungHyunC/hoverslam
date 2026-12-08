@@ -109,6 +109,10 @@ struct EstimatorConfig {
   double initial_position_sigma_m = 2.0;    ///< Kalman initial 1-sigma position.
   double initial_velocity_sigma_mps = 0.5;  ///< Kalman initial 1-sigma velocity.
   double altimeter_min_cos_tilt = 0.8;      ///< Ignore the altimeter beyond this tilt.
+  /// Innovation gates, applied in cycles with a usable IMU sample: chi-square limit on a GNSS
+  /// position fix (3 degrees of freedom) and on an altimeter sample (1).
+  double gnss_gate_chi2 = 50.0;
+  double altimeter_gate_chi2 = 100.0;
 };
 
 /// Attitude controller ([attitude]): PD on tilt error with rate damping.

@@ -1,6 +1,7 @@
 #include "hoverslam/app.hpp"
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
@@ -20,7 +21,10 @@
 #include "hoverslam/executive.hpp"
 #include "hoverslam/exit_code.hpp"
 #include "hoverslam/flight_computer.hpp"
+#include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/nav_estimator.hpp"
 #include "hoverslam/transport.hpp"
 #include "hoverslam/udp_transport.hpp"
 
@@ -89,6 +93,23 @@ void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode cod
       << ", decode errors " << c.decode_errors << ", duplicate frames " << c.duplicate_frames
       << ", stale " << c.stale_frames << ", gaps " << c.lockstep_gaps << ", events dropped "
       << fc.events().dropped() << '\n';
+  // Navigation (docs/fsw/README.md, Estimation): the filter's own step time and the backup
+  // estimator's gate rejections.
+  const NavEstimator& estimator = fc.estimator();
+  const CycleStats& f = estimator.filter_time();
+  const CycleStats& fg = estimator.filter_gnss_time();
+  const GateStats& g = estimator.backup_gates();
+  out << "  nav filter step mean " << f.mean_us() << " us, p99 <= " << f.percentile_us(0.99)
+      << " us, max " << CycleStats::to_us(f.max_ns()) << " us, final status "
+      << msgs::to_string(estimator.status()) << ", resets "
+      << element(estimator.record().counts, static_cast<std::size_t>(nav::Counter::kNavResets))
+      << '\n'
+      << "  nav filter step with a GNSS update (" << fg.count() << " of " << f.count()
+      << "): mean " << fg.mean_us() << " us, p99 <= " << fg.percentile_us(0.99) << " us, max "
+      << CycleStats::to_us(fg.max_ns()) << " us\n"
+      << "  backup gates rejected GNSS " << g.gnss_rejected << " of " << g.gnss_tested
+      << " (max d2 " << g.gnss_max_d2 << "), altimeter " << g.altimeter_rejected << " of "
+      << g.altimeter_tested << " (max d2 " << g.altimeter_max_d2 << ")\n";
 }
 
 }  // namespace
@@ -160,14 +181,18 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: " << *error << '\n';
     return ExitCode::kUsage;
   }
-  // The stage-2 filter does not fly yet; the file is checked now so that a fixed lag too short
-  // for the GNSS latency bound fails at startup (docs/nav.md section 9.2).
+  // The navigation filter's tuning (docs/nav.md section 9), checked at startup.
   const std::string nav_path =
       opt.nav_path.empty()
           ? (std::filesystem::path(opt.vehicle_path).parent_path() / "nav.toml").string()
           : opt.nav_path;
   NavConfig nav;
   if (auto error = load_nav_config(nav_path, nav); error.has_value()) {
+    err << "hs-fsw: " << *error << '\n';
+    return ExitCode::kUsage;
+  }
+  nav::Params nav_params;
+  if (auto error = nav::make_params(vehicle, site, nav, nav_params); error.has_value()) {
     err << "hs-fsw: " << *error << '\n';
     return ExitCode::kUsage;
   }
@@ -208,9 +233,9 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: " << error << '\n';
     return ExitCode::kError;
   }
-  CascadedEstimator estimator(vehicle, config.estimator);
-  // Large fixed-size state lives on the heap, allocated once at init.
-  const auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, site);
+  // Large fixed-size state (the filter's epoch buffer among it) lives on the heap, allocated
+  // once at init.
+  const auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence, site);
   const SteadyClock clock;
   const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
   out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;

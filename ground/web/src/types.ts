@@ -60,6 +60,8 @@ export interface StateMsg extends Header {
   altitude_m: number;
   /** Estimated CoM position (not the altitude). */
   position_m: [number, number, number];
+  /** Estimated base-center position (the point that touches down), ENU. */
+  base_position_m: [number, number, number];
   velocity_mps: [number, number, number];
   attitude_q: [number, number, number, number];
   attitude: Attitude;
@@ -75,9 +77,9 @@ export interface StateMsg extends Header {
   overruns: number;
   last_cmd_seq: number;
   events_dropped: number;
-  /** Navigation filter status and health (docs/nav.md). Not shown yet. */
+  /** Navigation filter status and health (docs/nav.md). */
   nav: NavView;
-  /** Guidance status (docs/icd.md section 7). Not shown yet. */
+  /** Guidance status (docs/icd.md section 7). */
   guidance: GuidanceView;
 }
 
@@ -105,8 +107,8 @@ export interface GuidanceView {
   status: string;
   plan_id: number;
   time_to_go_s: number;
-  /** East/north of the predicted touchdown point, or null if not valid. */
-  predicted_touchdown_m: [number, number] | null;
+  /** East/north of the predicted touchdown point; absent when not valid. */
+  predicted_touchdown_m?: [number, number];
 }
 
 /** Kind-specific fields are present only for the kinds they belong to. */
@@ -139,6 +141,7 @@ export interface TruthMsg extends Header {
   type: "truth";
   altitude_m: number;
   position_m: [number, number, number];
+  base_position_m: [number, number, number];
   velocity_mps: [number, number, number];
   attitude: Attitude;
   thrust_n: number;
@@ -151,7 +154,24 @@ export interface UplinkMsg extends Header {
   opcode: string;
 }
 
-/** A divert plan (GuidancePlan, docs/icd.md section 7). Not shown yet. */
+/** Navigation estimate minus truth (hs-ground naverr), one per state with truth. */
+export interface NavErrorMsg extends Header {
+  type: "nav_error";
+  nav_status: string;
+  mode: string;
+  /** Estimate minus truth, E N U, m. */
+  position_m: [number, number, number];
+  velocity_mps: [number, number, number];
+  /** Log(q_true^-1 q_est), body x y z, rad. */
+  attitude_rad: [number, number, number];
+  /** Filter 1-sigma; null where fsw does not provide it (0 on the wire). */
+  position_sigma_m: [number | null, number | null, number | null];
+  velocity_sigma_mps: [number | null, number | null, number | null];
+  attitude_sigma_rad: [number | null, number | null, number | null];
+  truth_offset_ticks: number;
+}
+
+/** A divert plan (GuidancePlan, docs/icd.md section 7): base-center positions. */
 export interface PlanMsg extends Header {
   type: "plan";
   plan_id: number;
@@ -230,6 +250,8 @@ export interface CommandRecord {
   nack_reason: string | null;
   ack_met_s: number | null;
   confirmed_by_telemetry: boolean;
+  /** LAND_AT pad id (0 for other opcodes). */
+  pad_id?: number;
 }
 
 export interface CommandMsg extends CommandRecord {
@@ -249,6 +271,20 @@ export interface HelloMsg {
   schema_hash: string;
   protocol_version: number;
   recording: string | null;
+  site: SiteInfo;
+}
+
+export interface PadInfo {
+  id: number;
+  name: string;
+  position_m: [number, number, number];
+  landing_zone_radius_m: number;
+}
+
+export interface SiteInfo {
+  name: string;
+  launch_pad_id: number;
+  pads: PadInfo[];
 }
 
 export type ServerMsg =
@@ -258,6 +294,7 @@ export type ServerMsg =
   | TruthMsg
   | UplinkMsg
   | PlanMsg
+  | NavErrorMsg
   | LinkMsg
   | StatsMsg
   | CommandMsg
@@ -265,7 +302,8 @@ export type ServerMsg =
 
 export interface CommandRequest {
   type: "command";
-  opcode: "NOOP" | "ARM" | "DISARM" | "LAUNCH" | "ABORT";
+  opcode: "NOOP" | "ARM" | "DISARM" | "LAUNCH" | "ABORT" | "LAND_AT";
   target_altitude_m?: number;
   hover_duration_s?: number;
+  pad_id?: number;
 }

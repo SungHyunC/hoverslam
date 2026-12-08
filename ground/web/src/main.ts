@@ -1,14 +1,17 @@
 // hoverslam ground-station dashboard: live plots, flight mode, events, link
-// statistics and the command panel, fed by hs-ground over WebSocket.
+// statistics, the divert map, the navigation views and the command panel,
+// fed by hs-ground over WebSocket.
 
 import "./style.css";
 
 import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
+import { DivertMap } from "./map";
+import { NavPanel } from "./navview";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
 import { MetClock } from "./metclock";
 import { Series } from "./series";
-import { isKnownMode, modeColor, severityClass } from "./names";
+import { MODE_COLORS, isKnownMode, modeColor, severityClass } from "./names";
 import { ModeTimeline } from "./timeline";
 import type {
   CommandMsg,
@@ -18,6 +21,7 @@ import type {
   FlightMode,
   HelloMsg,
   LinkState,
+  PadInfo,
   ServerMsg,
   StateMsg,
   StatsMsg,
@@ -115,6 +119,12 @@ const charts = {
   ),
 };
 const timeline = new ModeTimeline($("timeline") as HTMLCanvasElement);
+$("timeline-legend").innerHTML = Object.entries(MODE_COLORS)
+  .map(([m, c]) => `<span><b style="background:${c}"></b>${m}</span>`)
+  .join("");
+const map = new DivertMap($("map") as HTMLCanvasElement, $("map-legend"));
+const nav = new NavPanel();
+let pads: PadInfo[] = [];
 const attCanvas = $("att-indicator") as HTMLCanvasElement;
 drawAttitude(attCanvas, 0, 0, [0, 0]);
 timeline.draw();
@@ -130,6 +140,8 @@ function clearCharts(): void {
   truthZ = NaN;
   truthVz = NaN;
   timeline.clear();
+  map.clearTracks();
+  nav.clear();
 }
 
 function resetData(): void {
@@ -145,6 +157,19 @@ function resetData(): void {
 function onHello(m: HelloMsg): void {
   resetData();
   stationMode = m.mode;
+  pads = m.site?.pads ?? [];
+  map.pads = pads;
+  map.launchPadId = m.site?.launch_pad_id ?? 0;
+  map.touch();
+  const sel = $("pad") as HTMLSelectElement;
+  const keep = sel.value;
+  sel.innerHTML = pads
+    .filter((p) => p.id !== map.launchPadId)
+    .concat(pads.filter((p) => p.id === map.launchPadId))
+    .map((p) => `<option value="${p.id}">${esc(p.name)} #${p.id} (E ${p.position_m[0]}, N ${p.position_m[1]})</option>`)
+    .join("");
+  if (keep && pads.some((p) => String(p.id) === keep)) sel.value = keep;
+  $("map-info").textContent = m.site ? `site ${m.site.name}` : "";
   const label = m.mode === "replay" ? `replay` : m.mode;
   setBadge("station-mode", label, m.mode === "live" ? "ok" : "warn");
   $("station-mode").title = `${m.recording ?? "not recording"}\nschema ${m.schema_hash}`;
@@ -164,6 +189,13 @@ function onState(s: StateMsg): void {
   attSeries.push([t, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.attitude.tilt_deg]);
   thrSeries.push([t, s.throttle, s.gimbal_deg[0], s.gimbal_deg[1]]);
   timeline.add(s.mode, t);
+  map.nav.push(s.base_position_m[0], s.base_position_m[1]);
+  map.targetPadId = s.guidance.target_pad_id;
+  map.predicted = s.guidance.predicted_touchdown_m ?? null;
+  map.navInvalid = s.nav.status === "INVALID";
+  if (s.guidance.plan_id === 0) map.plan = null;
+  map.touch();
+  nav.onState(s);
 }
 
 function renderState(): void {
@@ -182,6 +214,10 @@ function renderState(): void {
   $("ro-mass").textContent = `${fmt(s.mass_kg, 1)} kg`;
   $("ro-exec").textContent = `${s.exec_time_last_us} / ${s.exec_time_max_us} µs`;
   $("faults").textContent = s.faults.join(" ");
+  const g = s.guidance;
+  const pad = pads.find((p) => p.id === g.target_pad_id);
+  $("ro-target").textContent = g.target_pad_id ? `${pad ? pad.name : "pad"} #${g.target_pad_id} ${g.status}` : "-";
+  $("ro-tgo").textContent = g.target_pad_id && g.status !== "NONE" ? `${fmt(g.time_to_go_s, 1)} s` : "-";
   drawAttitude(attCanvas, s.attitude.tilt_x_deg, s.attitude.tilt_y_deg, s.gimbal_deg);
   updateButtons();
 }
@@ -260,7 +296,13 @@ function renderCommands(): void {
   const list = [...commands.values()].sort((a, b) => b.cmd_seq - a.cmd_seq);
   body.innerHTML = list
     .map((c) => {
-      const args = c.opcode === "LAUNCH" ? `${c.target_altitude_m} m, ${c.hover_duration_s} s` : "";
+      const padName = pads.find((p) => p.id === c.pad_id)?.name;
+      const args =
+        c.opcode === "LAUNCH"
+          ? `${c.target_altitude_m} m, ${c.hover_duration_s} s`
+          : c.opcode === "LAND_AT"
+            ? `pad ${padName ? `${esc(padName)} ` : ""}#${c.pad_id ?? "?"}`
+            : "";
       const lat = c.latency_ms == null ? "" : `${c.latency_ms.toFixed(1)} ms`;
       let detail = c.nack_reason ?? "";
       if (c.status === "TIMED_OUT") {
@@ -287,6 +329,7 @@ const VALID_IN: Record<CommandRequest["opcode"], FlightMode[]> = {
   DISARM: ["ARMED"],
   LAUNCH: ["ARMED"],
   ABORT: ["ASCENT", "HOVER", "DESCENT", "DIVERT", "TERMINAL_DESCENT"],
+  LAND_AT: ["ASCENT", "HOVER"],
 };
 
 let conn: Connection;
@@ -314,6 +357,14 @@ function sendCommand(op: CommandRequest["opcode"]): void {
   if (op === "LAUNCH") {
     req.target_altitude_m = Number(($("target") as HTMLInputElement).value);
     req.hover_duration_s = Number(($("hover") as HTMLInputElement).value);
+  }
+  if (op === "LAND_AT") {
+    const id = Number(($("pad") as HTMLSelectElement).value);
+    if (!(id >= 1 && id <= 255)) {
+      setCmdMsg("LAND_AT: pick a pad (the site file has none?)", true);
+      return;
+    }
+    req.pad_id = id;
   }
   if (!conn.send(req)) setCmdMsg("not connected", true);
 }
@@ -358,6 +409,16 @@ function onMessage(m: ServerMsg): void {
     case "truth":
       truthZ = m.altitude_m;
       truthVz = m.velocity_mps[2];
+      map.truth.push(m.base_position_m[0], m.base_position_m[1]);
+      map.touch();
+      break;
+    case "plan":
+      if (!map.plan || m.plan_id >= map.plan.plan_id || m.met_s < map.plan.met_s - 1) map.plan = m;
+      map.touch();
+      break;
+    case "nav_error":
+      nav.onNavError(m);
+      dirty = true;
       break;
     case "event":
       onEvent(m);
@@ -381,7 +442,6 @@ function onMessage(m: ServerMsg): void {
       setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
       break;
     case "uplink":
-    case "plan":
       break;
   }
 }
@@ -407,7 +467,9 @@ function frame(): void {
     for (const c of Object.values(charts)) c.plot.setScale("x", range);
     renderState();
     timeline.draw();
+    nav.frame(range);
   }
+  map.draw();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

@@ -9,7 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <span>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -71,13 +74,15 @@ struct DivertRun {
 };
 
 DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
-                     const VehicleConfig& plant_vehicle) {
+                     const VehicleConfig& plant_vehicle,
+                     const std::optional<DivertConfig>& divert_cfg = std::nullopt) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   auto plant = std::make_unique<Plant>(plant_vehicle, options);
   auto est = std::make_unique<CascadedEstimator>(vehicle, config.estimator);
   const std::vector<SequenceEntry> no_sequence;
-  auto fc = std::make_unique<FlightComputer>(vehicle, config, *est, no_sequence);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, *est, no_sequence, testing::repo_site());
 
   // --- Stage 1: ARM, LAUNCH to 20 m with a long hover, fly until 3 s into HOVER. ---
   msgs::Command arm{};
@@ -113,7 +118,7 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
 
   // --- Stage 2: divert, with the flight computer's estimator and mass model. ---
   AttitudeConfig att_cfg = config.attitude;
-  const DivertConfig dcfg = divert_config(vehicle);
+  const DivertConfig dcfg = divert_cfg.value_or(divert_config(vehicle));
   TrackerConfig tcfg;
   att_cfg.max_tilt_cmd_rad = tcfg.max_tilt_rad;
   AttitudeController attitude(att_cfg, vehicle);
@@ -261,6 +266,72 @@ TEST(GuidanceTracking, DiagonalDivertWithThrustAndIspDispersion) {
   const DivertRun r = fly_divert(o, Vec3{-35.0, 35.0, 0.0}, v);
   print("diagonal, thrust -3%, Isp -2%, wind", r);
   expect_good_divert(r);
+}
+
+// --- Why the tracker workarounds are there (docs/fsw/guidance.md, "Tracking") -------------
+// Each test flies the two scenarios below with one workaround removed and compares with the
+// configuration fsw flies. The numbers quoted in the doc are printed by these tests.
+
+struct Pair {
+  DivertRun a;  ///< 50 m east, noise and a 3.6 m/s wind against the divert.
+  DivertRun b;  ///< Diagonal, noise-free.
+};
+
+Pair fly_pair(const char* name, const DivertConfig& c) {
+  const VehicleConfig v = testing::repo_vehicle();
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 7;
+  o.wind_mps = Vec3{-3.0, 2.0, 0.0};
+  Pair p{fly_divert(o, Vec3{50.0, 0.0, 0.0}, v, c),
+         fly_divert(PlantOptions{}, Vec3{-35.0, 35.0, 0.0}, v, c)};
+  print(name, p.a);
+  print(name, p.b);
+  return p;
+}
+
+TEST(GuidanceTracking, WithoutTheJerkLimitThePlanCannotBeFollowed) {
+  const VehicleConfig v = testing::repo_vehicle();
+  const Pair base = fly_pair("fsw", divert_config(v));
+  DivertConfig c = divert_config(v);
+  c.limits.max_lateral_jerk_mps3 = 1000.0;  // effectively none
+  const Pair off = fly_pair("no jerk limit", c);
+  for (const auto& [b, o] : {std::pair{base.a, off.a}, std::pair{base.b, off.b}}) {
+    // The plan swings the thrust faster than the attitude loop can turn the vehicle: the
+    // tracking error more than doubles and the vehicle arrives still moving.
+    EXPECT_GT(o.max_tracking_error_m, 2.0 * b.max_tracking_error_m);
+    EXPECT_GT(o.arrival_speed_mps, 3.0 * b.arrival_speed_mps);
+  }
+}
+
+TEST(GuidanceTracking, WithoutTheThrustLeadTheVehicleOvershootsTheGate) {
+  const VehicleConfig v = testing::repo_vehicle();
+  const Pair base = fly_pair("fsw", divert_config(v));
+  DivertConfig c = divert_config(v);
+  c.thrust_lead_s = 0.0;
+  const Pair off = fly_pair("no thrust lead", c);
+  for (const auto& [b, o] : {std::pair{base.a, off.a}, std::pair{base.b, off.b}}) {
+    // The braking tilt comes late: the vehicle reaches the gate still moving and overshoots.
+    EXPECT_GT(o.arrival_speed_mps, 3.0 * b.arrival_speed_mps);
+    EXPECT_GT(o.hold_error_max_m, 1.5 * b.hold_error_max_m);
+  }
+}
+
+TEST(GuidanceTracking, ThePlanNeedsTiltMarginBelowTheTracker) {
+  const VehicleConfig v = testing::repo_vehicle();
+  const Pair base = fly_pair("fsw (plan 10 deg)", divert_config(v));
+  DivertConfig c = divert_config(v);
+  c.limits.max_tilt_rad = 12.0 * M_PI / 180.0;
+  const Pair p12 = fly_pair("plan 12 deg", c);
+  c.limits.max_tilt_rad = 16.0 * M_PI / 180.0;  // the tracker's own limit: no margin
+  const Pair p16 = fly_pair("plan 16 deg", c);
+  for (const auto& [b, o12, o16] :
+       {std::tuple{base.a, p12.a, p16.a}, std::tuple{base.b, p12.b, p16.b}}) {
+    EXPECT_LT(b.max_tilt_rad, 15.0 * M_PI / 180.0);
+    EXPECT_GT(o12.max_tracking_error_m, 1.2 * b.max_tracking_error_m);
+    EXPECT_GT(o16.max_tracking_error_m, 2.0 * b.max_tracking_error_m);
+    EXPECT_GT(o16.max_tilt_rad, 17.0 * M_PI / 180.0);  // expect_good_divert's bound
+  }
 }
 
 }  // namespace

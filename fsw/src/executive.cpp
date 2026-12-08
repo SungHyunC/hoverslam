@@ -249,7 +249,21 @@ void Executive::on_sensor_frame(std::span<const std::uint8_t> datagram) noexcept
   if (divider_ != 0 && (meta.tick / divider_) % 2 == 0) {
     send_state();  // 50 Hz: every second fsw cycle (docs/icd.md, section 7).
   }
+  if (divider_ != 0 && (meta.tick / divider_) % kPlanPeriodCycles == kPlanPhaseCycles) {
+    send_plan();  // 2 Hz while a plan exists (docs/icd.md, section 7).
+  }
   send_events(EventQueue::kMaxPerCycle);
+}
+
+void Executive::send_plan() noexcept {
+  msgs::GuidancePlan plan{};
+  if (!fc_->guidance_plan(plan)) {
+    return;
+  }
+  msgs::GuidancePlan::Buffer buf{};
+  msgs::encode_into(plan, out_meta(seq_plan_), buf);
+  transport_->send_to_ground(buf);
+  ++counters_.plans_sent;
 }
 
 void Executive::send_state() noexcept {
@@ -304,7 +318,17 @@ void Executive::on_sim_shutdown(std::span<const std::uint8_t> datagram) noexcept
 void Executive::on_command(std::span<const std::uint8_t> datagram) noexcept {
   msgs::Command cmd{};
   msgs::PacketMeta meta{};
-  if (msgs::decode(datagram, cmd, meta) != msgs::DecodeError::kOk) {
+  const msgs::DecodeError error = msgs::decode(datagram, cmd, meta);
+  if (error == msgs::DecodeError::kBadEnum) {
+    // Framing and CRC are good and the opcode is Command's only enum: an opcode this build
+    // does not define (docs/icd.md section 8.2). Nack it from the raw bytes.
+    ++counters_.unknown_opcodes;
+    const auto seq = msgs::wire::get<std::uint32_t>(datagram, msgs::kHeaderSize + 0);
+    const auto opcode = msgs::wire::get<std::uint8_t>(datagram, msgs::kHeaderSize + 4);
+    fc_->nack_unknown_opcode(seq, opcode);
+    return;
+  }
+  if (error != msgs::DecodeError::kOk) {
     ++counters_.decode_errors;  // Untrusted sequence number: drop without a nack (8.2).
     return;
   }

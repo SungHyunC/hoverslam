@@ -54,7 +54,8 @@ void EventQueue::fault(msgs::FaultCode code, bool raised, msgs::Severity severit
 }
 
 void EventQueue::command_result(std::uint32_t cmd_seq, msgs::CommandOpcode opcode,
-                                msgs::CommandSource source, msgs::NackReason reason) noexcept {
+                                msgs::CommandSource source, msgs::NackReason reason,
+                                float value) noexcept {
   msgs::TelemetryEvent e{};
   const bool ack = reason == msgs::NackReason::kNone;
   e.kind = ack ? msgs::EventKind::kCmdAck : msgs::EventKind::kCmdNack;
@@ -63,6 +64,7 @@ void EventQueue::command_result(std::uint32_t cmd_seq, msgs::CommandOpcode opcod
   e.cmd_opcode = opcode;
   e.cmd_source = source;
   e.nack_reason = reason;
+  e.value = value;
   push(e);
 }
 

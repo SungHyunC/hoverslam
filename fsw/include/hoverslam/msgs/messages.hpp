@@ -17,7 +17,7 @@ namespace hoverslam::msgs {
 /// meta.protocol_version of interface/messages.toml.
 inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0x68A0C587C266C1A8ULL;
+inline constexpr std::uint64_t kSchemaHash = 0xE7747B9D1F59A20BULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -116,7 +116,8 @@ enum class NackReason : std::uint8_t {
   kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it yet.
   kUnknownPad = 7,  ///< LAND_AT: pad_id is not a pad of config/site.toml.
   kTargetUnreachable = 8,  ///< LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
-  kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID).
+  kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad.
+  kFaultActive = 10,  ///< LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
 };
 
 /// True if `value` is a defined NackReason enumerator.
@@ -132,6 +133,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kUnknownPad:
     case NackReason::kTargetUnreachable:
     case NackReason::kNavNotReady:
+    case NackReason::kFaultActive:
       return true;
   }
   return false;
@@ -150,6 +152,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kUnknownPad: return "UNKNOWN_PAD";
     case NackReason::kTargetUnreachable: return "TARGET_UNREACHABLE";
     case NackReason::kNavNotReady: return "NAV_NOT_READY";
+    case NackReason::kFaultActive: return "FAULT_ACTIVE";
   }
   return "UNKNOWN";
 }

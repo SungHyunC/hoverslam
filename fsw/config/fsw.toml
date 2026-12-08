@@ -65,3 +65,21 @@ altimeter_check_below_m = 80.0  # [m] ALTIMETER_INVALID is only checked below th
 altimeter_persist_s = 0.5       # [s]
 imu_persist_cycles = 10         # [-] consecutive unusable IMU samples (100 ms) before IMU_INVALID;
                                 #     shorter dropouts coast with the gimbal centred
+
+[divert]                        # LAND_AT guidance (docs/fsw/guidance.md)
+gate_height_m = 8.0             # [m] terminal gate: base height above the target pad
+gate_radius_m = 1.0             # [m] DIVERT -> TERMINAL_DESCENT within this of the gate...
+gate_speed_mps = 0.5            # [m/s] ...and slower than this
+gate_timeout_s = 10.0           # [s] gate not captured this long after the plan ends: abandon
+plan_throttle_min = 0.45        # [-] thrust band of the plan (fraction of max thrust); the
+plan_throttle_max = 0.85        #     rest is the tracker's margin
+plan_max_tilt_rad = 0.17453292519943295  # [rad] 10 deg: thrust tilt of the plan
+glide_slope_rad = 0.17453292519943295    # [rad] 10 deg: minimum elevation above the gate
+max_lateral_jerk_mps3 = 2.0     # [m/s^3] rate limit of the planned horizontal thrust
+thrust_lead_s = 0.7             # [s] horizontal feedforward lead (attitude-loop lag)
+tracker_max_tilt_rad = 0.28     # [rad] ~16 deg: tilt the tracker may command
+units_per_cycle = 4             # [-] planner work units per cycle while flying a plan
+first_plan_units_per_cycle = 12 # [-] planner work units per cycle while holding the hover
+replan_period_s = 2.0           # [s] time between re-plans
+launch_pad_margin_m = 1.0       # [m] LAUNCH needs the position estimate within a pad's
+                                #     landing-zone radius plus this (docs/icd.md 8.1)

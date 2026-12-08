@@ -82,7 +82,8 @@ variants = [
   { name = "NOT_IMPLEMENTED", value = 6, doc = "The opcode is defined but this fsw build does not execute it yet." },
   { name = "UNKNOWN_PAD", value = 7, doc = "LAND_AT: pad_id is not a pad of config/site.toml." },
   { name = "TARGET_UNREACHABLE", value = 8, doc = "LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits)." },
-  { name = "NAV_NOT_READY", value = 9, doc = "LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID)." },
+  { name = "NAV_NOT_READY", value = 9, doc = "LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad." },
+  { name = "FAULT_ACTIVE", value = 10, doc = "LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults." },
 ]
 
 [[enum]]

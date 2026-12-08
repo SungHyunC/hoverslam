@@ -14,7 +14,8 @@
 //             infeasible re-plan is reported and the active plan is kept.
 //   arrived   past the end of the plan: the reference holds the plan's terminal point.
 //
-// Each update() does at most units_per_cycle units of planner work.
+// Each update() does at most units_per_cycle units of planner work (first_plan_units_per_cycle
+// while the first plan is computed).
 
 #include <cstdint>
 
@@ -28,7 +29,10 @@ struct DivertConfig {
   PdgLimits limits;
   PdgWeights weights;
   PdgSearchSettings search;
-  int units_per_cycle = 4;               ///< Planner work per control cycle.
+  int units_per_cycle = 4;  ///< Planner work per control cycle (re-plans).
+  /// Planner work per cycle for the first plan, while the vehicle holds its hover and
+  /// nothing else is being flown (0: same as units_per_cycle).
+  int first_plan_units_per_cycle = 0;
   double cycle_s = 0.01;                 ///< Control period (sizes the planning latency).
   double replan_period_s = 2.0;          ///< Time between re-plans.
   double replan_min_time_to_go_s = 3.0;  ///< No re-plan with less time than this left.
@@ -81,6 +85,11 @@ class DivertGuidance {
   /// Re-plans requested, accepted and rejected since begin().
   [[nodiscard]] int replans() const noexcept { return replans_; }
   [[nodiscard]] int replans_rejected() const noexcept { return replans_rejected_; }
+  /// The last plan the planner completed (feasible or not) since begin(); nullptr before the
+  /// first one. Its `feasible`, `converged` and `reasons` give the latest solve's outcome.
+  [[nodiscard]] const PdgPlan* last_completed() const noexcept {
+    return has_completed_ ? &planner_.plan() : nullptr;
+  }
 
  private:
   void schedule_replan(double now_s, const Vec3& position_m, const Vec3& velocity_mps,
@@ -98,6 +107,7 @@ class DivertGuidance {
   bool has_active_ = false;
   bool has_pending_ = false;
   bool replanning_ = false;
+  bool has_completed_ = false;
   double next_replan_s_ = 0.0;
   int replans_ = 0;
   int replans_rejected_ = 0;

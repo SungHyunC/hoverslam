@@ -14,6 +14,7 @@ add_executable(hs_fsw_tests
   test_guidance_socp.cpp
   test_guidance_pdg.cpp
   test_guidance_tracking.cpp
+  test_land_at.cpp
   test_linalg.cpp
   test_msgs_golden.cpp
   test_msgs_wire.cpp

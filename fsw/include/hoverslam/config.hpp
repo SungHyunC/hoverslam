@@ -171,6 +171,28 @@ struct FaultConfig {
   int imu_persist_cycles = 10;
 };
 
+/// LAND_AT guidance ([divert]; docs/fsw/guidance.md). The plan keeps margin for the tracker:
+/// a narrower throttle band and a smaller tilt than the vehicle allows.
+struct DivertSettings {
+  double gate_height_m = 8.0;       ///< Base height of the terminal gate above the pad.
+  double gate_radius_m = 1.0;       ///< DIVERT -> TERMINAL_DESCENT within this horizontally...
+  double gate_speed_mps = 0.5;      ///< ...and slower than this,
+  double gate_timeout_s = 10.0;     ///< ...within this long of the plan's end (else abandon).
+  double plan_throttle_min = 0.45;  ///< Thrust band of the plan, fraction of max_thrust_n.
+  double plan_throttle_max = 0.85;
+  double plan_max_tilt_rad = 0.17453292519943295;  ///< 10 deg.
+  double glide_slope_rad = 0.17453292519943295;    ///< 10 deg above the gate.
+  double max_lateral_jerk_mps3 = 2.0;              ///< Rate limit of the planned horizontal thrust.
+  double thrust_lead_s = 0.7;                      ///< Horizontal feedforward lead.
+  double tracker_max_tilt_rad = 0.28;              ///< Tilt the tracker may command (~16 deg).
+  int units_per_cycle = 4;                         ///< Planner work per cycle while flying a plan.
+  int first_plan_units_per_cycle = 12;  ///< Planner work per cycle while holding the hover.
+  double replan_period_s = 2.0;
+  /// LAUNCH is refused (NAV_NOT_READY) unless the horizontal position estimate is within a
+  /// pad's landing-zone radius plus this margin of the pad centre (docs/icd.md 8.1).
+  double launch_pad_margin_m = 1.0;
+};
+
 /// Mirror of fsw/config/fsw.toml.
 struct FswConfig {
   ExecutiveConfig executive;
@@ -181,6 +203,7 @@ struct FswConfig {
   GuidanceConfig guidance;
   TouchdownConfig touchdown;
   FaultConfig faults;
+  DivertSettings divert;
 };
 
 /// One landing pad of config/site.toml (docs/icd.md section 11).
@@ -266,13 +289,11 @@ inline constexpr std::int64_t kNavFramePeriodUs = 10000;
 /// Loads config/nav.toml strictly and applies the checks of docs/nav.md section 9.2,
 /// the same as crates/hs-navcfg and tools/nav: among them (lag_frames - 1) x
 /// kNavFramePeriodUs >= max_gnss_latency_s. Returns an error message on failure.
-[[nodiscard]] std::optional<std::string> load_nav_config(const std::string& path,
-                                                         NavConfig& out);
+[[nodiscard]] std::optional<std::string> load_nav_config(const std::string& path, NavConfig& out);
 
 /// Loads and validates config/site.toml with the same checks as crates/hs-site
 /// (docs/icd.md section 11.2). Returns an error message on failure.
-[[nodiscard]] std::optional<std::string> load_site_config(const std::string& path,
-                                                          SiteConfig& out);
+[[nodiscard]] std::optional<std::string> load_site_config(const std::string& path, SiteConfig& out);
 
 /// Loads and validates config/vehicle.toml. Returns an error message on failure.
 [[nodiscard]] std::optional<std::string> load_vehicle_config(const std::string& path,

@@ -56,6 +56,7 @@ add_library(hs_fsw_core STATIC
   src/flight_mode_machine.cpp
   src/guidance.cpp
   src/guidance/divert.cpp
+  src/guidance/land_at.cpp
   src/guidance/pdg.cpp
   src/guidance/pdg_planner.cpp
   src/guidance/tracker.cpp

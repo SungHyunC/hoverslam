@@ -22,48 +22,54 @@ void FlightModeMachine::complete_boot(double met_s, EventQueue& events) noexcept
   }
 }
 
+bool FlightModeMachine::valid_in_mode(msgs::CommandOpcode opcode) const noexcept {
+  switch (opcode) {
+    case msgs::CommandOpcode::kNoop:
+      return true;
+    case msgs::CommandOpcode::kArm:
+      return mode_ == FlightMode::kIdle;
+    case msgs::CommandOpcode::kDisarm:
+    case msgs::CommandOpcode::kLaunch:
+      return mode_ == FlightMode::kArmed;
+    case msgs::CommandOpcode::kAbort:
+      return mode_ == FlightMode::kAscent || mode_ == FlightMode::kHover ||
+             mode_ == FlightMode::kDescent || mode_ == FlightMode::kDivert ||
+             mode_ == FlightMode::kTerminalDescent;
+    case msgs::CommandOpcode::kLandAt:
+      return mode_ == FlightMode::kAscent || mode_ == FlightMode::kHover;
+  }
+  return false;  // Unreachable: decode rejects undefined opcodes.
+}
+
 NackReason FlightModeMachine::execute(const msgs::Command& cmd, double met_s,
                                       EventQueue& events) noexcept {
+  if (!valid_in_mode(cmd.opcode)) {
+    return NackReason::kInvalidInMode;
+  }
   switch (cmd.opcode) {
     case msgs::CommandOpcode::kNoop:
-      return NackReason::kNone;
+      break;
     case msgs::CommandOpcode::kArm:
-      if (mode_ != FlightMode::kIdle) {
-        return NackReason::kInvalidInMode;
-      }
       transition(FlightMode::kArmed, met_s, events);
-      return NackReason::kNone;
+      break;
     case msgs::CommandOpcode::kDisarm:
-      if (mode_ != FlightMode::kArmed) {
-        return NackReason::kInvalidInMode;
-      }
       transition(FlightMode::kIdle, met_s, events);
-      return NackReason::kNone;
+      break;
     case msgs::CommandOpcode::kLaunch:
-      if (mode_ != FlightMode::kArmed) {
-        return NackReason::kInvalidInMode;
-      }
       target_altitude_m_ = static_cast<double>(cmd.target_altitude_m);
       hover_duration_s_ = static_cast<double>(cmd.hover_duration_s);
       transition(FlightMode::kAscent, met_s, events);
-      return NackReason::kNone;
+      break;
     case msgs::CommandOpcode::kAbort:
-      if (mode_ != FlightMode::kAscent && mode_ != FlightMode::kHover &&
-          mode_ != FlightMode::kDescent && mode_ != FlightMode::kDivert &&
-          mode_ != FlightMode::kTerminalDescent) {
-        return NackReason::kInvalidInMode;
-      }
       transition(FlightMode::kAbort, met_s, events);
-      return NackReason::kNone;
+      break;
     case msgs::CommandOpcode::kLandAt:
-      // Valid in ASCENT and HOVER (docs/icd.md section 9). Stage-2 stub: the arguments and
-      // the mode are checked, then the divert is refused until guidance implements it.
-      if (mode_ != FlightMode::kAscent && mode_ != FlightMode::kHover) {
-        return NackReason::kInvalidInMode;
-      }
-      return NackReason::kNotImplemented;
+      // The climb or hover and its timer end here (docs/icd.md section 9); the pad, nav and
+      // reachability checks are the flight computer's, before this call.
+      transition(FlightMode::kDivert, met_s, events);
+      break;
   }
-  return NackReason::kInvalidInMode;  // Unreachable: decode rejects undefined opcodes.
+  return NackReason::kNone;
 }
 
 void FlightModeMachine::update(const ModeConditions& c, EventQueue& events) noexcept {
@@ -106,10 +112,12 @@ void FlightModeMachine::update(const ModeConditions& c, EventQueue& events) noex
       }
       break;
     case FlightMode::kDivert:
-      // Not entered yet (LAND_AT is NACKed NOT_IMPLEMENTED). The terminal gate and plan loss
-      // belong to the guidance implementation; propellant low already has its meaning here.
-      if (c.propellant_low) {
+      if (c.nav_invalid) {
+        transition(FlightMode::kAbort, c.met_s, events);
+      } else if (c.propellant_low || c.nav_degraded || c.divert_abandon) {
         transition(FlightMode::kDescent, c.met_s, events);
+      } else if (c.at_gate) {
+        transition(FlightMode::kTerminalDescent, c.met_s, events);
       }
       break;
     case FlightMode::kDescent:

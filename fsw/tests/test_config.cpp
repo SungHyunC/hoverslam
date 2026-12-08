@@ -181,10 +181,8 @@ TEST(SiteConfig, NameRuleMatchesHsSite) {
   }
   const std::string base = read_file(testing::repo_path("config/site.toml"));
   SiteConfig s;
-  const auto error =
-      load_site_config(write_temp("blank.toml", std::regex_replace(base, std::regex("\"TP-1\""),
-                                                                   "\"  \"")),
-                       s);
+  const auto error = load_site_config(
+      write_temp("blank.toml", std::regex_replace(base, std::regex("\"TP-1\""), "\"  \"")), s);
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("printable ASCII"), std::string::npos) << *error;
 }
@@ -268,6 +266,32 @@ TEST(FswConfig, DefaultsMatchTheShippedFile) {
   EXPECT_DOUBLE_EQ(file.guidance.descent_speed_mps, defaults.guidance.descent_speed_mps);
   EXPECT_DOUBLE_EQ(file.faults.max_tilt_rad, defaults.faults.max_tilt_rad);
   EXPECT_DOUBLE_EQ(file.estimator.accel_gate_mps2, defaults.estimator.accel_gate_mps2);
+  EXPECT_DOUBLE_EQ(file.divert.gate_height_m, defaults.divert.gate_height_m);
+  EXPECT_DOUBLE_EQ(file.divert.gate_radius_m, defaults.divert.gate_radius_m);
+  EXPECT_DOUBLE_EQ(file.divert.gate_speed_mps, defaults.divert.gate_speed_mps);
+  EXPECT_DOUBLE_EQ(file.divert.gate_timeout_s, defaults.divert.gate_timeout_s);
+  EXPECT_DOUBLE_EQ(file.divert.plan_throttle_min, defaults.divert.plan_throttle_min);
+  EXPECT_DOUBLE_EQ(file.divert.plan_throttle_max, defaults.divert.plan_throttle_max);
+  EXPECT_DOUBLE_EQ(file.divert.plan_max_tilt_rad, defaults.divert.plan_max_tilt_rad);
+  EXPECT_DOUBLE_EQ(file.divert.glide_slope_rad, defaults.divert.glide_slope_rad);
+  EXPECT_DOUBLE_EQ(file.divert.max_lateral_jerk_mps3, defaults.divert.max_lateral_jerk_mps3);
+  EXPECT_DOUBLE_EQ(file.divert.thrust_lead_s, defaults.divert.thrust_lead_s);
+  EXPECT_DOUBLE_EQ(file.divert.tracker_max_tilt_rad, defaults.divert.tracker_max_tilt_rad);
+  EXPECT_EQ(file.divert.units_per_cycle, defaults.divert.units_per_cycle);
+  EXPECT_EQ(file.divert.first_plan_units_per_cycle, defaults.divert.first_plan_units_per_cycle);
+  EXPECT_DOUBLE_EQ(file.divert.replan_period_s, defaults.divert.replan_period_s);
+  EXPECT_DOUBLE_EQ(file.divert.launch_pad_margin_m, defaults.divert.launch_pad_margin_m);
+}
+
+TEST(FswConfig, RejectsAnEmptyPlanThrottleBand) {
+  const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
+  FswConfig c;
+  const auto error = load_fsw_config(
+      write_temp("fsw_band.toml", std::regex_replace(base, std::regex("plan_throttle_min = 0.45"),
+                                                     "plan_throttle_min = 0.9")),
+      c);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("plan_throttle_min"), std::string::npos) << *error;
 }
 
 TEST(FswConfig, RejectsUnknownAndMissingKeys) {

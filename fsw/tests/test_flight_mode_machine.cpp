@@ -86,6 +86,17 @@ class ModeMachineTest : public ::testing::Test {
     if (target == FlightMode::kHover) {
       return drain();
     }
+    if (target == FlightMode::kDivert || target == FlightMode::kTerminalDescent) {
+      ASSERT_EQ(exec(CommandOpcode::kLandAt), NackReason::kNone);
+      if (target == FlightMode::kTerminalDescent) {
+        ModeConditions c = at(8.0);
+        c.at_gate = true;
+        m.update(c, events);
+      }
+      drain();
+      ASSERT_EQ(m.mode(), target);
+      return;
+    }
     t += 10.0;
     m.update(at(20.0), events);  // hover timer
     drain();
@@ -158,7 +169,8 @@ TEST_F(ModeMachineTest, DisarmReturnsToIdle) {
 }
 
 TEST_F(ModeMachineTest, AbortCommandFromEachAirborneMode) {
-  for (const FlightMode from : {FlightMode::kAscent, FlightMode::kHover, FlightMode::kDescent}) {
+  for (const FlightMode from : {FlightMode::kAscent, FlightMode::kHover, FlightMode::kDescent,
+                                FlightMode::kDivert, FlightMode::kTerminalDescent}) {
     m = FlightModeMachine{ModeTimings{}};
     drive_to(from);
     EXPECT_EQ(exec(CommandOpcode::kAbort), NackReason::kNone) << msgs::to_string(from);
@@ -167,7 +179,9 @@ TEST_F(ModeMachineTest, AbortCommandFromEachAirborneMode) {
 }
 
 TEST_F(ModeMachineTest, AbortFaultFromEachAirborneMode) {
-  for (const FlightMode from : {FlightMode::kAscent, FlightMode::kHover, FlightMode::kDescent}) {
+  // In DIVERT and TERMINAL_DESCENT too: IMU loss there is no different from HOVER (icd.md 9).
+  for (const FlightMode from : {FlightMode::kAscent, FlightMode::kHover, FlightMode::kDescent,
+                                FlightMode::kDivert, FlightMode::kTerminalDescent}) {
     m = FlightModeMachine{ModeTimings{}};
     drive_to(from);
     ModeConditions c = at(5.0);
@@ -213,6 +227,66 @@ TEST_F(ModeMachineTest, PropellantLowStartsDescentFromAscentAndHover) {
   }
 }
 
+TEST_F(ModeMachineTest, LandAtEndsTheClimbOrHoverAndItsTimer) {
+  for (const FlightMode from : {FlightMode::kAscent, FlightMode::kHover}) {
+    m = FlightModeMachine{ModeTimings{}};
+    drive_to(from);
+    ASSERT_EQ(exec(CommandOpcode::kLandAt), NackReason::kNone);
+    expect_transition(from, FlightMode::kDivert);
+    // Neither the hover capture nor the hover timer applies any more.
+    t += 100.0;
+    m.update(at(20.0), events);
+    EXPECT_EQ(m.mode(), FlightMode::kDivert);
+    EXPECT_TRUE(events.empty());
+  }
+}
+
+TEST_F(ModeMachineTest, DivertTransitions) {
+  struct Case {
+    const char* what;
+    void (*set)(ModeConditions&);
+    FlightMode to;
+  };
+  const std::array<Case, 6> cases{{
+      {"gate", [](ModeConditions& c) { c.at_gate = true; }, FlightMode::kTerminalDescent},
+      {"abandon", [](ModeConditions& c) { c.divert_abandon = true; }, FlightMode::kDescent},
+      {"nav degraded", [](ModeConditions& c) { c.nav_degraded = true; }, FlightMode::kDescent},
+      {"propellant low", [](ModeConditions& c) { c.propellant_low = true; }, FlightMode::kDescent},
+      {"nav invalid", [](ModeConditions& c) { c.nav_invalid = true; }, FlightMode::kAbort},
+      // Giving up wins over the gate captured in the same cycle.
+      {"abandon and gate",
+       [](ModeConditions& c) {
+         c.at_gate = true;
+         c.nav_degraded = true;
+       },
+       FlightMode::kDescent},
+  }};
+  for (const Case& k : cases) {
+    m = FlightModeMachine{ModeTimings{}};
+    drive_to(FlightMode::kDivert);
+    ModeConditions c = at(15.0);
+    k.set(c);
+    m.update(c, events);
+    expect_transition(FlightMode::kDivert, k.to);
+    EXPECT_TRUE(events.empty()) << k.what;
+  }
+}
+
+TEST_F(ModeMachineTest, TerminalDescentIgnoresPropellantLowAndNavDegraded) {
+  drive_to(FlightMode::kTerminalDescent);
+  ModeConditions c = at(5.0, -1.0);
+  c.propellant_low = true;
+  c.nav_degraded = true;
+  c.divert_abandon = true;
+  m.update(c, events);
+  EXPECT_EQ(m.mode(), FlightMode::kTerminalDescent);
+  EXPECT_TRUE(events.empty());
+  ModeConditions td = at(0.0);
+  td.touchdown = true;
+  m.update(td, events);
+  expect_transition(FlightMode::kTerminalDescent, FlightMode::kLanded);
+}
+
 TEST_F(ModeMachineTest, ZeroHoverDurationDescendsImmediately) {
   m.complete_boot(t, events);
   ASSERT_EQ(exec(CommandOpcode::kArm), NackReason::kNone);
@@ -226,14 +300,14 @@ TEST_F(ModeMachineTest, ZeroHoverDurationDescendsImmediately) {
 }
 
 /// Every (mode, opcode) pair: accepted exactly where docs/icd.md section 8.1 allows it,
-/// otherwise rejected with INVALID_IN_MODE and no state change or event. LAND_AT is valid in
-/// ASCENT and HOVER but NACKed NOT_IMPLEMENTED there until stage-2 guidance exists.
+/// otherwise rejected with INVALID_IN_MODE and no state change or event. (The flight
+/// computer's pad, nav and reachability checks of LAND_AT come before the mode machine.)
 TEST_F(ModeMachineTest, CommandMatrix) {
   struct Row {
     FlightMode mode;
     std::array<bool, 6> allowed;  // NOOP, ARM, DISARM, LAUNCH, ABORT, LAND_AT
   };
-  const std::array<Row, 7> rows{{
+  const std::array<Row, 9> rows{{
       {FlightMode::kIdle, {true, true, false, false, false, false}},
       {FlightMode::kArmed, {true, false, true, true, false, false}},
       {FlightMode::kAscent, {true, false, false, false, true, true}},
@@ -241,6 +315,8 @@ TEST_F(ModeMachineTest, CommandMatrix) {
       {FlightMode::kDescent, {true, false, false, false, true, false}},
       {FlightMode::kLanded, {true, false, false, false, false, false}},
       {FlightMode::kAbort, {true, false, false, false, false, false}},
+      {FlightMode::kDivert, {true, false, false, false, true, false}},
+      {FlightMode::kTerminalDescent, {true, false, false, false, true, false}},
   }};
   const std::array<CommandOpcode, 6> ops{CommandOpcode::kNoop,   CommandOpcode::kArm,
                                          CommandOpcode::kDisarm, CommandOpcode::kLaunch,
@@ -250,12 +326,13 @@ TEST_F(ModeMachineTest, CommandMatrix) {
       m = FlightModeMachine{ModeTimings{}};
       drive_to(row.mode);
       ASSERT_EQ(m.mode(), row.mode);
-      const NackReason r = exec(ops[i]);
       const char* what = msgs::to_string(ops[i]).data();
+      EXPECT_EQ(m.valid_in_mode(ops[i]), row.allowed[i])
+          << msgs::to_string(row.mode) << " " << what;
+      const NackReason r = exec(ops[i]);
       if (row.allowed[i] && ops[i] == CommandOpcode::kLandAt) {
-        EXPECT_EQ(r, NackReason::kNotImplemented) << msgs::to_string(row.mode);
-        EXPECT_EQ(m.mode(), row.mode);
-        EXPECT_TRUE(events.empty());
+        EXPECT_EQ(r, NackReason::kNone) << msgs::to_string(row.mode);
+        EXPECT_EQ(m.mode(), FlightMode::kDivert);
       } else if (row.allowed[i]) {
         EXPECT_EQ(r, NackReason::kNone) << msgs::to_string(row.mode) << " " << what;
       } else {

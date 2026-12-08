@@ -137,7 +137,8 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
   CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -191,6 +192,71 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   EXPECT_GE(exec->counters().events_sent, 100U);  // mode changes, acks, info
 }
 
+// The LAND_AT flight path: the divert-demo sequence (LAND_AT from the hover), the first plan,
+// re-plans, the tracker, TERMINAL_DESCENT, the GuidancePlan downlink, and an UNKNOWN_OPCODE
+// nack on the uplink.
+TEST(NoAllocation, LandAtFlightAllocatesNothing) {
+  // --- init (allocation allowed) ---
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  CascadedEstimator estimator(vehicle, config.estimator);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  options.wind_mps = Vec3{2.0, -1.0, 0.0};
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+  msgs::Command noop{};
+  noop.cmd_seq = 1;
+  noop.opcode = msgs::CommandOpcode::kNoop;
+  msgs::Command::Buffer unknown = msgs::encode(noop, msgs::PacketMeta{});
+  unknown[msgs::kHeaderSize + 4] = 0x7F;
+  msgs::wire::write_crc(unknown);
+
+  constexpr int kCycles = 5'000;
+  bool saw_terminal = false;
+  int lost = 0;
+
+  // --- the real-time part: count every allocation ---
+  g_allocations = 0;
+  g_counting = true;
+  for (int i = 0; i < kCycles; ++i) {
+    if (i == 2'000) {
+      transport->inject(Link::kUplink, unknown);
+      (void)exec->poll_once();
+    }
+    transport->inject_msg(Link::kLockstep, plant->sense(), plant->meta());
+    (void)exec->poll_once();
+    const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+    if (!cmd.has_value()) {
+      ++lost;
+      continue;
+    }
+    saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+    plant->advance(*cmd);
+  }
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+  std::printf("[no-alloc LAND_AT] %d cycles, %zu allocations, plans sent %llu, landed=%d\n",
+              kCycles, allocations, static_cast<unsigned long long>(exec->counters().plans_sent),
+              plant->touched_down() ? 1 : 0);
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(lost, 0);
+  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(plant->touched_down());
+  EXPECT_EQ(fc->target_pad_id(), 2);
+  EXPECT_GE(exec->counters().plans_sent, 10U);
+  EXPECT_EQ(exec->counters().unknown_opcodes, 1U);
+  EXPECT_LT(std::hypot(plant->position().x - 40.0, plant->position().y - 30.0), 1.0);
+}
+
 /// Event and command bookkeeping for the off-nominal run, without allocating.
 struct EventTally {
   std::array<int, 6> by_kind{};      // EventKind 0..5
@@ -230,7 +296,8 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
   CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);

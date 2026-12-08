@@ -6,7 +6,7 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
 - Protocol version: `3`
-- Schema hash: `0x68A0C587C266C1A8`
+- Schema hash: `0xE7747B9D1F59A20B`
 
 ## Packets
 
@@ -279,7 +279,8 @@ Why a command was rejected. Encoded as `u8`.
 | 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it yet. |
 | 7 | `UNKNOWN_PAD` | `UnknownPad` | LAND_AT: pad_id is not a pad of config/site.toml. |
 | 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits). |
-| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID). |
+| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad. |
+| 10 | `FAULT_ACTIVE` | `FaultActive` | LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults. |
 
 ### CommandSource
 

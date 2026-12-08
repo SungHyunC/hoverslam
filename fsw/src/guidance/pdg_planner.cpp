@@ -209,6 +209,7 @@ void PdgPlanner::finish_solve() noexcept {
   if (cost < best_cost_) {
     best_cost_ = cost;
     best_tf_ = tf_eval_;
+    best_converged_ = st == SocpStatus::kOptimal;
     best_ = scratch_;
   }
 
@@ -321,6 +322,7 @@ void PdgPlanner::complete() noexcept {
   }
   p.reasons = reasons;
   p.feasible = reasons == 0;
+  p.converged = lossless && best_converged_;
 }
 
 }  // namespace hoverslam::guidance

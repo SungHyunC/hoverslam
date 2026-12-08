@@ -31,7 +31,7 @@ class ExecutiveTest : public ::testing::Test {
   FswConfig config = testing::repo_fsw_config();
   std::vector<SequenceEntry> sequence;
   CascadedEstimator estimator{vehicle, config.estimator};
-  FlightComputer fc{vehicle, config, estimator, sequence};
+  FlightComputer fc{vehicle, config, estimator, sequence, testing::repo_site()};
   FakeClock clock;
   FakeTransport transport{clock};
   Executive exec{fc, transport, clock, config.executive};
@@ -190,8 +190,7 @@ TEST_F(ExecutiveTest, StaleFramesDroppedAndGapsReported) {
     msgs::TelemetryEvent e{};
     msgs::PacketMeta m{};
     if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk &&
-        e.kind == msgs::EventKind::kInfo &&
-        e.code == msgs::InfoCode::kLockstepGap) {
+        e.kind == msgs::EventKind::kInfo && e.code == msgs::InfoCode::kLockstepGap) {
       gap_event = true;
       EXPECT_FLOAT_EQ(e.value, 30.0F);
     }
@@ -241,11 +240,11 @@ TEST_F(ExecutiveTest, UplinkCommandAckedNextCycleAndBadPacketsDropped) {
 // Command decodes strict (docs/icd.md section 7): an opcode this build does not
 // define is rejected before it reaches the flight computer, like any other
 // undecodable command (section 8.2: dropped without a nack, counted).
-TEST_F(ExecutiveTest, UnknownOpcodeIsRejected) {
+TEST_F(ExecutiveTest, UnknownOpcodeIsNackedWithoutBeingRecorded) {
   hello();
   (void)cycle();
   msgs::Command arm{};
-  arm.cmd_seq = 1;
+  arm.cmd_seq = 7;
   arm.opcode = msgs::CommandOpcode::kArm;
   msgs::Command::Buffer unknown = msgs::encode(arm, msgs::PacketMeta{});
   unknown[msgs::kHeaderSize + 4] = 0x7F;  // opcode, valid CRC
@@ -253,20 +252,57 @@ TEST_F(ExecutiveTest, UnknownOpcodeIsRejected) {
   transport.clear();
   transport.inject(Link::kUplink, unknown);
   EXPECT_FALSE(exec.poll_once().has_value());
-  EXPECT_EQ(exec.counters().decode_errors, 1U);
+  EXPECT_EQ(exec.counters().decode_errors, 0U);
+  EXPECT_EQ(exec.counters().unknown_opcodes, 1U);
   EXPECT_EQ(exec.counters().commands, 0U);
   (void)cycle();
   (void)cycle();
   EXPECT_EQ(fc.mode(), FlightMode::kIdle);
+  int nacks = 0;
   for (std::size_t i = 0; i < transport.sent(); ++i) {
     msgs::TelemetryEvent e{};
     msgs::PacketMeta m{};
     if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk) {
       EXPECT_NE(e.kind, msgs::EventKind::kCmdAck);
+      if (e.kind == msgs::EventKind::kCmdNack) {
+        ++nacks;
+        EXPECT_EQ(e.nack_reason, msgs::NackReason::kUnknownOpcode);
+        EXPECT_EQ(e.cmd_seq, 7U);
+        EXPECT_EQ(static_cast<int>(e.cmd_opcode), 0x7F);  // the raw opcode, echoed
+        EXPECT_EQ(e.cmd_source, msgs::CommandSource::kUplink);
+      }
+    }
+  }
+  EXPECT_EQ(nacks, 1);
+  // Not recorded as processed: the same cmd_seq with a known opcode then runs.
+  EXPECT_EQ(transport.last<msgs::TelemetryState>()->last_cmd_seq, 0U);
+  transport.inject(Link::kUplink, msgs::encode(arm, msgs::PacketMeta{}));
+  EXPECT_FALSE(exec.poll_once().has_value());
+  (void)cycle();
+  EXPECT_EQ(fc.mode(), FlightMode::kArmed);
+}
+
+TEST_F(ExecutiveTest, BadCrcIsStillDroppedWithoutANack) {
+  hello();
+  (void)cycle();
+  msgs::Command arm{};
+  arm.cmd_seq = 1;
+  arm.opcode = msgs::CommandOpcode::kArm;
+  msgs::Command::Buffer bad = msgs::encode(arm, msgs::PacketMeta{});
+  bad[msgs::kHeaderSize + 4] = 0x7F;  // undefined opcode and a stale CRC
+  transport.clear();
+  transport.inject(Link::kUplink, bad);
+  EXPECT_FALSE(exec.poll_once().has_value());
+  EXPECT_EQ(exec.counters().decode_errors, 1U);
+  EXPECT_EQ(exec.counters().unknown_opcodes, 0U);
+  (void)cycle();
+  for (std::size_t i = 0; i < transport.sent(); ++i) {
+    msgs::TelemetryEvent e{};
+    msgs::PacketMeta m{};
+    if (msgs::decode(transport.packet(i).view(), e, m) == msgs::DecodeError::kOk) {
       EXPECT_NE(e.kind, msgs::EventKind::kCmdNack);
     }
   }
-  EXPECT_EQ(transport.last<msgs::TelemetryState>()->last_cmd_seq, 0U);
 }
 
 TEST_F(ExecutiveTest, InvalidCommandIsNacked) {
@@ -325,7 +361,7 @@ TEST_F(ExecutiveTest, HandshakeTimeoutExitsThree) {
 
 TEST_F(ExecutiveTest, LockstepLossSafesEngineAndExitsFour) {
   const std::vector<SequenceEntry> demo = testing::hover_demo_sequence();
-  FlightComputer flying{vehicle, config, estimator, demo};
+  FlightComputer flying{vehicle, config, estimator, demo, testing::repo_site()};
   Executive e{flying, transport, clock, config.executive};
   transport.inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
   ASSERT_FALSE(e.poll_once().has_value());

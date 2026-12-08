@@ -6,13 +6,15 @@
 //   2. estimation    StateEstimator::update
 //   3. FDIR          FaultMonitor::update
 //   4. modes         FlightModeMachine::update (touchdown, faults, timers)
-//   5. guidance      references for the current mode
+//   5. guidance      references for the current mode; in DIVERT and TERMINAL_DESCENT the
+//                    LAND_AT guidance (plan, tracker) gives the thrust direction and throttle
 //   6. control       horizontal -> thrust direction -> attitude (gimbal); vertical (throttle)
 //   7. bookkeeping   mass and expected-thrust models, telemetry snapshot
 //
 // No heap allocation and no exceptions after construction.
 
 #include <cstdint>
+#include <optional>
 #include <span>
 
 #include "hoverslam/command_handler.hpp"
@@ -24,6 +26,7 @@
 #include "hoverslam/fault_monitor.hpp"
 #include "hoverslam/flight_mode_machine.hpp"
 #include "hoverslam/guidance.hpp"
+#include "hoverslam/guidance/land_at.hpp"
 #include "hoverslam/msgs/messages.hpp"
 
 namespace hoverslam {
@@ -38,9 +41,10 @@ struct CycleTiming {
 class FlightComputer {
  public:
   /// `estimator` is owned by the caller and must outlive the flight computer.
-  /// `sequence` entries must outlive it too (they are read, never copied).
+  /// `sequence` entries must outlive it too (they are read, never copied). `site` is copied
+  /// (its pads are the targets of LAND_AT and the launch positions LAUNCH accepts).
   FlightComputer(const VehicleConfig& vehicle, const FswConfig& config, StateEstimator& estimator,
-                 std::span<const SequenceEntry> sequence) noexcept;
+                 std::span<const SequenceEntry> sequence, const SiteConfig& site);
 
   /// Runs one GNC cycle on `frame` (header `meta`) and returns the actuator command.
   [[nodiscard]] msgs::ActuatorCommand step(const msgs::SensorFrame& frame,
@@ -48,6 +52,10 @@ class FlightComputer {
 
   /// Queues an uplinked command for the next cycle (QUEUE_FULL nack on overflow).
   void enqueue_uplink(const msgs::Command& cmd) noexcept;
+  /// A Command whose only fault is an undefined opcode (docs/icd.md section 8.2): nacked
+  /// UNKNOWN_OPCODE on arrival, echoing the raw opcode; nothing runs and `cmd_seq` is not
+  /// recorded as processed.
+  void nack_unknown_opcode(std::uint32_t cmd_seq, std::uint8_t raw_opcode) noexcept;
 
   /// Executive-detected faults (LOOP_OVERRUN is passed through step via timing).
   void set_fault(msgs::FaultCode code, bool active, float value) noexcept;
@@ -58,6 +66,17 @@ class FlightComputer {
 
   /// Snapshot for TelemetryState, as of the end of the last cycle.
   [[nodiscard]] msgs::TelemetryState telemetry() const noexcept;
+  /// The plan being flown, for GuidancePlan (docs/icd.md section 7); false without one.
+  [[nodiscard]] bool guidance_plan(msgs::GuidancePlan& out) const noexcept;
+
+  /// Navigation status (docs/icd.md section 7): UNINITIALIZED in BOOT, DEGRADED while the
+  /// IMU-loss mode is active, NOMINAL otherwise, unless a test has injected one.
+  [[nodiscard]] msgs::NavStatus nav_status() const noexcept;
+  /// Test hook until the stage-2 filter reports its status: overrides nav_status() (nullopt
+  /// restores the derived one). The command checks and the DIVERT rules use the override.
+  void inject_nav_status(std::optional<msgs::NavStatus> status) noexcept {
+    nav_status_override_ = status;
+  }
   /// Engine-off command used when the executive must safe the vehicle (lockstep lost).
   [[nodiscard]] msgs::ActuatorCommand safe_command() const noexcept;
 
@@ -71,9 +90,20 @@ class FlightComputer {
   [[nodiscard]] const GuidanceOutput& guidance_output() const noexcept { return guidance_out_; }
   [[nodiscard]] const FaultMonitor& faults() const noexcept { return faults_; }
   [[nodiscard]] const FlightModeMachine& modes() const noexcept { return modes_; }
+  [[nodiscard]] const guidance::LandAtGuidance& land_at() const noexcept { return land_at_; }
+  [[nodiscard]] const guidance::LandAtCommand& land_at_command() const noexcept {
+    return land_cmd_;
+  }
+  [[nodiscard]] std::uint8_t target_pad_id() const noexcept { return target_pad_id_; }
 
  private:
   void process_commands(std::uint64_t met_us, double met_s) noexcept;
+  /// The flight computer's checks of LAUNCH and LAND_AT (docs/icd.md section 7.1, order),
+  /// then the mode machine; starts the divert of an accepted LAND_AT.
+  [[nodiscard]] CommandOutcome execute_command(const msgs::Command& cmd, double met_s) noexcept;
+  /// Horizontal distance from the position estimate to the nearest pad centre, and whether
+  /// it is within that pad's landing zone plus the launch margin.
+  [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
   /// Speed, tilt and tip-over checks of the touchdown; returns false for an out-of-limits
   /// impact (the vehicle is then not reported LANDED).
   [[nodiscard]] bool touchdown_in_limits(double tilt_rad) const noexcept;
@@ -95,6 +125,11 @@ class FlightComputer {
   HorizontalController horizontal_;
   VerticalController vertical_;
   AttitudeController attitude_;
+  SiteConfig site_;
+  guidance::LandAtGuidance land_at_;
+  guidance::LandAtCommand land_cmd_;
+  std::optional<msgs::NavStatus> nav_status_override_;
+  std::uint8_t target_pad_id_ = 0;  ///< Of the last accepted LAND_AT, until the next LAUNCH.
 
   GuidanceOutput guidance_out_;
   msgs::ActuatorCommand output_{};

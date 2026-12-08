@@ -31,12 +31,23 @@ inline FswConfig repo_fsw_config() {
   return c;
 }
 
-inline std::vector<SequenceEntry> hover_demo_sequence() {
+inline SiteConfig repo_site() {
+  SiteConfig site;
+  const std::optional<std::string> error = load_site_config(repo_path("config/site.toml"), site);
+  EXPECT_FALSE(error.has_value()) << *error;
+  return site;
+}
+
+inline std::vector<SequenceEntry> sequence(const std::string& file) {
   std::vector<SequenceEntry> s;
   const std::optional<std::string> error =
-      load_command_sequence(repo_path("config/sequences/hover_demo.toml"), s);
+      load_command_sequence(repo_path("config/sequences/" + file), s);
   EXPECT_FALSE(error.has_value()) << *error;
   return s;
+}
+
+inline std::vector<SequenceEntry> hover_demo_sequence() {
+  return sequence("hover_demo.toml");
 }
 
 }  // namespace hoverslam::testing

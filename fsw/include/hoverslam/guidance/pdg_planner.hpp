@@ -48,6 +48,9 @@ struct PdgPlan {
   PdgInput input;
   PdgTrajectory trajectory;
   PdgViolations violations;
+  /// The plan's solve met the solver tolerances (false: accepted near-converged after the
+  /// iteration limit or a numerical stop; GuidanceStatus SUBOPTIMAL).
+  bool converged = false;
   int solves = 0;        ///< Problems solved (time-of-flight evaluations).
   int iterations = 0;    ///< Interior-point iterations, all solves.
   int units = 0;         ///< Work units used.
@@ -125,6 +128,7 @@ class PdgPlanner {
   // Best solve so far.
   double best_cost_ = 0.0;
   double best_tf_ = 0.0;
+  bool best_converged_ = false;
   PdgTrajectory best_;       ///< Trajectory of the best solve.
   PdgTrajectory scratch_;    ///< Trajectory of the solve just finished.
   bool lossy_seen_ = false;  ///< A solve violated the true thrust bounds (not lossless).

@@ -18,10 +18,14 @@ constexpr int kLatencyMarginCycles = 1;
 DivertGuidance::DivertGuidance(const DivertConfig& config) noexcept
     : config_(config), planner_(config.limits, config.weights, config.search) {
   config_.units_per_cycle = std::max(config_.units_per_cycle, 1);
+  if (config_.first_plan_units_per_cycle <= 0) {
+    config_.first_plan_units_per_cycle = config_.units_per_cycle;
+  }
   // Worst-case planning time in cycles, from the planner's work bound: a search for the
-  // first plan, one fixed-time-of-flight solve for a re-plan.
+  // first plan, a window search for a re-plan.
   const PdgSearchSettings& s = planner_.settings();
-  const int search_cycles = (s.max_units() + config_.units_per_cycle - 1) / config_.units_per_cycle;
+  const int first = config_.first_plan_units_per_cycle;
+  const int search_cycles = (s.max_units() + first - 1) / first;
   config_.replan_evaluations = std::clamp(config_.replan_evaluations, 1, s.golden_evaluations);
   const int solve_cycles =
       (planner_.max_units_for(config_.replan_evaluations) + config_.units_per_cycle - 1) /
@@ -38,6 +42,7 @@ void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
   has_active_ = false;
   has_pending_ = false;
   replanning_ = false;
+  has_completed_ = false;
   replans_ = 0;
   replans_rejected_ = 0;
   PdgInput in;
@@ -57,6 +62,7 @@ void DivertGuidance::cancel() noexcept {
   has_active_ = false;
   has_pending_ = false;
   replanning_ = false;
+  has_completed_ = false;
 }
 
 DivertStatus DivertGuidance::update(double now_s, const Vec3& position_m, const Vec3& velocity_mps,
@@ -72,9 +78,12 @@ DivertStatus DivertGuidance::update(double now_s, const Vec3& position_m, const 
 
   // 1. Planner work, bounded per cycle.
   if (planner_.busy()) {
-    const bool done = planner_.step(config_.units_per_cycle);
+    const int budget = phase_ == DivertPhase::kPlanning ? config_.first_plan_units_per_cycle
+                                                        : config_.units_per_cycle;
+    const bool done = planner_.step(budget);
     st.units = planner_.last_step_units();
     if (done) {
+      has_completed_ = true;
       const PdgPlan& p = planner_.plan();
       if (p.feasible) {
         pending_ = p;

@@ -8,7 +8,7 @@ use crate::wire::{
 /// `meta.protocol_version` of interface/messages.toml.
 pub const PROTOCOL_VERSION: u16 = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0x68A0C587C266C1A8;
+pub const SCHEMA_HASH: u64 = 0xE7747B9D1F59A20B;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -201,13 +201,15 @@ pub enum NackReason {
     UnknownPad = 7,
     /// LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
     TargetUnreachable = 8,
-    /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID).
+    /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad.
     NavNotReady = 9,
+    /// LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
+    FaultActive = 10,
 }
 
 impl NackReason {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 10] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull, Self::UnknownOpcode, Self::NotImplemented, Self::UnknownPad, Self::TargetUnreachable, Self::NavNotReady];
+    pub const ALL: [Self; 11] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull, Self::UnknownOpcode, Self::NotImplemented, Self::UnknownPad, Self::TargetUnreachable, Self::NavNotReady, Self::FaultActive];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -227,6 +229,7 @@ impl NackReason {
             7 => Some(Self::UnknownPad),
             8 => Some(Self::TargetUnreachable),
             9 => Some(Self::NavNotReady),
+            10 => Some(Self::FaultActive),
             _ => None,
         }
     }
@@ -244,6 +247,7 @@ impl NackReason {
             Self::UnknownPad => "UNKNOWN_PAD",
             Self::TargetUnreachable => "TARGET_UNREACHABLE",
             Self::NavNotReady => "NAV_NOT_READY",
+            Self::FaultActive => "FAULT_ACTIVE",
         }
     }
 }

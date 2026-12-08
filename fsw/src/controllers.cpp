@@ -108,8 +108,16 @@ Vec3 AttitudeController::limit_tilt(const Vec3& direction, double max_tilt_rad) 
 AttitudeOutput AttitudeController::update(const Vec3& thrust_dir_world, const Quat& attitude,
                                           const Vec3& body_rate, double thrust_n,
                                           const Vec3& inertia, double dt) noexcept {
+  return update(thrust_dir_world, attitude, body_rate, thrust_n, inertia, dt,
+                config_.max_tilt_cmd_rad);
+}
+
+AttitudeOutput AttitudeController::update(const Vec3& thrust_dir_world, const Quat& attitude,
+                                          const Vec3& body_rate, double thrust_n,
+                                          const Vec3& inertia, double dt,
+                                          double max_tilt_rad) noexcept {
   AttitudeOutput out;
-  const Vec3 desired_world = limit_tilt(thrust_dir_world, config_.max_tilt_cmd_rad);
+  const Vec3 desired_world = limit_tilt(thrust_dir_world, max_tilt_rad);
   const Vec3 desired_body = rotate_inverse(attitude, desired_world);
 
   // Rotation vector taking body +z onto the desired axis: axis (z × d), angle atan2(|z×d|, z·d).

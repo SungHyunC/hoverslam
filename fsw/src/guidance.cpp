@@ -92,11 +92,16 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
                       height_ref_, vz_ref_);
       break;
     case FlightMode::kDescent:
-    // Stage 2 does not enter DIVERT or TERMINAL_DESCENT yet (LAND_AT is NACKed); until the
-    // powered-descent guidance lands, both fall back to a vertical descent.
+      descend(config_.descent_speed_mps, dt);
+      break;
     case FlightMode::kDivert:
     case FlightMode::kTerminalDescent:
-      descend(config_.descent_speed_mps, dt);
+      // LAND_AT guidance flies these modes (guidance/land_at.hpp). The references follow the
+      // measured state so that DESCENT, entered when a divert is abandoned, starts bumplessly
+      // where the vehicle is.
+      height_ref_ = height;
+      vz_ref_ = vz;
+      hold_ = position;
       break;
     case FlightMode::kAbort:
       descend(config_.abort_descent_speed_mps, dt);

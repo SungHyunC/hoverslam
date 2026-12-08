@@ -304,9 +304,10 @@ constraint they break, and closed-loop diverts on the test plant arriving within
 first plan, and 4 (0.69 ms measured) during a re-plan. See
 [guidance.md](guidance.md).
 
-**Tests**: 290 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Tests**: 296 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test); the two `GuidanceSearchSurvey` grids
-are disabled, and the other 288 pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
+and the three studies (`GuidanceTracking.DISABLED_ReplanPerturbationStudy` and the two
+`DISABLED_ImuLossCoMOffsetStudy`) are disabled, and the other 291 pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
 g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI version) reports nothing with the
 repository's `.clang-tidy`.
 

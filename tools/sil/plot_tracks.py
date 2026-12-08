@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hs_sil  # noqa: E402
+import stage2_table  # noqa: E402
 import svgplot  # noqa: E402
 
 TRACK_HZ = 10.0  # [Hz] resampling of the 100 Hz truth log for the plot
@@ -88,12 +90,19 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
         ax.marker(tdx, tdy, td_col, 2.2)
     wind = runs[0]["wind"]
     if wind is not None and math.hypot(*wind) > 0.05:
-        # Wind arrow in the corner, 2 m per m/s.
+        # Wind arrow in the corner, 1.2 m per m/s, pointing where the wind blows to.
         ox, oy = ax.xlim[0] + 6, ax.ylim[1] - 6
         k = 1.2
-        ax.line([ox, ox + wind[0] * k], [oy, oy + wind[1] * k], svgplot.MUTED, 2)
-        ax.marker(ox + wind[0] * k, oy + wind[1] * k, svgplot.MUTED, 3)
-        ax.label(ox, oy, f"steady wind {math.hypot(*wind):.1f} m/s", dx=-4, dy=16, size=10.5, color=svgplot.MUTED)
+        ex, ey = ox + wind[0] * k, oy + wind[1] * k
+        ax.line([ox, ex], [oy, ey], svgplot.MUTED, 2)
+        speed = math.hypot(*wind)
+        ux, uy = wind[0] / speed, wind[1] / speed
+        head = 1.2  # [m] arrowhead barbs, 30 degrees off the shaft
+        for sgn in (1, -1):
+            c30, s30 = math.cos(math.radians(150)), sgn * math.sin(math.radians(150))
+            ax.line([ex, ex + head * (ux * c30 - uy * s30)], [ey, ey + head * (ux * s30 + uy * c30)], svgplot.MUTED, 2)
+        ax.label(ox, oy, f"steady wind {speed:.1f} m/s (blowing towards)", dx=-4, dy=16, size=10.5,
+                 color=svgplot.MUTED)
 
     # Right: TP-1 close up.
     half = max(1.3, limit * 1.3, max(r["miss"] for r in runs) * 1.15, max(r["gmiss"] for r in runs) * 1.15)
@@ -120,8 +129,10 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
         (f"median truth miss {med:.2f} m", td_col, "dash"),
         (f"{limit:g} m precision limit", svgplot.INK, "line"),
     ])
-    c.text(690, 572, f"Grey lines join each pair. Truth miss max {max(r['miss'] for r in runs):.2f} m, guidance-relative median "
-           f"{statistics.median(r['gmiss'] for r in runs):.2f} m, max {max(r['gmiss'] for r in runs):.2f} m", 11, "start", svgplot.MUTED)
+    c.text(690, 566, f"Grey lines join each pair. Truth miss max {max(r['miss'] for r in runs):.2f} m;", 11, "start",
+           svgplot.MUTED)
+    c.text(690, 582, f"guidance-relative median {statistics.median(r['gmiss'] for r in runs):.2f} m, "
+           f"max {max(r['gmiss'] for r in runs):.2f} m.", 11, "start", svgplot.MUTED)
     c.text(70, 535, f"{len(runs)} runs. Tracks: truth CoM position at {TRACK_HZ:g} Hz.", 11, "start", svgplot.MUTED)
     c.text(70, 551, "Touchdowns: base centre at first contact (summary.json).", 11, "start", svgplot.MUTED)
     c.text(20, 598, command, 10, "start", svgplot.MUTED)
@@ -147,7 +158,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         if landing.get("touchdown_position_m") is None or not (d / "sim" / "truth.csv").is_file():
             print(f"plot_tracks: {d}: no touchdown or no truth.csv, skipped", file=sys.stderr)
             continue
-        bias = ((summary.get("dispersions") or {}).get("gnss_position_bias_m")) or [0.0, 0.0, 0.0]
+        bias = hs_sil.gnss_bias(summary)  # "dispersions": null is zero bias; a missing key is not
+        if bias is None:
+            print(f"plot_tracks: {d}: summary.json has no GNSS bias (dispersions), so the "
+                  "guidance-relative touchdown is unknown", file=sys.stderr)
+            return 2
         tdx, tdy = landing["touchdown_position_m"]
         pad = landing["target_pad_position_m"]
         scen = None
@@ -172,8 +187,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         print("plot_tracks: no runs with a touchdown", file=sys.stderr)
         return 1
     scen_names = sorted({r["summary"]["scenario"] for r in runs})
-    seeds = sorted(r["summary"]["seed"] for r in runs)
-    title = args.title or f"{', '.join(scen_names)}: {len(runs)} SIL precision landings (seeds {seeds[0]}-{seeds[-1]})"
+    seeds = [r["summary"]["seed"] for r in runs]
+    title = args.title or (f"{', '.join(scen_names)}: {len(runs)} SIL precision landings "
+                           f"(seeds {stage2_table.seed_ranges(seeds)})")
     svg = render(runs, load_site(args.site), title, shlex.join(["tools/sil/plot_tracks.py", *argv_list]))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(svg, encoding="utf-8")

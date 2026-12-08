@@ -5,11 +5,17 @@
 #   1. record: hs-ground live records while hs-fsw flies
 #      config/sequences/precision_landing.toml against hs-sim on
 #      sim/scenarios/precision_landing.toml (--seed) at real-time pacing;
-#   2. replay: hs-ground replay <recording> --speed <N>x --exit-at-end;
-#   3. capture: tools/demo-gif/capture.mjs screenshots the dashboard headlessly
-#      (Chrome/Chromium/Edge via the DevTools protocol) with a caption naming the
-#      scenario, seed and replay speed;
-#   4. assemble: ffmpeg (two-pass palette) writes the GIF, shrinking it until it
+#      The flight must pass: summary.json pass.pass true and fsw ending in
+#      LANDED, or the script stops before making a GIF of it;
+#   2. replay: hs-ground replay <recording> --speed <N>x --exit-at-end
+#      --start-delay 4, which serves the dashboard 4 s before the first record;
+#   3. capture: tools/demo-gif/capture.mjs loads the dashboard in that time,
+#      puts a caption bar naming the scenario, seed and replay speed at the top
+#      (and checks it is there before every frame), and screenshots headlessly
+#      (Chrome/Chromium/Edge via the DevTools protocol) in a 1280 x 4000 viewport
+#      from the replay's T+0 (the first MET);
+#   4. assemble: ffmpeg crops the frames to the page's final height (every
+#      panel), builds a two-pass palette and writes the GIF, shrinking it until it
 #      is under --max-mb.
 #
 #   tools/demo-gif/make_demo_gif.sh --seed 7 --out out/demo-gif/precision_landing.gif
@@ -24,7 +30,8 @@ set -euo pipefail
 cd "$REPO_ROOT"
 
 seed=7 speed=4 fps=5 width=960 max_mb=5 port_base=47500 build=1
-view_w=1280 view_h=2000  # [px] browser viewport: every dashboard panel, the divert map included
+view_w=1280 view_h=4000  # [px] browser viewport; the frames are cropped to the page
+start_delay=4            # [s] dashboard up before the replay's first record
 out=out/demo-gif/precision_landing.gif
 node="${HS_NODE:-}" chrome="${HS_CHROME:-}" ffmpeg="${HS_FFMPEG:-}"
 while [ $# -gt 0 ]; do
@@ -40,7 +47,7 @@ while [ $# -gt 0 ]; do
     --chrome) chrome=${2:?}; shift ;;
     --ffmpeg) ffmpeg=${2:?}; shift ;;
     --no-build) build=0 ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "make_demo_gif.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
@@ -108,12 +115,19 @@ wait "$ground_pid" || true
 pids=()
 rec=$(ls "$work"/rec/*.hsrec | head -1)
 grep -E "^hs-sim: (touchdown|PASS|FAIL)" "$work/sim.log" >&2 || true
+# Only a flight that passed goes into the GIF under a "LAND_AT TP-1" caption.
+if ! python3 -c "import json,sys; sys.exit(0 if json.load(open('$work/sim/summary.json'))['pass']['pass'] is True else 1)"; then
+  echo "make_demo_gif.sh: the flight did not pass (summary.json pass.pass), see $work/sim.log" >&2; exit 1
+fi
+if ! grep -q "^hs-fsw: exit 0, final mode LANDED$" "$work/fsw.log"; then
+  echo "make_demo_gif.sh: fsw did not end in LANDED, see $work/fsw.log" >&2; grep "^hs-fsw: exit" "$work/fsw.log" >&2 || true; exit 1
+fi
 
 # 2 + 3. Replay faster than real time and capture it.
 replay_base=$((port_base + 200))
 url="http://localhost:$((replay_base + 180))/"
 span=$(python3 -c "import json;print(json.load(open('$work/sim/summary.json'))['sim_time_s'])")
-duration=$(python3 -c "print(round($span / $speed + 4, 1))")
+duration=$(python3 -c "print(round($span / $speed + 3, 1))")
 caption="SIL precision landing: hs-fsw + hs-sim, scenario precision_landing, seed $seed, LAND_AT TP-1 | replay ${speed}x"
 "$node" "$(tool_path "$node" "$REPO_ROOT/tools/demo-gif/capture.mjs")" --chrome "$(tool_path "$node" "$chrome")" --url "$url" \
   --frames "$(tool_path "$node" "$work/frames")" --fps "$fps" --duration "$duration" --width "$view_w" --height "$view_h" --caption "$caption" \
@@ -122,7 +136,7 @@ cap_pid=$!
 pids+=("$cap_pid")
 for _ in $(seq 300); do [ -f "$work/frames/ready" ] && break; kill -0 "$cap_pid" 2>/dev/null || break; sleep 0.1; done
 [ -f "$work/frames/ready" ] || { echo "make_demo_gif.sh: capture did not start, see $work/capture.log" >&2; cat "$work/capture.log" >&2; exit 1; }
-"$bin/hs-ground" replay "$rec" --speed "${speed}x" --exit-at-end --port-base "$replay_base" \
+"$bin/hs-ground" replay "$rec" --speed "${speed}x" --exit-at-end --start-delay "$start_delay" --port-base "$replay_base" \
   >"$work/ground-replay.log" 2>&1 &
 pids+=("$!")
 wait "$cap_pid" || { echo "make_demo_gif.sh: capture failed, see $work/capture.log" >&2; cat "$work/capture.log" >&2; exit 1; }
@@ -130,11 +144,12 @@ cat "$work/capture.log" >&2
 
 # 4. Assemble; shrink until it fits.
 frames_in=$(tool_path "$ffmpeg" "$work/frames/frame_%04d.png")
+page_h=$(tr -d '\r\n' <"$work/frames/height")
 for w in "$width" $((width * 85 / 100)) $((width * 70 / 100)) $((width * 55 / 100)); do
   : >"$out"
   gif_out=$(tool_path "$ffmpeg" "$out")
   "$ffmpeg" -loglevel error -y -framerate "$fps" -i "$frames_in" -vf \
-    "tpad=stop_mode=clone:stop_duration=2,scale=$w:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
+    "crop=iw:$page_h:0:0,tpad=stop_mode=clone:stop_duration=2,scale=$w:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
     -loop 0 "$gif_out"
   size=$(stat -c %s "$out")
   echo "make_demo_gif.sh: $out ${w}px wide, $((size / 1024)) KiB" >&2

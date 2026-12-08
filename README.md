@@ -173,11 +173,11 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner and stage-2 campaign tools | 39 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner and stage-2 campaign tools | 52 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 48, including 6 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference vs Rust on the 28 SIL flights (hover and precision landing) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
-| End to end | 10 SIL hover flights; 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
+| End to end | 10 SIL hover flights; 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
 [sim/README.md](sim/README.md), [ground/README.md](ground/README.md).

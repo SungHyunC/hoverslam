@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
 import math
 import os
@@ -49,6 +50,21 @@ DIRECTIONS = {
 MISS_AXIS_M = 2.5  # [m] top of the miss axes in sweep.svg
 BASE_SCENARIO = Path("sim/scenarios/precision_landing.toml")
 SEQUENCE = Path("config/sequences/precision_landing.toml")
+BOUNDS_FILE = Path("tools/sil/precision_bounds.toml")
+
+
+def landing_gate(bounds_file: Path = BOUNDS_FILE) -> hs_sil.Bounds:
+    """The sil-precision CI gate of precision_landing without its numeric bounds.
+
+    A sweep point counts a run as landed with the same criteria as CI: scored on
+    TP-1, fsw ends in LANDED, never enters ABORT, the HOVER > DIVERT >
+    TERMINAL_DESCENT > LANDED sequence after LAND_AT, no fault raised, plus the
+    simulator's verdict. Only the regression bounds (miss and touchdown-speed
+    limits derived from calm-wind campaigns) are left out.
+    """
+    gate = hs_sil.load_bounds(bounds_file)["precision_landing"]
+    return dataclasses.replace(gate, max_truth_miss_m=None, max_guidance_miss_m=None,
+                               max_touchdown_vertical_mps=None, max_touchdown_lateral_mps=None)
 
 
 def make_scenario(base_text: str, name: str, wind_e: float, wind_n: float, speed: float) -> str:
@@ -122,8 +138,17 @@ def classify(run: dict[str, Any], summary: dict[str, Any] | None, truth_csv: Pat
             why.append(("propellant reserve", f"{landing['propellant_remaining_kg']:.1f} kg left"))
     if loss == "tipped_over" or "tipped" in str(end.get("detail", "")):
         why.append(("tipped over", str(end.get("detail", ""))))
-    if m.get("final_mode") == "ABORT":
-        why.append(("fsw ABORT", "HARD_IMPACT or abort"))
+    for f in run["failures"]:
+        if f.startswith("bounds: entered") or (f.startswith("fsw event: MODE_CHANGE") and "ABORT" in f):
+            why.append(("fsw ABORT", f.split(": ", 1)[1]))
+        elif f.startswith("bounds: mode sequence"):
+            why.append(("left the LAND_AT mode sequence", f.split("LAND_AT ", 1)[1]))
+        elif f.startswith("fsw event: FAULT_RAISED"):
+            why.append(("fsw fault", f.split("FAULT_RAISED ", 1)[1]))
+        elif f.startswith("fsw events:"):
+            why.append(("fsw event stream incomplete", f.split(": ", 1)[1]))
+    if m.get("final_mode") not in (None, "LANDED") and not any(c == "fsw ABORT" for c, _ in why):
+        why.append((f"fsw final mode {m['final_mode']}", ""))
     if not (summary.get("pass") or {}).get("hover_ok", True):
         why.append(("hover altitude error", ""))
     return why or [("other", "; ".join(run["failures"]))]
@@ -166,9 +191,16 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
         "",
         f"`{BASE_SCENARIO}` + `{SEQUENCE}` with only the wind changed: steady wind at the speed below, "
         "Dryden W20 equal to it, no Gauss-Markov gusts; dispersions as in the base scenario. "
-        f"Seeds {seeds} per point. A run counts as landed when it passes the simulator's verdict "
-        "(intact, touchdown limits, within TP-1's zone, the 1.0 m precision score) and both processes exit 0. "
-        "Misses are over every run with a touchdown (min / median / max).",
+        f"Seeds {seeds} per point. A run counts as landed with the sil-precision CI gate's criteria except "
+        "its regression bounds: the simulator's verdict (intact, touchdown limits, within TP-1's zone, the "
+        "1.0 m precision score), both processes exit 0, fsw ends in LANDED, never enters ABORT, flies "
+        "HOVER > DIVERT > TERMINAL_DESCENT > LANDED after LAND_AT and raises no fault "
+        f"(`{BOUNDS_FILE}`, `[precision_landing]`). "
+        "Misses are over every run with a touchdown (min / median / max). "
+        "The 0 m/s point has no turbulence at all (W20 = 0), unlike the calm CI scenario "
+        "(2.24 m/s steady wind, Dryden W20 = 7.7 m/s); it is shared by both directions. "
+        "The steady wind is uniform with height (MIL-F-8785C's logarithmic mean-wind profile would give "
+        "about 1.24x W20 at the 20 m hover height); a simplification of the simulator.",
         "",
     ]
     for d, (_vec, desc) in DIRECTIONS.items():
@@ -313,6 +345,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                       file=sys.stderr)
                 return 2
     base_text = BASE_SCENARIO.read_text(encoding="utf-8")
+    gate = landing_gate()
     land_at_met_s = tomllib.loads(base_text)["mission"]["land_at_met_s"]
     scen_dir = args.out / "scenarios"
     scen_dir.mkdir(parents=True, exist_ok=True)
@@ -338,7 +371,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                 print(f"wind_sweep: {tag}: {len(specs)} seeds", file=sys.stderr, flush=True)
                 report = hs_sil.run_campaign_interruptible(
                     specs, tools, out_dir, args.jobs, args.port_base, args.timeout,
-                    hs_sil.Criteria(command=shlex.join(["tools/sil/wind_sweep.py", *argv_list])),
+                    hs_sil.Criteria(bounds={name: gate}, bounds_file=BOUNDS_FILE,
+                                    command=shlex.join(["tools/sil/wind_sweep.py", *argv_list])),
                     log=open(os.devnull, "w"),
                 )
                 if report["interrupted"]:

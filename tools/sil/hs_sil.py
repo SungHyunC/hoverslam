@@ -32,7 +32,9 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -53,10 +55,152 @@ _FSW_STATS_RE = re.compile(
     r"p50 <= (?P<p50>\d+) us, p99 <= (?P<p99>\d+) us, p99\.9 <= (?P<p999>\d+) us, "
     r"max (?P<max>\d+) us, overruns (?P<overruns>\d+)"
 )
+_FSW_EVENTS_RE = re.compile(r", events (?P<sent>\d+), .*, events dropped (?P<dropped>\d+)")
 
 
 # Sensor replay log of a run with --record-sensors (docs/nav.md section 10.1).
 SENSOR_LOG = "sensors.hssens"
+
+# interface/messages.toml enums the runner reads (test_hs_sil.py checks them against the schema).
+FLIGHT_MODES = ("BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DESCENT", "LANDED", "ABORT", "DIVERT", "TERMINAL_DESCENT")
+EVENT_KINDS = ("INFO", "MODE_CHANGE", "FAULT_RAISED", "FAULT_CLEARED", "CMD_ACK", "CMD_NACK")
+FAULT_CODES = (
+    "NONE", "IMU_INVALID", "GNSS_LOST", "ALTIMETER_INVALID", "ENGINE_PRESSURE", "ATTITUDE_LIMIT",
+    "LOOP_OVERRUN", "LOCKSTEP_LOST", "PROPELLANT_LOW", "NAV_INVALID",
+)
+GROUND_PORT_OFFSET = 100  # fsw sends TelemetryEvent here (docs/icd.md section 2)
+EVENT_LOG = "events.csv"
+
+
+def _name(names: Sequence[str], value: int) -> str:
+    return names[value] if 0 <= value < len(names) else str(value)
+
+
+def crc16_ccitt_false(data: bytes) -> int:
+    """CRC-16/CCITT-FALSE (docs/icd.md section 3)."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+# TelemetryEvent (APID 0x101): 6 B primary + 16 B secondary header, 25 B payload, 2 B CRC.
+_EVENT_APID = 0x101
+_EVENT_SIZE = 6 + 16 + 25 + 2
+
+
+def decode_event(datagram: bytes) -> dict[str, Any] | None:
+    """A TelemetryEvent packet as a dict, or None for any other or malformed datagram.
+
+    Checks what the ICD's strict decoder checks except the enum ranges: unknown
+    enum values come back as numbers, so a new mode or fault still reaches the gate.
+    """
+    if len(datagram) != _EVENT_SIZE:
+        return None
+    word = int.from_bytes(datagram[0:2], "big")
+    if word >> 13 != 0 or (word >> 12) & 1 != 0 or (word >> 11) & 1 != 1 or word & 0x7FF != _EVENT_APID:
+        return None
+    if datagram[2] >> 6 != 0b11 or int.from_bytes(datagram[4:6], "big") != _EVENT_SIZE - 6 - 1:
+        return None
+    if crc16_ccitt_false(datagram[:-2]) != int.from_bytes(datagram[-2:], "big"):
+        return None
+    p = datagram[22:-2]
+    kind = p[4]
+    return {
+        "tick": int.from_bytes(datagram[6:14], "big"),
+        "met_s": int.from_bytes(datagram[14:22], "big") / 1e6,
+        "event_id": int.from_bytes(p[0:4], "big"),
+        "kind": _name(EVENT_KINDS, kind),
+        "mode_from": _name(FLIGHT_MODES, p[6]) if kind == 1 else "",
+        "mode_to": _name(FLIGHT_MODES, p[7]) if kind == 1 else "",
+        "fault": _name(FAULT_CODES, int.from_bytes(p[8:10], "big")) if kind in (2, 3) else "",
+        "code": int.from_bytes(p[17:21], "big"),
+        "value": struct.unpack(">f", p[21:25])[0],
+    }
+
+
+class EventListener:
+    """Collects fsw's TelemetryEvent packets on a run's ground port, on a thread.
+
+    The runner has no ground station, so it binds the ground port itself; fsw sends
+    telemetry there whether or not anyone listens (docs/icd.md section 2). Telemetry
+    state and plan packets arrive on the same port and are discarded.
+    """
+
+    def __init__(self, port: int) -> None:
+        self.events: list[dict[str, Any]] = []
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+        except OSError:
+            pass
+        self._sock.bind(("127.0.0.1", port))
+        self._sock.settimeout(0.05)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data = self._sock.recv(2048)
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
+                self.events.append(event)
+
+    def close(self) -> list[dict[str, Any]]:
+        """Stop after draining what has arrived; the events in arrival order."""
+        self._stop.set()
+        self._thread.join()
+        self._sock.setblocking(False)
+        while True:
+            try:
+                data = self._sock.recv(2048)
+            except OSError:
+                break
+            if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
+                self.events.append(event)
+        self._sock.close()
+        return self.events
+
+
+def event_failures(
+    events: list[dict[str, Any]],
+    fsw: dict[str, Any] | None,
+    forbidden_modes: Sequence[str],
+    forbid_faults: bool,
+    allowed_faults: Sequence[str] = (),
+) -> list[str]:
+    """Gate failures from fsw's event stream: forbidden mode entries, raised faults, lost events."""
+    failures: list[str] = []
+    for e in events:
+        if e["kind"] == "MODE_CHANGE" and e["mode_to"] in forbidden_modes:
+            failures.append(f"fsw event: MODE_CHANGE {e['mode_from']} -> {e['mode_to']} at MET {e['met_s']:.2f} s")
+        elif e["kind"] == "FAULT_RAISED" and forbid_faults and e["fault"] not in allowed_faults:
+            failures.append(f"fsw event: FAULT_RAISED {e['fault']} at MET {e['met_s']:.2f} s (value {e['value']:g})")
+    # A gate on events needs all of them: compare with what fsw says it sent.
+    ids = sorted(e["event_id"] for e in events)
+    sent = None if fsw is None else fsw.get("events_sent")
+    if sent is None:
+        failures.append("fsw events: hs-fsw did not report how many events it sent")
+    elif len(set(ids)) != sent or (ids and ids[-1] - ids[0] + 1 != sent):
+        failures.append(f"fsw events: received {len(set(ids))} of {sent} sent")
+    if fsw is not None and fsw.get("events_dropped"):
+        failures.append(f"fsw events: {fsw['events_dropped']} dropped from fsw's event queue")
+    return failures
+
+
+def write_events(path: Path, events: list[dict[str, Any]]) -> None:
+    fields = ("tick", "met_s", "event_id", "kind", "mode_from", "mode_to", "fault", "code", "value")
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+        w.writeheader()
+        w.writerows(events)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,23 +220,58 @@ class RunSpec:
 class Bounds:
     """Regression bounds of one scenario (tools/sil/precision_bounds.toml, docs/sil.md).
 
-    Every field is optional; None leaves that quantity ungated.
+    None leaves a quantity ungated. That is for programmatic use: a table read from
+    a bounds file must set every key or name it in its `ungated` list (from_table).
     """
 
     target_pad_id: int | None = None  # the run must be scored against this pad
     fsw_final_mode: str | None = None  # e.g. LANDED: HARD_IMPACT leaves fsw in ABORT
+    # Modes the flight must never enter: neither in truth.csv's commanded mode nor
+    # as a MODE_CHANGE event. A commanded or fault ABORT still ends in LANDED.
+    forbidden_modes: tuple[str, ...] | None = None
+    # The collapsed truth.csv mode sequence from the mode before the first entry of
+    # land_at_modes[1] to the end must be exactly this (HOVER, DIVERT,
+    # TERMINAL_DESCENT, LANDED): no DESCENT after LAND_AT, so DIVERT_ABANDONED fails.
+    land_at_modes: tuple[str, ...] | None = None
+    forbid_faults: bool | None = None  # fail on a FAULT_RAISED event from fsw...
+    # ...unless its fault is listed here. LOOP_OVERRUN is wall-clock: in afap SIL it
+    # measures the host's load, and a flight with overruns is bit-identical to one
+    # without (docs/sil.md), so the bounds file allows it and the report counts it.
+    allowed_faults: tuple[str, ...] | None = None
     max_truth_miss_m: float | None = None  # landing.miss_distance_m
     max_guidance_miss_m: float | None = None  # |touchdown + GNSS bias - pad|
     max_touchdown_vertical_mps: float | None = None
     max_touchdown_lateral_mps: float | None = None
 
+    @property
+    def needs_events(self) -> bool:
+        return bool(self.forbidden_modes) or bool(self.forbid_faults)
+
     @classmethod
     def from_table(cls, name: str, table: dict[str, Any]) -> "Bounds":
-        fields = {f.name for f in dataclasses.fields(cls)}
-        unknown = sorted(set(table) - fields - {"derivation"})
+        """Bounds from one TOML table: every field set, or named in `ungated` with a reason in a comment."""
+        fields = [f.name for f in dataclasses.fields(cls)]
+        unknown = sorted(set(table) - set(fields) - {"derivation", "ungated"})
         if unknown:
             raise ValueError(f"bounds for {name!r}: unknown keys {unknown}")
-        return cls(**{k: v for k, v in table.items() if k in fields})
+        ungated = table.get("ungated", [])
+        if not isinstance(ungated, list) or any(k not in fields for k in ungated):
+            raise ValueError(f"bounds for {name!r}: ungated must list bound keys, got {ungated!r}")
+        both = sorted(k for k in ungated if k in table)
+        if both:
+            raise ValueError(f"bounds for {name!r}: {both} both set and listed as ungated")
+        missing = [k for k in fields if k not in table and k not in ungated]
+        if missing:
+            raise ValueError(f"bounds for {name!r}: missing keys {missing} (set them or list them in ungated)")
+        values = {k: (tuple(v) if isinstance(v, list) else v) for k, v in table.items() if k in fields}
+        for key, known in (("forbidden_modes", FLIGHT_MODES), ("land_at_modes", FLIGHT_MODES),
+                           ("allowed_faults", FAULT_CODES)):
+            bad = [m for m in values.get(key) or () if m not in known]
+            if bad:
+                raise ValueError(f"bounds for {name!r}: {key} has unknown names {bad}")
+        if values.get("land_at_modes") is not None and len(values["land_at_modes"]) < 2:
+            raise ValueError(f"bounds for {name!r}: land_at_modes needs at least two modes")
+        return cls(**values)
 
 
 def load_bounds(path: Path) -> dict[str, Bounds]:
@@ -179,6 +358,11 @@ def parse_fsw_output(text: str) -> dict[str, Any] | None:
         "exec_p999_us": int(stats_m["p999"]),
         "exec_max_us": int(stats_m["max"]),
         "overruns": int(stats_m["overruns"]),
+        **(
+            {"events_sent": int(events_m["sent"]), "events_dropped": int(events_m["dropped"])}
+            if (events_m := _FSW_EVENTS_RE.search(text))
+            else {}
+        ),
     }
 
 
@@ -187,7 +371,8 @@ def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]
 
     The LAND_AT time is the first row whose commanded mode is DIVERT (fsw accepted
     the LAND_AT); the propellant is the mass at the row before it minus the mass at
-    the last row at or before the touchdown tick.
+    the last row at or before the touchdown tick. mode_sequence is the commanded
+    mode of every row with repeats collapsed (BOOT, IDLE, ..., LANDED).
     """
     out: dict[str, Any] = {}
     if not truth_csv.is_file():
@@ -196,9 +381,12 @@ def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]
     land_at: dict[str, str] | None = None
     terminal_met: float | None = None
     at_touchdown: dict[str, str] | None = None
+    modes: list[int] = []
     with truth_csv.open(newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             mode = int(row["mode"])
+            if not modes or modes[-1] != mode:
+                modes.append(mode)
             if land_at is None and mode == MODE_DIVERT:
                 land_at = prev or row
             if terminal_met is None and mode == MODE_TERMINAL_DESCENT:
@@ -214,6 +402,7 @@ def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]
             out["land_at_to_touchdown_s"] = float(at_touchdown["met_s"]) - float(land_at["met_s"])
     if terminal_met is not None:
         out["terminal_descent_met_s"] = terminal_met
+    out["mode_sequence"] = [_name(FLIGHT_MODES, m) for m in modes]
     return out
 
 
@@ -225,19 +414,36 @@ def guidance_miss(summary: dict[str, Any]) -> float | None:
     """|touchdown + GNSS horizontal bias - pad|: the miss guidance controls (docs/fsw/guidance.md).
 
     Guidance puts the estimate on the pad; the estimate carries the GNSS bias, so
-    the truth touchdown is off by -bias. Without dispersions the bias is zero.
+    the truth touchdown is off by -bias. None when the bias is unknown (gnss_bias).
     """
     landing = summary.get("landing") or {}
     td = landing.get("touchdown_position_m")
     pad = landing.get("target_pad_position_m")
-    if td is None or pad is None:
+    bias = gnss_bias(summary)
+    if td is None or pad is None or bias is None:
         return None
-    bias = ((summary.get("dispersions") or {}).get("gnss_position_bias_m")) or [0.0, 0.0, 0.0]
     return math.hypot(td[0] + bias[0] - pad[0], td[1] + bias[1] - pad[1])
 
 
+def gnss_bias(summary: dict[str, Any]) -> list[float] | None:
+    """The run's GNSS position bias [E, N, U] in m, or None if summary.json does not say.
+
+    The simulator writes "dispersions": null when dispersions are off: zero bias.
+    A missing key, or a dispersions object without the bias, is missing data.
+    """
+    if "dispersions" not in summary:
+        return None
+    disp = summary["dispersions"]
+    if disp is None:
+        return [0.0, 0.0, 0.0]
+    bias = disp.get("gnss_position_bias_m") if isinstance(disp, dict) else None
+    if not isinstance(bias, list) or len(bias) < 2:
+        return None
+    return bias
+
+
 def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
-    """Failure texts of one run against its scenario's bounds (a missing value fails)."""
+    """Failure texts of one run against its scenario's bounds (a missing or non-finite value fails)."""
     failures: list[str] = []
     if bounds.target_pad_id is not None:
         if metrics.get("target_pad_id") != bounds.target_pad_id or metrics.get("landing_scored") is not True:
@@ -247,6 +453,22 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
             )
     if bounds.fsw_final_mode is not None and metrics.get("final_mode") != bounds.fsw_final_mode:
         failures.append(f"bounds: fsw final mode {metrics.get('final_mode')} (expected {bounds.fsw_final_mode})")
+    seq = metrics.get("mode_sequence")
+    if bounds.forbidden_modes or bounds.land_at_modes:
+        if not seq:
+            failures.append("bounds: no mode sequence (truth.csv)")
+            seq = []
+    entered = [m for m in bounds.forbidden_modes or () if m in seq]
+    if entered:
+        failures.append(f"bounds: entered {', '.join(entered)} (mode sequence {' > '.join(seq)})")
+    if bounds.land_at_modes and seq:
+        want = list(bounds.land_at_modes)
+        i = seq.index(want[1]) if want[1] in seq else -1
+        if i < 1 or seq[i - 1 :] != want:
+            failures.append(
+                f"bounds: mode sequence from LAND_AT {' > '.join(seq[i - 1 :]) if i >= 1 else f'has no {want[1]}'} "
+                f"(expected {' > '.join(want)})"
+            )
     for key, limit, label, unit in (
         ("landing_miss_m", bounds.max_truth_miss_m, "truth miss", "m"),
         ("guidance_miss_m", bounds.max_guidance_miss_m, "guidance-relative miss", "m"),
@@ -256,9 +478,11 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
         if limit is None:
             continue
         value = metrics.get(key)
-        if value is None:
+        if key == "guidance_miss_m" and metrics.get("gnss_bias_known") is False:
+            failures.append("bounds: no GNSS bias")
+        elif value is None:
             failures.append(f"bounds: no {label}")
-        elif value > limit:
+        elif not (isinstance(value, (int, float)) and math.isfinite(value) and value <= limit):
             failures.append(f"bounds: {label} {value:.3f} {unit} > {limit:g} {unit}")
     return failures
 
@@ -273,13 +497,15 @@ def evaluate(
     sim_log_tail: str = "",
     fsw_log_tail: str = "",
     truth: dict[str, Any] | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Score one run. Pure function of the collected outputs (unit tested).
 
     sim_rc is None when hs-sim hit the wall-clock limit; fsw_rc is None when hs-fsw
     had not exited by then. The log tails (last output line) go into the failure
     text of a process that exited non-zero, so the report says why (for example
-    a port already in use).
+    a port already in use). events is fsw's TelemetryEvent stream (None: not
+    collected), gated when the scenario's bounds forbid modes or faults.
     """
     failures: list[str] = []
     if sim_rc is None:
@@ -317,7 +543,7 @@ def evaluate(
         whole = flight.get("hover_error_all") or {}
         td = summary.get("touchdown") or {}
         landing = summary.get("landing") or {}
-        bias = (summary.get("dispersions") or {}).get("gnss_position_bias_m")
+        bias = gnss_bias(summary)
         metrics.update(
             {
                 "scenario": summary.get("scenario"),
@@ -346,6 +572,7 @@ def evaluate(
                 "target_pad_name": landing.get("target_pad_name"),
                 "landing_miss_m": landing.get("miss_distance_m"),
                 "guidance_miss_m": guidance_miss(summary),
+                "gnss_bias_known": bias is not None,
                 "gnss_bias_horizontal_m": None if bias is None else math.hypot(bias[0], bias[1]),
                 "touchdown_position_m": landing.get("touchdown_position_m"),
                 "landing_scored": landing.get("scored"),
@@ -370,6 +597,15 @@ def evaluate(
             failures.append(f"bounds: none for scenario {name!r}")
         else:
             failures.extend(check_bounds(bounds, metrics))
+            if bounds.needs_events:
+                if events is None:
+                    failures.append("fsw events: not collected")
+                else:
+                    failures.extend(event_failures(events, fsw, bounds.forbidden_modes or (), bool(bounds.forbid_faults),
+                                                   bounds.allowed_faults or ()))
+    if events is not None:
+        metrics["fsw_events"] = len(events)
+        metrics["fsw_faults_raised"] = sorted({e["fault"] for e in events if e["kind"] == "FAULT_RAISED"})
 
     return {
         "name": spec.name,
@@ -663,8 +899,11 @@ def fly(
     run_dir.mkdir(parents=True, exist_ok=True)
     sim_out = run_dir / "sim"
     summary_path = sim_out / "summary.json"
-    if summary_path.exists():
-        summary_path.unlink()
+    # Outputs of an earlier campaign in the same directory must not be scored or
+    # cross-checked if this run crashes before writing its own.
+    shutil.rmtree(sim_out, ignore_errors=True)
+    (run_dir / EVENT_LOG).unlink(missing_ok=True)
+    listener = EventListener(port_base + GROUND_PORT_OFFSET)
     fsw_cmd = [
         str(tools.fsw),
         "--vehicle", str(tools.vehicle),
@@ -687,9 +926,10 @@ def fly(
     ]
     (run_dir / "commands.txt").write_text(shlex.join(fsw_cmd) + "\n" + shlex.join(sim_cmd) + "\n", encoding="utf-8")
     with open(run_dir / "fsw.log", "wb") as fsw_log, open(run_dir / "sim.log", "wb") as sim_log:
-        fsw_proc = procs.start(fsw_cmd, fsw_log)
         sim_proc: subprocess.Popen[bytes] | None = None
+        fsw_proc: subprocess.Popen[bytes] | None = None
         try:
+            fsw_proc = procs.start(fsw_cmd, fsw_log)
             sim_proc = procs.start(sim_cmd, sim_log)
             sim_rc = _wait(sim_proc, timeout_s, procs.stopping)
             # fsw exits after the shutdown handshake (ICD 6.4); give it a moment.
@@ -700,7 +940,10 @@ def fly(
         finally:
             if sim_proc is not None:
                 procs.stop(sim_proc)
-            procs.stop(fsw_proc)
+            if fsw_proc is not None:
+                procs.stop(fsw_proc)
+            events = listener.close()
+    write_events(run_dir / EVENT_LOG, events)
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else None
     fsw = parse_fsw_output((run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace"))
     truth = None
@@ -711,6 +954,7 @@ def fly(
         sim_log_tail=_last_line(run_dir / "sim.log") if sim_rc not in (0, None) else "",
         fsw_log_tail=_last_line(run_dir / "fsw.log") if fsw_rc not in (0, None) else "",
         truth=truth,
+        events=events,
     )
     result["port_base"] = port_base
     result["dir"] = str(run_dir)

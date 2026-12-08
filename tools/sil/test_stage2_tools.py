@@ -51,8 +51,8 @@ class Stage2Table(unittest.TestCase):
         rep = report([run(1), run(2), run(3, passed=False)])
         md = stage2_table.render([("Calm", rep)], "tools/sil/stage2_table.py out/a")
         self.assertIn(
-            "| Calm | 1-3 | 2/3 on TP-1 | 2/3 | 0.10 / 0.20 / 0.30 m | 0.02 / 0.04 / 0.06 m | 0.52 / 0.53 m/s | "
-            "0.10 / 0.15 m/s | 91.0 / 92.0 / 93.0 kg | 3 (2) |", md)
+            "| Calm | 1-3 | 2/3 on TP-1 | 2/3 | 2/3 | 0.10 / 0.20 / 0.30 m | 0.02 / 0.04 / 0.06 m | 0.52 / 0.53 m/s | "
+            "0.10 / 0.15 m/s | 91.0 / 92.0 / 93.0 kg | 3 (2), 0.3 ms |", md)
         self.assertIn("* Calm, seed 3: sim verdict: precision_landing_ok false", md)
         self.assertIn("# Calm\nscripts/sil.sh --seeds 1-3\n# this table\ntools/sil/stage2_table.py out/a\n", md)
 
@@ -121,7 +121,7 @@ class WindSweep(unittest.TestCase):
             why = wind_sweep.classify(r, summary, truth, 14.0)
         causes = [c for c, _ in why]
         self.assertEqual(causes, ["LAND_AT refused, no divert", "touchdown too fast (lateral)",
-                                  "missed the pad centre by more than 1 m"])
+                                  "missed the pad centre by more than 1 m", "fsw final mode DESCENT"])
         self.assertIn("68.9 m from the pad and 19.0 m off LP-1", why[0][1])
         self.assertEqual(wind_sweep.classify(run(1), summary, truth, 14.0), [])
 
@@ -164,6 +164,29 @@ class Plots(unittest.TestCase):
             ET.fromstring(svg)
             self.assertIn("TP-1 close up", svg)
             self.assertIn("LP-1 (3 m zone)", svg)
+            self.assertIn("(seeds 1-2)", svg)
+
+    def test_track_plot_gnss_bias_null_is_zero_and_missing_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = Path(tmp) / "seed-0003" / "sim"
+            sim.mkdir(parents=True)
+            rows = ["met_s,pos_x_m,pos_y_m"] + [f"{t / 10},{40 * t / 300},{30 * t / 300}" for t in range(301)]
+            (sim / "truth.csv").write_text("\n".join(rows) + "\n")
+            summary = {
+                "scenario": "precision_landing", "seed": 3,
+                "landing": {"target_pad_id": 2, "target_pad_position_m": [40, 30, 0],
+                            "touchdown_position_m": [40.3, 30.4], "miss_distance_m": 0.5,
+                            "limits": {"max_miss_distance_m": 1.0}},
+                "dispersions": None,
+            }
+            (sim / "summary.json").write_text(json.dumps(summary))
+            out = Path(tmp) / "tracks.svg"
+            args = [tmp, "--site", str(REPO / "config/site.toml"), "--out", str(out)]
+            self.assertEqual(plot_tracks.main(args), 0)
+            self.assertIn("guidance-relative median 0.50 m", out.read_text())
+            del summary["dispersions"]
+            (sim / "summary.json").write_text(json.dumps(summary))
+            self.assertEqual(plot_tracks.main(args), 2)
 
 
 if __name__ == "__main__":

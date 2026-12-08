@@ -74,6 +74,10 @@ enum Mode {
         /// Exit when the replay ends instead of keeping the dashboard up.
         #[arg(long)]
         exit_at_end: bool,
+        /// Seconds to serve the dashboard before the first record plays, so a
+        /// browser (or a screen capture) can load it and see the replay from T+0.
+        #[arg(long, value_name = "SECONDS")]
+        start_delay: Option<f64>,
         #[command(flatten)]
         web: WebArgs,
     },
@@ -257,8 +261,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             file,
             speed,
             exit_at_end,
+            start_delay,
             web,
-        } => replay_mode(ports, &file, speed, exit_at_end, web, vehicle, site).await,
+        } => {
+            let timing = ReplayTiming {
+                speed,
+                exit_at_end,
+                start_delay: secs(start_delay)?,
+            };
+            replay_mode(ports, &file, timing, web, vehicle, site).await
+        }
         Mode::ExportCsv { file, out_dir } => {
             let mut reader = RecordReader::open(&file)?;
             if let Some(notice) = reader.schema_notice(&file) {
@@ -482,15 +494,27 @@ async fn record(
     Ok(ExitCode::SUCCESS)
 }
 
+/// When and how fast `hs-ground replay` plays its recording.
+#[derive(Debug, Clone, Copy)]
+struct ReplayTiming {
+    speed: Speed,
+    exit_at_end: bool,
+    start_delay: Option<Duration>,
+}
+
 async fn replay_mode(
     ports: Ports,
     file: &Path,
-    speed: Speed,
-    exit_at_end: bool,
+    timing: ReplayTiming,
     web: WebArgs,
     vehicle: VehicleConfig,
     site: hs_site::SiteConfig,
 ) -> anyhow::Result<ExitCode> {
+    let ReplayTiming {
+        speed,
+        exit_at_end,
+        start_delay,
+    } = timing;
     let mut reader =
         RecordReader::open(file).with_context(|| format!("open {}", file.display()))?;
     if let Some(notice) = reader.schema_notice(file) {
@@ -515,6 +539,18 @@ async fn replay_mode(
     cfg.recording_label = Some(file.display().to_string());
     let (handle, core) = station::spawn_core(cfg);
     start_server(handle.clone(), &web, ports.dashboard).await?;
+    if let Some(delay) = start_delay {
+        tracing::info!("replay starts in {:.1} s", delay.as_secs_f64());
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            r = tokio::signal::ctrl_c() => {
+                r?;
+                handle.shutdown().await;
+                let _ = core.await;
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
     tokio::select! {
         r = replay::run(records, speed, handle.clone()) => {
             r.map_err(|_| anyhow::anyhow!("station core stopped"))?;

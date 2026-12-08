@@ -86,21 +86,22 @@ def summarize(report: dict[str, Any]) -> dict[str, Any]:
 
 def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_seed: bool = False) -> str:
     lines = [
-        "| Campaign | Seeds | Landed on target | Passed | Truth miss min / med / max | "
+        "| Campaign | Seeds | Landed on target | Within 1.0 m | Passed | Truth miss min / med / max | "
         "Guidance-relative miss min / med / max | Touchdown down med / max | Touchdown lateral med / max | "
-        "Propellant LAND_AT → touchdown min / med / max | Overruns (runs) |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "Propellant LAND_AT → touchdown min / med / max | Overruns (runs), longest cycle |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for label, report in campaigns:
         s = summarize(report)
         pad = "/".join(s["pads"]) or "n/a"
         vert, lat = s["vertical"], s["lateral"]
         lines.append(
-            "| {label} | {seeds} | {landed}/{n} on {pad} | {passed}/{n} | {tm} m | {gm} m | {vd} m/s | {ld} m/s | "
-            "{prop} kg | {ov} ({ovr}) |".format(
+            "| {label} | {seeds} | {landed}/{n} on {pad} | {precise}/{n} | {passed}/{n} | {tm} m | {gm} m | {vd} m/s | {ld} m/s | "
+            "{prop} kg | {ov} ({ovr}), {ex} |".format(
                 label=label,
                 seeds=seed_ranges(report["config"]["seeds"]),
                 landed=s["landed"],
+                precise=s["precise"],
                 n=s["runs"],
                 pad=pad,
                 passed=s["passed"],
@@ -111,16 +112,21 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                 prop=_mmm(s["propellant"], "{:.1f}"),
                 ov=s["overruns_total"],
                 ovr=s["runs_with_overruns"],
+                ex=_fmt(None if s["exec_max_us"] is None else s["exec_max_us"] / 1000, "{:.1f} ms"),
             )
         )
     lines += [
         "",
+        "Landed on target: intact, within the vehicle's touchdown limits and inside the target pad's 3 m "
+        "landing zone. Within 1.0 m: also within the scenario's precision score (`[pass.landing]`, 1.0 m "
+        "truth miss). Passed: every check of the campaign, regression bounds and mode gate included. "
         "Truth miss: base centre at touchdown to the target-pad centre (`summary.json` "
         "`landing.miss_distance_m`). Guidance-relative miss: |touchdown + GNSS horizontal bias − pad|, "
         "the part guidance controls (docs/fsw/guidance.md). Propellant from the last HOVER sample "
         "before DIVERT to the touchdown tick (`truth.csv`). Overruns are fsw cycles over the 10 ms "
-        "budget, summed over the campaign (runs with any): in afap SIL they measure the host, so they "
-        "are reported, not scored.",
+        "budget, summed over the campaign (runs with any), and the longest cycle: in afap SIL they measure "
+        "the host (a flight with overruns is bit-identical to one without), so they are reported, and the "
+        "LOOP_OVERRUN fault they raise is the one fault the bounds allow.",
     ]
     failed = [(label, summarize(r)["failures"]) for label, r in campaigns]
     if any(f for _l, f in failed):
@@ -135,13 +141,13 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                 f"### {label}",
                 "",
                 "| Seed | Result | GNSS bias | Truth miss | Guidance-relative miss | Touchdown down / lateral | "
-                "Propellant LAND_AT → touchdown | Overruns |",
+                "Propellant LAND_AT → touchdown | Overruns, longest cycle |",
                 "|---|---|---|---|---|---|---|---|",
             ]
             for r in report["runs"]:
                 m = r["metrics"]
                 lines.append(
-                    "| {seed} | {res} | {b} | {tm} | {gm} | {td} | {p} | {ov} |".format(
+                    "| {seed} | {res} | {b} | {tm} | {gm} | {td} | {p} | {ov}, {ex} |".format(
                         seed=r["seed"],
                         res="PASS" if r["pass"] else "FAIL: " + "; ".join(r["failures"]),
                         b=_fmt(m.get("gnss_bias_horizontal_m"), "{:.2f} m"),
@@ -152,6 +158,7 @@ def render(campaigns: Sequence[tuple[str, dict[str, Any]]], command: str, per_se
                         + _fmt(m.get("touchdown_lateral_mps"), "{:.2f} m/s"),
                         p=_fmt(m.get("propellant_land_at_to_touchdown_kg"), "{:.1f} kg"),
                         ov=_fmt(m.get("overruns"), "{:.0f}"),
+                        ex=_fmt(None if m.get("exec_max_us") is None else m["exec_max_us"] / 1000, "{:.1f} ms"),
                     )
                 )
     lines += ["", "Reproduce:", "", "```sh"]

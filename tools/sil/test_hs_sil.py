@@ -11,14 +11,18 @@ import contextlib
 import dataclasses
 import io
 import json
+import math
 import os
 import signal
+import socket
+import struct
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -104,6 +108,8 @@ class ParseFswOutput(unittest.TestCase):
                 "exec_p999_us": 86,
                 "exec_max_us": 128,
                 "overruns": 0,
+                "events_sent": 12,
+                "events_dropped": 0,
             },
         )
 
@@ -269,6 +275,190 @@ class PrecisionBounds(unittest.TestCase):
         self.assertIn("# SIL report", md)
         self.assertIn("| 3 | PASS | TP-1 | 0.64 / 0.14 m | 0.51 / 0.03 m/s | 91.0 kg |", md)
         self.assertIn("regression bounds in `tools/sil/precision_bounds.toml`", md)
+
+
+MODES = {name: i for i, name in enumerate(hs_sil.FLIGHT_MODES)}
+NOMINAL_MODES = ["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
+
+
+def truth_csv(path: Path, modes: list[str]) -> Path:
+    """A truth.csv whose commanded mode runs through `modes`, 1 s each."""
+    rows = ["tick,met_s,mass_kg,mode"]
+    for i, mode in enumerate(modes):
+        rows += [f"{t},{t / 1000:.3f},1100.000,{MODES[mode]}" for t in range(i * 1000, (i + 1) * 1000, 100)]
+    path.write_text("\n".join(rows) + "\n")
+    return path
+
+
+def event_packet(event_id: int, kind: int, mode_from: int = 0, mode_to: int = 0, fault: int = 0,
+                 value: float = 0.0, met_us: int = 30_000_000) -> bytes:
+    """A TelemetryEvent packet as fsw encodes it (docs/icd.md sections 3 and 4)."""
+    payload = struct.pack(">IBBBBHIBBBIf", event_id, kind, 1, mode_from, mode_to, fault, 0, 0, 0, 0, 0, value)
+    body = struct.pack(">QQ", met_us // 1000, met_us) + payload
+    head = struct.pack(">HHH", (1 << 11) | 0x101, (0b11 << 14) | event_id, len(body) + 2 - 1)
+    data = head + body
+    return data + struct.pack(">H", hs_sil.crc16_ccitt_false(data))
+
+
+class ModeAndEventGate(unittest.TestCase):
+    """Review M1: an ABORT, a DESCENT after LAND_AT or a fault fails the run although fsw ends LANDED."""
+
+    spec = hs_sil.RunSpec(seed=3)
+    fsw = hs_sil.parse_fsw_output(FSW_STDOUT)  # reports 12 events sent
+    gate = hs_sil.Bounds(target_pad_id=2, fsw_final_mode="LANDED", forbidden_modes=("ABORT",),
+                         land_at_modes=("HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"), forbid_faults=True,
+                         allowed_faults=("LOOP_OVERRUN",))
+
+    def nominal_events(self) -> list[dict]:
+        return [hs_sil.decode_event(event_packet(i, 4)) for i in range(12)]
+
+    def evaluate(self, modes: list[str], events: list[dict] | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            truth = hs_sil.truth_metrics(truth_csv(Path(tmp) / "truth.csv", modes), None)
+        return hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw,
+                               hs_sil.Criteria(bounds={"precision_landing": self.gate}), truth=truth,
+                               events=self.nominal_events() if events is None else events)
+
+    def test_nominal_sequence_passes(self) -> None:
+        r = self.evaluate(NOMINAL_MODES)
+        self.assertTrue(r["pass"], r["failures"])
+        self.assertEqual(r["metrics"]["mode_sequence"], NOMINAL_MODES)
+        self.assertEqual(r["metrics"]["fsw_faults_raised"], [])
+
+    def test_abort_in_truth_fails_although_fsw_ends_landed(self) -> None:
+        modes = NOMINAL_MODES[:-1] + ["ABORT", "LANDED"]
+        r = self.evaluate(modes)
+        self.assertEqual(r["failures"], [
+            "bounds: entered ABORT (mode sequence " + " > ".join(modes) + ")",
+            "bounds: mode sequence from LAND_AT HOVER > DIVERT > TERMINAL_DESCENT > ABORT > LANDED "
+            "(expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)",
+        ])
+
+    def test_descent_after_land_at_fails(self) -> None:
+        # DIVERT_ABANDONED: the vehicle lands where it is, in DESCENT.
+        r = self.evaluate(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DIVERT", "DESCENT", "LANDED"])
+        self.assertEqual(r["failures"], [
+            "bounds: mode sequence from LAND_AT HOVER > DIVERT > DESCENT > LANDED "
+            "(expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)"])
+        r = self.evaluate(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DESCENT", "LANDED"])
+        self.assertEqual(r["failures"], [
+            "bounds: mode sequence from LAND_AT has no DIVERT (expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)"])
+
+    def test_no_truth_log_fails(self) -> None:
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw,
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}), events=self.nominal_events())
+        self.assertEqual(r["failures"], ["bounds: no mode sequence (truth.csv)"])
+
+    def test_abort_and_fault_events_fail(self) -> None:
+        events = self.nominal_events()
+        events[7] = hs_sil.decode_event(event_packet(7, 1, MODES["TERMINAL_DESCENT"], MODES["ABORT"], met_us=34_000_000))
+        events[8] = hs_sil.decode_event(event_packet(8, 2, fault=9, value=3.0, met_us=34_010_000))
+        r = self.evaluate(NOMINAL_MODES, events)
+        self.assertEqual(r["failures"], [
+            "fsw event: MODE_CHANGE TERMINAL_DESCENT -> ABORT at MET 34.00 s",
+            "fsw event: FAULT_RAISED NAV_INVALID at MET 34.01 s (value 3)",
+        ])
+        self.assertEqual(r["metrics"]["fsw_faults_raised"], ["NAV_INVALID"])
+
+    def test_allowed_fault_is_reported_not_failed(self) -> None:
+        events = self.nominal_events()
+        events[6] = hs_sil.decode_event(event_packet(6, 2, fault=6, met_us=14_010_000))  # LOOP_OVERRUN
+        r = self.evaluate(NOMINAL_MODES, events)
+        self.assertTrue(r["pass"], r["failures"])
+        self.assertEqual(r["metrics"]["fsw_faults_raised"], ["LOOP_OVERRUN"])
+
+    def test_incomplete_or_missing_event_stream_fails(self) -> None:
+        r = self.evaluate(NOMINAL_MODES, self.nominal_events()[:-1])
+        self.assertEqual(r["failures"], ["fsw events: received 11 of 12 sent"])
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), dict(self.fsw, events_dropped=2),
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}),
+                            truth={"mode_sequence": NOMINAL_MODES}, events=self.nominal_events())
+        self.assertEqual(r["failures"], ["fsw events: 2 dropped from fsw's event queue"])
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw,
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}),
+                            truth={"mode_sequence": NOMINAL_MODES})
+        self.assertEqual(r["failures"], ["fsw events: not collected"])
+
+    def test_event_codec_matches_the_interface(self) -> None:
+        self.assertEqual(hs_sil.crc16_ccitt_false(b"123456789"), 0x29B1)
+        schema = tomllib.loads((REPO / "interface/messages.toml").read_text(encoding="utf-8"))
+        enums = {e["name"]: e for e in schema["enum"]}
+        for name, names in (("FlightMode", hs_sil.FLIGHT_MODES), ("EventKind", hs_sil.EVENT_KINDS),
+                            ("FaultCode", hs_sil.FAULT_CODES)):
+            self.assertEqual(tuple(v["name"] for v in sorted(enums[name]["variants"], key=lambda v: v["value"])),
+                             names, name)
+        sizes = {"u8": 1, "u16": 2, "u32": 4, "f32": 4}
+        msg = next(m for m in schema["message"] if m["name"] == "TelemetryEvent")
+        payload = sum(sizes[enums[f["type"]]["repr"] if f["type"] in enums else f["type"]] for f in msg["fields"])
+        self.assertEqual(payload, 25)
+        golden = tomllib.loads((REPO / "interface/golden/vectors.toml").read_text(encoding="utf-8"))["TelemetryEvent"]
+        e = hs_sil.decode_event(bytes.fromhex(golden["bytes"]))
+        self.assertEqual((e["tick"], e["event_id"], e["kind"]), (golden["tick"], 0x9E9FA099, "CMD_ACK"))
+        bad = bytearray(bytes.fromhex(golden["bytes"]))
+        bad[-1] ^= 1
+        self.assertIsNone(hs_sil.decode_event(bytes(bad)))
+
+    def test_listener_collects_events_from_the_ground_port(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        listener = hs_sil.EventListener(port)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            tx.sendto(b"\x09\x00telemetry state", ("127.0.0.1", port))
+            for i in range(3):
+                tx.sendto(event_packet(i, 1, MODES["HOVER"], MODES["DIVERT"]), ("127.0.0.1", port))
+        events = listener.close()
+        self.assertEqual([(e["event_id"], e["mode_to"]) for e in events], [(i, "DIVERT") for i in range(3)])
+
+
+class BoundsData(unittest.TestCase):
+    """Review M2, S2, S3: missing GNSS bias, a dropped bound key and NaN cannot pass."""
+
+    spec = hs_sil.RunSpec(seed=3)
+    fsw = hs_sil.parse_fsw_output(FSW_STDOUT)
+    bounds = PrecisionBounds.bounds
+
+    def test_missing_gnss_bias_fails_and_null_dispersions_mean_zero_bias(self) -> None:
+        s = precision_summary()
+        del s["dispersions"]
+        self.assertIsNone(hs_sil.guidance_miss(s))
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: no GNSS bias"])
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(dispersions={"imu": 1}), self.fsw,
+                            hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: no GNSS bias"])
+        s = precision_summary(dispersions=None)
+        s["landing"]["touchdown_position_m"] = [39.9, 30.1]
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertTrue(r["pass"], r["failures"])
+        self.assertAlmostEqual(r["metrics"]["guidance_miss_m"], math.hypot(0.1, 0.1))
+
+    def test_nan_fails_the_bounds(self) -> None:
+        s = precision_summary()
+        s["landing"]["miss_distance_m"] = float("nan")
+        s["touchdown"] = dict(s["touchdown"], lateral_speed_mps=float("nan"))
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: truth miss nan m > 0.95 m",
+                                         "bounds: touchdown lateral speed nan m/s > 0.3 m/s"])
+
+    def test_every_key_set_or_listed_as_ungated(self) -> None:
+        table = tomllib.loads((REPO / "tools/sil/precision_bounds.toml").read_text(encoding="utf-8"))
+        full = table["precision_landing"]
+        self.assertEqual(hs_sil.Bounds.from_table("p", full), hs_sil.load_bounds(
+            REPO / "tools/sil/precision_bounds.toml")["precision_landing"])
+        dropped = {k: v for k, v in full.items() if k != "max_guidance_miss_m"}
+        with self.assertRaisesRegex(ValueError, r"missing keys \['max_guidance_miss_m'\]"):
+            hs_sil.Bounds.from_table("p", dropped)
+        b = hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_guidance_miss_m"]))
+        self.assertIsNone(b.max_guidance_miss_m)
+        with self.assertRaisesRegex(ValueError, "both set and listed as ungated"):
+            hs_sil.Bounds.from_table("p", dict(full, ungated=["max_guidance_miss_m"]))
+        with self.assertRaisesRegex(ValueError, "ungated must list bound keys"):
+            hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_guidance_mis_m"]))
+        with self.assertRaisesRegex(ValueError, "unknown names"):
+            hs_sil.Bounds.from_table("p", dict(full, forbidden_modes=["ABROT"]))
+        with self.assertRaisesRegex(ValueError, "unknown names"):
+            hs_sil.Bounds.from_table("p", dict(full, allowed_faults=["LOOP_OVERRUNS"]))
 
 
 class AggregateAndReport(unittest.TestCase):

@@ -108,11 +108,12 @@ For each precision run the runner also reports, beyond `summary.json`:
 |---|---|---|---|
 | `sil-hover` | `hover.toml` + `hover_demo` sequence, seeds 1-10 | the simulator's verdict; nav flight check ([nav.md](nav.md) 11.2) | `sil-hover-report`, `sensor-logs-hover` |
 | `sil-precision` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-10; `precision_headwind.toml` and `precision_crosswind.toml`, seeds 1-3 and 6 | the simulator's verdict (TP-1 `landing_position_ok` and `precision_landing_ok` included), the mode and fault gate and the bounds of [`tools/sil/precision_bounds.toml`](../tools/sil/precision_bounds.toml); also prints the host fingerprint | `sil-precision-report` (results table, track plot, reports, summaries, logs, `events.csv`, `libm-fingerprint.txt`), `sensor-logs-precision` |
-| `nav-crosscheck` | four cells, {default, variant} configuration × {hover, precision} logs: each `sensor-logs-*` artifact replayed by the Python reference and the Rust filter; the reference vector, the section 10.1 conformance logs and the end-to-end tests in the hover cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover and 18 precision logs (`--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
+| `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults in hover") | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
+| `nav-crosscheck` | six cells, {default, variant} configuration × {hover, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 18 precision and 22 faults-cell logs (21 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
 | `nav-crosscheck-summary` | | every cross-check cell passed; merges their summaries into one job summary | |
 
 All jobs run on the `ubuntu-26.04` runner image, pinned in `ci.yml` (see Determinism); a
-new job must use it too. Both sensor-log artifacts fail their upload when they hold no
+new job must use it too. The three sensor-log artifacts fail their upload when they hold no
 log, and the cross-check fails unless each cell finds the expected number of logs, so a
 SIL job that stops recording cannot shrink the cross-check unnoticed.
 
@@ -198,6 +199,19 @@ lateral 0.30 → 0.25 m/s; the crosswind guidance-relative bound rose from 0.30 
 | Crosswind | 1-50 | 50/50 on TP-1 | 50/50 | 50/50 | 0.04 / 0.33 / 0.85 m | 0.03 / 0.10 / 0.26 m | 0.52 / 0.53 m/s | 0.08 / 0.18 m/s | 90.3 / 91.5 / 95.6 kg | 387 (46), 63.2 ms |
 
 Landed on target: intact, within the vehicle's touchdown limits and inside the target pad's 3 m landing zone. Within 1.0 m: also within the scenario's precision score (`[pass.landing]`, 1.0 m truth miss). Passed: every check of the campaign, regression bounds and mode gate included. Truth miss: base centre at touchdown to the target-pad centre (`summary.json` `landing.miss_distance_m`). Guidance-relative miss: |touchdown + GNSS horizontal bias − pad|, the part guidance controls (docs/fsw/guidance.md). Propellant from the last HOVER sample before DIVERT to the touchdown tick (`truth.csv`). Overruns are fsw cycles over the 10 ms budget, summed over the campaign (runs with any), and the longest cycle: in afap SIL they measure the host (a flight with overruns is bit-identical to one without), so they are reported, and the LOOP_OVERRUN fault they raise is the one fault the bounds allow.
+
+**On the navigation filter (#13).** Since #13 fsw flies the navigation filter, not the
+stage-1 estimator, so every CI seed flies a new trajectory. The bounds above come from the
+stage-1 campaigns and are not re-derived for the filter (stage 2 integration, part B). On
+the development host all 18 CI runs on the filter pass the gate: HOVER > DIVERT >
+TERMINAL_DESCENT > LANDED, no ABORT, no fault but LOOP_OVERRUN, every event delivered. The
+worst of each bounded quantity, with the stage-1 value ("CI seeds: worst" above) in brackets:
+
+| Scenario (CI seeds) | Truth miss | Guidance-relative miss | Touchdown down | Touchdown lateral |
+|---|---|---|---|---|
+| `precision_landing` (1-10) | 0.774 m, seed 6 (0.796) | 0.186 m, seed 9 (0.207) | 0.524 m/s, seed 2 (0.529) | 0.098 m/s, seed 3 (0.171) |
+| `precision_headwind` (1-3, 6) | 0.777 m, seed 6 (0.776) | 0.137 m, seed 6 (0.161) | 0.525 m/s, seed 2 (0.529) | 0.089 m/s, seed 3 (0.078) |
+| `precision_crosswind` (1-3, 6) | 0.760 m, seed 6 (0.766) | 0.122 m, seed 1 (0.173) | 0.524 m/s, seed 2 (0.529) | 0.051 m/s, seed 3 (0.080) |
 
 **Re-deriving.** After a change that moves the numbers on purpose (the navigation bias
 states will take the truth miss down), fly the campaigns again with the bounds, read the
@@ -371,11 +385,12 @@ fake vehicle:
 Options: `--speed`, `--fps`, `--width`, `--max-mb`, `--port-base`, and `--node`,
 `--chrome`, `--ffmpeg` (or `HS_NODE`, `HS_CHROME`, `HS_FFMPEG`). On WSL it finds and uses
 the Windows `node.exe`, `chrome.exe` (or Edge) and `ffmpeg.exe`, converting their paths
-with `wslpath`; the dashboard is reached through WSL's localhost forwarding. Seed 7 at 4x
-and 5 fps gives 45 frames from MET 0 to touchdown and a 2.8 MB GIF, 960 × 1872 px. The
-navigation-filter panel shows "σ not provided" and no accepted or rejected updates: the
-replay's telemetry comes from fsw's stage-1 estimator, which reports neither; that changes
-with the C++ navigation filter (#13). The dashboard must be built first
+with `wslpath`; the dashboard is reached through WSL's localhost forwarding. On `main`
+before #13, seed 7 at 4x and 5 fps gave 45 frames from MET 0 to touchdown and a 2.8 MB
+GIF, 960 × 1872 px. Its navigation-filter panel showed "σ not provided" and no accepted or
+rejected updates, because fsw flew its stage-1 estimator, which reports neither. Since #13
+fsw sends the navigation filter's σ and update counters ([icd.md](icd.md) section 7), and
+the panel shows them. The dashboard must be built first
 (`cd ground/web && npm ci && npm run build`).
 
 The stage-2 images (results table, sweep, track plot, GIF) are regenerated on the final

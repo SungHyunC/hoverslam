@@ -217,10 +217,11 @@ filter. All 21 flights end LANDED within the touchdown limits. Details:
 cross-check` job replays each recorded sensor stream, and the reference vector's, with the
 reference filter, the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
 fsw's C++ filter, the one that flies ([`fsw/src/nav`](fsw/src/nav), `hs-fsw-nav-replay`),
-and compares every pair frame by frame (docs/nav.md sections 8.3 and 10.3): on all 41 flights
+and compares every pair frame by frame (docs/nav.md sections 8.3 and 10.3): on all 62 flights
 (the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3912 to
-6726, and the 18 precision landings, 3692 to 3793) and the vector (1049 frames) every
-record is bit-identical,
+6726, the 18 precision landings, 3692 to 3793, and the 21 sensor-fault flights as fsw
+received them, 2926 to 3922), a synthetic log of a reset on a held epoch and the vector
+(1049 frames) every record is bit-identical,
 so the largest normalized difference is 0 against a limit of 1e-9. A second pass
 replays the same logs with a variant configuration
 ([`tools/nav/testdata/variant`](tools/nav/testdata/variant): off-axis lever arms, every
@@ -253,9 +254,9 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner and stage-2 campaign tools | 52 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
-| Navigation reference, flight check, replay tools and cross-check (Python) | 61, including 7 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
-| Navigation cross-check | Python reference, Rust and fsw's C++ on the 41 SIL flights (10 hover, 13 dispersed, 18 precision landings) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
-| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
+| Navigation reference, flight check, replay tools and cross-check (Python) | 61, including 7 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
+| Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
+| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 21 SIL sensor-fault flights (seven cases, seeds 1-3) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
 [sim/README.md](sim/README.md), [ground/README.md](ground/README.md).

@@ -73,21 +73,24 @@ average and 26.8 µs at most; the other steps take 12.3 µs and 13.8 µs.
   `NavReference.EveryFrameAgreesWithTheReference` checks every frame in the Debug,
   RelWithDebInfo and ASan + UBSan builds. Largest normalized difference: 0 for the state,
   the quaternion and the covariance (tolerance 1e-9); the records are bit-identical.
-* Recorded flights (`scripts/nav-crosscheck.sh`, both passes of the CI job): the C++
-  (`hs-fsw-nav-replay`), Rust and Python implementations replayed the 10 SIL flights above,
-  the 9 SIL fault flights below (the frames fsw received) and the vector's sensor stream.
-  With the repository's configuration all 60 comparisons agree, every record bit-identical:
-  the largest normalized difference is 0. The replays of the fault flights end with the reset
-  counts fsw sent in flight (27, 114 to 115, and 140 to 142). Each implementation refuses the
-  5 conformance logs that section 10.1 refuses and reads the truncated one alike (3 more
-  comparisons, bit-identical).
-* The same 20 logs with the committed variant configuration
+* Recorded flights (`scripts/nav-crosscheck.sh`, the six cells of the CI job): the C++
+  (`hs-fsw-nav-replay`), Rust and Python implementations replayed the 10 SIL flights above
+  (3920 to 3922 frames), the 18 SIL precision landings of the `sil-precision` job (3703 to
+  3809), the 21 SIL fault flights below (the frames fsw received, 2926 to 3790), the
+  synthetic held-epoch log (450) and the vector's sensor stream (1049). With the
+  repository's configuration all 153 comparisons agree, every record bit-identical: the
+  largest normalized difference is 0. The replays of the fault flights end with the reset
+  counts fsw sent in flight (27, 114 to 115, 140 to 142, 43 to 44, 1 to 2, and 0 after a
+  GNSS outage). Each implementation refuses the 5 conformance logs that section 10.1 refuses
+  and reads the truncated one alike (3 more comparisons, bit-identical).
+* The same 51 logs with the committed variant configuration
   (`tools/nav/testdata/variant/`: both lever arms off the body axis, other gates and recovery
-  limits): all 60 comparisons bit-identical.
+  limits): all 153 comparisons bit-identical.
 * The variant pass catches what the repository's configuration cannot: with the sign of the
   mount-x term in the C++ altimeter H flipped, the repository pass still agrees on every log,
-  and the variant pass fails on all 20 (every comparison with C++), first in `p_x` at frames
-  373 to 377 on the flights and at frame 282 on the vector.
+  and the variant pass fails on every log (every comparison with C++), first in `p_x` at
+  frames 373 to 377 on the flights and at frame 282 on the vector. This was measured before
+  #15, on 20 logs: the 10 hover flights, 9 of the fault flights and the vector.
 
 **Sensor faults in hover** (`scripts/sil-faults.sh`, the CI job `sil-faults`: seven cases
 on seeds 1 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames

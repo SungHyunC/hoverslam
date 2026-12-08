@@ -58,49 +58,51 @@ with 1 m/s gusts, full sensor noise; scored from the simulator's truth):
 | Metric | min | median | max | Limit |
 |---|---|---|---|---|
 | Runs passed | | | **10 of 10** | |
-| Hover altitude error, after 2 s settling (max) | 0.035 m | 0.041 m | 0.045 m | 0.5 m |
-| Hover altitude error, after 2 s settling (RMS) | 0.010 m | 0.013 m | 0.015 m | |
-| Hover altitude error, whole HOVER segment (max) | 0.042 m | 0.047 m | 0.050 m | |
+| Hover altitude error, after 2 s settling (max) | 0.036 m | 0.041 m | 0.048 m | 0.5 m |
+| Hover altitude error, after 2 s settling (RMS) | 0.012 m | 0.014 m | 0.016 m | |
+| Hover altitude error, whole HOVER segment (max) | 0.042 m | 0.046 m | 0.052 m | |
 | Time in HOVER | 10.00 s | 10.00 s | 10.00 s | 10 s commanded |
-| Touchdown vertical speed | 0.509 m/s | 0.510 m/s | 0.516 m/s | 2.0 m/s |
-| Touchdown lateral speed | 0.009 m/s | 0.013 m/s | 0.037 m/s | 0.5 m/s |
-| Touchdown tilt | 0.01° | 0.08° | 0.16° | 10° |
-| Touchdown distance from pad center | 0.05 m | 0.11 m | 0.29 m | 2.0 m |
+| Touchdown vertical speed | 0.508 m/s | 0.511 m/s | 0.515 m/s | 2.0 m/s |
+| Touchdown lateral speed | 0.005 m/s | 0.011 m/s | 0.032 m/s | 0.5 m/s |
+| Touchdown tilt | 0.02° | 0.07° | 0.13° | 10° |
+| Touchdown distance from pad center | 0.03 m | 0.11 m | 0.17 m | 2.0 m |
 | Propellant used (of 400 kg) | 154.9 kg | 154.9 kg | 155.0 kg | |
-| fsw cycle time, mean | 42 µs | 43 µs | 44 µs | 10 ms cycle |
-| fsw cycle time, p99 / p99.9 | 64 / 80 µs | 68 / 106 µs | 77 / 162 µs | |
-| fsw cycle time, max | 108 µs | 151 µs | 601 µs | |
-| of which the navigation filter step, mean / p99 | 14.4 / 30 µs | 14.7 / 33 µs | 15.4 / 38 µs | |
+| fsw cycle time, mean | 55 µs | 58 µs | 59 µs | 10 ms cycle |
+| fsw cycle time, p99 / p99.9 | 84 / 125 µs | 96 / 152 µs | 107 / 185 µs | |
+| fsw cycle time, max | 167 µs | 189 µs | 215 µs | |
+| of which the navigation filter step, mean / p99 | 27.9 / 54 µs | 29.3 / 59 µs | 29.7 / 70 µs | |
 | fsw overruns, lockstep retransmissions | 0 | 0 | 0 | |
 
 The flight metrics are deterministic per seed: bit-identical between runs on the same
 machine and toolchain, and equal to CI's at the precision shown (across machines they
-differ by floating-point rounding, about 1e-14 relative). The cycle times are from WSL 2
-on the development PC (AMD Ryzen 7 7800X3D) with one run at a time (`--jobs 1`); they are
-measured by hs-fsw from SensorFrame receipt to ActuatorCommand sent, and the percentiles
-are upper edges of 1 µs histogram bins. They vary from run to run with host load: with
-four runs in parallel the mean is 44 to 53 µs, and one such run had a 5.1 ms maximum from
-WSL scheduling (the fsw budget is 10 ms). The cycle times were measured before this
-branch's rebase onto the gimbal trim and the flight rows after it. After the rebase,
-while another job kept the PC at a load average of 10 to 25, one run at a time measured a
-cycle mean of 44 to 46 µs (p99 74 to 89 µs, max 126 to 336 µs), with 0 overruns. Each
-39 s flight takes about 0.4 s of wall time in lockstep, about 100x real time. The per-seed
-table is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI
-run.
+differ by floating-point rounding, about 1e-14 relative). The rows are fsw on the
+19-state navigation filter, flown and timed in one campaign on WSL 2 on the development PC
+(AMD Ryzen 7 7800X3D), one run at a time (`--jobs 1`) on an idle host (load average below
+1). The cycle times are measured by hs-fsw from SensorFrame receipt to ActuatorCommand
+sent, and the percentiles are upper edges of 1 µs histogram bins. They vary from run to
+run with host load: on the 15-state filter, with four runs in parallel, the mean was 44 to
+53 µs and one such run had a 5.1 ms maximum from WSL scheduling (the fsw budget is 10 ms).
+With the divert planner in the cycle, the 18 `sil-precision` runs reach a p99 of 0.76 to
+0.83 ms and a maximum of 2.3 to 3.8 ms, in the first-plan cycle after LAND_AT, with 0
+overruns (docs/fsw/README.md). Each 39 s flight takes 0.40 to 0.45 s of wall time in
+lockstep, about 90x real time. The per-seed table is in the `sil-hover` job summary and the
+`sil-hover-report` artifact of every CI run.
 
 **Stage 2 against stage 1, same seeds.** With the navigation filter flying instead of the
-stage-1 estimator, the hover error after settling is at most 0.045 m (stage 1: 0.051 m),
-0.050 m over the whole HOVER segment (0.061 m), and the vehicle lands at most 0.29 m from
+stage-1 estimator, the hover error after settling is at most 0.048 m (stage 1: 0.051 m),
+0.052 m over the whole HOVER segment (0.061 m), and the vehicle lands at most 0.17 m from
 the pad center (0.38 m). Guidance, control, the simulator, the seeds and the sensor noise
 are the same, so the gain comes from the estimate that guidance and control hold. The
-filter estimates attitude, position, velocity and the IMU biases with one covariance and
-fuses each GNSS fix at the epoch it was measured; the stage-1 estimator has no bias states,
+filter estimates attitude, position, velocity, the IMU biases and the GNSS and altimeter
+biases with one covariance and fuses each GNSS fix at the epoch it was measured; the
+stage-1 estimator has no bias states,
 corrects its attitude with a fixed gain and applies a fix when it arrives. These runs do
 not separate the contributions of those differences. The touchdown speed is set by the
 guidance's final 0.5 m/s descent and does not change. Each
-cycle costs about 13 µs more: on this machine, one run at a time, stage 1 takes 28 to
-32 µs on average (p99 40 to 52 µs), and the filter step takes about 15 µs. The stage-1
-estimator still runs every cycle as the filter's backup.
+cycle costs about 27 µs more: on this machine, one run at a time, stage 1 takes 28 to
+32 µs on average (p99 40 to 52 µs), and the filter step takes about 29 µs (about 15 µs on
+the 15-state filter: its covariance products grow with the cube of the state count). The
+stage-1 estimator still runs every cycle as the filter's backup.
 
 **Dispersed hover, seeds 1 to 20** (`scripts/sil.sh --seeds 1-20 --scenario
 sim/scenarios/hover_dispersed.toml`: the same mission in Dryden turbulence with every
@@ -109,32 +111,38 @@ loop has a gimbal trim (an angle-bias observer, [docs/fsw/README.md](docs/fsw/RE
 "Gimbal trim"). Before it, a CoM offset left a steady attitude error, so the thrust pointed
 about 2.3 times the needed gimbal angle off vertical and the hover drifted off the pad. The
 first two columns were flown on the stage-1 estimator (`main` before the navigation
-filter), the third on the filter with the trim:
+filter), the last two on the navigation filter with the trim, before (15 error states) and
+since (19) it estimates the sensor biases:
 
-| Metric (truth) | Stage 1, without trim (`2d43dc9`) | Stage 1, with trim (`3aefc69`) | Filter, with trim |
-|---|---|---|---|
-| Runs passed | 20 of 20 | 20 of 20 | 20 of 20 |
-| Touchdown distance from LP-1, min / median / max | 0.11 / 0.57 / 1.12 m | 0.05 / 0.14 / 0.45 m | 0.01 / 0.21 / 0.80 m |
-| Touchdown vertical speed, max | 0.52 m/s | 0.52 m/s | 0.52 m/s |
-| Touchdown lateral speed, max | 0.07 m/s | 0.07 m/s | 0.05 m/s |
-| Touchdown tilt, max | 0.66° | 0.54° | 0.54° |
-| Largest tilt while airborne, median / max | 0.98 / 1.61° | 1.24 / 2.13° | 1.19 / 1.95° |
+| Metric (truth) | Stage 1, without trim (`2d43dc9`) | Stage 1, with trim (`3aefc69`) | 15-state filter, with trim | 19-state filter, with trim |
+|---|---|---|---|---|
+| Runs passed | 20 of 20 | 20 of 20 | 20 of 20 | 20 of 20 |
+| Touchdown distance from LP-1, min / median / max | 0.11 / 0.57 / 1.12 m | 0.05 / 0.14 / 0.45 m | 0.01 / 0.21 / 0.80 m | 0.04 / 0.16 / 0.27 m |
+| Touchdown vertical speed, max | 0.52 m/s | 0.52 m/s | 0.52 m/s | 0.52 m/s |
+| Touchdown lateral speed, max | 0.07 m/s | 0.07 m/s | 0.05 m/s | 0.04 m/s |
+| Touchdown tilt, max | 0.66° | 0.54° | 0.54° | 0.55° |
+| Largest tilt while airborne, median / max | 0.98 / 1.61° | 1.24 / 2.13° | 1.19 / 1.95° | 1.17 / 1.96° |
 
 The largest airborne tilt is worse, by design: with the trim the engine points the thrust
 vertically, so the body leans by the trim angle (CoM offset / 2.5 m lever arm, up to
 0.7° for the 3σ 30 mm offset) on top of the gust response. The residual miss is the
 thrust misalignment (0.1° 1σ, indistinguishable from a CoM offset to fsw) and wind.
-On the filter the distance from LP-1 also carries the seed's GNSS position bias (0.3 m 1σ
-per axis). The hover holds the position the estimate had at LAUNCH. The stage-1 estimator
-takes its position from the GNSS fixes from the first frame, so that hold point is offset
-by the same bias as every later estimate and the bias cancels. The filter starts from the
-surveyed pad position and then follows the biased fixes, so it lands about the bias away
-from the pad: seed 20, with a 0.79 m bias, lands 0.80 m from LP-1. Corrected for the bias
-(|touchdown + bias|) the filter lands 0.06 / 0.20 / 0.46 m from the pad, against 0.25 /
-0.62 / 1.33 m on this branch before the trim (seeds 1 to 10).
+On the 15-state filter the distance from LP-1 also carried the seed's GNSS position bias
+(0.3 m 1σ per axis). The hover holds the position the estimate had at LAUNCH. The stage-1
+estimator takes its position from the GNSS fixes from the first frame, so that hold point
+is offset by the same bias as every later estimate and the bias cancels. The 15-state
+filter started from the surveyed pad position and then followed the biased fixes, so it
+landed about the bias away from the pad: seed 20, with a 0.79 m bias, landed 0.80 m from
+LP-1; corrected for the bias (|touchdown + bias|) it landed 0.06 / 0.20 / 0.46 m from the
+pad, against 0.25 / 0.62 / 1.33 m on this branch before the trim (seeds 1 to 10). The
+19-state filter estimates the bias against the pad before LAUNCH (docs/nav.md section 7.5)
+and takes it off every later fix, so it lands about the error of that estimate away from
+the pad: seed 20 lands 0.21 m from LP-1, and at touchdown the bias estimate is off by 0.03
+/ 0.09 / 0.24 m horizontally (min / median / max over the 20 seeds, for biases of 0.07 /
+0.36 / 0.79 m).
 The first five rows are `report.md`; the airborne tilt is the largest `tilt_rad` in each
-run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover above (seeds 1 to 10,
-no CoM offset) the trim changes the flight metrics by at most 0.0015 in their units: at
+run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover (seeds 1 to 10, no CoM
+offset, on the 15-state filter) the trim changes the flight metrics by at most 0.0015 in their units: at
 the precision shown, only seed 6's touchdown lateral speed, from 0.009 to 0.010 m/s (on the
 stage-1 estimator none changed). A known limit,
 with and without the trim: after an IMU loss with a lateral CoM offset of 10 mm or more the
@@ -150,23 +158,33 @@ The crosswind campaign is the same scenario with `[wind] steady_mps = [-3.6, 4.8
 (6 m/s across the divert), `gust_sigma_mps = [1.5, 1.5, 0.0]` and `w20_mps = 15.4`,
 seeds 1 to 10. Truth miss is the base centre at touchdown to the TP-1 centre (`report.md`);
 guidance-relative miss adds the seed's GNSS bias (`summary.json` `dispersions`), the part
-guidance controls ([docs/fsw/guidance.md](docs/fsw/guidance.md)).
+guidance controls while the estimate carries the whole bias, as on the stage-1 estimator
+and the 15-state filter ([docs/fsw/guidance.md](docs/fsw/guidance.md)). The 19-state filter
+estimates the bias (`b_p`), so its rows give |touchdown + bias − `b_p` − pad|, with `b_p` at
+the touchdown tick from replaying the recorded sensors through `hs-fsw-nav-replay`, and the
+first form in brackets; CI no longer bounds the first form ([docs/sil.md](docs/sil.md)).
 
 | Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
 |---|---|---|---|---|---|
-| precision_landing, seeds 1–20, filter, with trim | 20/20 | 0.24 / 0.82 m | 0.11 / 0.19 m | 0.52 / 0.10 m/s | 90.6–95.3 kg |
-| precision_landing, seeds 1–20, filter, without trim | 20/20 | 0.28 / 0.83 m | 0.09 / 0.27 m | 0.52 / 0.11 m/s | 90.5–94.8 kg |
+| precision_landing, seeds 1–20, 19-state filter, with trim | 20/20 | 0.11 / 0.17 m | 0.08 / 0.25 m (0.42 / 0.76 m) | 0.52 / 0.08 m/s | 90.5–95.1 kg |
+| precision_landing, seeds 1–20, 15-state filter, with trim | 20/20 | 0.24 / 0.82 m | 0.11 / 0.19 m | 0.52 / 0.10 m/s | 90.6–95.3 kg |
+| precision_landing, seeds 1–20, 15-state filter, without trim | 20/20 | 0.28 / 0.83 m | 0.09 / 0.27 m | 0.52 / 0.11 m/s | 90.5–94.8 kg |
 | precision_landing, seeds 1–20, stage 1, without trim | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
 | precision_landing, seeds 1–20, stage 1, with trim | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
-| 6 m/s crosswind, seeds 1–10, filter, with trim | 10/10 | 0.36 / 0.76 m | 0.11 / 0.24 m | 0.53 / 0.12 m/s | 90.6–92.5 kg |
+| 6 m/s crosswind, seeds 1–10, 19-state filter, with trim | 10/10 | 0.11 / 0.18 m | 0.11 / 0.25 m (0.44 / 0.73 m) | 0.53 / 0.09 m/s | 90.7–92.6 kg |
+| 6 m/s crosswind, seeds 1–10, 15-state filter, with trim | 10/10 | 0.36 / 0.76 m | 0.11 / 0.24 m | 0.53 / 0.12 m/s | 90.6–92.5 kg |
 | 6 m/s crosswind, seeds 1–10, stage 1, without trim | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
 | 6 m/s crosswind, seeds 1–10, stage 1, with trim | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
 
-"Filter" rows fly the navigation filter (this branch, without the trim before its rebase
-onto it); "stage 1" rows are `main` before the filter (`2d43dc9` without the trim,
-`3aefc69` with it). The truth miss is set by the GNSS bias (0.3 m 1σ per axis), which no
-controller can see; the trim changes it within noise (precision truth median +0.01 m on
-stage 1, −0.04 m on the filter). The crosswind guidance-relative median rose 0.03 m on
+"19-state filter" rows fly this branch since its rebase onto #16; "15-state filter" rows
+fly it before that (without the trim before its rebase onto it); "stage 1" rows are `main`
+before the filter (`2d43dc9` without the trim, `3aefc69` with it). On stage 1 and the
+15-state filter the truth miss is set by the GNSS bias (0.3 m 1σ per axis), which their
+estimates carry whole; the trim changes it within noise (precision truth median +0.01 m on
+stage 1, −0.04 m on the 15-state filter). The 19-state filter estimates the bias on the
+pad, and its largest truth miss falls from 0.76–0.82 m to 0.17–0.18 m: the miss follows the
+error of the bias estimate (at most 0.24 m at touchdown) instead of the bias (up to
+0.79 m). The crosswind guidance-relative median rose 0.03 m on
 stage 1 (0.12 to 0.15 m) while its maximum fell (0.25 to 0.23 m): within the seed-to-seed
 spread of 10 runs.
 
@@ -208,9 +226,13 @@ estimator, whose innovation gates keep the bad fixes or samples out (docs/icd.md
 9.1). Those 9 flights land upright (LANDED, no HARD_IMPACT) at 0.52 to 0.54 m/s, at most
 0.03 m/s lateral, 0.02 to 0.16 m from where the abort began. After the 3 s jump the filter
 recovers 2.9 s after it became `INVALID`; the descent stays on the backup to touchdown. A
-receiver offset ramped in over 20 or 60 s is caught later and lands 0.55 to 1.15 m from
-the abort start, and a GNSS outage of 3 or 8 s aborts on `GNSS_LOST` and lands on the
-filter. All 21 flights end LANDED within the touchdown limits. Details:
+receiver offset ramped in over 20 s is caught later and lands 0.42 to 0.70 m from the
+abort start. Ramped in over 60 s it is not caught while it matters: the filter takes the
+drift into its receiver-bias estimate and first becomes `INVALID` 0.7 to 1.9 s before
+touchdown, so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch
+point (docs/nav.md section 7.4; the 15-state filter caught it 10.8 to 12.7 s after its
+onset). A GNSS outage of 3 or 8 s aborts on `GNSS_LOST` and lands on the filter. All 21
+flights end LANDED within the touchdown limits. Details:
 [docs/fsw/README.md](docs/fsw/README.md).
 
 **Rust and C++ navigation filters, cross-checked on the same flights.** The `nav
@@ -218,8 +240,8 @@ cross-check` job replays each recorded sensor stream, and the reference vector's
 reference filter, the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
 fsw's C++ filter, the one that flies ([`fsw/src/nav`](fsw/src/nav), `hs-fsw-nav-replay`),
 and compares every pair frame by frame (docs/nav.md sections 8.3 and 10.3): on all 62 flights
-(the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3912 to
-6726, the 18 precision landings, 3692 to 3793, and the 21 sensor-fault flights as fsw
+(the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3911 to
+6722, the 18 precision landings, 3705 to 3791, and the 21 sensor-fault flights as fsw
 received them, 2926 to 3922), a synthetic log of a reset on a held epoch and the vector
 (1049 frames) every record is bit-identical,
 so the largest normalized difference is 0 against a limit of 1e-9. A second pass
@@ -248,13 +270,13 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 288 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 290 CTest cases (2 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner and stage-2 campaign tools | 52 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
-| Navigation reference, flight check, replay tools and cross-check (Python) | 61, including 7 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
+| Navigation reference, flight check, replay tools and cross-check (Python) | 67, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
 | End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 21 SIL sensor-fault flights (seven cases, seeds 1-3) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
 

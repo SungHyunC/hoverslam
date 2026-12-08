@@ -462,6 +462,25 @@ class CrosscheckEndToEndTest(unittest.TestCase):
         self.assertIn("fake wrote implementation code 2, the code of Rust", " ".join(case["errors"]))
         self.assertEqual(set(self.pairs(summary, "vector-head")), {("rust", "python")})
 
+    def test_a_value_read_from_another_key_differs_only_in_the_variant_pass(self):
+        # The altimeter bias sigma read from the altimeter noise sigma: both are 0.02 m in
+        # config/, so the repository pass agrees; the variant gives each key its own value.
+        mode = "mutant:altimeter_bias_sigma_m=altimeter_sigma_m"
+        code, summary = self.crosscheck(mode, str(self.log))
+        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
+        self.assertTrue(all(p["verdict"] == "AGREE" for p in self.pairs(summary, "vector-head").values()))
+        code, summary = self.crosscheck(mode, "--vehicle", str(VARIANT / "vehicle.toml"),
+                                        "--nav", str(VARIANT / "nav.toml"), str(self.log))
+        self.assertEqual(code, 1)
+        pairs = self.pairs(summary, "vector-head")
+        self.assertEqual(pairs[("rust", "python")]["verdict"], "AGREE")
+        for key in (("fake", "python"), ("fake", "rust")):
+            first = pairs[key]["report"]["first_difference"]
+            # The prior of b_h is the first number that differs, at initialization (frame 110:
+            # the alignment restarts at frame 20 and the variant aligns on 90 frames).
+            self.assertEqual((pairs[key]["verdict"], first["frame"], first["quantity"]),
+                             ("DIFFER", 110, "P[18][18]"))
+
     def test_reading_a_log_that_must_be_refused_exits_1(self):
         code, summary = self.crosscheck("read-all", "--conformance")
         self.assertEqual(code, 1)

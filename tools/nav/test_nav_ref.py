@@ -386,6 +386,25 @@ class ReferenceVector(unittest.TestCase):
     def test_every_frame_carries_the_covariance(self):
         self.assertTrue(all("covariance" in e for e in self.doc["expected"]))
 
+    def test_every_gated_update_is_traced_with_its_kind(self):
+        # The flight check's innovation statistic reads the GNSS position updates of the trace.
+        p = ref.Params.from_dict(self.doc["params"])
+        trace = []
+        records = ref.run(p, self.doc["frames"], trace)
+        counts = records[-1].counts
+        traced = {}
+        accepted = {}
+        for kind, d2, gate in trace:
+            traced[kind] = traced.get(kind, 0) + 1
+            accepted[kind] = accepted.get(kind, 0) + (d2 <= gate)
+        for kind, acc, rej in (("gnss_position", ref.GNSS_POS_ACCEPTED, ref.GNSS_POS_REJECTED),
+                               ("gnss_velocity", ref.GNSS_VEL_ACCEPTED, ref.GNSS_VEL_REJECTED),
+                               ("altimeter", ref.ALT_ACCEPTED, ref.ALT_REJECTED),
+                               ("zupt", ref.ZUPT_ACCEPTED, ref.ZUPT_REJECTED)):
+            # The vector never fails a factorization, so every update is traced.
+            self.assertEqual(traced[kind], counts[acc] + counts[rej], kind)
+            self.assertEqual(accepted[kind], counts[acc], kind)
+
     def test_scenario_exercises_every_path(self):
         exp = self.doc["expected"]
         frames = self.doc["frames"]

@@ -39,11 +39,52 @@ class CheckFlightTest(unittest.TestCase):
         def runs(means):
             return [{"metrics": {"mean_nees": m}} for m in means]
 
-        self.assertTrue(cf.pooled_check(runs([7.2] * 10))["pass"])
-        low = cf.pooled_check(runs([4.2] * 10))  # e.g. Q x 100: pessimistic
+        self.assertTrue(cf.pooled_check(runs([4.3] * 10))["pass"])
+        low = cf.pooled_check(runs([2.5] * 10))  # e.g. Q x 100: pessimistic
         self.assertFalse(low["pass"])
-        self.assertTrue(cf.pooled_check(runs([4.2] * 3))["pass"])  # too few runs to judge
+        self.assertTrue(cf.pooled_check(runs([2.5] * 3))["pass"])  # too few runs to judge
         self.assertFalse(cf.pooled_check(runs([14.0] * 10))["pass"])
+
+    def test_each_campaign_has_its_own_pooled_bounds(self):
+        runs = [{"metrics": {"mean_nees": 3.2}} for _ in range(13)]
+        self.assertTrue(cf.pooled_check(runs, "nominal")["pass"])
+        dispersed = cf.pooled_check(runs, "dispersed")
+        self.assertFalse(dispersed["pass"])
+        self.assertEqual(dispersed["campaign"], "dispersed")
+        with self.assertRaises(KeyError):
+            cf.pooled_check(runs, "hover")
+
+    def test_gnss_drift_moves_every_fix_east_by_its_measurement_time(self):
+        frames = [
+            {"gnss_position_m": [1.0, 2.0, 3.0], "gnss_time_met_us": 2_500_000},
+            {"gnss_position_m": [1.0, 2.0, 3.0], "gnss_time_met_us": 2_500_000},  # the same fix again
+            {"gnss_position_m": [-4.0, 0.5, 9.0], "gnss_time_met_us": 10_000_000},
+        ]
+        cf.add_gnss_drift(frames, 0.02)
+        self.assertEqual(frames[0]["gnss_position_m"], [1.0 + 0.05, 2.0, 3.0])
+        self.assertEqual(frames[1]["gnss_position_m"], frames[0]["gnss_position_m"])
+        self.assertEqual(frames[2]["gnss_position_m"], [-4.0 + 0.2, 0.5, 9.0])
+
+    def test_the_drift_test_turns_off_only_the_gnss_bias_random_walk(self):
+        base = cf.load_params()
+        off = cf.load_params(gnss_bias_random_walk_m_rts=0.0)
+        self.assertGreater(base.gnss_bias_random_walk_m_rts, 0.0)
+        self.assertEqual(off.gnss_bias_random_walk_m_rts, 0.0)
+        self.assertEqual(cf.dataclasses.replace(off, gnss_bias_random_walk_m_rts=base.gnss_bias_random_walk_m_rts),
+                         base)
+
+    def test_touchdown_tick_comes_from_the_summary(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "summary.json"
+            path.write_text(json.dumps({"touchdown": None}), encoding="utf-8")
+            self.assertIsNone(cf.read_touchdown_tick(path))
+            path.write_text(json.dumps({"touchdown": {"tick": 36730, "vertical_speed_mps": 0.5}}),
+                            encoding="utf-8")
+            self.assertEqual(cf.read_touchdown_tick(path), 36730)
 
     def test_truth_moves_to_the_nominal_com_point(self):
         # A CoM offset c (body) moves every structure point to -c from the true

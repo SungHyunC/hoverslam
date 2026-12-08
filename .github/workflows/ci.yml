@@ -138,7 +138,7 @@ jobs:
       - name: Build hs-fsw and hs-sim, fly seeds 1-10
         run: scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
       - name: Nav flight check (reference filter vs truth, docs/nav.md 11.2)
-        run: python3 tools/nav/check_flight.py out/sil/seed-* --jobs 4 --report out/sil/nav_check.json
+        run: python3 tools/nav/check_flight.py --campaign nominal out/sil/seed-* --jobs 4 --report out/sil/nav_check.json
       - name: Report in the job summary
         if: always()
         run: if [ -f out/sil/report.md ]; then cat out/sil/report.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -161,6 +161,73 @@ jobs:
         with:
           name: sensor-logs-hover
           path: out/sil/seed-*/sim/sensors.hssens
+          if-no-files-found: error
+          retention-days: 14
+
+  # The navigation filter on flights whose receiver and altimeter carry the
+  # biases of hover_dispersed.toml (docs/nav.md section 11.2): 10 seeds, and 3
+  # seeds that hold 30 s on the pad before LAUNCH (config/sequences/hover_hold30.toml),
+  # where a filter without bias states grew confident in the receiver's biased height
+  # and went INVALID after lift-off. The drift test replays one recorded flight with
+  # a drifting receiver.
+  sil-dispersed:
+    name: sil-dispersed (hover_dispersed, 10 seeds + 3 long pad holds, nav flight check)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw and hs-sim, fly hover_dispersed seeds 1-10
+        run: |
+          scripts/sil.sh --scenario sim/scenarios/hover_dispersed.toml --seeds 1-10 --jobs 4 \
+            --out out/sil-dispersed/hover --record-sensors
+      - name: Fly hover_dispersed seeds 1-3 with LAUNCH at T+30 s
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/sil.sh --no-build --scenario sim/scenarios/hover_dispersed.toml \
+            --sequence config/sequences/hover_hold30.toml --seeds 1-3 --jobs 3 \
+            --out out/sil-dispersed/hold30 --record-sensors
+      - name: Nav flight check, dispersed campaign (docs/nav.md 11.2)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tools/nav/check_flight.py --campaign dispersed --jobs 4 \
+            --report out/sil-dispersed/nav_check.json out/sil-dispersed/hover/seed-* out/sil-dispersed/hold30/seed-*
+      - name: Nav drift test (east GNSS drift of 0.02 m/s, docs/nav.md 11.2)
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tools/nav/check_flight.py --drift-test --jobs 2 \
+            --report out/sil-dispersed/nav_drift.json out/sil-dispersed/hold30/seed-0001
+      - name: Report in the job summary
+        if: always()
+        run: |
+          for d in out/sil-dispersed/hover out/sil-dispersed/hold30; do
+            if [ -f "$d/report.md" ]; then cat "$d/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-dispersed-report
+          path: |
+            out/sil-dispersed/nav_check.json
+            out/sil-dispersed/nav_drift.json
+            out/sil-dispersed/*/report.json
+            out/sil-dispersed/*/report.md
+            out/sil-dispersed/*/seed-*/sim/summary.json
+            out/sil-dispersed/*/seed-*/*.log
+            out/sil-dispersed/*/seed-*/commands.txt
+          if-no-files-found: warn
+      - name: Upload the sensor logs (nav cross-check input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensor-logs-dispersed
+          path: out/sil-dispersed/*/seed-*/sim/sensors.hssens
           if-no-files-found: error
           retention-days: 14
 
@@ -262,12 +329,14 @@ jobs:
   # tools/nav/testdata/variant (pass variant), whose off-axis lever arms and
   # distinct values reach the Jacobian terms and config keys the first pass
   # cannot. The Python reference takes about 13 s per precision log, so the
-  # passes and log sets run as four parallel cells; the reference vector, the
+  # passes and log sets run as six parallel cells; the reference vector, the
   # section 10.1 conformance logs and the end-to-end tests run once, in the hover
-  # cells. nav-crosscheck-summary merges the cells' summaries.
+  # cells. The dispersed logs (10 of hover_dispersed.toml and 3 with a 30 s pad
+  # hold) carry sensor biases, which the hover logs do not. nav-crosscheck-summary
+  # merges the cells' summaries.
   nav-crosscheck:
     name: nav cross-check (${{ matrix.pass }} pass, ${{ matrix.logs }} logs)
-    needs: [sil-hover, sil-precision]
+    needs: [sil-hover, sil-dispersed, sil-precision]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -275,10 +344,12 @@ jobs:
       fail-fast: false
       matrix:
         pass: [default, variant]
-        logs: [hover, precision]
+        logs: [hover, dispersed, precision]
         include:
           - logs: hover
             expect: 10
+          - logs: dispersed
+            expect: 13
           - logs: precision
             expect: 18
           - pass: default
@@ -333,7 +404,7 @@ jobs:
             out/nav-crosscheck/**/*.json
           if-no-files-found: warn
 
-  # One summary and one status for the four cross-check cells.
+  # One summary and one status for the six cross-check cells.
   nav-crosscheck-summary:
     name: nav cross-check (all passes and logs)
     needs: [nav-crosscheck]
@@ -348,7 +419,7 @@ jobs:
       - name: Merge the summaries
         run: |
           for pass in default variant; do
-            for logs in hover precision; do
+            for logs in hover dispersed precision; do
               f="out/nav-crosscheck-report-$pass-$logs/summary-cell.md"
               if [ -f "$f" ]; then cat "$f"; else echo "## Nav cross-check: $pass pass, $logs logs"; echo; echo "no summary (the cell failed before comparing)"; fi
               echo

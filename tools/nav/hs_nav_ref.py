@@ -680,11 +680,12 @@ def base_height_m(p: Params, x: State) -> float:
 # --------------------------------------------------------------------------
 
 
-def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None):
+def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None, kind: str = "gate"):
     """Gated Joseph-form update. Returns (state, cov, accepted).
 
-    `trace`, if a list, receives ("gate", d2, gate) for the boundary check of
-    the reference vector generator (section 8.3).
+    `trace`, if a list, receives (kind, d2, gate) once the factorization
+    succeeded: for the boundary check of the reference vector generator
+    (section 8.3) and the flight check's innovation statistic (section 11.2).
     """
     m = len(z)
     y = [z[i] - h[i] for i in range(m)]
@@ -700,7 +701,7 @@ def update(x: State, cov, z, h, hm, rdiag, gate: float, trace=None):
     for e in w:
         d2 += e * e
     if trace is not None:
-        trace.append(("gate", d2, gate))
+        trace.append((kind, d2, gate))
     if not d2 <= gate:  # also rejects NaN
         return x, cov, False
     k = [backward(lo, forward(lo, row)) for row in pht]  # K = P H^T S^-1, row by row
@@ -944,7 +945,8 @@ class NavFilter:
         h, hm = h_gnss_position(p, self.x)
         r = [s * s for s in p.gnss_position_sigma_m]
         self.x, self.cov, ok = update(
-            self.x, self.cov, e.gnss["position"], h, hm, r, p.gnss_position_chi2, self.trace
+            self.x, self.cov, e.gnss["position"], h, hm, r, p.gnss_position_chi2, self.trace,
+            "gnss_position",
         )
         if ok:
             self.counts[GNSS_POS_ACCEPTED] += 1
@@ -972,7 +974,8 @@ class NavFilter:
         h, hm = h_gnss_velocity(p, self.x, e.imu_w)
         r = [p.gnss_velocity_sigma_mps * p.gnss_velocity_sigma_mps] * 3
         self.x, self.cov, ok = update(
-            self.x, self.cov, e.gnss["velocity"], h, hm, r, p.gnss_velocity_chi2, self.trace
+            self.x, self.cov, e.gnss["velocity"], h, hm, r, p.gnss_velocity_chi2, self.trace,
+            "gnss_velocity",
         )
         self.counts[GNSS_VEL_ACCEPTED if ok else GNSS_VEL_REJECTED] += 1
 
@@ -992,7 +995,8 @@ class NavFilter:
             if c >= ieee_cos(p.altimeter_max_tilt_rad):
                 r = [p.altimeter_sigma_m * p.altimeter_sigma_m]
                 self.x, self.cov, ok = update(
-                    self.x, self.cov, [e.altimeter], [h], hm, r, p.altimeter_chi2, self.trace
+                    self.x, self.cov, [e.altimeter], [h], hm, r, p.altimeter_chi2, self.trace,
+                    "altimeter",
                 )
                 self.counts[ALT_ACCEPTED if ok else ALT_REJECTED] += 1
                 if ok:
@@ -1015,7 +1019,7 @@ class NavFilter:
             h, hm = h_zupt(p, self.x, e.imu_w)
             r = [p.zupt_sigma_mps * p.zupt_sigma_mps] * 3
             self.x, self.cov, ok = update(
-                self.x, self.cov, [0.0, 0.0, 0.0], h, hm, r, p.zupt_chi2, self.trace
+                self.x, self.cov, [0.0, 0.0, 0.0], h, hm, r, p.zupt_chi2, self.trace, "zupt"
             )
             self.counts[ZUPT_ACCEPTED if ok else ZUPT_REJECTED] += 1
 

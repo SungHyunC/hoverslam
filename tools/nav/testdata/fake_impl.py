@@ -11,11 +11,16 @@ hs-nav-replay with them, then, by MODE:
 * same-code: leaves the output as Rust's (implementation 2);
 * read-all: like faithful, but writes an output without records where hs-nav-replay refuses the log;
 * refuse: exits with 1 without an output, as for a log that section 10.1 refuses;
-* crash: exits with 3.
+* crash: exits with 3;
+* mutant:DEST=SRC: runs the Python reference instead, with the parameter DEST read
+  from SRC (hs_nav_ref.Params names), and labels the output as implementation 1:
+  an implementation that reads the wrong configuration key.
 """
 
 from __future__ import annotations
 
+import argparse
+import dataclasses
 import struct
 import subprocess
 import sys
@@ -24,6 +29,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import navfiles  # noqa: E402
+import replay_ref  # noqa: E402
+
+
+def mutant(spec: str, args: list) -> int:
+    dest, src = spec.split("=")
+    p = argparse.ArgumentParser()
+    for k in ("--vehicle", "--site", "--nav"):
+        p.add_argument(k, type=Path, required=True)
+    p.add_argument("log", type=Path)
+    p.add_argument("output", type=Path)
+    a = p.parse_args(args)
+    config = replay_ref.load_config(a.vehicle, a.site, a.nav)
+    config.params = dataclasses.replace(config.params, **{dest: getattr(config.params, src)})
+    replay_ref.replay_file(a.log, config, a.output)
+    data = bytearray(a.output.read_bytes())
+    data[10:12] = struct.pack(">H", navfiles.FSW_CPP)
+    a.output.write_bytes(bytes(data))
+    return 0
 
 
 def main() -> int:
@@ -33,6 +56,8 @@ def main() -> int:
         return 3
     if mode == "refuse":
         return 1
+    if mode.startswith("mutant:"):
+        return mutant(mode.split(":", 1)[1], args)
     code = subprocess.run([rust, "-q", *args]).returncode
     if code == 1 and mode == "read-all":
         output.write_bytes(navfiles.NavOutputHeader(navfiles.FSW_CPP, 0, 0, 0, 0, 0).encode())

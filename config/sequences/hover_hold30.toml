@@ -1,0 +1,24 @@
+# The hover demo after a long pad hold: LAUNCH at T+30 s instead of T+2 s.
+#
+# Flown by CI's sil-dispersed job against sim/scenarios/hover_dispersed.toml
+# (3 seeds) for the navigation flight check (docs/nav.md section 11.2): 29 s
+# on the pad, where the altimeter is below its range, let a filter without
+# bias states grow confident in a GNSS height that carries the receiver
+# bias; after lift-off the altimeter refused it and that filter went INVALID
+# on 13 of 30 seeds. The scenario's [mission] times drive only hs-sim's
+# built-in controller (--standalone); in SIL, fsw follows this sequence.
+#
+# Loaded by fsw with `hs-fsw --sequence config/sequences/hover_hold30.toml`;
+# the format is that of hover_demo.toml.
+
+[[command]]
+met_us = 1_000_000          # [us] T+1 s
+cmd_seq = 1
+opcode = "ARM"
+
+[[command]]
+met_us = 30_000_000         # [us] T+30 s
+cmd_seq = 2
+opcode = "LAUNCH"
+target_altitude_m = 20.0    # [m] above the pad
+hover_duration_s = 10.0     # [s]

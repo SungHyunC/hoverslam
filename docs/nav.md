@@ -1179,63 +1179,122 @@ longer matches the reference filter or the repository configuration.
 ### 11.2 Flight check
 
 The reference vector proves that implementations agree; the flight check
-shows that the filter they agree on is right on the real sensor stream. CI's
-`sil-hover` job flies seeds 1–10 of the hover scenario with
-`--record-sensors`, then runs
-[`tools/nav/check_flight.py`](../tools/nav/check_flight.py) on each run: it
-reads the sensor log, runs the reference filter over it and compares the
-output with the simulator truth (`sim/truth.csv`) at every frame from the
-first `NOMINAL` record (the end of alignment) through touchdown to the end
-of the run. Errors are truth minus estimate, in the error-state convention of
-section 2. The filter knows only the nominal geometry, so its `p` and `v`
-are those of the structure point where the CoM nominally is; truth.csv logs
-the true CoM. When the run's dispersion draw moves the CoM by `c` (body
-frame, `summary.json` `dispersions.com_offset_m`), the check first moves
-truth to that point: `p − R c`, `v − R (ω × c)`. The largest position error
-is reported alongside the RMS but not bounded. A run fails if any bound is
-exceeded:
+shows that the filter they agree on is right on the real sensor stream. CI
+flies two campaigns with `--record-sensors`:
 
-| Metric | Bound | 10 seeds (worst) |
-|---|---|---|
-| mean NEES of position, velocity and attitude (9 states) | in [2, 18] | 4.4 – 9.4 |
-| fraction of frames with NEES above the 99.9 % chi-square quantile (27.88) | ≤ 1 % | 0 |
-| RMS position error | ≤ 0.25 m | 0.090 m |
-| RMS velocity error | ≤ 0.05 m/s | 0.014 m/s |
-| RMS tilt error (body x, y) | ≤ 2e−3 rad | 4.1e−4 rad |
-| largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.057 rad |
-| frames not `NOMINAL` | 0 | 0 |
-| late measurements (`gnss_late` + `altimeter_late`) | 0 | 0 |
-| altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 |
-| altimeter updates accepted | ≥ 100 | about 3 280 |
-| ZUPTs accepted | ≥ 10 | 318 |
-| GNSS positions accepted / new fixes the filter could fuse (measured after initialization, fused before the log ends) | ≥ 0.95 | 0.997 |
+* `sil-hover`: seeds 1–10 of the hover scenario, whose sensors have noise
+  but no biases (the **nominal** campaign);
+* `sil-dispersed`: seeds 1–10 of `hover_dispersed.toml`, whose dispersion
+  draw gives the receiver a position bias (sigma 0.3, 0.3, 0.5 m) and the
+  altimeter a range bias (sigma 0.02 m) besides the plant dispersions and
+  turbulence, and seeds 1–3 of the same scenario flown with
+  [`config/sequences/hover_hold30.toml`](../config/sequences/hover_hold30.toml),
+  which holds 30 s on the pad before `LAUNCH` (the **dispersed** campaign, 13
+  runs).
+
+Then [`tools/nav/check_flight.py`](../tools/nav/check_flight.py) checks each
+run: it reads the sensor log, runs the reference filter over it and compares
+the output with the simulator truth (`sim/truth.csv`) at every frame from the
+first `NOMINAL` record (the end of alignment) through touchdown to the end of
+the run. Errors are truth minus estimate, in the error-state convention of
+section 2. The filter knows only the nominal geometry, so its `p` and `v` are
+those of the structure point where the CoM nominally is; truth.csv logs the
+true CoM. When the run's dispersion draw moves the CoM by `c` (body frame,
+`summary.json` `dispersions.com_offset_m`), the check first moves truth to
+that point: `p − R c`, `v − R (ω × c)`. The largest position error and the
+horizontal position error at touchdown are reported but not bounded. A run
+fails if any bound is exceeded:
+
+| Metric | Bound | Nominal, 10 seeds (worst) | Dispersed, 13 runs (worst) |
+|---|---|---|---|
+| mean NEES of position, velocity and attitude (9 states) | in [2, 18] | 2.6 – 5.3 | 3.6 – 7.8 |
+| fraction of frames with NEES above the 99.9 % chi-square quantile (27.88) | ≤ 1 % | 0 | 0 |
+| RMS position error | ≤ 0.25 m | 0.098 m | 0.122 m |
+| RMS velocity error | ≤ 0.05 m/s | 0.014 m/s | 0.014 m/s |
+| RMS tilt error (body x, y) | ≤ 2e−3 rad | 4.1e−4 rad | 6.2e−4 rad |
+| largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.054 rad | 0.074 rad |
+| frames not `NOMINAL` | 0 | 0 | 0 |
+| late measurements (`gnss_late` + `altimeter_late`) | 0 | 0 | 0 |
+| altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 | 0.998 |
+| altimeter updates accepted | ≥ 100 | about 3 280 | about 3 280 |
+| ZUPTs accepted | ≥ 10 | 318 | 283 |
+| GNSS positions accepted / new fixes the filter could fuse (measured after initialization, fused before the log ends) | ≥ 0.95 | 0.997 | 0.995 |
+| median `d²` of the accepted GNSS position updates (section 6.1) | in [1.5, 3.5] | 2.24 – 2.55 | 2.22 – 2.54 |
 
 The counter bounds fail a filter that skips a sensor path, which the NEES and
-RMS bounds cannot see on this profile. The campaign also fails if the
-**pooled mean NEES**, the mean of the 10 per-run means, is outside
-[5.5, 13] (7.23 for the 10 seeds). Samples within a run are strongly
-correlated, so the per-run means spread widely (4.4–9.4) and a per-run lower
-bound tight enough to catch a pessimistic covariance would be flaky; the
-pooled mean is not, and it fails a covariance inflated by a too-large `Q` or
-GNSS sigma. The pooled bound applies to campaigns of at least 10 runs.
+RMS bounds cannot see on this profile.
 
-**Which flights the check can pass.** The bounds are tuned for the nominal
-hover, and the filter has no sensor-bias states, so the check can pass only
-flights whose dispersion draw has no sensor biases:
+**Pooled NEES.** A campaign also fails if its **pooled mean NEES**, the mean
+of the per-run means, is outside its bounds: [3.0, 9.0] for the nominal
+campaign (4.30 for seeds 1–10) and [3.5, 9.0] for the dispersed one
+(5.33). Samples within a run are strongly correlated, so the per-run
+means spread widely and a per-run lower bound tight enough to catch a
+pessimistic covariance would be flaky; the pooled mean is not. The pooled
+bounds apply to campaigns of at least 10 runs. A consistent filter pools
+near the dimension, 9; this one pools lower by design, because two of its
+errors stay far below their sigmas in the simulator: the yaw, which starts
+at exactly `alignment.initial_yaw_rad` (section 7.5), and the position, whose
+sigma includes the pad prior (`alignment.position_sigma_m`) and the bias
+sigmas while the simulator sets the vehicle exactly on the pad. On five
+flights of each campaign the yaw adds about 0.1 to the mean NEES instead of
+1, and the position 0.4 (nominal) and 1.3 (dispersed) instead of 3.
+The upper bound is the dimension: above it the covariance is optimistic on
+average, whatever the tuning. The lower bounds sit 16 % and 18 % below the
+lowest campaigns that 30 seeds give: 20 000 campaigns drawn from them pool
+to 3.57–4.79 (nominal, 10 runs) and 4.25–5.69 (dispersed, 10 + 3 runs)
+between their 0.1 % and 99.9 % quantiles.
 
-* With the GNSS and altimeter biases of `hover_dispersed.toml` the filter is
-  confidently wrong by the bias: pooled NEES 258 on fsw seeds 1–10 (454
-  before the nominal-CoM shift), every run failing.
-* Without them (plant dispersions and turbulence only) the pooled NEES is
-  8.2 and passes, but lateral CoM offsets still fail the per-run "at most
-  1 % of frames above the 99.9 % quantile" bound on 5 of 10 fsw seeds (up to
-  2.8 %, NEES up to about 105). Every one of those frames falls in a window
-  of about 1 s that starts at the first accepted ZUPT, 0.6–0.8 s after
-  touchdown, while the vehicle is still rocking on its legs (2.4 cm/s in
-  seed 3 against 0.3–1 cm/s nominally): the ZUPTs shrink σ_v to about
-  2 mm/s and the horizontal velocity error reaches about 9σ. The nominal
-  hover shows the same effect at 2–3σ. When ZUPTs start is a navigation
-  question, not a defect of the check.
+**Innovation bound.** The median `d²` of the accepted GNSS position updates
+of a run is 2.37 (the median of chi-square with 3 degrees of freedom) when
+the GNSS sigma of vehicle.toml is right; on 30 seeds each of the nominal
+hover, `hover_dispersed.toml`, its pad hold and `precision_landing.toml` it is
+2.05 to 2.71. On the same 120 flights, with the sigma doubled the median
+falls to 0.52–0.68 and with it halved it rises to 6.1–7.7: both fail every
+run. Nothing else catches the doubled sigma: the NEES does not move (pooled
+4.17 against 4.19 on the nominal hover), because the position sigma is the
+pad prior's and the biases', not the receiver's. The halved one also fails
+the GNSS acceptance ratio on every run, as the gate rejects fixes. The
+median, not the mean, so that the rare large `d²` of a turbulent second does
+not move it.
+
+**What the bounds catch.** The filter without the bias states (15 error
+states, the one this section first checked) fails every biased flight, 30
+seeds each of `hover_dispersed.toml`, its pad hold and
+`precision_landing.toml`, on the mean NEES and the 99.9 % fraction, and about
+60 % of them on the RMS position; its dispersed campaigns pool to 118–260
+against 9. Its innovations look normal (the median `d²` is outside its bound
+on 2 of those 90 flights): it takes the bias into its position instead of
+seeing it in the innovations. On the nominal campaign nothing catches it,
+since those flights have no biases (pooled 6.9–7.2, inside the bounds): the
+dispersed campaign is the one that needs the bias states. The pad hold is
+there for the long-hold failure. On the pad the altimeter is below its range,
+and in 30 s the 15-state filter pulled its height toward the receiver's
+biased height and grew confident in it; after lift-off the altimeter
+rejected that height 20 times in a row and the filter went `INVALID`
+(section 7.4) 1.6–1.9 s after `LAUNCH` on 13 of 30 seeds. The 19-state
+filter passes all 30.
+
+**Drift test.** `check_flight.py --drift-test RUN` replays a run with an
+east ramp of 0.02 m/s added to every GNSS position fix (by its measurement
+time) and requires the check to pass with the repository's nav.toml and to
+fail with `process.gnss_bias_random_walk_m_rts = 0`, a random-constant bias.
+`sil-dispersed` runs it on seed 1 of the pad hold, so a change that loses
+the drift tolerance of section 3.4 fails CI. Under that drift all 30 seeds
+of the pad hold pass with the repository's value and fail with 0. On seed 1
+the first gives no frame above the 99.9 % quantile and an RMS position error
+of 0.15 m, the second 31 % of the frames and 0.33 m.
+
+**Which flights the check can pass.** Every bound holds on 30 seeds each of
+the nominal hover, `hover_dispersed.toml` and its 30 s pad hold, flown by
+hs-fsw as in CI, and of `precision_landing.toml`, flown by hs-sim's own
+controller (`--standalone`): pooled NEES 4.19, 5.11, 4.42 and 5.34, no run
+failing. They also hold on 30 seeds of `precision_landing.toml` flown by
+hs-fsw's `LAND_AT` (pooled NEES 5.44). Before the bias
+states every biased flight failed (pooled NEES 217, 206 and 229), and the
+ZUPT at the CoM point failed 8 more runs (7 of the 90 flights replayed
+without their biases, 1 of the 30 nominal ones) on frames after touchdown,
+while the vehicle rocks on its legs; the base-center ZUPT of section 5.4
+removed those.
 
 The CoM offset itself is handled: the IMU, like every sensor, stays at its
 structural mount in the simulator (docs/sim/models.md), so after the shift
@@ -1249,8 +1308,9 @@ noise. The cross-check (section 10.3) covers them instead, by comparing the
 implementations: the reference vector excites tilt and the bias couplings,
 and the second pass, with the variant configuration, the terms that multiply
 the x and y components of the lever arms, which `config/vehicle.toml` sets to
-zero in the flights and in the vector alike. The report (`nav_check.json`,
-with the pooled value) is uploaded with the SIL artifacts.
+zero in the flights and in the vector alike. The reports (`nav_check.json`
+with the pooled value, and `nav_drift.json`) are uploaded with the SIL
+artifacts.
 
 ## 12. Out of scope
 

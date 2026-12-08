@@ -1008,10 +1008,23 @@ impl NavFilter {
                 self.cov[j][i] = 0.0;
             }
         }
+        // The new position error is -δb_p minus the fix's noise: the position takes the
+        // bias's covariance, negated against every other state, plus the fix's variance.
+        for i in 0..3 {
+            for j in TH..N {
+                self.cov[P + i][j] = -self.cov[BP + i][j];
+                self.cov[j][P + i] = self.cov[P + i][j];
+            }
+        }
         let s = p.gnss_position_sigma_m;
+        for i in 0..3 {
+            for j in 0..3 {
+                self.cov[P + i][P + j] = self.cov[BP + i][BP + j];
+            }
+            self.cov[P + i][P + i] = self.cov[BP + i][BP + i] + s[i] * s[i];
+        }
         let sv = p.gnss_velocity_sigma_mps;
         for i in 0..3 {
-            self.cov[P + i][P + i] = s[i] * s[i];
             self.cov[V + i][V + i] = sv * sv;
         }
         let floor = p.reset_attitude_sigma_rad * p.reset_attitude_sigma_rad;

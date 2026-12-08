@@ -133,9 +133,9 @@ guidance-relative median rose 0.03 m (0.12 to 0.15 m) while its maximum fell (0.
 flight's sensor stream and runs the reference navigation filter
 ([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2)
 against the simulator's truth from alignment through touchdown: mean NEES (position,
-velocity, attitude; 9 states) 2.6 to 5.3 (4.30 over the 10 flights), no frame above the
+velocity, attitude; 9 states) 2.6 to 5.3 (4.29 over the 10 flights), no frame above the
 99.9 % chi-square bound, RMS position error 0.03 to 0.10 m, velocity 0.008 to 0.014 m/s,
-tilt 0.3 to 0.4 mrad, the unobservable yaw within 0.054 rad of truth, and over 99.7 % of
+tilt 0.25 to 0.41 mrad, the unobservable yaw within 0.054 rad of truth, and over 99.7 % of
 the altimeter samples and 99.7 % of the GNSS fixes it could fuse accepted. A run outside
 the stated bounds fails CI. Because yaw is unobservable, hs-sim refuses a scenario whose on-pad yaw differs
 from `alignment.initial_yaw_rad` in `config/nav.toml` (docs/nav.md section 7.5).
@@ -150,8 +150,8 @@ checks that the filter follows a receiver drifting 0.02 m/s. Over 30 seeds each:
 
 | | 15 states (before) | 19 states |
 |---|---|---|
-| `hover_dispersed`: runs passing, pooled NEES | 0 of 30, 217 | 30 of 30, 5.11 |
-| `hover_dispersed`: touchdown horizontal nav error, median / max | 0.385 / 0.841 m | 0.090 / 0.155 m |
+| `hover_dispersed`: runs passing, pooled NEES | 0 of 30, 217 | 30 of 30, 5.17 |
+| `hover_dispersed`: touchdown horizontal nav error, median / max | 0.385 / 0.841 m | 0.086 / 0.155 m |
 | `precision_landing`: runs passing, pooled NEES | 0 of 30, 229 | 30 of 30, 5.34 |
 | `precision_landing`: touchdown horizontal nav error, median / max | 0.363 / 0.920 m | 0.084 / 0.205 m |
 | 30 s pad hold: runs going `INVALID` after lift-off | 13 of 30 | 0 of 30 |
@@ -159,9 +159,10 @@ checks that the filter follows a receiver drifting 0.02 m/s. Over 30 seeds each:
 **Rust navigation filter, cross-checked on the same flights.** The `nav cross-check` job
 replays each recorded sensor stream, and the reference vector's, with the reference
 filter and the Rust filter ([`crates/hs-nav`](crates/hs-nav), `hs-nav-replay`) and
-compares them frame by frame (docs/nav.md sections 8.3 and 10.3): on all 23 flights
-(the 10 hover flights, 3919 to 3923 frames each, and the 13 of `sil-dispersed`, 3912 to
-6729) and the vector (1049 frames) every record is bit-identical,
+compares them frame by frame (docs/nav.md sections 8.3 and 10.3): on all 41 flights
+(the 10 hover flights, 3919 to 3923 frames each, the 13 of `sil-dispersed`, 3912 to
+6726, and the 18 precision landings, 3692 to 3793) and the vector (1049 frames) every
+record is bit-identical,
 so the largest normalized difference is 0 against a limit of 1e-9. A second pass
 replays the same logs with a variant configuration
 ([`tools/nav/testdata/variant`](tools/nav/testdata/variant): off-axis lever arms, every
@@ -194,7 +195,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner and stage-2 campaign tools | 52 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
-| Navigation reference, flight check, replay tools and cross-check (Python) | 60, including 7 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
+| Navigation reference, flight check, replay tools and cross-check (Python) | 61, including 7 that run the cross-check end to end with the release Rust tools (skipped without them) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference vs Rust on the 41 SIL flights (10 hover, 13 dispersed, 18 precision landings) and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance out/sil` (variant: docs/nav.md section 10.3) |
 | End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md) |
 

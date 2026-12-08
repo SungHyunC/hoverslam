@@ -915,8 +915,17 @@ class NavFilter:
             for j in range(N):
                 cov[i][j] = 0.0
                 cov[j][i] = 0.0
+        # The new position error is -δb_p minus the fix's noise: the position takes the
+        # bias's covariance, negated against every other state, plus the fix's variance.
         for i in range(3):
-            cov[P_ + i][P_ + i] = p.gnss_position_sigma_m[i] * p.gnss_position_sigma_m[i]
+            for j in range(TH, N):
+                cov[P_ + i][j] = -cov[BP + i][j]
+                cov[j][P_ + i] = cov[P_ + i][j]
+        for i in range(3):
+            for j in range(3):
+                cov[P_ + i][P_ + j] = cov[BP + i][BP + j]
+            cov[P_ + i][P_ + i] = cov[BP + i][BP + i] + p.gnss_position_sigma_m[i] * p.gnss_position_sigma_m[i]
+        for i in range(3):
             cov[V_ + i][V_ + i] = p.gnss_velocity_sigma_mps * p.gnss_velocity_sigma_mps
         floor = p.reset_attitude_sigma_rad * p.reset_attitude_sigma_rad
         for i in range(3):

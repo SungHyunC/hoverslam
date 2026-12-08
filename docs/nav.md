@@ -205,12 +205,33 @@ follow an east drift of 0.02 m/s (the bias moving by its 1-sigma of 0.3 m in
 15 s): under that drift all 90 flights of 30 seeds each of
 `hover_dispersed.toml`, its 30 s pad hold and `precision_landing.toml` pass
 the flight check, and with `σ_bp = 0` 1, 30 and 22 of them fail (section
-11.2, whose drift test pins this in CI). `σ_bh = 0.003 m/√s` is chosen the
-same way for an altimeter drift of 1.3 mm/s (its 1-sigma of 0.02 m in
-15 s): it is the smallest of 0, 0.0016, 0.003, 0.005 and 0.01 m/√s with
-which all 60 flights of `hover_dispersed.toml` and `precision_landing.toml`
-(30 seeds each) pass under that drift; with 0, 7 fail, with 0.0016, 1. On
-constant biases the walks cost a little precision.
+11.2, whose drift test pins this in CI). The same walk also takes a slow
+receiver fault into `b_p` instead of detecting it: a ramp of 0.25 m/s first
+makes the filter `INVALID` 0.7–2.0 s before touchdown (section 7.4,
+trade-offs). `σ_bh = 0.003 m/√s` is chosen the same way for an altimeter
+drift of 1.3 mm/s (its 1-sigma of 0.02 m in 15 s): it is the smallest of 0,
+0.0016, 0.003, 0.005 and 0.01 m/√s with which all 60 flights of
+`hover_dispersed.toml` and `precision_landing.toml` (30 seeds each) pass
+under that drift; with 0, 7 fail, with 0.0016, 1. On constant biases the
+walks cost a little precision.
+
+CI does not guard `σ_bh`. With `σ_bh = 0` the CI flights still pass every
+bound (section 11.2, the table of what the lower bounds catch), and no rate
+of altimeter drift tried on the pad hold, the drift test's flight, separates
+0.003 from 0 on every seed, as the GNSS drift does for its walk. The
+altimeter walk works through the covariance, not through the estimate. On
+the pad the altimeter reads below its range and is skipped, so a drift
+grows unseen until lift-off. In flight the GNSS height cannot separate the
+drift from the height, because the receiver's vertical bias walks faster
+(0.025 against 0.003 m/√s). So most of the drift goes into the height
+whatever `σ_bh` is: under 1.3 mm/s the RMS position error of each of the 30
+pad-hold seeds is the same to within 0.006 m with 0.003 and with 0. What
+`σ_bh` changes is the height sigma (0.028 m against 0.019 m at the end of
+each of those runs), and whether the error then crosses the 99.9 % bound
+depends on the seed. Under 1.3 mm/s all 30 seeds pass with 0.003 and 16
+fail with 0. Under 2.6 mm/s, 28 of 30 already fail with 0.003. A drift test
+on one seed would fail with 0 only by that seed's chance, so a change to the
+flight could turn it red without any change to the filter.
 
 ### 3.5 Covariance step
 
@@ -436,7 +457,11 @@ counted) unless both hold at the state it would linearize at:
 
 The IMU cannot tell rest from flight at constant velocity, so the height
 check restricts the ZUPT to the ground and the speed check excludes a steady
-descent through the last decimetres. The height check trusts the estimated
+descent through the last decimetres. The speed check is deliberately on the
+CoM velocity `v`, not on the base-center velocity that the update measures
+(below): while the vehicle rocks on its legs the CoM moves at up to 3 cm/s,
+well inside `max_speed_mps` (0.1 m/s), so the check passes either way, and on
+`v` it needs no rate. The height check trusts the estimated
 height: after a vertically wrong GNSS reset (section 7.4) that puts the
 estimate near the ground, ZUPTs can be accepted in flight, for example in a
 calm hover. Then:
@@ -682,14 +707,20 @@ with `R = R(q)`, `ω = ω̄_e − b_g` and `r_a` as in section 5.2:
 
 1. `p_i ← (z_p,i − (R r_a)_i) − b_p,i`, `v_i ← z_v,i − (R (ω × r_a))_i`;
    `q`, `b_a`, `b_g`, `b_p`, `b_h` unchanged.
-2. Every element of rows 0–5 and columns 0–5 of `P` ← 0 (this also clears
-   the correlations of position and velocity with the biases; the bias
-   block, rows and columns 9–18 among themselves, is kept).
-3. `P_ii ← σ_i·σ_i` for `i` = 0–2 (`sensors.gnss.position_sigma_m`) and
-   `σ_v·σ_v` for `i` = 3–5 (`sensors.gnss.velocity_sigma_mps`).
-4. For `i` = 6–8: if `P_ii < σ_r·σ_r`, `P_ii ← σ_r·σ_r`, with
+2. Every element of rows 0–5 and columns 0–5 of `P` ← 0 (the block of rows
+   and columns 6–18 among themselves, attitude and biases, is kept).
+3. The position takes the bias's uncertainty. The fix is `z_p = p + R r_a +
+   b_p + n`, so the new position error is `δp = −δb_p − n`: for `i` = 0–2 and
+   every `j` = 6–18, `P_ij ← −P_(15+i)j` and then `P_ji ← P_ij`; for `i`,
+   `j` = 0–2, `P_ij ← P_(15+i)(15+j)`, and then `P_ii ← P_(15+i)(15+i) +
+   σ_i·σ_i` (`sensors.gnss.position_sigma_m`). In particular
+   `P[δp, δb_p] = −P[δb_p, δb_p]`. The antenna lever arm's term of `δp`,
+   `(R [r_a]×) δθ`, is left out, as in the velocity: it is the tilt error
+   times the 2.8 m arm, about 1 mm at a flight's tilt sigma.
+4. `P_ii ← σ_v·σ_v` for `i` = 3–5 (`sensors.gnss.velocity_sigma_mps`).
+5. For `i` = 6–8: if `P_ii < σ_r·σ_r`, `P_ii ← σ_r·σ_r`, with
    `σ_r = recovery.reset_attitude_sigma_rad`. Off-diagonal elements unchanged.
-5. `nav_resets += 1`, `t_pos ← τ`, `invalid ← true`, `confirm ← 0`,
+6. `nav_resets += 1`, `t_pos ← τ`, `invalid ← true`, `confirm ← 0`,
    `reject_run ← 0`, `alt_reject_run ← 0`.
 
 The fix that triggered the reset is not also fused (its position and
@@ -703,7 +734,7 @@ ground if the offset has a vertical component larger than the altimeter
 gate: the filter stays `INVALID` and resets at every fix (and fsw sends
 `NAV_RESET` each time). A horizontal-only offset is confirmed after
 `confirm_fixes` fixes, and nothing in stage 2 detects it (single receiver).
-The attitude floor of step 4 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
+The attitude floor of step 5 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
 INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
 
 **Trade-offs.**
@@ -732,6 +763,39 @@ INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
   filter becomes `INVALID`, about 1.7 s after lift-off for a 20 m offset, so
   fsw aborts; until then ascent guidance flies on the offset estimate. A
   horizontal-only offset is never caught.
+* A receiver drift that `b_p` can follow is not detected in flight. The GNSS
+  bias walk (section 3.4) lets `b_p` follow a drift of 0.02 m/s, and it
+  follows faster ones too: a fix that ramps to an offset of (15, 0, 8) m over
+  60 s (0.25 m/s horizontally, 0.13 m/s vertically) is taken into `b_p`. The
+  filter stays `NOMINAL` with a position error of at most 1.08 m
+  horizontally and 0.02 m vertically, and first becomes `INVALID` 19.8–21.1 s
+  after the onset, 0.7–2.0 s before touchdown; at touchdown `b_p` is
+  2.2–2.6 m east and 1.2–1.4 m up, 7 to 9 times its prior sigma east.
+  Without the bias states the filter detected that ramp after 10.8–12.7 s,
+  but its reset was confirmed and it flew on, `NOMINAL`, with the offset in
+  its position: about 3 m at the reset, up to 4.2–5.9 m by touchdown. So the
+  outcome is better, but detection is weaker. The faster ramp (0.75 m/s,
+  over 20 s) and the other faults are detected as before.
+  Seeds 1–3 of the hover demo, the fault injected 2 s into `HOVER` between
+  hs-sim and fsw, and the frames fsw received replayed through both filters;
+  times from the onset, errors from the onset to touchdown:
+
+  | Fault | First rejection [s], 15 → 19 states | First `INVALID` [s] | Resets | Largest position error, horizontal / vertical [m] |
+  |---|---|---|---|---|
+  | receiver jump of (15, 0, 8) m for 3 s | 0.09–0.10, same | 0.49–0.50, same | 27, same | 15.9–16.0 / 9.0–10.9 → 15.8–16.0 / 9.0–10.8 |
+  | the same jump, permanent | 0.09–0.10, same | 0.49–0.50, same | 211–212, same | 16.2–16.5 / 10.2–11.9 → 16.1–16.4 / 10.1–11.8 |
+  | altimeter 8 m long, permanent | 0.07, same | 0.26, same | 748, same | 1.5–1.6 / 2.4–3.1 → 1.5–1.6 / 2.5–3.0 |
+  | receiver ramp to (15, 0, 8) m over 20 s | 2.2–2.6 → 2.2–2.9 | 3.2–3.8 → 3.2–4.2 | 109–112 → 80–88 | 15.6–16.1 / 9.9–11.5 → 15.2–15.8 / 8.3–9.8 |
+  | the same ramp over 60 s | 3.0–5.3 → 5.2–6.7 | 10.8–12.7 → 19.8–21.1 | 1–8 → 1–2 | 4.2–5.9 / up to 3.7 → 3.1–3.7 / 0.03 |
+  | no GNSS for 3 s | none (`DEGRADED` at 0.93–0.94, `NOMINAL` at 3.1), same | none | 0 | 0.08–0.11 / 0.00 → 0.10–0.13 / 0.01 |
+  | no GNSS for 8 s | none (`DEGRADED` at 0.93–0.94, `NOMINAL` at 8.1), same | none | 0 | 0.18–0.26 / 0.00 → 0.15–0.27 / 0.01 |
+
+  The first rejection is of a GNSS position, of an altimeter sample for the
+  altimeter fault. The largest errors of the 60 s ramp come after the first
+  reset. A plausibility check of the estimated bias, `|b_p,i|` against a
+  multiple (about 5) of `alignment.gnss_bias_sigma_m`, counted toward
+  `reject_run`, would detect the slow ramp again without changing the model;
+  it is planned for stage 3.
 
 The reference vector (section 11.1) exercises every detection, a reset
 deferred by a held IMU, a reset refused by the altimeter, a confirmed reset
@@ -760,11 +824,15 @@ The sensors do not determine every state, and the covariance says so:
   prior, and the tilt is good to about `alignment.tilt_sigma_rad`.
 * **The GNSS bias is observed against the launch pad, and only there.** On
   the pad the pad prior (`alignment.position_sigma_m`) and the ZUPTs hold the
-  position, so the fixes estimate `b_p` to about the pad-position sigma
-  within a few seconds: a bias and an error in the pad's surveyed position
-  are not separable. In flight nothing else measures horizontal position, so
-  the bias estimate is carried by the IMU and grows uncertain with its random
-  walk, and the position sigma grows with it. The GNSS bias does not make
+  position, so the fixes estimate `b_p` against it: on the 30 s pad hold
+  (seed 1) the sigma of `b_p` east and north falls from 0.3 m to 0.119 m in
+  5 s and stays at 0.114 m from 10 s on, against the pad prior's 0.1 m; the
+  vertical one, from 0.5 m, reaches 0.118 m at 10 s and 0.103 m at 29 s,
+  against 0.05 m (the receiver's vertical sigma is 1 m). A bias and an error
+  in the pad's surveyed position are not separable. In flight nothing else
+  measures horizontal position, so the bias estimate is carried by the IMU
+  and grows uncertain with its random walk, and the position sigma grows with
+  it. The GNSS bias does not make
   the receiver more accurate than the pad survey; it makes the filter report
   how good it is.
 * **The altimeter bias is barely observable.** On the pad the altimeter reads
@@ -1087,11 +1155,15 @@ Both replay tools warn that the logs were recorded with another
 `vehicle.toml`; that is expected.
 
 CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
-(artifacts named `sensor-logs-<scenario>`), the first with `--vector
---conformance` and the second with `--vector`, and before them the
-cross-check's end-to-end tests (`CrosscheckEndToEndTest` in
+(artifacts named `sensor-logs-<scenario>`) as a matrix of the two passes and
+three log groups, each checked for its expected number of logs: `hover` (10),
+`dispersed` (13: 10 of `hover_dispersed.toml` and 3 with a 30 s pad hold,
+whose receiver and altimeter carry biases) and `precision` (18). The hover
+cells also replay the reference vector, the first pass with `--vector
+--conformance` and the second with `--vector`, and the first pass's hover
+cell runs the cross-check's end-to-end tests (`CrosscheckEndToEndTest` in
 [`tools/nav/test_replay_tools.py`](../tools/nav/test_replay_tools.py)) on the
-built tools.
+built tools first.
 
 ## 11. Tests
 
@@ -1207,17 +1279,17 @@ fails if any bound is exceeded:
 
 | Metric | Bound | Nominal, 10 seeds (worst) | Dispersed, 13 runs (worst) |
 |---|---|---|---|
-| mean NEES of position, velocity and attitude (9 states) | in [2, 18] | 2.6 – 5.3 | 3.6 – 7.8 |
+| mean NEES of position, velocity and attitude (9 states) | in [2, 18] | 2.6 – 5.3 | 3.6 – 8.2 |
 | fraction of frames with NEES above the 99.9 % chi-square quantile (27.88) | ≤ 1 % | 0 | 0 |
-| RMS position error | ≤ 0.25 m | 0.098 m | 0.122 m |
+| RMS position error | ≤ 0.25 m | 0.098 m | 0.123 m |
 | RMS velocity error | ≤ 0.05 m/s | 0.014 m/s | 0.014 m/s |
 | RMS tilt error (body x, y) | ≤ 2e−3 rad | 4.1e−4 rad | 6.2e−4 rad |
-| largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.054 rad | 0.074 rad |
+| largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.054 rad | 0.075 rad |
 | frames not `NOMINAL` | 0 | 0 | 0 |
 | late measurements (`gnss_late` + `altimeter_late`) | 0 | 0 | 0 |
 | altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 | 0.998 |
 | altimeter updates accepted | ≥ 100 | about 3 280 | about 3 280 |
-| ZUPTs accepted | ≥ 10 | 318 | 283 |
+| ZUPTs accepted | ≥ 10 | 318 | 289 |
 | GNSS positions accepted / new fixes the filter could fuse (measured after initialization, fused before the log ends) | ≥ 0.95 | 0.997 | 0.995 |
 | median `d²` of the accepted GNSS position updates (section 6.1) | in [1.5, 3.5] | 2.24 – 2.55 | 2.22 – 2.54 |
 
@@ -1226,23 +1298,53 @@ RMS bounds cannot see on this profile.
 
 **Pooled NEES.** A campaign also fails if its **pooled mean NEES**, the mean
 of the per-run means, is outside its bounds: [3.0, 9.0] for the nominal
-campaign (4.30 for seeds 1–10) and [3.5, 9.0] for the dispersed one
-(5.33). Samples within a run are strongly correlated, so the per-run
-means spread widely and a per-run lower bound tight enough to catch a
-pessimistic covariance would be flaky; the pooled mean is not. The pooled
-bounds apply to campaigns of at least 10 runs. A consistent filter pools
+campaign (4.29 for seeds 1–10) and [3.5, 9.0] for the dispersed one
+(5.46). Samples within a run are strongly correlated, so the per-run means
+spread widely (the table above) and their lower bound, 2, is loose; the
+pooled mean spreads much less and takes a tighter one. The pooled bounds
+apply to campaigns of at least 10 runs. A consistent filter pools
 near the dimension, 9; this one pools lower by design, because two of its
 errors stay far below their sigmas in the simulator: the yaw, which starts
 at exactly `alignment.initial_yaw_rad` (section 7.5), and the position, whose
 sigma includes the pad prior (`alignment.position_sigma_m`) and the bias
 sigmas while the simulator sets the vehicle exactly on the pad. On five
-flights of each campaign the yaw adds about 0.1 to the mean NEES instead of
-1, and the position 0.4 (nominal) and 1.3 (dispersed) instead of 3.
+flights of each campaign the yaw adds 0.10 (nominal) and 0.29 (dispersed)
+to the mean NEES instead of 1, and the position 0.35 and 1.26 instead of 3.
 The upper bound is the dimension: above it the covariance is optimistic on
 average, whatever the tuning. The lower bounds sit 16 % and 18 % below the
 lowest campaigns that 30 seeds give: 20 000 campaigns drawn from them pool
-to 3.57–4.79 (nominal, 10 runs) and 4.25–5.69 (dispersed, 10 + 3 runs)
+to 3.57–4.79 (nominal, 10 runs) and 4.28–5.75 (dispersed, 10 + 3 runs)
 between their 0.1 % and 99.9 % quantiles.
+
+**What the lower bounds catch.** Since the campaigns pool at about half the
+dimension, little room is left below them, and the lower bounds have little
+power. The 23 CI flights replayed with pessimistic tunings, and with a
+random-constant altimeter bias for section 3.4:
+
+| Tuning | Nominal pooled (≥ 3.0) | Dispersed pooled (≥ 3.5) | Bounds that fail |
+|---|---|---|---|
+| the repository's | 4.29 | 5.46 | none |
+| `process.gnss_bias_random_walk_m_rts` × 4 | 4.32 | 5.43 | none |
+| `alignment.gnss_bias_sigma_m` × 3 | 4.29 | 5.23 | none |
+| `alignment.position_sigma_m` × 3 | 4.17 | 6.25 | RMS position, 5 dispersed runs |
+| the three together | 4.09 | 5.09 | none |
+| `sensors.imu.accel_noise_density_mps2_rthz` × 3 | 3.20 | 4.18 | mean NEES, 1 nominal run |
+| `sensors.imu.gyro_noise_density_radps_rthz` × 3 | 2.75 | 3.72 | nominal pooled; mean NEES, 3 nominal runs |
+| `process.altimeter_bias_random_walk_m_rts` = 0 | 4.52 | 5.84 | none |
+
+Only a gross inflation of the IMU noise fails a NEES lower bound. No CI
+bound catches a pessimistic position or bias covariance: the position error
+already stays far below its sigma, so a larger sigma hardly moves the NEES.
+The pad prior × 3 fails the RMS position bound because it also moves the
+estimate: the pad prior is what separates the position from the receiver
+bias on the pad (section 7.5), and a looser one lets part of the bias into
+the position. With the bias prior widened as well, the split is back where
+it was and every bound passes. This is acceptable. A pessimistic
+covariance is the safe direction: the filter does not grow confident in a
+wrong estimate or reject good measurements, it only gates a fault somewhat
+later. And these tunings change the result little: with all three together
+the largest RMS position error is 0.135 m (nominal) and 0.160 m (dispersed),
+against 0.098 and 0.123 m.
 
 **Innovation bound.** The median `d²` of the accepted GNSS position updates
 of a run is 2.37 (the median of chi-square with 3 degrees of freedom) when
@@ -1279,19 +1381,21 @@ east ramp of 0.02 m/s added to every GNSS position fix (by its measurement
 time) and requires the check to pass with the repository's nav.toml and to
 fail with `process.gnss_bias_random_walk_m_rts = 0`, a random-constant bias.
 `sil-dispersed` runs it on seed 1 of the pad hold, so a change that loses
-the drift tolerance of section 3.4 fails CI. Under that drift all 30 seeds
-of the pad hold pass with the repository's value and fail with 0. On seed 1
-the first gives no frame above the 99.9 % quantile and an RMS position error
-of 0.15 m, the second 31 % of the frames and 0.33 m.
+the drift tolerance of section 3.4 fails CI. Under that drift all 30
+seeds of the pad hold pass with the repository's value and fail with 0. On
+seed 1 the first gives no frame above the 99.9 % quantile and an RMS
+position error of 0.15 m, the second 28 % of the frames and 0.32 m. The
+test does not cover the altimeter walk, which a drift test on one seed
+cannot guard reliably (section 3.4).
 
 **Which flights the check can pass.** Every bound holds on 30 seeds each of
 the nominal hover, `hover_dispersed.toml` and its 30 s pad hold, flown by
 hs-fsw as in CI, and of `precision_landing.toml`, flown by hs-sim's own
-controller (`--standalone`): pooled NEES 4.19, 5.11, 4.42 and 5.34, no run
+controller (`--standalone`): pooled NEES 4.19, 5.17, 4.44 and 5.34, no run
 failing. They also hold on 30 seeds of `precision_landing.toml` flown by
-hs-fsw's `LAND_AT` (pooled NEES 5.44). Before the bias
+hs-fsw's `LAND_AT` (pooled NEES 5.46). Before the bias
 states every biased flight failed (pooled NEES 217, 206 and 229), and the
-ZUPT at the CoM point failed 8 more runs (7 of the 90 flights replayed
+ZUPT at the CoM point failed 10 more runs (9 of the 90 flights replayed
 without their biases, 1 of the 30 nominal ones) on frames after touchdown,
 while the vehicle rocks on its legs; the base-center ZUPT of section 5.4
 removed those.
@@ -1300,11 +1404,11 @@ The CoM offset itself is handled: the IMU, like every sensor, stays at its
 structural mount in the simulator (docs/sim/models.md), so after the shift
 above the filter and truth refer to the same point.
 
-The NEES bounds test that the covariance is neither optimistic (the upper
-bounds) nor pessimistic (the lower bounds) for the 9 navigation states. The
-flight check does not test the Jacobians: on a hover, the terms of `F` and
-`H` that lever-arm rotation, tilt and the bias couplings excite are below the
-noise. The cross-check (section 10.3) covers them instead, by comparing the
+The NEES upper bounds test that the covariance of the 9 navigation states is
+not optimistic; the lower bounds catch only a gross pessimism (the table
+above). The flight check does not test the Jacobians: on a hover, the terms
+of `F` and `H` that lever-arm rotation, tilt and the bias couplings excite
+are below the noise. The cross-check (section 10.3) covers them instead, by comparing the
 implementations: the reference vector excites tilt and the bias couplings,
 and the second pass, with the variant configuration, the terms that multiply
 the x and y components of the lever arms, which `config/vehicle.toml` sets to

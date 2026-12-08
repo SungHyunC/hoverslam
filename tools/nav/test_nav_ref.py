@@ -250,6 +250,24 @@ class Pieces(unittest.TestCase):
         )
         ref.validate_nav(nav)
 
+    def test_bias_prior_is_what_the_dispersed_scenarios_draw(self):
+        """The GNSS and altimeter bias sigmas of nav.toml are the sigmas with which the
+        dispersed scenarios draw the biases (section 3.4): a change to one needs the other."""
+        with open(ROOT / "config" / "nav.toml", "rb") as f:
+            align = tomllib.load(f)["alignment"]
+        drawn = []
+        for path in sorted((ROOT / "sim" / "scenarios").glob("*.toml")):
+            with open(path, "rb") as f:
+                d = tomllib.load(f).get("dispersions", {})
+            if not d.get("enabled") or "gnss_position_bias_horizontal_m" not in d:
+                continue
+            drawn.append(path.stem)
+            h = d["gnss_position_bias_horizontal_m"]["sigma"]
+            v = d["gnss_position_bias_vertical_m"]["sigma"]
+            self.assertEqual(align["gnss_bias_sigma_m"], [h, h, v], path.name)
+            self.assertEqual(align["altimeter_bias_sigma_m"], d["altimeter_bias_m"]["sigma"], path.name)
+        self.assertIn("hover_dispersed", drawn)
+
     def test_nav_toml_validation(self):
         """Section 9.2, the same checks as crates/hs-navcfg and fsw's loader."""
         with open(ROOT / "config" / "nav.toml", "rb") as f:
@@ -302,6 +320,8 @@ class Pieces(unittest.TestCase):
         for i in range(ref.N):
             for j in range(ref.N):
                 nav.cov[i][j] = 0.01 if i != j else 1e-6
+        nav.cov[ref.BP][ref.BP] = 0.04  # sigma of the east GNSS bias 0.2 m
+        before = [row[:] for row in nav.cov]
         w = [0.3, -0.2, 0.1]
         e = ref.Epoch(1_000_000, [0.0, 0.0, 9.8], w, held=False, zupt=False,
                       gnss={"time": 1_000_000, "position": [1.0, 2.0, 30.0],
@@ -313,16 +333,30 @@ class Pieces(unittest.TestCase):
         h, _ = ref.h_gnss_velocity(p, nav.x, w)
         for a, b in zip(h, e.gnss["velocity"]):
             self.assertAlmostEqual(a, b, places=12)
-        for i in range(6):
+        c = nav.cov
+        # The position error is -(GNSS bias error) - (fix noise): the position block is the
+        # bias block plus the fix's variance, its row is minus the bias row against every
+        # state from the attitude on, and it is uncorrelated with the velocity.
+        s = p.gnss_position_sigma_m
+        for i in range(3):
+            for j in range(3):
+                self.assertEqual(c[i][j], before[ref.BP + i][ref.BP + j] + (s[i] * s[i] if i == j else 0.0))
+                self.assertEqual(c[i][3 + j], 0.0)
+                self.assertEqual(c[3 + j][i], 0.0)
+            for j in range(ref.TH, ref.N):
+                self.assertEqual(c[i][j], -before[ref.BP + i][j])
+                self.assertEqual(c[j][i], c[i][j])
+        self.assertEqual(c[0][0], 0.04 + 0.25)
+        self.assertEqual(c[2][2], 1e-6 + 1.0)
+        self.assertEqual(c[0][ref.BP], -0.04)  # P[p, b_p] = -P[b_p, b_p]
+        # The velocity takes the fix's variance only.
+        for i in range(3, 6):
             for j in range(ref.N):
-                if i != j:
-                    self.assertEqual(nav.cov[i][j], 0.0)
-                    self.assertEqual(nav.cov[j][i], 0.0)
-        self.assertEqual(nav.cov[0][0], 0.25)
-        self.assertEqual(nav.cov[2][2], 1.0)
-        self.assertEqual(nav.cov[3][3], 0.05 * 0.05)
-        self.assertEqual(nav.cov[6][6], 0.05 * 0.05)  # floored
-        self.assertEqual(nav.cov[6][7], 0.01)  # attitude cross terms kept
+                self.assertEqual(c[i][j], 0.05 * 0.05 if i == j else 0.0)
+                self.assertEqual(c[j][i], c[i][j])
+        self.assertEqual(c[6][6], 0.05 * 0.05)  # floored
+        self.assertEqual(c[6][7], 0.01)  # attitude cross terms kept
+        self.assertEqual(c[ref.BP][ref.BP], 0.04)  # the bias block is kept
         self.assertEqual((nav.invalid, nav.confirm, nav.counts[ref.NAV_RESETS]), (True, 0, 1))
 
 

@@ -55,7 +55,7 @@ BOUNDS = {
     "mean_nees_max": 18.0,  # twice the dimension
     "mean_nees_min": 2.0,  # far below 9: the covariance is grossly pessimistic
     "nees_over_999_fraction_max": 0.01,  # expected 0.001 for a consistent filter
-    "rms_position_m_max": 0.25,  # CI campaigns: worst 0.098 (nominal), 0.122 (dispersed)
+    "rms_position_m_max": 0.25,  # CI campaigns: worst 0.098 (nominal), 0.123 (dispersed)
     "rms_velocity_mps_max": 0.05,  # CI campaigns: worst 0.014
     "rms_tilt_rad_max": 0.002,  # roll and pitch error (body x, y)
     "max_abs_yaw_rad_max": 0.15,  # yaw is unobservable: 3 x alignment.yaw_sigma_rad
@@ -73,11 +73,15 @@ BOUNDS = {
     "gnss_pos_nis_median_max": 3.5,
 }
 # Over all runs of a campaign: the mean of the per-run mean NEES. Samples within a
-# run are strongly correlated, so a per-run lower bound tight enough to catch a
-# pessimistic covariance would be flaky; the campaign mean is not. It sits below 9
-# by design: the simulator starts at exactly the assumed yaw and on the pad, whose
-# prior is in the position sigma, and the nominal hover has no sensor biases; so
-# each campaign has its own lower bound (docs/nav.md section 11.2).
+# run are strongly correlated, so the per-run means spread widely and their lower
+# bound is loose; the campaign mean spreads much less. It sits below 9 by design:
+# the simulator starts at exactly the assumed yaw and on the pad, whose prior is in
+# the position sigma, and the nominal hover has no sensor biases; so each campaign
+# has its own lower bound (docs/nav.md section 11.2). The lower bounds have little
+# power: on the 23 CI flights only a gross inflation of the IMU noise fails one
+# (gyro noise density x 3: nominal 2.75). No NEES bound catches a pessimistic
+# position or bias tuning (pad prior, bias prior or GNSS bias walk x 3 to 4, or the
+# three at once: 4.09 and 5.09); that is the safe direction (section 11.2).
 POOLED_BOUNDS = {
     # hover.toml, seeds 1-10: no sensor biases.
     "nominal": {"pooled_mean_nees_min": 3.0, "pooled_mean_nees_max": 9.0},

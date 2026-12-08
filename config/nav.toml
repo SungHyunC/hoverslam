@@ -20,8 +20,8 @@ position_sigma_m = [0.1, 0.1, 0.05] # [m] 1-sigma of the pad-derived CoM positio
 velocity_sigma_mps = 0.02           # [m/s] 1-sigma per axis (vehicle at rest)
 tilt_sigma_rad = 5.0e-4             # [rad] 1-sigma of the levelled roll and pitch (body x, y); levelling noise is about 1e-4
 yaw_sigma_rad = 0.05                # [rad] 1-sigma of the assumed heading (body z)
-gnss_bias_sigma_m = [0.3, 0.3, 0.5] # [m] 1-sigma of the GNSS position bias, E N U (single-frequency receiver; hover_dispersed.toml draws the same)
-altimeter_bias_sigma_m = 0.02       # [m] 1-sigma of the altimeter range bias (hover_dispersed.toml draws the same)
+gnss_bias_sigma_m = [0.3, 0.3, 0.5] # [m] 1-sigma of the GNSS position bias, E N U (single-frequency receiver; the dispersed scenarios draw the same, tools/nav/test_nav_ref.py checks it)
+altimeter_bias_sigma_m = 0.02       # [m] 1-sigma of the altimeter range bias (the dispersed scenarios draw the same)
 
 [process]
 # Bias random walks assumed by the filter. White-noise densities and the
@@ -31,7 +31,7 @@ altimeter_bias_sigma_m = 0.02       # [m] 1-sigma of the altimeter range bias (h
 accel_bias_random_walk_mps2_rts = 1.0e-5  # [m/s^2/sqrt(s)]
 gyro_bias_random_walk_radps_rts = 1.0e-6  # [rad/s/sqrt(s)]
 gnss_bias_random_walk_m_rts = 0.025       # [m/sqrt(s)] lets the GNSS bias estimate follow a drift of 0.02 m/s
-altimeter_bias_random_walk_m_rts = 0.003  # [m/sqrt(s)] lets the altimeter bias estimate follow a drift of 1.3 mm/s
+altimeter_bias_random_walk_m_rts = 0.003  # [m/sqrt(s)] keeps the filter consistent under an altimeter drift of 1.3 mm/s; not guarded by CI
 
 [fusion]
 # Fixed-lag fusion (docs/nav.md section 4). A GNSS fix measured at t arrives

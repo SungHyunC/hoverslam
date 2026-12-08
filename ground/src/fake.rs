@@ -18,11 +18,15 @@ use std::time::Duration;
 
 use hs_msgs::{
     Command, CommandOpcode, CommandSource, EventKind, FaultCode, FlightMode, InfoCode, Message,
-    NackReason, PacketMeta, Severity, TelemetryEvent, TelemetryState,
+    NackReason, PacketMeta, Severity, TelemetryEvent, TelemetryState, TruthState,
 };
 use tokio::net::UdpSocket;
 
 use crate::vehicle::VehicleConfig;
+
+#[path = "fake_stage2.rs"]
+mod stage2;
+pub use stage2::{Stage2, Stage2Config};
 
 /// Physics ticks per fsw cycle (1 kHz physics, 100 Hz fsw).
 pub const TICKS_PER_CYCLE: u64 = 10;
@@ -149,6 +153,8 @@ pub struct FakeVehicle {
     exec_max_us: u32,
     rng: Rng,
     vehicle: VehicleConfig,
+    /// Truth, synthetic navigation and LAND_AT divert (`--stage2`).
+    stage2: Option<Box<Stage2>>,
 }
 
 impl FakeVehicle {
@@ -189,6 +195,7 @@ impl FakeVehicle {
             seq_event: 0,
             exec_max_us: 0,
             rng: Rng::new(seed),
+            stage2: None,
         }
     }
 
@@ -370,10 +377,18 @@ impl FakeVehicle {
                 self.set_mode(M::Ascent);
                 NackReason::None
             }
-            CommandOpcode::Abort if matches!(self.mode, M::Ascent | M::Hover | M::Descent) => {
+            CommandOpcode::Abort
+                if matches!(
+                    self.mode,
+                    M::Ascent | M::Hover | M::Descent | M::Divert | M::TerminalDescent
+                ) =>
+            {
                 self.set_mode(M::Abort);
                 NackReason::None
             }
+            CommandOpcode::LandAt if self.stage2.is_some() => self
+                .stage2_land_at(cmd.pad_id)
+                .unwrap_or(NackReason::NotImplemented),
             // Like the stage-2 fsw stub: accepted modes, but no divert guidance yet.
             CommandOpcode::LandAt if matches!(self.mode, M::Ascent | M::Hover) => {
                 NackReason::NotImplemented
@@ -411,12 +426,14 @@ impl FakeVehicle {
         }
         self.guidance();
         self.dynamics(CYCLE.as_secs_f64());
+        self.stage2_nav();
 
         let mut out = Vec::new();
         let meta_tick = self.tick();
         if self.cycle % 2 == 0 {
             out.push(self.state_packet(meta_tick, met_us));
         }
+        self.stage2_packets(meta_tick, met_us, &mut out);
         for _ in 0..MAX_EVENTS_PER_CYCLE {
             let Some(e) = self.pending_events.pop_front() else {
                 break;
@@ -442,7 +459,10 @@ impl FakeVehicle {
         // Guidance flies the base altitude, as target_altitude_m is defined.
         let alt = self.altitude();
         let target = self.target_alt;
+        let divert = self.stage2_guidance();
         let vz_des = match self.mode {
+            M::Divert => divert.unwrap_or(0.0),
+            M::TerminalDescent => divert.unwrap_or(-0.5).min(-0.3),
             M::Ascent => {
                 if (alt - target).abs() < 0.3 && self.vz.abs() < 0.3 {
                     self.hover_left = self.hover_s;
@@ -461,7 +481,10 @@ impl FakeVehicle {
             M::Abort => -(0.6 * alt).clamp(0.5, 4.0),
             _ => 0.0,
         };
-        if matches!(self.mode, M::Descent | M::Abort) && alt <= 0.02 && self.vz <= 0.0 {
+        if matches!(self.mode, M::Descent | M::Abort | M::TerminalDescent)
+            && alt <= 0.02
+            && self.vz <= 0.0
+        {
             self.engine_on = false;
             self.set_mode(M::Landed);
         }
@@ -489,6 +512,7 @@ impl FakeVehicle {
         } else {
             0.0
         };
+        self.stage2_wind(dt);
         let m = self.mass();
         if thrust > 0.0 {
             self.propellant_kg =
@@ -537,6 +561,10 @@ impl FakeVehicle {
     }
 
     fn quaternion(&self) -> [f32; 4] {
+        self.quaternion_f64().map(|v| v as f32)
+    }
+
+    fn quaternion_f64(&self) -> [f64; 4] {
         // Small-angle composition: tilt about x, then y, then spin about z.
         let (hx, hy, hz) = (self.tilt[0] / 2.0, self.tilt[1] / 2.0, self.spin / 2.0);
         let (cx, sx, cy, sy, cz, sz) = (hx.cos(), hx.sin(), hy.cos(), hy.sin(), hz.cos(), hz.sin());
@@ -545,7 +573,7 @@ impl FakeVehicle {
         let x = sx * cy * cz + cx * sy * sz;
         let y = cx * sy * cz - sx * cy * sz;
         let z = cx * cy * sz + sx * sy * cz;
-        [w as f32, x as f32, y as f32, z as f32]
+        [w, x, y, z]
     }
 
     fn state_packet(&mut self, tick: u64, met_us: u64) -> Vec<u8> {
@@ -556,7 +584,7 @@ impl FakeVehicle {
         } else {
             0
         };
-        let s = TelemetryState {
+        let mut s = TelemetryState {
             mode: self.mode.into(),
             active_faults: faults,
             position_est_m: [self.xy[0] as f32, self.xy[1] as f32, self.z as f32],
@@ -578,10 +606,11 @@ impl FakeVehicle {
             overruns: 0,
             last_cmd_seq: self.last_cmd_seq,
             events_dropped: self.events_dropped,
-            // Stage-2 navigation and guidance fields stay at their defaults
-            // (NavStatus UNINITIALIZED, no divert): the fake vehicle has no filter.
+            // Without --stage2 the navigation and guidance fields stay at
+            // their defaults (NavStatus UNINITIALIZED, no divert).
             ..Default::default()
         };
+        self.stage2_fill_state(&mut s);
         let meta = PacketMeta {
             seq_count: self.seq_state,
             tick,
@@ -613,6 +642,19 @@ pub struct Impairments {
 pub async fn run(
     socket: UdpSocket,
     telemetry_dest: SocketAddr,
+    vehicle: FakeVehicle,
+    imp: Impairments,
+    duration: Option<Duration>,
+) -> std::io::Result<()> {
+    run_with_truth(socket, telemetry_dest, None, vehicle, imp, duration).await
+}
+
+/// As [`run`], sending `TruthState` (stage 2) to `truth_dest` without
+/// impairments, like hs-sim; without a truth destination it is not sent.
+pub async fn run_with_truth(
+    socket: UdpSocket,
+    telemetry_dest: SocketAddr,
+    truth_dest: Option<SocketAddr>,
     mut vehicle: FakeVehicle,
     imp: Impairments,
     duration: Option<Duration>,
@@ -632,6 +674,12 @@ pub async fn run(
                     return Ok(());
                 }
                 for packet in vehicle.step() {
+                    if hs_msgs::peek_apid(&packet) == Some(TruthState::APID) {
+                        if let Some(d) = truth_dest {
+                            send(&socket, &packet, d).await;
+                        }
+                        continue;
+                    }
                     if drop_acks > 0 && is_uplink_answer(&packet) {
                         drop_acks -= 1;
                         tracing::info!("fake vehicle: dropping command answer ({drop_acks} more)");

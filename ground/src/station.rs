@@ -90,9 +90,54 @@ pub enum Outbound<'a> {
         protocol_version: u16,
         /// What is being replayed or where the recording goes.
         recording: Option<String>,
+        /// The test site: pads for the map and the LAND_AT picker.
+        site: SiteView,
     },
     /// A command changed state.
     Command(&'a CommandRecord),
+}
+
+/// The site file as the dashboard needs it (config/site.toml).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteView {
+    /// Site name.
+    pub name: String,
+    /// Pad the vehicle starts on.
+    pub launch_pad_id: u8,
+    /// Every landing pad.
+    pub pads: Vec<PadView>,
+}
+
+/// One pad of [`SiteView`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PadView {
+    /// Pad id (what LAND_AT names).
+    pub id: u8,
+    /// Pad name.
+    pub name: String,
+    /// Pad center, world ENU, m.
+    pub position_m: [f64; 3],
+    /// Touchdown within this horizontal distance of the center lands on the pad, m.
+    pub landing_zone_radius_m: f64,
+}
+
+impl From<&hs_site::SiteConfig> for SiteView {
+    fn from(s: &hs_site::SiteConfig) -> Self {
+        Self {
+            name: s.site.name.clone(),
+            launch_pad_id: s.site.launch_pad_id,
+            pads: s
+                .pads
+                .iter()
+                .map(|p| PadView {
+                    id: p.id,
+                    name: p.name.clone(),
+                    position_m: p.position_m,
+                    landing_zone_radius_m: p.landing_zone_radius_m,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// State shared with the HTTP server: backlog for new clients and status.
@@ -171,6 +216,8 @@ pub struct CoreConfig {
     pub los_timeout: Duration,
     /// Vehicle geometry for the altitude definition.
     pub vehicle: crate::vehicle::VehicleConfig,
+    /// Test site, sent to the dashboard.
+    pub site: hs_site::SiteConfig,
 }
 
 impl CoreConfig {
@@ -185,6 +232,7 @@ impl CoreConfig {
             policy: RetryPolicy::default(),
             los_timeout: crate::link::DEFAULT_LOS_TIMEOUT,
             vehicle: crate::vehicle::VehicleConfig::builtin(),
+            site: hs_site::SiteConfig::baseline(),
         }
     }
 }
@@ -233,6 +281,7 @@ impl Core {
             schema_hash: format!("0x{:016X}", hs_msgs::SCHEMA_HASH),
             protocol_version: hs_msgs::PROTOCOL_VERSION,
             recording: cfg.recording_label.clone(),
+            site: SiteView::from(&cfg.site),
         });
         if let Ok(mut s) = shared.lock() {
             s.hello = Some(hello);
@@ -293,6 +342,7 @@ impl Core {
             Update::Event(v) => Some(v.header.rx_s),
             Update::Truth(v) => Some(v.header.rx_s),
             Update::Plan(v) => Some(v.header.rx_s),
+            Update::NavError(v) => Some(v.header.rx_s),
             Update::Uplink(v) => Some(v.header.rx_s),
             Update::Link { rx_s, .. } => Some(*rx_s),
             Update::Stats(_) => None,

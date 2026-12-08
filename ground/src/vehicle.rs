@@ -92,6 +92,30 @@ impl VehicleConfig {
     pub fn base_altitude(&self, com_z: f64, q: [f64; 4]) -> f64 {
         com_z - self.com_height_above_base_m * body_z_up(q)
     }
+
+    /// World position of the base center (the landing-gear plane center, the
+    /// point that touches down; docs/icd.md section 1) from the CoM position
+    /// and the attitude: `p_com − h · R(q) e_z`. Its z is [`Self::base_altitude`].
+    pub fn base_position(&self, com: [f64; 3], q: [f64; 4]) -> [f64; 3] {
+        let z = body_z_world(q);
+        let h = self.com_height_above_base_m;
+        [com[0] - h * z[0], com[1] - h * z[1], com[2] - h * z[2]]
+    }
+}
+
+/// Body +z in world axes, the third column of R(q) for the quaternion
+/// normalized; upright for a zero or non-finite quaternion.
+pub fn body_z_world(q: [f64; 4]) -> [f64; 3] {
+    let n2: f64 = q.iter().map(|v| v * v).sum();
+    if !(n2 > f64::EPSILON && n2.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let [w, x, y, z] = q;
+    [
+        2.0 * (x * z + w * y) / n2,
+        2.0 * (y * z - w * x) / n2,
+        1.0 - 2.0 * (x * x + y * y) / n2,
+    ]
 }
 
 impl Default for VehicleConfig {
@@ -120,6 +144,21 @@ mod tests {
         let c = VehicleConfig::load(Path::new(path)).unwrap();
         assert_eq!(c, VehicleConfig::builtin());
         assert_eq!(c.com_height_above_base_m, 3.0);
+    }
+
+    #[test]
+    fn base_position_is_below_the_com_along_the_body_axis() {
+        let c = VehicleConfig::builtin();
+        let up = c.base_position([40.0, 30.0, 3.0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(up, [40.0, 30.0, 0.0]);
+        // Tilted 90 degrees about world y: body +z points east, the base is 3 m west.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let p = c.base_position([0.0, 0.0, 5.0], [s, 0.0, s, 0.0]);
+        assert!((p[0] + 3.0).abs() < 1e-12 && p[1].abs() < 1e-12 && (p[2] - 5.0).abs() < 1e-12);
+        // z agrees with base_altitude for any attitude.
+        let q = [0.9, 0.1, -0.2, 0.3];
+        let p = c.base_position([1.0, 2.0, 10.0], q);
+        assert!((p[2] - c.base_altitude(10.0, q)).abs() < 1e-12);
     }
 
     #[test]

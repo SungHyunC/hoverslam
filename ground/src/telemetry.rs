@@ -17,6 +17,7 @@ use hs_msgs::{decode_any, AnyPacket, DecodeError, Message, TelemetryEvent, Telem
 use serde::Serialize;
 
 use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
+use crate::naverr::{NavErrorTracker, NavErrorView};
 use crate::seq::{SeqStats, SequenceTracker};
 use crate::vehicle::VehicleConfig;
 use crate::view::{describe_event, EventView, PlanView, StateView, TruthView, UplinkView};
@@ -176,6 +177,8 @@ pub enum Update {
     Truth(TruthView),
     /// Decoded `GuidancePlan`.
     Plan(PlanView),
+    /// Navigation estimate minus truth, once a state and its truth are both in.
+    NavError(NavErrorView),
     /// Uplinked `Command` (from a recording).
     Uplink(UplinkView),
     /// Link state change.
@@ -215,6 +218,7 @@ pub struct Processor {
     event_ids: EventIdTracker,
     events_dropped_onboard: u16,
     last_plan_id: Option<u32>,
+    nav_error: NavErrorTracker,
     vehicle: VehicleConfig,
 }
 
@@ -313,6 +317,7 @@ impl Processor {
             event_ids: EventIdTracker::default(),
             events_dropped_onboard: 0,
             last_plan_id: None,
+            nav_error: NavErrorTracker::new(),
         }
     }
 
@@ -397,6 +402,9 @@ impl Processor {
             AnyPacket::TelemetryState(s) => {
                 self.events_dropped_onboard = s.events_dropped;
                 out.push(Update::State(StateView::new(&s, &meta, rx, &self.vehicle)));
+                if let Some(v) = self.nav_error.on_state(&s, &meta, rx) {
+                    out.push(Update::NavError(v));
+                }
                 Some(Decoded::State(s, meta))
             }
             AnyPacket::TelemetryEvent(e) => {
@@ -406,6 +414,12 @@ impl Processor {
             }
             AnyPacket::TruthState(t) => {
                 out.push(Update::Truth(TruthView::new(&t, &meta, rx, &self.vehicle)));
+                out.extend(
+                    self.nav_error
+                        .on_truth(&t, &meta, rx)
+                        .into_iter()
+                        .map(Update::NavError),
+                );
                 Some(Decoded::Other)
             }
             AnyPacket::GuidancePlan(p) => {

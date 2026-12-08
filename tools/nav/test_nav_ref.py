@@ -35,11 +35,13 @@ def sample_state() -> ref.State:
         q=q,
         ba=[0.01, -0.02, 0.005],
         bg=[0.001, 0.002, -0.0015],
+        bp=[0.2, -0.15, 0.35],
+        bh=0.012,
     )
 
 
 def numeric_jacobian(fn, x: ref.State, eps: float = 1e-6):
-    """d fn(x (+) dx) / d dx by central differences over the 15 error states."""
+    """d fn(x (+) dx) / d dx by central differences over the error states."""
     cols = []
     for j in range(ref.N):
         dx = [0.0] * ref.N
@@ -70,21 +72,49 @@ class Jacobians(unittest.TestCase):
         _, hm = ref.h_gnss_velocity(p, x, w)
         self.assert_close(hm, numeric_jacobian(lambda s: ref.h_gnss_velocity(p, s, w)[0], x))
 
+    def test_zupt(self):
+        p, x = params(), sample_state()
+        w = [0.3, -0.2, 0.1]
+        _, hm = ref.h_zupt(p, x, w)
+        self.assert_close(hm, numeric_jacobian(lambda s: ref.h_zupt(p, s, w)[0], x))
+
+    def test_zupt_is_the_velocity_of_the_base_center(self):
+        """A vehicle rocking about its resting base center predicts zero (section 5.4)."""
+        p = params()
+        q = gen.quat_from_rpy(0.02, -0.01, 0.3)
+        w_true = [0.004, -0.003, 0.002]
+        bg = [1e-5, -2e-5, 3e-5]
+        arm = [0.0, 0.0, p.com_height_above_base_m]  # the CoM above the base
+        v = ref.matvec(ref.rot(q), ref.cross(w_true, arm))
+        x = ref.State(p=[0.0, 0.0, 3.0], v=v, q=q, ba=[0.0] * 3, bg=bg, bp=[0.1, 0.2, 0.3], bh=0.01)
+        h, _ = ref.h_zupt(p, x, [w_true[i] + bg[i] for i in range(3)])
+        for e in h:
+            self.assertAlmostEqual(e, 0.0, delta=1e-15)
+        self.assertGreater(ref.norm3(v), 0.01)
+
     def test_altimeter(self):
         p, x = params(), sample_state()
         _, hm, _ = ref.h_altimeter(p, x)
         self.assert_close(hm, numeric_jacobian(lambda s: [ref.h_altimeter(p, s)[0]], x))
 
-    def test_altimeter_range_is_the_slant_range(self):
+    def test_altimeter_range_is_the_slant_range_plus_the_bias(self):
         p = params()
         x = sample_state()
         h, _, c = ref.h_altimeter(p, x)
         r = ref.rot(x.q)
         mount = [x.p[i] + ref.matvec(r, p.altimeter_mount_body_m)[i] for i in range(3)]
         beam = ref.matvec(r, [0.0, 0.0, -1.0])
-        hit = [mount[i] + h * beam[i] for i in range(3)]
+        hit = [mount[i] + (h - x.bh) * beam[i] for i in range(3)]
         self.assertAlmostEqual(hit[2], 0.0, places=12)
         self.assertAlmostEqual(c, r[2][2])
+
+    def test_gnss_position_is_the_antenna_plus_the_bias(self):
+        p = params()
+        x = sample_state()
+        h, _ = ref.h_gnss_position(p, x)
+        ant = ref.matvec(ref.rot(x.q), p.gnss_antenna_body_m)
+        for i in range(3):
+            self.assertAlmostEqual(h[i], x.p[i] + ant[i] + x.bp[i], places=12)
 
     def test_transition_matrix_is_first_order_accurate(self):
         """F of section 3.3 predicts how a small error propagates, to O(dt^2)."""
@@ -104,6 +134,8 @@ class Jacobians(unittest.TestCase):
                 + th
                 + [a.ba[i] - b.ba[i] for i in range(3)]
                 + [a.bg[i] - b.bg[i] for i in range(3)]
+                + [a.bp[i] - b.bp[i] for i in range(3)]
+                + [a.bh - b.bh]
             )
 
         eps = 1e-5
@@ -218,6 +250,24 @@ class Pieces(unittest.TestCase):
         )
         ref.validate_nav(nav)
 
+    def test_bias_prior_is_what_the_dispersed_scenarios_draw(self):
+        """The GNSS and altimeter bias sigmas of nav.toml are the sigmas with which the
+        dispersed scenarios draw the biases (section 3.4): a change to one needs the other."""
+        with open(ROOT / "config" / "nav.toml", "rb") as f:
+            align = tomllib.load(f)["alignment"]
+        drawn = []
+        for path in sorted((ROOT / "sim" / "scenarios").glob("*.toml")):
+            with open(path, "rb") as f:
+                d = tomllib.load(f).get("dispersions", {})
+            if not d.get("enabled") or "gnss_position_bias_horizontal_m" not in d:
+                continue
+            drawn.append(path.stem)
+            h = d["gnss_position_bias_horizontal_m"]["sigma"]
+            v = d["gnss_position_bias_vertical_m"]["sigma"]
+            self.assertEqual(align["gnss_bias_sigma_m"], [h, h, v], path.name)
+            self.assertEqual(align["altimeter_bias_sigma_m"], d["altimeter_bias_m"]["sigma"], path.name)
+        self.assertIn("hover_dispersed", drawn)
+
     def test_nav_toml_validation(self):
         """Section 9.2, the same checks as crates/hs-navcfg and fsw's loader."""
         with open(ROOT / "config" / "nav.toml", "rb") as f:
@@ -241,9 +291,19 @@ class Pieces(unittest.TestCase):
         bad("recovery", "confirm_fixes", 0)
         bad("recovery", "altimeter_reject_limit", 0)
         bad("altimeter", "max_tilt_rad", 1.6)
-        bad("nav", "schema_version", 2)
+        bad("nav", "schema_version", 1)
+        bad("alignment", "gnss_bias_sigma_m", [0.3, 0.0, 0.5])
+        bad("alignment", "gnss_bias_sigma_m", [0.3, 0.3])
+        bad("alignment", "altimeter_bias_sigma_m", 0.0)
+        bad("process", "gnss_bias_random_walk_m_rts", -1e-3)
+        bad("process", "altimeter_bias_random_walk_m_rts", float("nan"))
+        bad("process", "accel_bias_random_walk_mps2_rts", 0.0)
         ok = {k: dict(v) for k, v in base.items()}
         ok["fusion"]["max_gnss_latency_s"] = 0.0600004  # rounds to 60000 us
+        ref.validate_nav(ok)
+        # A bias random walk of 0 makes the bias a random constant (section 9.2).
+        ok["process"]["gnss_bias_random_walk_m_rts"] = 0.0
+        ok["process"]["altimeter_bias_random_walk_m_rts"] = 0.0
         ref.validate_nav(ok)
 
     def test_interval_is_integer_subtraction_then_scale(self):
@@ -260,6 +320,8 @@ class Pieces(unittest.TestCase):
         for i in range(ref.N):
             for j in range(ref.N):
                 nav.cov[i][j] = 0.01 if i != j else 1e-6
+        nav.cov[ref.BP][ref.BP] = 0.04  # sigma of the east GNSS bias 0.2 m
+        before = [row[:] for row in nav.cov]
         w = [0.3, -0.2, 0.1]
         e = ref.Epoch(1_000_000, [0.0, 0.0, 9.8], w, held=False, zupt=False,
                       gnss={"time": 1_000_000, "position": [1.0, 2.0, 30.0],
@@ -271,16 +333,30 @@ class Pieces(unittest.TestCase):
         h, _ = ref.h_gnss_velocity(p, nav.x, w)
         for a, b in zip(h, e.gnss["velocity"]):
             self.assertAlmostEqual(a, b, places=12)
-        for i in range(6):
+        c = nav.cov
+        # The position error is -(GNSS bias error) - (fix noise): the position block is the
+        # bias block plus the fix's variance, its row is minus the bias row against every
+        # state from the attitude on, and it is uncorrelated with the velocity.
+        s = p.gnss_position_sigma_m
+        for i in range(3):
+            for j in range(3):
+                self.assertEqual(c[i][j], before[ref.BP + i][ref.BP + j] + (s[i] * s[i] if i == j else 0.0))
+                self.assertEqual(c[i][3 + j], 0.0)
+                self.assertEqual(c[3 + j][i], 0.0)
+            for j in range(ref.TH, ref.N):
+                self.assertEqual(c[i][j], -before[ref.BP + i][j])
+                self.assertEqual(c[j][i], c[i][j])
+        self.assertEqual(c[0][0], 0.04 + 0.25)
+        self.assertEqual(c[2][2], 1e-6 + 1.0)
+        self.assertEqual(c[0][ref.BP], -0.04)  # P[p, b_p] = -P[b_p, b_p]
+        # The velocity takes the fix's variance only.
+        for i in range(3, 6):
             for j in range(ref.N):
-                if i != j:
-                    self.assertEqual(nav.cov[i][j], 0.0)
-                    self.assertEqual(nav.cov[j][i], 0.0)
-        self.assertEqual(nav.cov[0][0], 0.25)
-        self.assertEqual(nav.cov[2][2], 1.0)
-        self.assertEqual(nav.cov[3][3], 0.05 * 0.05)
-        self.assertEqual(nav.cov[6][6], 0.05 * 0.05)  # floored
-        self.assertEqual(nav.cov[6][7], 0.01)  # attitude cross terms kept
+                self.assertEqual(c[i][j], 0.05 * 0.05 if i == j else 0.0)
+                self.assertEqual(c[j][i], c[i][j])
+        self.assertEqual(c[6][6], 0.05 * 0.05)  # floored
+        self.assertEqual(c[6][7], 0.01)  # attitude cross terms kept
+        self.assertEqual(c[ref.BP][ref.BP], 0.04)  # the bias block is kept
         self.assertEqual((nav.invalid, nav.confirm, nav.counts[ref.NAV_RESETS]), (True, 0, 1))
 
 
@@ -325,7 +401,7 @@ class ReferenceVector(unittest.TestCase):
             )
             sig = [math.sqrt(rec.covariance[ref.N * i - i * (i - 1) // 2]) for i in range(ref.N)]
             # State index -> error-state index for the sigma: q has 4 entries, 3 errors.
-            sigma = sig[0:6] + [0.0] * 4 + sig[9:15]
+            sigma = sig[0:6] + [0.0] * 4 + sig[9:]
             for i, (a, b) in enumerate(zip(rec.state, exp["state"])):
                 if 6 <= i < 10:
                     self.assertLessEqual(abs(a - b), tol["quaternion_absolute"], where)
@@ -343,6 +419,25 @@ class ReferenceVector(unittest.TestCase):
 
     def test_every_frame_carries_the_covariance(self):
         self.assertTrue(all("covariance" in e for e in self.doc["expected"]))
+
+    def test_every_gated_update_is_traced_with_its_kind(self):
+        # The flight check's innovation statistic reads the GNSS position updates of the trace.
+        p = ref.Params.from_dict(self.doc["params"])
+        trace = []
+        records = ref.run(p, self.doc["frames"], trace)
+        counts = records[-1].counts
+        traced = {}
+        accepted = {}
+        for kind, d2, gate in trace:
+            traced[kind] = traced.get(kind, 0) + 1
+            accepted[kind] = accepted.get(kind, 0) + (d2 <= gate)
+        for kind, acc, rej in (("gnss_position", ref.GNSS_POS_ACCEPTED, ref.GNSS_POS_REJECTED),
+                               ("gnss_velocity", ref.GNSS_VEL_ACCEPTED, ref.GNSS_VEL_REJECTED),
+                               ("altimeter", ref.ALT_ACCEPTED, ref.ALT_REJECTED),
+                               ("zupt", ref.ZUPT_ACCEPTED, ref.ZUPT_REJECTED)):
+            # The vector never fails a factorization, so every update is traced.
+            self.assertEqual(traced[kind], counts[acc] + counts[rej], kind)
+            self.assertEqual(accepted[kind], counts[acc], kind)
 
     def test_scenario_exercises_every_path(self):
         exp = self.doc["expected"]

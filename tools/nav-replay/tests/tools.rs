@@ -14,7 +14,8 @@ use hs_nav_replay::{
 };
 use hs_sensorlog::{
     config_hash, fnv1a64, implementation, NavOutputHeader, NavOutputReader, NavRecord,
-    SensorLogHeader, SensorLogWriter, FILE_HEADER_SIZE, NAV_RECORD_SIZE,
+    SensorLogHeader, SensorLogWriter, COVARIANCE_ENTRIES, FILE_HEADER_SIZE, NAV_RECORD_SIZE,
+    STATE_NUMBERS,
 };
 
 const REPLAY: &str = env!("CARGO_BIN_EXE_hs-nav-replay");
@@ -148,16 +149,23 @@ fn update_f64(b: &mut [u8], at: usize, f: impl FnOnce(f64) -> f64) {
     b[at..at + 8].copy_from_slice(&v.to_be_bytes());
 }
 
+/// Offsets in a record (docs/nav.md section 10.2): the state follows tick,
+/// met_us, nav_status and fused_met_us (25 bytes), then the covariance and
+/// the counts.
+const STATE_OFFSET: usize = 25;
+const COVARIANCE_OFFSET: usize = STATE_OFFSET + 8 * STATE_NUMBERS;
+const COUNTS_OFFSET: usize = COVARIANCE_OFFSET + 8 * COVARIANCE_ENTRIES;
+
 fn state_at(k: usize, s: usize) -> usize {
-    nav_record(k) + 25 + 8 * s
+    nav_record(k) + STATE_OFFSET + 8 * s
 }
 
 fn cov_at(k: usize, i: usize, j: usize) -> usize {
-    nav_record(k) + 153 + 8 * NavRecord::cov_index(i, j)
+    nav_record(k) + COVARIANCE_OFFSET + 8 * NavRecord::cov_index(i, j)
 }
 
 fn count_at(k: usize, c: usize) -> usize {
-    nav_record(k) + 1113 + 4 * c
+    nav_record(k) + COUNTS_OFFSET + 4 * c
 }
 
 fn compare_bytes(test: &str, reference: &[u8], candidate: &[u8]) -> CompareOutcome {

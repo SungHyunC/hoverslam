@@ -236,10 +236,10 @@ inline constexpr std::size_t kMaxSiteNameLength = 32;
 /// 1 to kMaxSiteNameLength printable ASCII characters (0x20-0x7E), not all spaces.
 [[nodiscard]] bool valid_site_name(std::string_view name) noexcept;
 
-/// Mirror of config/nav.toml (schema_version 1): navigation filter tuning
+/// Mirror of config/nav.toml (schema_version 2): navigation filter tuning
 /// (docs/nav.md section 9). The defaults document the shipped file.
 struct NavConfig {
-  int schema_version = 1;
+  int schema_version = 2;
   struct Alignment {
     int frames = 100;
     double initial_yaw_rad = 0.0;
@@ -247,10 +247,14 @@ struct NavConfig {
     double velocity_sigma_mps = 0.02;
     double tilt_sigma_rad = 5.0e-4;
     double yaw_sigma_rad = 0.05;
+    Vec3 gnss_bias_sigma_m{0.3, 0.3, 0.5};
+    double altimeter_bias_sigma_m = 0.02;
   } alignment;
   struct Process {
     double accel_bias_random_walk_mps2_rts = 1.0e-5;
     double gyro_bias_random_walk_radps_rts = 1.0e-6;
+    double gnss_bias_random_walk_m_rts = 0.025;          ///< 0: a random constant
+    double altimeter_bias_random_walk_m_rts = 0.003;     ///< 0: a random constant
   } process;
   struct Fusion {
     int lag_frames = 7;

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use hs_msgs::NavStatus;
 use hs_nav::compare::{Comparison, Tolerance, STATE_NAMES};
 use hs_nav::{count, Frame, NavFilter, Params};
-use hs_sensorlog::{NavRecord, COVARIANCE_ENTRIES, NAV_COUNTS};
+use hs_sensorlog::{NavRecord, COVARIANCE_ENTRIES, NAV_COUNTS, STATE_NUMBERS};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -28,7 +28,7 @@ struct Expected {
     met_us: u64,
     nav_status: u8,
     fused_met_us: u64,
-    state: [f64; 16],
+    state: [f64; STATE_NUMBERS],
     counts: [u32; NAV_COUNTS],
     covariance: Vec<f64>,
 }

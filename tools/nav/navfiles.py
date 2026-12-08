@@ -29,7 +29,7 @@ FILE_HEADER_SIZE = 64
 SENSOR_LOG_MAGIC = b"HSSNS\0\r\n"
 SENSOR_LOG_VERSION = 1
 NAV_OUTPUT_MAGIC = b"HSNAV\0\r\n"
-NAV_OUTPUT_VERSION = 1
+NAV_OUTPUT_VERSION = 2  # 2: 19 error states (GNSS and altimeter biases)
 MAX_DATAGRAM_SIZE = 1024  # largest record a sensor log may hold (section 10.1)
 
 # Nav output implementation codes (section 10.2).
@@ -47,12 +47,13 @@ CRC_SIZE = 2
 APID_MASK = 0x07FF
 SEQ_COUNT_MASK = 0x3FFF
 
-ERROR_STATES = 15
+ERROR_STATES = 19
+STATE_NUMBERS = 20  # the nominal state: q has 4 numbers, its error 3
 COVARIANCE_ENTRIES = ERROR_STATES * (ERROR_STATES + 1) // 2
 NAV_COUNTS = 11
 # tick, met_us, nav_status, fused_met_us, state, covariance, counts.
-NAV_RECORD = struct.Struct(f">QQBQ16d{COVARIANCE_ENTRIES}d{NAV_COUNTS}I")
-NAV_RECORD_SIZE = NAV_RECORD.size  # 1157
+NAV_RECORD = struct.Struct(f">QQBQ{STATE_NUMBERS}d{COVARIANCE_ENTRIES}d{NAV_COUNTS}I")
+NAV_RECORD_SIZE = NAV_RECORD.size  # 1749
 
 _SENSOR_HEADER = struct.Struct(">8sHH4sQQQQIIQ")
 _NAV_HEADER = struct.Struct(">8sHH4sQQQQQ8s")
@@ -296,7 +297,7 @@ class NavOutputHeader:
 
 
 def encode_nav_record(r) -> bytes:
-    """The 1157 bytes of a record with the fields of hs_nav_ref.NavRecord (counters are u32)."""
+    """The 1749 bytes of a record with the fields of hs_nav_ref.NavRecord (counters are u32)."""
     return NAV_RECORD.pack(
         r.tick, r.met_us, r.nav_status, r.fused_met_us, *r.state, *r.covariance,
         *(c & 0xFFFFFFFF for c in r.counts),
@@ -312,9 +313,10 @@ def read_nav_output(data: bytes) -> tuple[NavOutputHeader, list[dict]]:
     records = []
     for at in range(FILE_HEADER_SIZE, len(data), NAV_RECORD_SIZE):
         v = NAV_RECORD.unpack_from(data, at)
+        c = 4 + STATE_NUMBERS  # the first covariance entry
         records.append({
             "tick": v[0], "met_us": v[1], "nav_status": v[2], "fused_met_us": v[3],
-            "state": list(v[4:20]), "covariance": list(v[20 : 20 + COVARIANCE_ENTRIES]),
-            "counts": list(v[20 + COVARIANCE_ENTRIES :]),
+            "state": list(v[4:c]), "covariance": list(v[c : c + COVARIANCE_ENTRIES]),
+            "counts": list(v[c + COVARIANCE_ENTRIES :]),
         })
     return header, records

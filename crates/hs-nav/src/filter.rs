@@ -10,7 +10,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use hs_msgs::{NavStatus, PacketMeta, SensorFrame};
-use hs_sensorlog::{NavRecord, COVARIANCE_ENTRIES, NAV_COUNTS};
+use hs_sensorlog::{NavRecord, COVARIANCE_ENTRIES, NAV_COUNTS, STATE_NUMBERS};
 use serde::Deserialize;
 
 use crate::linalg::{
@@ -21,15 +21,17 @@ use crate::quat::{self, Quat};
 use crate::Params;
 
 /// Number of error states (section 2).
-pub const N: usize = 15;
+pub const N: usize = 19;
 /// Error-state offsets (section 2).
 const P: usize = 0;
 const V: usize = 3;
 const TH: usize = 6;
 const BA: usize = 9;
 const BG: usize = 12;
+const BP: usize = 15;
+const BH: usize = 18;
 
-/// The 15 × 15 error-state covariance.
+/// The 19 × 19 error-state covariance.
 pub type Cov = Mat<N, N>;
 
 /// Counter indices of `NavRecord.counts` (section 6.4).
@@ -137,17 +139,23 @@ pub struct State {
     pub ba: Vec3,
     /// Gyro bias, body [rad/s].
     pub bg: Vec3,
+    /// GNSS position bias, world [m].
+    pub bp: Vec3,
+    /// Altimeter range bias [m].
+    pub bh: f64,
 }
 
 impl State {
-    /// The 16 numbers in the order of `NavRecord.state`.
-    pub fn to_array(&self) -> [f64; 16] {
-        let mut a = [0.0; 16];
+    /// The 20 numbers in the order of `NavRecord.state`.
+    pub fn to_array(&self) -> [f64; STATE_NUMBERS] {
+        let mut a = [0.0; STATE_NUMBERS];
         a[0..3].copy_from_slice(&self.p);
         a[3..6].copy_from_slice(&self.v);
         a[6..10].copy_from_slice(&self.q);
         a[10..13].copy_from_slice(&self.ba);
         a[13..16].copy_from_slice(&self.bg);
+        a[16..19].copy_from_slice(&self.bp);
+        a[19] = self.bh;
         a
     }
 }
@@ -223,6 +231,8 @@ fn mechanize(x: &State, f_meas: &Vec3, w_meas: &Vec3, dt: f64, g0: f64) -> Mecha
             q: q1,
             ba: x.ba,
             bg: x.bg,
+            bp: x.bp,
+            bh: x.bh,
         },
         rb,
         f,
@@ -256,12 +266,16 @@ fn process_noise(p: &Params, dt: f64) -> [f64; N] {
     let ng = p.gyro_noise_density_radps_rthz;
     let sa = p.accel_bias_random_walk_mps2_rts;
     let sg = p.gyro_bias_random_walk_radps_rts;
+    let sp = p.gnss_bias_random_walk_m_rts;
+    let sh = p.altimeter_bias_random_walk_m_rts;
     for i in 0..3 {
         qd[V + i] = (na * na) * dt;
         qd[TH + i] = (ng * ng) * dt;
         qd[BA + i] = (sa * sa) * dt;
         qd[BG + i] = (sg * sg) * dt;
+        qd[BP + i] = (sp * sp) * dt;
     }
+    qd[BH] = (sh * sh) * dt;
     qd
 }
 
@@ -281,16 +295,22 @@ fn propagate(params: &Params, x: &State, cov: &Cov, f: &Vec3, w: &Vec3, dt: f64)
 // Measurement models (section 5)
 // ---------------------------------------------------------------------------
 
-/// GNSS position (section 5.1): `h` and `H`.
+/// GNSS position (section 5.1): the antenna position plus the receiver's
+/// bias, `h` and `H`.
 fn h_gnss_position(params: &Params, x: &State) -> (Vec3, Mat<3, N>) {
     let r = quat::rot(&x.q);
     let ra = params.gnss_antenna_body_m;
     let rr = matvec(&r, &ra);
-    let h = [x.p[0] + rr[0], x.p[1] + rr[1], x.p[2] + rr[2]];
+    let h = [
+        (x.p[0] + rr[0]) + x.bp[0],
+        (x.p[1] + rr[1]) + x.bp[1],
+        (x.p[2] + rr[2]) + x.bp[2],
+    ];
     let mut hm = [[0.0; N]; 3];
     let rs = mul(&r, &skew(&ra));
     for i in 0..3 {
         hm[i][P + i] = 1.0;
+        hm[i][BP + i] = 1.0;
         for j in 0..3 {
             hm[i][TH + j] = -rs[i][j];
         }
@@ -298,22 +318,22 @@ fn h_gnss_position(params: &Params, x: &State) -> (Vec3, Mat<3, N>) {
     (h, hm)
 }
 
-/// GNSS velocity (section 5.2): `h` and `H`, with `w_meas` the fused
-/// epoch's angular rate (after the hold rule).
-fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+/// Velocity of the body point `arm` (body frame, relative to the CoM):
+/// `h = v + R (ω × arm)` and `H`, with `ω = w_meas − b_g` and `w_meas` the
+/// fused epoch's angular rate (after the hold rule). Sections 5.2 and 5.4.
+fn h_point_velocity(x: &State, w_meas: &Vec3, arm: &Vec3) -> (Vec3, Mat<3, N>) {
     let r = quat::rot(&x.q);
-    let ra = params.gnss_antenna_body_m;
     let w = [
         w_meas[0] - x.bg[0],
         w_meas[1] - x.bg[1],
         w_meas[2] - x.bg[2],
     ];
-    let wxr = cross(&w, &ra);
+    let wxr = cross(&w, arm);
     let rw = matvec(&r, &wxr);
     let h = [x.v[0] + rw[0], x.v[1] + rw[1], x.v[2] + rw[2]];
     let mut hm = [[0.0; N]; 3];
     let a = mul(&r, &skew(&wxr));
-    let b = mul(&r, &skew(&ra));
+    let b = mul(&r, &skew(arm));
     for i in 0..3 {
         hm[i][V + i] = 1.0;
         for j in 0..3 {
@@ -324,20 +344,37 @@ fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N
     (h, hm)
 }
 
-/// Laser altimeter (section 5.3): `h`, `H` and `c = R₃₃`.
+/// GNSS velocity (section 5.2): the antenna velocity.
+fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+    h_point_velocity(x, w_meas, &params.gnss_antenna_body_m)
+}
+
+/// `r_b`: the base center relative to the CoM, body frame (section 5.4).
+fn base_arm(params: &Params) -> Vec3 {
+    [0.0, 0.0, -params.com_height_above_base_m]
+}
+
+/// ZUPT (section 5.4): the velocity of the base center.
+fn h_zupt(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+    h_point_velocity(x, w_meas, &base_arm(params))
+}
+
+/// Laser altimeter (section 5.3): the slant range `s` plus the altimeter's
+/// bias, `h`, `H` and `c = R₃₃`.
 fn h_altimeter(params: &Params, x: &State) -> (f64, Mat<1, N>, f64) {
     let r = quat::rot(&x.q);
     let rm = params.altimeter_mount_body_m;
     let c = r[2][2];
     let rho = r[2];
-    let h = (x.p[2] + dot(&rho, &rm)) / c;
+    let s = (x.p[2] + dot(&rho, &rm)) / c;
     let mut hm = [[0.0; N]; 1];
     hm[0][P + 2] = 1.0 / c;
-    let jt = cross(&rho, &[-rm[0], -rm[1], h - rm[2]]);
+    let jt = cross(&rho, &[-rm[0], -rm[1], s - rm[2]]);
     for j in 0..3 {
         hm[0][TH + j] = jt[j] / c;
     }
-    (h, hm, c)
+    hm[0][BH] = 1.0;
+    (s + x.bh, hm, c)
 }
 
 /// Height of the base center above z = 0 (section 5.4).
@@ -427,7 +464,9 @@ fn inject(x: &mut State, dx: &[f64; N]) {
         x.v[i] += dx[V + i];
         x.ba[i] += dx[BA + i];
         x.bg[i] += dx[BG + i];
+        x.bp[i] += dx[BP + i];
     }
+    x.bh += dx[BH];
     let dq = quat::exp(&[dx[TH], dx[TH + 1], dx[TH + 2]]);
     x.q = quat::normalize(&quat::mul(&x.q, &dq));
 }
@@ -767,6 +806,8 @@ impl NavFilter {
             q,
             ba: [0.0; 3],
             bg: [0.0; 3],
+            bp: [0.0; 3],
+            bh: 0.0,
         };
         let ps = p.position_sigma_m;
         let vs = p.velocity_sigma_mps;
@@ -774,6 +815,8 @@ impl NavFilter {
         let ys = p.yaw_sigma_rad;
         let bas = p.accel_bias_instability_mps2;
         let bgs = p.gyro_bias_instability_radps;
+        let bps = p.gnss_bias_sigma_m;
+        let bhs = p.altimeter_bias_sigma_m;
         let diag = [
             ps[0] * ps[0],
             ps[1] * ps[1],
@@ -790,6 +833,10 @@ impl NavFilter {
             bgs * bgs,
             bgs * bgs,
             bgs * bgs,
+            bps[0] * bps[0],
+            bps[1] * bps[1],
+            bps[2] * bps[2],
+            bhs * bhs,
         ];
         self.cov = [[0.0; N]; N];
         for i in 0..N {
@@ -865,7 +912,7 @@ impl NavFilter {
             self.fuse_altimeter(range);
         }
         if e.zupt {
-            self.fuse_zupt();
+            self.fuse_zupt(&e.imu_w);
         }
     }
 
@@ -952,7 +999,7 @@ impl NavFilter {
         let w = [e.imu_w[0] - bg[0], e.imu_w[1] - bg[1], e.imu_w[2] - bg[2]];
         let rw = matvec(&r, &cross(&w, &ra));
         for i in 0..3 {
-            self.x.p[i] = fix.position[i] - rr[i];
+            self.x.p[i] = (fix.position[i] - rr[i]) - self.x.bp[i];
             self.x.v[i] = fix.velocity[i] - rw[i];
         }
         for i in 0..6 {
@@ -961,10 +1008,23 @@ impl NavFilter {
                 self.cov[j][i] = 0.0;
             }
         }
+        // The new position error is -δb_p minus the fix's noise: the position takes the
+        // bias's covariance, negated against every other state, plus the fix's variance.
+        for i in 0..3 {
+            for j in TH..N {
+                self.cov[P + i][j] = -self.cov[BP + i][j];
+                self.cov[j][P + i] = self.cov[P + i][j];
+            }
+        }
         let s = p.gnss_position_sigma_m;
+        for i in 0..3 {
+            for j in 0..3 {
+                self.cov[P + i][P + j] = self.cov[BP + i][BP + j];
+            }
+            self.cov[P + i][P + i] = self.cov[BP + i][BP + i] + s[i] * s[i];
+        }
         let sv = p.gnss_velocity_sigma_mps;
         for i in 0..3 {
-            self.cov[P + i][P + i] = s[i] * s[i];
             self.cov[V + i][V + i] = sv * sv;
         }
         let floor = p.reset_attitude_sigma_rad * p.reset_attitude_sigma_rad;
@@ -1011,19 +1071,16 @@ impl NavFilter {
         }
     }
 
-    /// The zero-velocity update (section 5.4), or its skip.
-    fn fuse_zupt(&mut self) {
+    /// The zero-velocity update (section 5.4), or its skip; `w_meas` is the
+    /// fused epoch's angular rate.
+    fn fuse_zupt(&mut self, w_meas: &Vec3) {
         let p = &self.params;
         if !(base_height_m(p, &self.x) <= p.zupt_max_base_height_m
             && norm3(&self.x.v) <= p.zupt_max_speed_mps)
         {
             return; // not on the ground, or not slow: skipped
         }
-        let mut hm = [[0.0; N]; 3];
-        for i in 0..3 {
-            hm[i][V + i] = 1.0;
-        }
-        let h = self.x.v;
+        let (h, hm) = h_zupt(p, &self.x, w_meas);
         let r = [p.zupt_sigma_mps * p.zupt_sigma_mps; 3];
         let gate = p.zupt_chi2;
         if update(&mut self.x, &mut self.cov, &[0.0; 3], &h, &hm, &r, gate) {
@@ -1067,7 +1124,7 @@ impl NavFilter {
         match out {
             None => {
                 r.fused_met_us = 0;
-                r.state = [0.0; 16];
+                r.state = [0.0; STATE_NUMBERS];
                 r.covariance = [0.0; COVARIANCE_ENTRIES];
             }
             Some((x, cov)) => {

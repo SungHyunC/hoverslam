@@ -1,7 +1,8 @@
 //! The hoverslam navigation filter of [docs/nav.md](../../../docs/nav.md): a
-//! 15-state error-state extended Kalman filter fusing the IMU, GNSS position
+//! 19-state error-state extended Kalman filter fusing the IMU, GNSS position
 //! and velocity, the laser altimeter and a zero-velocity update on the
-//! ground, with fixed-lag fusion of late GNSS fixes and divergence recovery.
+//! ground, estimating the GNSS position and altimeter biases, with fixed-lag
+//! fusion of late GNSS fixes and divergence recovery.
 //!
 //! This is implementation 2 of the specification (fsw's C++ filter is 1, the
 //! Python reference `tools/nav/hs_nav_ref.py` is 3). It follows section 8 to
@@ -66,8 +67,12 @@ pub struct Params {
     pub velocity_sigma_mps: f64,
     pub tilt_sigma_rad: f64,
     pub yaw_sigma_rad: f64,
+    pub gnss_bias_sigma_m: [f64; 3],
+    pub altimeter_bias_sigma_m: f64,
     pub accel_bias_random_walk_mps2_rts: f64,
     pub gyro_bias_random_walk_radps_rts: f64,
+    pub gnss_bias_random_walk_m_rts: f64,
+    pub altimeter_bias_random_walk_m_rts: f64,
     pub lag_frames: u32,
     pub max_gnss_latency_s: f64,
     pub gnss_outage_degraded_s: f64,
@@ -149,8 +154,12 @@ impl Params {
             velocity_sigma_mps: a.velocity_sigma_mps,
             tilt_sigma_rad: a.tilt_sigma_rad,
             yaw_sigma_rad: a.yaw_sigma_rad,
+            gnss_bias_sigma_m: a.gnss_bias_sigma_m,
+            altimeter_bias_sigma_m: a.altimeter_bias_sigma_m,
             accel_bias_random_walk_mps2_rts: nav.process.accel_bias_random_walk_mps2_rts,
             gyro_bias_random_walk_radps_rts: nav.process.gyro_bias_random_walk_radps_rts,
+            gnss_bias_random_walk_m_rts: nav.process.gnss_bias_random_walk_m_rts,
+            altimeter_bias_random_walk_m_rts: nav.process.altimeter_bias_random_walk_m_rts,
             lag_frames: f.lag_frames,
             max_gnss_latency_s: f.max_gnss_latency_s,
             gnss_outage_degraded_s: f.gnss_outage_degraded_s,

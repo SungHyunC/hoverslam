@@ -18,8 +18,9 @@ pub const SENSOR_LOG_MAGIC: [u8; 8] = *b"HSSNS\0\r\n";
 pub const SENSOR_LOG_VERSION: u16 = 1;
 /// Nav output magic.
 pub const NAV_OUTPUT_MAGIC: [u8; 8] = *b"HSNAV\0\r\n";
-/// Nav output format version.
-pub const NAV_OUTPUT_VERSION: u16 = 1;
+/// Nav output format version: 2 since the filter estimates the GNSS and
+/// altimeter biases (19 error states, docs/nav.md section 10.2).
+pub const NAV_OUTPUT_VERSION: u16 = 2;
 /// Size of either file header.
 pub const FILE_HEADER_SIZE: usize = 64;
 
@@ -355,13 +356,16 @@ impl NavOutputHeader {
 }
 
 /// Number of error states.
-pub const ERROR_STATES: usize = 15;
+pub const ERROR_STATES: usize = 19;
+/// Numbers of the nominal state: the attitude quaternion has 4, its error 3.
+pub const STATE_NUMBERS: usize = ERROR_STATES + 1;
 /// Unique covariance entries (upper triangle with the diagonal).
 pub const COVARIANCE_ENTRIES: usize = ERROR_STATES * (ERROR_STATES + 1) / 2;
 /// Number of counters in a nav output record (docs/nav.md section 10.2).
 pub const NAV_COUNTS: usize = 11;
 /// Size of one nav output record.
-pub const NAV_RECORD_SIZE: usize = 8 + 8 + 1 + 8 + 16 * 8 + COVARIANCE_ENTRIES * 8 + NAV_COUNTS * 4;
+pub const NAV_RECORD_SIZE: usize =
+    8 + 8 + 1 + 8 + STATE_NUMBERS * 8 + COVARIANCE_ENTRIES * 8 + NAV_COUNTS * 4;
 
 /// One nav output record: the filter output after one `SensorFrame`
 /// (docs/nav.md section 10.2).
@@ -376,10 +380,11 @@ pub struct NavRecord {
     /// MET of the newest fused epoch [us]; 0 before alignment completes.
     pub fused_met_us: u64,
     /// Output state at `met_us`: position (3), velocity (3), attitude
-    /// quaternion w x y z (4), accelerometer bias (3), gyro bias (3).
-    pub state: [f64; 16],
+    /// quaternion w x y z (4), accelerometer bias (3), gyro bias (3), GNSS
+    /// position bias (3), altimeter range bias (1).
+    pub state: [f64; STATE_NUMBERS],
     /// Output error-state covariance, upper triangle row by row
-    /// (P00, P01, .., P0,14, P11, ..).
+    /// (P00, P01, .., P0,18, P11, ..).
     pub covariance: [f64; COVARIANCE_ENTRIES],
     /// Counters, in this order: GNSS position accepted, rejected; GNSS
     /// velocity accepted, rejected; altimeter accepted, rejected; GNSS late;
@@ -394,7 +399,7 @@ impl Default for NavRecord {
             met_us: 0,
             nav_status: 0,
             fused_met_us: 0,
-            state: [0.0; 16],
+            state: [0.0; STATE_NUMBERS],
             covariance: [0.0; COVARIANCE_ENTRIES],
             counts: [0; NAV_COUNTS],
         }
@@ -590,11 +595,11 @@ mod tests {
 
     #[test]
     fn nav_output_roundtrip() {
-        assert_eq!(NAV_RECORD_SIZE, 1157);
+        assert_eq!(NAV_RECORD_SIZE, 1749);
         assert_eq!(NavRecord::cov_index(0, 0), 0);
-        assert_eq!(NavRecord::cov_index(0, 14), 14);
-        assert_eq!(NavRecord::cov_index(1, 1), 15);
-        assert_eq!(NavRecord::cov_index(14, 14), COVARIANCE_ENTRIES - 1);
+        assert_eq!(NavRecord::cov_index(0, 18), 18);
+        assert_eq!(NavRecord::cov_index(1, 1), 19);
+        assert_eq!(NavRecord::cov_index(18, 18), COVARIANCE_ENTRIES - 1);
         assert_eq!(NavRecord::cov_index(3, 2), NavRecord::cov_index(2, 3));
         let h = NavOutputHeader {
             implementation: implementation::RUST,
@@ -627,5 +632,31 @@ mod tests {
         bytes.pop();
         let mut r = NavOutputReader::new(&bytes[..]).unwrap();
         assert!(r.next_record().is_err());
+    }
+
+    #[test]
+    fn nav_output_of_another_version_is_refused() {
+        let good = NavOutputHeader {
+            implementation: implementation::RUST,
+            sensor_log_hash: 1,
+            vehicle_hash: 2,
+            site_hash: 3,
+            nav_hash: 4,
+            schema_hash: 5,
+        }
+        .encode();
+        assert_eq!(NAV_OUTPUT_VERSION, 2);
+        // Version 1: 15 error states and 1157-byte records.
+        for version in [1u16, 3] {
+            let mut h = good;
+            h[8..10].copy_from_slice(&version.to_be_bytes());
+            let mut bytes = h.to_vec();
+            bytes.extend_from_slice(&NavRecord::default().encode());
+            let e = NavOutputReader::new(&bytes[..]).unwrap_err().to_string();
+            assert!(
+                e.contains(&format!("nav output version {version}, this build reads 2")),
+                "{e}"
+            );
+        }
     }
 }

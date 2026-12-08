@@ -3,13 +3,14 @@
 
 A synthetic 10.5 s scenario exercises every path of the navigation filter
 (the event list is in docs/nav.md section 11.1): every NavStatus, alignment with
-a restart, ZUPTs on the pad, late, off-grid and replaced measurements, every
-gate rejection and altimeter skip, a GNSS outage, a frame gap, a stale frame,
-a GNSS jump that forces a reset and an IMU hold that makes the filter INVALID
-until a confirmed reset. Its sensor frames are synthesized from an analytic truth at
-1 kHz, with deterministic noise (no library RNG, only IEEE arithmetic), and
-run through the reference filter (hs_nav_ref.py). The vector embeds the frames,
-the parameters and the expected output, so implementations need nothing else.
+a restart, ZUPTs on the pad (also while the vehicle rocks about its base), late,
+off-grid and replaced measurements, every gate rejection and altimeter skip, a
+GNSS outage, a frame gap, a stale frame, a GNSS jump that forces a reset and an
+IMU hold that makes the filter INVALID until a confirmed reset. Its sensor
+frames are synthesized from an analytic truth at 1 kHz, with IMU, GNSS and
+altimeter biases and deterministic noise (no library RNG, only IEEE
+arithmetic), and run through the reference filter (hs_nav_ref.py). The vector embeds the frames, the parameters and the
+expected output, so implementations need nothing else.
 
     python3 tools/nav/make_reference_vector.py            # rewrite the file
     python3 tools/nav/make_reference_vector.py --check    # compare, exit 1 if stale
@@ -43,14 +44,22 @@ RATE_BODY = [0.02, -0.015, 0.01]  # [rad/s] after liftoff
 # Tilt manoeuvre: extra body-x rate [rad/s] over [start, end) s; beyond 30 deg in between.
 TILT_RATE = [(3.3, 4.1, 0.8), (4.1, 4.9, -0.8)]
 INITIAL_RPY = [0.01, -0.004, 0.01]  # [rad] roll, pitch, yaw of the truth on the pad
+# Rocking on the pad over [start, end) us, one period: the base center rests while
+# the CoM swings about it, body rate ROCK_RATE_RADPS x sin(2 pi (t - start) / (end -
+# start)) about a fixed horizontal body axis (section 5.4: ZUPTs at the base center).
+ROCK_US = (1_210_000, 1_390_000)
+ROCK_RATE_RADPS = 0.005
+ROCK_AXIS_BODY = [0.8, -0.6, 0.0]
 ACCEL_BIAS = [2.0e-4, -1.0e-4, 3.0e-4]
 GYRO_BIAS = [2.0e-5, -1.0e-5, 1.0e-5]
+GNSS_POSITION_BIAS = [0.3, -0.2, 0.4]  # [m] in every fix: the receiver's bias (section 5.1)
+ALTIMETER_BIAS = 0.015  # [m] in every range: the altimeter's bias (section 5.3)
 
 # Events, by frame number n (met = n x 10 ms) or GNSS measurement time [us].
 # UNINITIALIZED; restart; a 3-frame hold over the 5th GNSS rejection; a hold -> INVALID
 IMU_INVALID_FRAMES = {0, 20} | {574, 575, 576} | set(range(870, 882))
-IMU_SPIKE_FRAME = 140  # +5 m/s^2 east for one frame on the pad: ZUPT rejections
-IMU_SPIKE_MPS2 = [5.0, 0.0, 0.0]
+IMU_SPIKE_FRAME = 140  # +8 m/s^2 east for one frame on the pad: ZUPT rejections
+IMU_SPIKE_MPS2 = [8.0, 0.0, 0.0]
 ALTIMETER_DROPOUT_FRAMES = {350, 351, 352}
 ALTIMETER_RANGE = {130: 150.0}  # beyond max_range_m: skipped
 ALTIMETER_OUTLIER = {250: 5.0}  # [m] added: rejected by the gate
@@ -142,6 +151,18 @@ def body_rate(t_s: float) -> list:
     return w
 
 
+def rocking(t_us: int) -> tuple[list, list]:
+    """Body rate [rad/s] and its derivative [rad/s^2] on the pad."""
+    a, b = ROCK_US
+    if not a <= t_us < b:
+        return [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    k = 2.0 * math.pi / ((b - a) * 1e-6)
+    phase = k * ((t_us - a) * 1e-6)
+    s = ROCK_RATE_RADPS * math.sin(phase)
+    c = ROCK_RATE_RADPS * k * math.cos(phase)
+    return [s * e for e in ROCK_AXIS_BODY], [c * e for e in ROCK_AXIS_BODY]
+
+
 def synthesize(params: ref.Params) -> list[dict]:
     """Sensor frames from an analytic truth (docs/icd.md section 6.2 timing)."""
     noise = Noise(0x5EED_0F_4A7)
@@ -168,15 +189,29 @@ def synthesize(params: ref.Params) -> list[dict]:
         t_us = tick * (1_000_000 // PHYSICS_HZ)
         t_s = t_us * 1e-6
         flying = t_s >= LIFTOFF_S
-        a = list(ACCEL_WORLD) if flying else [0.0, 0.0, 0.0]
-        w = body_rate(t_s)
         r = ref.rot(q)
+        if flying:
+            a = list(ACCEL_WORLD)
+            w = body_rate(t_s)
+        else:
+            # On the pad the base center rests and the CoM is com_height above it
+            # along body z: rocking moves the CoM on an arc about the base center.
+            w, w_dot = rocking(t_us)
+            arm = [0.0, 0.0, params.com_height_above_base_m]
+            lever = ref.matvec(r, arm)
+            p = [params.launch_pad_position_m[i] + lever[i] for i in range(3)]
+            wxr = ref.cross(w, arm)
+            v = ref.matvec(r, wxr)
+            tangential = ref.cross(w_dot, arm)
+            centripetal = ref.cross(w, wxr)
+            a = ref.matvec(r, [tangential[i] + centripetal[i] for i in range(3)])
 
         # GNSS measurement epochs: truth at the antenna, delivered after the latency.
         if t_us % GNSS_PERIOD_US == 0 and t_us > 0:
             ant = ref.matvec(r, params.gnss_antenna_body_m)
             ant_v = ref.matvec(r, ref.cross(w, params.gnss_antenna_body_m))
-            pos = [p[i] + ant[i] + params.gnss_position_sigma_m[i] * noise.gauss() for i in range(3)]
+            pos = [p[i] + ant[i] + GNSS_POSITION_BIAS[i] + params.gnss_position_sigma_m[i] * noise.gauss()
+                   for i in range(3)]
             vel = [v[i] + ant_v[i] + params.gnss_velocity_sigma_mps * noise.gauss() for i in range(3)]
             for i in range(3):
                 pos[i] += GNSS_POSITION_OUTLIER.get(t_us, [0.0] * 3)[i]
@@ -217,7 +252,7 @@ def synthesize(params: ref.Params) -> list[dict]:
             for t_stamp, pos, vel in deliveries.pop(t_us, []):
                 gnss = {"count": gnss["count"] + 1, "time": t_stamp, "pos": pos, "vel": vel, "valid": True}
             mount = ref.matvec(r, params.altimeter_mount_body_m)
-            rng = (p[2] + mount[2]) / r[2][2] + params.altimeter_sigma_m * noise.gauss()
+            rng = (p[2] + mount[2]) / r[2][2] + ALTIMETER_BIAS + params.altimeter_sigma_m * noise.gauss()
             rng = max(rng, 0.0) + ALTIMETER_OUTLIER.get(n, 0.0)
             if ALTIMETER_FAULT[0] <= n <= ALTIMETER_FAULT[1]:
                 rng += ALTIMETER_FAULT[2]

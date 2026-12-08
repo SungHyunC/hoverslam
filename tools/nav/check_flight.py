@@ -5,11 +5,21 @@ For each SIL run directory (made by `tools/sil/hs_sil.py --record-sensors`):
 read the sensor replay log `sim/sensors.hssens`, run the reference filter
 (hs_nav_ref.py) over it, compare its output with the simulator truth
 `sim/truth.csv` from the end of alignment through touchdown and the end of
-the run, and fail if any bound of BOUNDS is exceeded.
+the run, and fail if any bound of BOUNDS is exceeded. Over a campaign of at
+least POOLED_MIN_RUNS runs, the pooled mean NEES must also be within the
+campaign's POOLED_BOUNDS.
 
     python3 tools/nav/check_flight.py out/sil/seed-0001 [more run dirs] [--jobs 4]
+    python3 tools/nav/check_flight.py --campaign dispersed out/sil-dispersed/*/seed-*
+    python3 tools/nav/check_flight.py --drift-test out/sil-dispersed/hold30/seed-0001
 
-Exit code 0: every run within bounds; 1: a bound exceeded; 2: usage or input error.
+--drift-test checks that the filter follows a drifting receiver: with an east
+ramp of DRIFT_TEST_MPS added to every GNSS position fix, each run must pass
+with the repository's nav.toml and fail with the GNSS bias random walk set
+to 0 (a random constant).
+
+Exit code 0: every run within bounds (with --drift-test: every run as
+expected); 1: a bound exceeded (not as expected); 2: usage or input error.
 """
 
 from __future__ import annotations
@@ -17,8 +27,11 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import dataclasses
+import functools
 import json
 import math
+import statistics
 import struct
 import sys
 import tomllib
@@ -42,23 +55,43 @@ BOUNDS = {
     "mean_nees_max": 18.0,  # twice the dimension
     "mean_nees_min": 2.0,  # far below 9: the covariance is grossly pessimistic
     "nees_over_999_fraction_max": 0.01,  # expected 0.001 for a consistent filter
-    "rms_position_m_max": 0.25,  # 10 seeds: worst 0.090
-    "rms_velocity_mps_max": 0.05,  # 10 seeds: worst 0.014
+    "rms_position_m_max": 0.25,  # CI campaigns: worst 0.098 (nominal), 0.123 (dispersed)
+    "rms_velocity_mps_max": 0.05,  # CI campaigns: worst 0.014
     "rms_tilt_rad_max": 0.002,  # roll and pitch error (body x, y)
     "max_abs_yaw_rad_max": 0.15,  # yaw is unobservable: 3 x alignment.yaw_sigma_rad
-    "non_nominal_frames_max": 0,  # no DEGRADED or INVALID in a nominal flight
+    "non_nominal_frames_max": 0,  # no DEGRADED or INVALID in a flight without faults
     "late_max": 0,  # every GNSS fix and altimeter sample fits the fixed lag
     # Every sensor path is used (a filter that skips one passes the NEES and RMS bounds).
     "altimeter_accept_ratio_min": 0.95,  # accepted / (accepted + rejected)
     "altimeter_accepted_min": 100,
     "zupt_accepted_min": 10,
     "gnss_pos_accept_ratio_min": 0.95,  # accepted / fusable new fixes
+    # The median d^2 of the accepted GNSS position updates: 2.366 (the chi-square
+    # median, 3 degrees of freedom) if the GNSS sigma is right. A doubled sigma
+    # gives about 0.6, a halved one about 7; nothing else catches the doubled one.
+    "gnss_pos_nis_median_min": 1.5,
+    "gnss_pos_nis_median_max": 3.5,
 }
 # Over all runs of a campaign: the mean of the per-run mean NEES. Samples within a
-# run are strongly correlated, so a per-run lower bound tight enough to catch a
-# pessimistic covariance would be flaky; the campaign mean is not.
-POOLED_BOUNDS = {"pooled_mean_nees_min": 5.5, "pooled_mean_nees_max": 13.0}
+# run are strongly correlated, so the per-run means spread widely and their lower
+# bound is loose; the campaign mean spreads much less. It sits below 9 by design:
+# the simulator starts at exactly the assumed yaw and on the pad, whose prior is in
+# the position sigma, and the nominal hover has no sensor biases; so each campaign
+# has its own lower bound (docs/nav.md section 11.2). The lower bounds have little
+# power: on the 23 CI flights only a gross inflation of the IMU noise fails one
+# (gyro noise density x 3: nominal 2.75). No NEES bound catches a pessimistic
+# position or bias tuning (pad prior, bias prior or GNSS bias walk x 3 to 4, or the
+# three at once: 4.09 and 5.09); that is the safe direction (section 11.2).
+POOLED_BOUNDS = {
+    # hover.toml, seeds 1-10: no sensor biases.
+    "nominal": {"pooled_mean_nees_min": 3.0, "pooled_mean_nees_max": 9.0},
+    # hover_dispersed.toml, seeds 1-10, and 3 seeds of the 30 s pad hold.
+    "dispersed": {"pooled_mean_nees_min": 3.5, "pooled_mean_nees_max": 9.0},
+}
 POOLED_MIN_RUNS = 10  # the pooled bound applies to campaigns of at least this many runs
+# East drift of the receiver for --drift-test [m/s]: the bias moves by its 1-sigma
+# (alignment.gnss_bias_sigma_m, 0.3 m) in 15 s.
+DRIFT_TEST_MPS = 0.02
 
 SENSOR_LOG_MAGIC = b"HSSNS\0\r\n"
 SENSOR_LOG_VERSION = 1
@@ -140,6 +173,21 @@ def read_truth(path: Path) -> dict[int, dict]:
     return out
 
 
+def read_touchdown_tick(path: Path) -> int | None:
+    """Tick of the first touchdown (summary.json `touchdown.tick`), None without one."""
+    with open(path, encoding="utf-8") as f:
+        td = json.load(f).get("touchdown")
+    return int(td["tick"]) if td and td.get("tick") is not None else None
+
+
+def add_gnss_drift(frames: list[dict], mps: float) -> None:
+    """Moves every GNSS position fix east by `mps` x its measurement time [s]."""
+    for f in frames:
+        p = list(f["gnss_position_m"])
+        p[0] += mps * (f["gnss_time_met_us"] * 1e-6)
+        f["gnss_position_m"] = p
+
+
 def read_com_offset(path: Path) -> list[float]:
     """CoM offset of the run's dispersion draw, body frame [m] (summary.json
     `dispersions.com_offset_m`); zero without dispersions. hs-sim always
@@ -173,12 +221,14 @@ def nominal_com_truth(t: dict, com_offset) -> dict:
     }
 
 
-def load_params() -> ref.Params:
+def load_params(**override) -> ref.Params:
+    """The reference filter's parameters from config/*.toml, with `override` (Params fields) applied."""
     def load(name: str) -> dict:
         with open(ROOT / "config" / name, "rb") as f:
             return tomllib.load(f)
 
-    return ref.params_from_config(load("vehicle.toml"), load("site.toml"), load("nav.toml"))
+    params = ref.params_from_config(load("vehicle.toml"), load("site.toml"), load("nav.toml"))
+    return dataclasses.replace(params, **override)
 
 
 def attitude_error(q_est, q_true) -> list:
@@ -211,15 +261,24 @@ def nees(err, cov_upper) -> float:
     return s
 
 
-def check_run(run_dir: Path) -> dict:
+def check_run(run_dir: Path, override: dict | None = None, gnss_drift_mps: float = 0.0) -> dict:
+    """The bounds of BOUNDS on one run. `override`: Params fields to change;
+    `gnss_drift_mps`: an east ramp added to the GNSS positions (add_gnss_drift)."""
     header, frames = read_sensor_log(run_dir / SENSOR_LOG)
+    if gnss_drift_mps:
+        add_gnss_drift(frames, gnss_drift_mps)
     truth = read_truth(run_dir / TRUTH)
     com_offset = read_com_offset(run_dir / SUMMARY)
-    params = load_params()
-    records = ref.run(params, frames)
+    touchdown_tick = read_touchdown_tick(run_dir / SUMMARY)
+    params = load_params(**(override or {}))
+    trace = []
+    records = ref.run(params, frames, trace)
     start = next((i for i, r in enumerate(records) if r.nav_status == ref.NOMINAL), None)
     if start is None:
         return {"run": str(run_dir), "pass": False, "failures": ["never NOMINAL"]}
+    # d^2 of the accepted GNSS position updates (an update is traced once factorized,
+    # and accepted if d^2 is within its gate).
+    nis = [d2 for kind, d2, gate in trace if kind == "gnss_position" and d2 <= gate]
     n = 0
     sum_p = sum_v = sum_t = 0.0
     max_yaw = 0.0
@@ -228,6 +287,7 @@ def check_run(run_dir: Path) -> dict:
     nees_max = 0.0
     over = 0
     non_nominal = 0
+    touchdown_error = None
     for rec in records[start:]:
         t = truth.get(rec.tick)
         if t is None:
@@ -242,6 +302,8 @@ def check_run(run_dir: Path) -> dict:
         ea = attitude_error(s[6:10], t["q"])
         e2 = nees(ep + ev + ea, rec.covariance)
         n += 1
+        if touchdown_error is None and touchdown_tick is not None and rec.tick >= touchdown_tick:
+            touchdown_error = math.hypot(ep[0], ep[1])
         ep2 = ep[0] ** 2 + ep[1] ** 2 + ep[2] ** 2
         sum_p += ep2
         max_p = max(max_p, math.sqrt(ep2))
@@ -284,6 +346,9 @@ def check_run(run_dir: Path) -> dict:
         "zupt_accepted": counts[ref.ZUPT_ACCEPTED],
         "gnss_fixes": fixes,
         "gnss_pos_accept_ratio": counts[ref.GNSS_POS_ACCEPTED] / fixes if fixes else 0.0,
+        "gnss_pos_nis_median": statistics.median(nis) if nis else math.nan,
+        # Horizontal position error at the first record at or after touchdown: reported, not bounded.
+        "touchdown_horizontal_error_m": touchdown_error,
         "counts": dict(zip(
             ["gnss_pos_acc", "gnss_pos_rej", "gnss_vel_acc", "gnss_vel_rej", "alt_acc", "alt_rej",
              "gnss_late", "alt_late", "zupt_acc", "zupt_rej", "resets"], counts)),
@@ -303,14 +368,14 @@ def check_run(run_dir: Path) -> dict:
     return {"run": str(run_dir), "pass": not failures, "failures": failures, "metrics": metrics}
 
 
-def pooled_check(results: list[dict]) -> dict:
-    """POOLED_BOUNDS on the mean of the per-run mean NEES (docs/nav.md section 11.2)."""
+def pooled_check(results: list[dict], campaign: str = "nominal") -> dict:
+    """POOLED_BOUNDS[campaign] on the mean of the per-run mean NEES (docs/nav.md section 11.2)."""
     means = [r["metrics"]["mean_nees"] for r in results if "metrics" in r]
-    pooled = {"runs": len(means), "applied": len(means) >= POOLED_MIN_RUNS,
+    pooled = {"campaign": campaign, "runs": len(means), "applied": len(means) >= POOLED_MIN_RUNS,
               "mean_nees": sum(means) / len(means) if means else None, "failures": []}
     if pooled["applied"]:
-        lo = POOLED_BOUNDS["pooled_mean_nees_min"]
-        hi = POOLED_BOUNDS["pooled_mean_nees_max"]
+        lo = POOLED_BOUNDS[campaign]["pooled_mean_nees_min"]
+        hi = POOLED_BOUNDS[campaign]["pooled_mean_nees_max"]
         if not pooled["mean_nees"] >= lo:
             pooled["failures"].append(f"pooled mean NEES {pooled['mean_nees']:.3f} < {lo}")
         if not pooled["mean_nees"] <= hi:
@@ -319,11 +384,32 @@ def pooled_check(results: list[dict]) -> dict:
     return pooled
 
 
+def describe(res: dict) -> str:
+    m = res.get("metrics", {})
+    if not m:
+        return f"{res['run']}: {'PASS' if res['pass'] else 'FAIL'}"
+    td = m["touchdown_horizontal_error_m"]
+    return (f"{res['run']}: {'PASS' if res['pass'] else 'FAIL'}"
+            f"  NEES mean {m['mean_nees']:.2f} max {m['max_nees']:.1f} "
+            f">99.9% {100 * m['nees_over_999_fraction']:.2f}%  RMS p {m['rms_position_m']:.3f} m "
+            f"(max {m['max_position_error_m']:.3f}) v {m['rms_velocity_mps']:.4f} m/s "
+            f"tilt {m['rms_tilt_rad']:.5f} rad |yaw| max {m['max_abs_yaw_rad']:.4f} rad  "
+            f"GNSS pos NIS median {m['gnss_pos_nis_median']:.2f}  "
+            f"touchdown horizontal error {'-' if td is None else f'{td:.3f} m'}  "
+            f"accepted: alt {m['altimeter_accept_ratio']:.4f} GNSS pos {m['gnss_pos_accept_ratio']:.4f}  "
+            f"counts {m['counts']}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("runs", nargs="+", type=Path, help="SIL run directories")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--report", type=Path, help="write the results as JSON here")
+    ap.add_argument("--campaign", choices=sorted(POOLED_BOUNDS), default="nominal",
+                    help="the pooled bounds to apply (default: nominal)")
+    ap.add_argument("--drift-test", action="store_true",
+                    help=f"east GNSS drift of {DRIFT_TEST_MPS} m/s: each run must pass with the repository's "
+                         "nav.toml and fail with process.gnss_bias_random_walk_m_rts = 0")
     args = ap.parse_args(argv)
     for r in args.runs:
         missing = [p for p in (SENSOR_LOG, TRUTH, SUMMARY) if not (r / p).is_file()]
@@ -331,33 +417,54 @@ def main(argv=None) -> int:
             print(f"check_flight: {r} has no {', '.join(map(str, missing))}", file=sys.stderr)
             return 2
     with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        if args.drift_test:
+            return drift_test(pool, args)
         results = list(pool.map(check_run, args.runs))
-    pooled = pooled_check(results)
+    pooled = pooled_check(results, args.campaign)
     if args.report:
-        doc = {"bounds": BOUNDS, "pooled_bounds": POOLED_BOUNDS,
+        doc = {"bounds": BOUNDS, "campaign": args.campaign, "pooled_bounds": POOLED_BOUNDS[args.campaign],
                "pooled_min_runs": POOLED_MIN_RUNS, "pooled": pooled, "runs": results}
         args.report.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     ok = pooled["pass"]
     for res in results:
-        m = res.get("metrics", {})
-        line = (f"{res['run']}: {'PASS' if res['pass'] else 'FAIL'}"
-                + (f"  NEES mean {m['mean_nees']:.2f} max {m['max_nees']:.1f} "
-                   f">99.9% {100 * m['nees_over_999_fraction']:.2f}%  RMS p {m['rms_position_m']:.3f} m (max {m['max_position_error_m']:.3f}) "
-                   f"v {m['rms_velocity_mps']:.4f} m/s tilt {m['rms_tilt_rad']:.5f} rad "
-                   f"|yaw| max {m['max_abs_yaw_rad']:.4f} rad  "
-                   f"accepted: alt {m['altimeter_accept_ratio']:.4f} "
-                   f"GNSS pos {m['gnss_pos_accept_ratio']:.4f}  "
-                   f"counts {m['counts']}" if m else ""))
-        print(line)
+        print(describe(res))
         for f in res["failures"]:
             print(f"  {f}")
         ok = ok and res["pass"]
     if pooled["mean_nees"] is not None:
         state = ("PASS" if pooled["pass"] else "FAIL") if pooled["applied"] else (
             f"not applied (fewer than {POOLED_MIN_RUNS} runs)")
-        print(f"pooled over {pooled['runs']} runs: mean NEES {pooled['mean_nees']:.3f}: {state}")
+        print(f"pooled over {pooled['runs']} runs ({args.campaign} campaign): "
+              f"mean NEES {pooled['mean_nees']:.3f}: {state}")
         for f in pooled["failures"]:
             print(f"  {f}")
+    return 0 if ok else 1
+
+
+def drift_test(pool, args) -> int:
+    """--drift-test: the check passes with the repository's GNSS bias random walk and fails without it."""
+    drift = functools.partial(check_run, gnss_drift_mps=DRIFT_TEST_MPS)
+    constant = functools.partial(check_run, override={"gnss_bias_random_walk_m_rts": 0.0},
+                                 gnss_drift_mps=DRIFT_TEST_MPS)
+    followed = list(pool.map(drift, args.runs))
+    not_followed = list(pool.map(constant, args.runs))
+    ok = True
+    for a, b in zip(followed, not_followed):
+        expected = a["pass"] and not b["pass"]
+        ok = ok and expected
+        print(f"{a['run']}: {'as expected' if expected else 'NOT AS EXPECTED'}: east GNSS drift of "
+              f"{DRIFT_TEST_MPS} m/s")
+        print(f"  repository's random walk: {describe(a)}")
+        for f in a["failures"]:
+            print(f"    {f}")
+        print(f"  random walk 0 (must fail): {describe(b)}")
+        for f in b["failures"]:
+            print(f"    {f}")
+    if args.report:
+        doc = {"bounds": BOUNDS, "drift_mps": DRIFT_TEST_MPS,
+               "runs": [{"run": a["run"], "expected": a["pass"] and not b["pass"],
+                         "repository": a, "random_walk_0": b} for a, b in zip(followed, not_followed)]}
+        args.report.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return 0 if ok else 1
 
 

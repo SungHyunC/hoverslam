@@ -98,7 +98,7 @@ fn bad_enum_and_bool_are_rejected() {
 #[test]
 fn strict_messages_reject_undefined_enums() {
     use hs_msgs::{ActuatorCommand, Command, SimShutdown};
-    for raw in [5u8, 0x7F, 0xFF] {
+    for raw in [6u8, 0x7F, 0xFF] {
         let mut cmd = Command::default().encode(&PacketMeta::default());
         cmd[hs_msgs::HEADER_SIZE + 4] = raw; // opcode
         hs_msgs::wire::write_crc(&mut cmd);
@@ -132,7 +132,7 @@ fn open_messages_keep_undefined_enums() {
         tick: 1,
         met_us: 1000,
     };
-    for raw in [10u32, 255, u32::MAX] {
+    for raw in [12u32, 255, u32::MAX] {
         let e = TelemetryEvent {
             event_id: 3,
             kind: EventKind::Info.into(),

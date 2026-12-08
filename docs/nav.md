@@ -1,0 +1,1069 @@
+# hoverslam Navigation Filter Specification
+
+| | |
+|---|---|
+| Status | Stage 2 baseline. Specification and Python reference only: no implementation in fsw or Rust yet. |
+| Implementations | C++ in fsw (flight), Rust (replay and cross-check), Python reference [`tools/nav/hs_nav_ref.py`](../tools/nav/hs_nav_ref.py) (normative where this text is ambiguous; report the ambiguity) |
+| Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1) |
+| Flight check | [`tools/nav/check_flight.py`](../tools/nav/check_flight.py), run in CI on recorded hs-sim flights (section 11.2) |
+| Configuration | [`config/nav.toml`](../config/nav.toml) (tuning), [`config/vehicle.toml`](../config/vehicle.toml) (sensor specifications), [`config/site.toml`](../config/site.toml) (launch pad) |
+| Interface | [icd.md](icd.md): frames (section 1), `SensorFrame` timing (section 6.2), `TelemetryState` navigation fields (section 7), fsw's response to `nav_status` (section 9.1) |
+
+This document specifies the stage-2 navigation filter: a 15-state error-state
+extended Kalman filter that fuses the IMU, GNSS position and velocity, the
+laser altimeter and a zero-velocity pseudo-measurement on the ground. It is
+written so that two independent implementations, the C++ one in fsw and a
+Rust one for replay, produce the same output to about 1e-9 (section 8) from
+the same sensor replay log (section 10). Everything that affects the numbers
+is fixed here: state layout, order of operations and of every sum,
+discretization, timing, gating, the error reset, initialization, divergence
+handling and every tuning value.
+
+The key words MUST, SHOULD and MAY are used as in RFC 2119.
+
+## 1. Conventions and notation
+
+Frames, units and the quaternion convention are those of icd.md section 1:
+world ENU with the origin at the launch-pad center, body frame at the CoM with
++z toward the nose, quaternions scalar first, Hamilton, rotating body vectors
+into the world frame.
+
+| Symbol | Meaning |
+|---|---|
+| `p`, `v` | CoM position and velocity in the world frame [m, m/s] |
+| `q`, `R = R(q)` | attitude, body → world, and its rotation matrix; `R₃₃` is its bottom-right element |
+| `b_a`, `b_g` | accelerometer and gyro biases, body axes [m/s², rad/s] |
+| `f̄`, `ω̄` | IMU specific force and angular rate of a `SensorFrame` (body) |
+| `g0` | `environment.g0_mps2` (vehicle.toml) |
+| `[a]×` | skew matrix: `[a]× = [[0, −a_z, a_y], [a_z, 0, −a_x], [−a_y, a_x, 0]]`, so `[a]× b = a × b` |
+| `a × b` | `(a_y b_z − a_z b_y, a_z b_x − a_x b_z, a_x b_y − a_y b_x)`, each component evaluated as written |
+| `‖a‖` | `√(a_x² + a_y² + a_z²)`, the sum as in section 8.1 |
+| `⊗` | Hamilton quaternion product (section 3.2) |
+| `e_z` | `(0, 0, 1)` |
+| `T` | the frame period, 10 000 µs (`fsw_rate_divider / physics_rate_hz`, icd.md section 3) |
+| `L` | `fusion.lag_frames` (section 4.1) |
+
+**Time.** Every time is an integer number of microseconds of MET (`met_us`,
+`gnss_time_met_us`, `altimeter_time_met_us`) and is compared and subtracted
+as an integer. A time interval in seconds is
+`Δt(t₁, t₀) = double(t₁ − t₀) × 1e−6`: the integer subtraction (exact, and
+positive wherever the filter uses it), the conversion to binary64 (exact below
+2⁵³ µs), then one multiplication by the binary64 constant nearest to 1e−6.
+Not a division by 1e6, and not a subtraction of times already converted to
+seconds. A configured duration in seconds `s` is converted to microseconds as
+`us(s) = round(s × 1e6)`, the product evaluated in binary64 and rounded to
+the nearest integer with halves away from zero (`std::round`, Rust
+`f64::round`).
+
+`R(q)` for `q = (w, x, y, z)`:
+
+```
+| 1 − 2(y² + z²)   2(xy − wz)       2(xz + wy)     |
+| 2(xy + wz)       1 − 2(x² + z²)   2(yz − wx)     |
+| 2(xz − wy)       2(yz + wx)       1 − 2(x² + y²) |
+```
+
+Each element is evaluated as written: for example `1.0 − 2.0 · ((y·y) + (z·z))`
+and `2.0 · ((x·y) − (w·z))`.
+
+## 2. State, error state and covariance
+
+The **nominal state** has 16 numbers, in this order (also the order of
+`NavRecord.state`, section 10.2):
+
+| Index | Quantity |
+|---|---|
+| 0–2 | `p` |
+| 3–5 | `v` |
+| 6–9 | `q = (w, x, y, z)`, unit norm |
+| 10–12 | `b_a` |
+| 13–15 | `b_g` |
+
+The **error state** `δx` has 15 components; the truth is the estimate
+"plus" the error:
+
+| Index | Quantity | Definition |
+|---|---|---|
+| 0–2 | `δp` | `p_true = p + δp` |
+| 3–5 | `δv` | `v_true = v + δv` |
+| 6–8 | `δθ` | `q_true = q ⊗ Exp(δθ)`: a rotation vector in **body** axes (local error) |
+| 9–11 | `δb_a` | `b_a,true = b_a + δb_a` |
+| 12–14 | `δb_g` | `b_g,true = b_g + δb_g` |
+
+`P` is the 15 × 15 covariance of `δx`, in that order. The 1-sigma values in
+`TelemetryState` are `√P_ii` of the output covariance (section 4.5):
+`position_sigma_m` from 0–2, `velocity_sigma_mps` from 3–5,
+`attitude_sigma_rad` from 6–8 (body x, y, z). `accel_bias_est_mps2` and
+`gyro_bias_est_radps` are `b_a` and `b_g`. fsw reports the output estimate,
+cast to f32. Section 7.5 says which of these numbers mean something.
+
+## 3. Propagation
+
+### 3.1 Mechanization
+
+One step takes the state from the time `t₀` of one epoch to the time `t₁` of
+the next, using the IMU sample of the later epoch (the mean over that
+interval, icd.md section 6.2). With `f̄`, `ω̄` that sample and
+`Δt = Δt(t₁, t₀)` (section 1), in this order:
+
+1. `f = f̄ − b_a`, `ω = ω̄ − b_g`, per component
+2. `Δq = Exp((ω_x·Δt, ω_y·Δt, ω_z·Δt))` (section 3.2)
+3. `q₁ = normalize(q₀ ⊗ Δq)`
+4. `R₀ = R(q₀)`, `R₁ = R(q₁)`, `R̄_ij = 0.5 · (R₀_ij + R₁_ij)`
+5. `a = R̄ f` (matrix-vector product, section 8.1), then `a_z ← a_z − g0`;
+   `a_x`, `a_y` unchanged
+6. `p₁_i = (p₀_i + v₀_i·Δt) + ((0.5·a_i)·Δt)·Δt`
+7. `v₁_i = v₀_i + a_i·Δt`
+8. `b_a`, `b_g` unchanged
+
+**IMU validity.** A frame's IMU sample is **usable** if `imu_valid` is true
+and all six values are finite. An epoch whose frame has no usable sample is
+**held**: it carries the last usable sample (zero-order hold of the raw `f̄`,
+`ω̄`) and is propagated with it and the normal process noise. A long hold
+makes the filter `INVALID` (section 7.4). What fsw's control does without an
+IMU is in icd.md section 9.1.
+
+### 3.2 Quaternion operations
+
+* **Product** `a ⊗ b`, with `a = (a_w, a_x, a_y, a_z)` and each line evaluated
+  left to right:
+  ```
+  w = a_w b_w − a_x b_x − a_y b_y − a_z b_z
+  x = a_w b_x + a_x b_w + a_y b_z − a_z b_y
+  y = a_w b_y − a_x b_z + a_y b_w + a_z b_x
+  z = a_w b_z + a_x b_y − a_y b_x + a_z b_w
+  ```
+* **Exp map** of a rotation vector `φ`: `θ = ‖φ‖`. If `θ < 1e−6`:
+  `Exp(φ) = normalize((1, 0.5·φ_x, 0.5·φ_y, 0.5·φ_z))`. Otherwise
+  `s = sin(0.5·θ) / θ` and `Exp(φ) = (cos(0.5·θ), s·φ_x, s·φ_y, s·φ_z)`.
+* **normalize**`(q) = (w / n, x / n, y / n, z / n)` with
+  `n = √(((w·w + x·x) + y·y) + z·z)`: four divisions, not a multiplication by
+  `1 / n`. The quaternion is normalized after every product: in step 3
+  above, after error injection (section 6.3) and at initialization.
+* No sign convention is imposed on `w`; implementations MUST NOT flip the sign
+  of `q`.
+
+### 3.3 Error-state transition
+
+`F = I₁₅` plus these blocks (rows, columns as in section 2), with `f`, `R̄`
+and `Δq` from section 3.1:
+
+| Block | Value, per element |
+|---|---|
+| `F[δp, δv]` | `Δt` on the diagonal |
+| `F[δv, δθ]` | `−(R̄ [f]×)_ij · Δt`, with `R̄ [f]×` a matrix product |
+| `F[δv, δb_a]` | `−R̄_ij · Δt` |
+| `F[δθ, δθ]` | `R(Δq)ᵀ` (replaces the identity block) |
+| `F[δθ, δb_g]` | `−Δt` on the diagonal |
+
+All other off-diagonal blocks are zero; the bias blocks stay identity. This is
+a first-order discretization: `F[δp, δθ]` and `F[δp, δb_a]` are deliberately
+zero. The omitted second-order terms are `−½ R̄ [f]× Δt²` and `−½ R̄ Δt²`;
+with `|f|` at most 25 m/s² (maximum thrust over dry mass) and `Δt` = 10 ms
+they are at most 1.25e−3 m per rad of attitude error (about 4.9e−4 in hover)
+and 5e−5 m per m/s² of bias error per step. The same error enters the
+position one step later through `F[δp, δv]`; the flight check of section 11.2
+shows the covariance stays consistent without them.
+
+### 3.4 Process noise
+
+`Q` is diagonal:
+
+| Error states | Variance |
+|---|---|
+| `δp` | 0 |
+| `δv` | `(N_a·N_a)·Δt`, `N_a = sensors.imu.accel_noise_density_mps2_rthz` |
+| `δθ` | `(N_g·N_g)·Δt`, `N_g = sensors.imu.gyro_noise_density_radps_rthz` |
+| `δb_a` | `(σ_ba·σ_ba)·Δt`, `σ_ba = process.accel_bias_random_walk_mps2_rts` (nav.toml) |
+| `δb_g` | `(σ_bg·σ_bg)·Δt`, `σ_bg = process.gyro_bias_random_walk_radps_rts` (nav.toml) |
+
+### 3.5 Covariance step
+
+`P ← sym((F P) Fᵀ + Q)`: the two matrix products (section 8.1), then `Q_ii`
+added to each diagonal element, then the symmetrization `sym` of section 8.1.
+
+## 4. Fixed-lag fusion
+
+GNSS fixes arrive tens of milliseconds after they are measured (icd.md
+section 6.2). Instead of fusing them against a later state, the filter keeps
+its **fused state** a fixed number of epochs behind the newest frame and
+fuses every measurement at its own epoch.
+
+### 4.1 Epoch buffer and the latency rule
+
+* The filter keeps the fused state `(x_f, P_f)` at time `t_f` (the **fused
+  epoch**) and a FIFO buffer of later **epochs**, one per processed
+  `SensorFrame` after `t_f`. An epoch holds the frame's `met_us`, its IMU
+  sample after the hold rule of section 3.1, its `held` flag (section 3.1),
+  its `zupt` flag (section 5.4), and at most one GNSS fix and one altimeter
+  sample attached to it.
+* After each frame the buffer holds at most `L` epochs. The lag is counted in
+  epochs: across a frame gap the buffer spans more than `L × T`.
+* **Latency rule.** A measurement can only be fused at an epoch still in the
+  buffer. While the frame that first carries a measurement is attached
+  (section 4.2, step 5), the buffer holds the epochs of the `L + 1` newest
+  processed frames (fewer just after initialization), so without frame gaps a
+  measurement delivered up to `L × T` after its time is fused at its own
+  epoch. Every reader of nav.toml
+  MUST check at startup, in integer microseconds, that
+  `(L − 1) × T ≥ us(fusion.max_gnss_latency_s)` (section 9.2), which leaves
+  one frame of margin for a fix that arrives one frame later than its nominal
+  latency. hs-sim MUST refuse a scenario whose GNSS latency
+  (`us(sensors.gnss.latency_s)`) exceeds `us(fusion.max_gnss_latency_s)`. A
+  measurement that does not fit is not fused late or approximately: it counts
+  as **late** (section 4.3), separately from gate rejections, so a latency
+  that breaks the rule shows up in telemetry (`gnss_late`) instead of in the
+  estimate.
+
+With the defaults (`L` = 7, 60 ms allowed, 50 ms in the scenarios), a fix
+measured at `t` arrives in the frame at `t` + 50 ms and is fused, at its own
+epoch, in the frame at `t` + 70 ms. An altimeter sample is measured at the
+time of the frame that carries it and is fused `L` frames later.
+
+### 4.2 Processing one SensorFrame
+
+Frames are processed in arrival order. For each frame:
+
+1. **Ignored frames.** If a frame has already been processed and this
+   frame's `met_us` is not greater than the last processed frame's, the frame
+   is ignored: no step below runs and nothing changes (not the previous
+   counts of section 4.3, the stationary run or the hold count). Its output
+   record repeats the previous record (status, `fused_met_us`, state,
+   covariance and counts) with this frame's `tick` and `met_us`. fsw's
+   executive drops a stale frame before it reaches the filter (icd.md section
+   6.3), so in flight this rule only matters for replayed logs.
+2. **IMU checks**, on the raw sample, on every processed frame (also during
+   alignment):
+   * usable or not (section 3.1);
+   * **stationary run**: if the sample is usable and stationary (section 5.4)
+     the run increments, otherwise it becomes 0;
+   * **hold count**: 0 if the sample is usable, otherwise it increments.
+3. **Before initialization**: alignment (section 7.1). Steps 4 to 8 do not
+   run; the frame's IMU sample is not buffered.
+4. If the sample is usable it becomes the last usable sample. Append an epoch
+   with the frame's `met_us`, the last usable sample, `held` = not usable, and
+   `zupt` = (stationary run ≥ `zupt.window_frames`).
+5. Attach the frame's new measurements (section 4.3).
+6. While the buffer holds more than `L` epochs: fuse the oldest (section 4.4).
+7. If the hold count ≥ `recovery.max_imu_hold_frames`: the filter becomes
+   invalid (section 7.4).
+8. Evaluate `nav_status` (section 7.3).
+9. Remember this frame's `gnss_fix_count`, `altimeter_count` and `met_us` as
+   the previous ones (also before initialization).
+10. Compute the output (section 4.5) and the record (section 10.2).
+
+### 4.3 Attaching measurements
+
+A **new GNSS fix** is a frame whose `gnss_fix_count` differs from the
+previous processed frame's (0 before the first frame) and whose `gnss_valid`
+is true. Its measurement time is `τ = gnss_time_met_us`. A **new altimeter
+sample** is a frame whose `altimeter_count` differs from the previous
+processed frame's and whose `altimeter_valid` is true;
+`τ = altimeter_time_met_us`.
+
+A new measurement is **skipped** (dropped, not counted) if:
+
+* `τ ≤ t_init`, the initialization epoch (section 7.2);
+* GNSS: any of the six position and velocity values is not finite;
+* altimeter: `altimeter_range_m` is not finite, or outside
+  `[altimeter.min_range_m (nav.toml), sensors.altimeter.max_range_m (vehicle.toml)]`
+  (both limits included).
+
+Otherwise it attaches to the buffered epoch (the frame's own epoch included)
+whose `met_us` **equals** `τ`:
+
+* If there is none, it is **late** and counts in `gnss_late` or
+  `altimeter_late`. This covers a measurement older than every buffered
+  epoch (latency above the rule of section 4.1), a `τ` that is not the
+  `met_us` of any frame (off the frame grid, or in a frame gap) and a `τ`
+  after the newest frame. A `τ` is never rounded, snapped or interpolated to
+  a nearby epoch.
+* If that epoch already holds a measurement of the same sensor, the new one
+  replaces it and the replaced one counts as late.
+
+A late GNSS fix touches neither the position nor the velocity counters, nor
+the divergence detection of section 7.4.
+
+A receiver whose measurement epochs are not on the frame grid is therefore
+not supported in stage 2: every one of its fixes would be late. Flight
+hardware needs either a receiver time-aligned to the frame clock or a change
+to this specification (propagating to `τ` between epochs), made in every
+implementation at once, never as a local fix in one of them.
+
+### 4.4 Fusing the oldest epoch
+
+Remove the oldest epoch `e` from the buffer, then, in this order:
+
+1. Propagate `(x_f, P_f)` to `e.met_us` with `e`'s IMU sample (section 3),
+   `Δt = Δt(e.met_us, t_f)`; set `t_f = e.met_us`.
+2. If `e` holds a GNSS fix: the GNSS updates as given by section 7.4
+   (normally the position update of section 5.1, then the velocity update of
+   section 5.2).
+3. If `e` holds an altimeter sample: the altimeter update (section 5.3), or
+   its skip.
+4. If `e.zupt`: the zero-velocity update (section 5.4), or its skip.
+
+Each update linearizes at the state and covariance left by the previous one,
+after its injection and reset (section 6.3), or after a GNSS reset (section
+7.4).
+
+### 4.5 Output
+
+The **output** estimate, the one fsw uses for guidance and control, reports in
+`TelemetryState` and writes to the nav output file, is a copy of `(x_f, P_f)`
+propagated through every epoch still in the buffer, oldest first, with each
+epoch's IMU sample and no measurement updates (state and covariance, section
+3). It is valid at the newest processed frame's `met_us`. Propagating the copy
+never changes `(x_f, P_f)`.
+
+## 5. Measurement models
+
+Each model gives the predicted measurement `h(x)` and its Jacobian `H` with
+respect to `δx` (`m × 15`, zero where not listed), evaluated at the current
+fused state. The noise covariance `R_m` is diagonal; its diagonal is `r`.
+
+### 5.1 GNSS position
+
+The fix is the antenna position. With `r_a = sensors.gnss.antenna_body_m`:
+
+* `z = gnss_position_m`
+* `h = p + R r_a`
+* `H[δp] = I₃`, `H[δθ] = −(R [r_a]×)` (a matrix product, then negated)
+* `r = (σ_x·σ_x, σ_y·σ_y, σ_z·σ_z)`, `σ = sensors.gnss.position_sigma_m`
+* gate: `gating.gnss_position_chi2`
+
+### 5.2 GNSS velocity
+
+The fix is the antenna velocity. With `ω = ω̄_e − b_g`, where `ω̄_e` is the IMU
+angular rate of the fused epoch (after the hold rule) and `b_g` the current
+estimate (after the position update):
+
+* `z = gnss_velocity_mps`
+* `h = v + R (ω × r_a)`
+* `H[δv] = I₃`, `H[δθ] = −(R [ω × r_a]×)`, `H[δb_g] = R [r_a]×`
+* `r = σ_v·σ_v` on each axis, `σ_v = sensors.gnss.velocity_sigma_mps`
+* gate: `gating.gnss_velocity_chi2`
+
+### 5.3 Laser altimeter
+
+The altimeter measures the slant range along body −z from its mount
+`r_m = sensors.altimeter.mount_body_m` to the ground plane z = 0 (icd.md
+section 1). With `c = R₃₃` (the world-z component of body z, the cosine of
+the tilt) and `ρ` the third row of `R` as a vector (`ρ = Rᵀ e_z`):
+
+* `z = altimeter_range_m`
+* `h = (p_z + ρ · r_m) / c`, with `ρ · r_m` a dot product (section 8.1)
+* `H[δp_z] = 1.0 / c`, `H[δθ]_j = (ρ × (−r_m,x, −r_m,y, h − r_m,z))_j / c`
+* `r = σ_alt·σ_alt`, `σ_alt = sensors.altimeter.sigma_m`
+* gate: `gating.altimeter_chi2`
+
+"`/ c`" is an IEEE division by `c` each time, not a multiplication by a
+precomputed `1 / c`.
+
+**Validity at fusion time.** The update is **skipped** (not counted) unless
+`c ≥ cos(altimeter.max_tilt_rad)` (nav.toml), evaluated at the state the
+update would linearize at. A predicted range `h ≤ 0` is not a skip: the
+sample is in range (section 4.3), so an estimate at or below the ground
+disagrees with it, and the gate and the divergence logic of section 7.4
+decide. The ground is the plane z = 0 everywhere; pads are on it (icd.md
+section 11).
+
+Derivation of `H[δθ]`: with `R_true = R (I + [δθ]×)`, the numerator gains
+`−(ρ × r_m)·δθ` and `c` gains `−(ρ × e_z)·δθ`; to first order
+`δh = (1/c)(−ρ × r_m + h ρ × e_z)·δθ = (1/c)(ρ × (h e_z − r_m))·δθ`.
+`tools/nav/test_nav_ref.py` checks every `H` of this section, and `F`,
+against finite differences.
+
+### 5.4 Zero-velocity update (ZUPT)
+
+On the ground the vehicle is at rest, and a zero-velocity pseudo-measurement
+keeps the velocity, tilt and accelerometer bias from drifting on the pad
+before launch and after touchdown.
+
+**Stationary sample** (section 4.2, step 2): a usable IMU sample with
+`|‖f̄‖ − g0| ≤ zupt.max_specific_force_error_mps2` and
+`‖ω̄‖ ≤ zupt.max_rate_radps`, on the raw sample (biases not removed). An
+epoch's `zupt` flag is set when the stationary run, including that frame, is
+at least `zupt.window_frames`. A held frame ends the run.
+
+**At fusion time** (section 4.4, step 4) the update is **skipped** (not
+counted) unless both hold at the state it would linearize at:
+
+* the base-center height `p_z − R₃₃ · com_height_above_base_m`
+  (vehicle.toml `geometry`) is at most `zupt.max_base_height_m`, and
+* `‖v‖ ≤ zupt.max_speed_mps`.
+
+The IMU cannot tell rest from flight at constant velocity, so the height
+check restricts the ZUPT to the ground and the speed check excludes a steady
+descent through the last decimetres. The height check trusts the estimated
+height: after a vertically wrong GNSS reset (section 7.4) that puts the
+estimate near the ground, ZUPTs can be accepted in flight, for example in a
+calm hover. Then:
+
+* `z = (0, 0, 0)`
+* `h = v`
+* `H[δv] = I₃`
+* `r = σ_z·σ_z` on each axis, `σ_z = zupt.sigma_mps`
+* gate: `gating.zupt_chi2`
+
+A rejected ZUPT means the IMU looked stationary while the estimate disagrees
+with rest by more than the gate allows; the filter then relies on GNSS
+velocity until the two agree again (the reference vector has such a run,
+section 11.1).
+
+## 6. Measurement update
+
+### 6.1 Innovation and gating
+
+For a measurement with `z`, `h`, `H`, `r` (`m` values) and gate `γ`:
+
+1. `y_i = z_i − h_i`
+2. `U = P Hᵀ` (15 × m), `S = H U` (m × m), then `S_ii ← S_ii + r_i`
+3. Cholesky factorization `S = L Lᵀ` (section 8.2). If a pivot is not
+   positive (or not finite), the measurement is **rejected**.
+4. `w` = the solution of `L w = y` (forward substitution, section 8.2);
+   `d² = Σ_i w_i·w_i`.
+5. If not `d² ≤ γ` (this includes `d²` = NaN), the measurement is **rejected**.
+
+The gates in nav.toml are the 99.9 % chi-square quantiles for 3 and 1 degrees of
+freedom.
+
+### 6.2 Gain and Joseph form
+
+1. `K = P Hᵀ S⁻¹`, row by row: `K_r` (row `r`, `m` values) is the solution of
+   `L u = U_r` by forward substitution, then of `Lᵀ K_r = u` by backward
+   substitution (section 8.2).
+2. `δx = K y` (matrix-vector product).
+3. `A_ij = δ_ij − (K H)_ij`, with `K H` a matrix product and `δ_ij` 1.0 on
+   the diagonal, 0.0 elsewhere.
+4. `B_ij = Σ_l (K_il · r_l) · K_jl` for every `i, j`, the sum over
+   `l = 0 … m−1` (section 8.1). This is `K R_m Kᵀ`; it MUST be evaluated in
+   exactly this form.
+5. `P ← sym((A P) Aᵀ + B)`: the two matrix products, then `B_ij` added to
+   every element, then the symmetrization of section 8.1.
+
+### 6.3 Injection and reset
+
+1. `p_i ← p_i + δp_i`, `v_i ← v_i + δv_i`, `b_a,i ← b_a,i + δb_a,i`,
+   `b_g,i ← b_g,i + δb_g,i`
+2. `q ← normalize(q ⊗ Exp(δθ))`
+3. Reset: `G = I₁₅` except `G[δθ, δθ]_ij = δ_ij − ([0.5·δθ]×)_ij`;
+   `P ← sym((G P) Gᵀ)`.
+4. The measurement counts as **accepted**.
+
+Updates are sequential: the next update of section 4.4 (or the GNSS logic of
+section 7.4) linearizes at the injected state and the reset covariance left
+by this one, never at the state before it.
+
+### 6.4 Counts
+
+Eleven counters, reported in `TelemetryState` and `NavRecord.counts` in this
+order, start at 0 at boot and never reset:
+
+| Index | Counter | Incremented when |
+|---|---|---|
+| 0 | `gnss_pos_accepted` | a GNSS position update is applied |
+| 1 | `gnss_pos_rejected` | a GNSS position update fails its gate or its factorization |
+| 2 | `gnss_vel_accepted` | a GNSS velocity update is applied |
+| 3 | `gnss_vel_rejected` | a GNSS velocity update fails its gate or its factorization |
+| 4 | `altimeter_accepted` | an altimeter update is applied |
+| 5 | `altimeter_rejected` | an altimeter update fails its gate or its factorization |
+| 6 | `gnss_late` | a GNSS fix is late or replaced (section 4.3) |
+| 7 | `altimeter_late` | an altimeter sample is late or replaced (section 4.3) |
+| 8 | `zupt_accepted` | a zero-velocity update is applied |
+| 9 | `zupt_rejected` | a zero-velocity update fails its gate or its factorization |
+| 10 | `nav_resets` | a GNSS reset is applied (section 7.4) |
+
+A **rejection** means the filter had the measurement and did not believe it;
+**late** means it came at a time the filter could not use; a **skip** means
+there was nothing to use, and is not counted: section 4.3 (invalid, not new,
+before initialization, non-finite, out of range), section 5.3 (too tilted),
+section 5.4 (not on the ground or not slow)
+and section 7.4 (GNSS while waiting for a reset).
+
+## 7. Initialization, status and divergence
+
+### 7.1 Alignment
+
+The filter starts aligning at the first frame with a usable IMU sample
+(section 3.1). It sums the specific force `f̄` of consecutive frames with a
+usable sample, component by component in frame order, each sum starting at
+0.0. A frame without a usable sample sets the sums and the count back to 0.
+When `N = alignment.frames` samples have been summed, at frame `a`, with
+`m_i = sum_i / double(N)` and `u_i = m_i / ‖m‖`:
+
+* roll `φ = atan2(u_y, u_z)`
+* pitch `θ = atan2(−u_x, √(u_y·u_y + u_z·u_z))`
+* yaw `ψ = alignment.initial_yaw_rad`
+* `q₀ = normalize((q_z(ψ) ⊗ q_y(θ)) ⊗ q_x(φ))`, the products in that order,
+  with `q_x(φ) = (cos(0.5·φ), sin(0.5·φ), 0, 0)`,
+  `q_y(θ) = (cos(0.5·θ), 0, sin(0.5·θ), 0)`,
+  `q_z(ψ) = (cos(0.5·ψ), 0, 0, sin(0.5·ψ))`.
+
+The gyro is not averaged: its bias is far below what one second on the pad
+could resolve. The vehicle MUST be at rest on the launch pad during alignment;
+the hover sequence arms at 1 s and launches at 2 s, after the default 100
+frames, and fsw refuses `LAUNCH` until the filter is `NOMINAL` (icd.md
+section 8.1).
+
+### 7.2 Initial state and covariance
+
+At frame `a`, `t_init = t_f = t_pos = met_us` of frame `a`, the buffer is
+empty, the filter is valid (section 7.4), and:
+
+| Quantity | Value |
+|---|---|
+| `p` | `pad_i + (R(q₀) (0, 0, com_height_above_base_m))_i`, with `pad` the launch pad's `position_m` (site.toml) |
+| `v`, `b_a`, `b_g` | 0 |
+| `q` | `q₀` |
+| `P` | diagonal, each entry `σ·σ`: `alignment.position_sigma_m` (E, N, U), `alignment.velocity_sigma_mps` ×3, `alignment.tilt_sigma_rad` ×2 (body x, y), `alignment.yaw_sigma_rad` (body z), `sensors.imu.accel_bias_instability_mps2` ×3, `sensors.imu.gyro_bias_instability_radps` ×3 |
+
+Frame `a` itself is not propagated: its IMU sample is the last usable sample
+for the hold rule, and its status is `NOMINAL`. Processing per section 4.2,
+steps 4 to 10, starts with the next processed frame.
+
+### 7.3 NavStatus
+
+| Status | When |
+|---|---|
+| `UNINITIALIZED` (0) | no usable IMU sample yet |
+| `ALIGNING` (1) | after the first usable IMU sample, until alignment completes (also after a restart) |
+| `NOMINAL` (2) | initialized, valid (section 7.4), and `met_us − t_pos ≤ us(fusion.gnss_outage_degraded_s)` |
+| `DEGRADED` (3) | initialized, valid, and `met_us − t_pos > us(fusion.gnss_outage_degraded_s)` |
+| `INVALID` (4) | initialized and invalid (section 7.4) |
+
+The comparison is in integer microseconds (section 1); `met_us` is the
+current frame's. `t_pos` is the measurement time `τ` of the last accepted
+GNSS position, or of the last GNSS reset, or `t_init` before either. The
+status is evaluated after the fusion step (section 4.2, step 8) and goes back
+to `NOMINAL` with the next accepted position. `INVALID` takes precedence over
+`DEGRADED`.
+
+`DEGRADED` means the estimate is drifting on the IMU, the altimeter and the
+ZUPT and its covariance says by how much; it is still the best estimate.
+`INVALID` means it MUST NOT be used for guidance or control. fsw's response to
+each status is in icd.md section 9.1.
+
+### 7.4 Divergence detection and recovery
+
+The filter keeps four variables, all cleared at initialization: `invalid`
+(bool), `confirm` (none, or a count), `reject_run` and `alt_reject_run`
+(counts).
+
+**Detection.** The filter **becomes invalid** (`invalid ← true`,
+`confirm ← none`, `alt_reject_run ← 0`) when any of these happens:
+
+* the hold count reaches `recovery.max_imu_hold_frames` (section 4.2, step
+  7): the attitude has been propagated on a stale rate for that long. The
+  default, 10 frames, equals fsw's `IMU_INVALID` persistence (the same
+  usability test, counted over the same frames), so both fire in the same
+  frame;
+* `recovery.gnss_reject_limit` consecutive GNSS positions are rejected by the
+  gate (below): the estimate and the receiver disagree persistently. The
+  filter resets from that fix, or, if the IMU is held at its epoch or a newer
+  one, becomes invalid without a reset;
+* `recovery.altimeter_reject_limit` consecutive altimeter updates are rejected
+  while the filter is valid (below): the estimate and the altimeter disagree
+  persistently. There is no reset; the next usable fix decides.
+
+Late fixes, skips and velocity rejections do not count toward `reject_run`;
+late samples and skips do not count toward `alt_reject_run`. An estimate that
+diverges without GNSS (for example during an outage) is otherwise not
+detected: it is `DEGRADED` and its covariance grows. The altimeter keeps the
+vertical channel bounded during an outage only while its samples are
+accepted; their rejections are then the only symptom, and the altimeter rule
+turns a persistent run of them into `INVALID`.
+
+**GNSS fusion with recovery.** Section 4.4, step 2, is, for an epoch `e`
+holding a fix `(τ, z_p, z_v)`:
+
+```
+if invalid and confirm is none:                 # waiting for a reset
+    if e is not held and no epoch left in the buffer is held:
+        GNSS reset from e
+    return                                      # the fix is used up, not counted
+position update (section 5.1)
+if accepted:
+    gnss_pos_accepted += 1;  t_pos = τ;  reject_run = 0
+    if confirm is not none:
+        confirm += 1
+        if confirm ≥ recovery.confirm_fixes:  confirm = none;  invalid = false
+else:
+    gnss_pos_rejected += 1;  reject_run += 1
+    if confirm is not none:                     # the reset was not confirmed
+        confirm = none;  reject_run = 0
+        return                                  # invalid stays true: wait for the next reset
+    if reject_run ≥ recovery.gnss_reject_limit:
+        if e is not held and no epoch left in the buffer is held:
+            GNSS reset from e
+        else:
+            become invalid                      # the next usable fix resets (first branch)
+        return
+velocity update (section 5.2), counted as accepted or rejected
+```
+
+A reset needs a usable IMU sample at its own epoch and at every newer epoch,
+so that the attitude the reset trusts is not propagated on a held rate; while
+the IMU is out, fixes are used up without a reset. Both branches that reset
+apply this check.
+
+**Altimeter with recovery.** Section 4.4, step 3, after an altimeter update
+that is not skipped (in range, section 4.3; tilt, section 5.3):
+
+```
+if accepted:
+    alt_reject_run = 0
+else if confirm is not none:                    # the altimeter refuses the reset
+    confirm = none                              # invalid stays true: the next usable fix resets
+else if not invalid:
+    alt_reject_run += 1
+    if alt_reject_run ≥ recovery.altimeter_reject_limit:
+        become invalid                          # no reset
+```
+
+A rejection while invalid and waiting for a reset is counted but changes
+nothing else.
+
+**GNSS reset** from `e`, at the fused state after step 1 of section 4.4,
+with `R = R(q)`, `ω = ω̄_e − b_g` and `r_a` as in section 5.2:
+
+1. `p_i ← z_p,i − (R r_a)_i`, `v_i ← z_v,i − (R (ω × r_a))_i`; `q`, `b_a`,
+   `b_g` unchanged.
+2. Every element of rows 0–5 and columns 0–5 of `P` ← 0.
+3. `P_ii ← σ_i·σ_i` for `i` = 0–2 (`sensors.gnss.position_sigma_m`) and
+   `σ_v·σ_v` for `i` = 3–5 (`sensors.gnss.velocity_sigma_mps`).
+4. For `i` = 6–8: if `P_ii < σ_r·σ_r`, `P_ii ← σ_r·σ_r`, with
+   `σ_r = recovery.reset_attitude_sigma_rad`. Off-diagonal elements unchanged.
+5. `nav_resets += 1`, `t_pos ← τ`, `invalid ← true`, `confirm ← 0`,
+   `reject_run ← 0`, `alt_reject_run ← 0`.
+
+The fix that triggered the reset is not also fused (its position and
+velocity are now the state), and the next update of section 4.4 linearizes at
+the reset state and covariance. After a reset the filter stays `INVALID` until
+`recovery.confirm_fixes` consecutive later positions pass the gate with no
+altimeter rejection in between; a GNSS or altimeter rejection before that
+drops the confirmation, and the next usable fix resets again. A receiver that
+stays offset is therefore never confirmed while the altimeter sees the
+ground if the offset has a vertical component larger than the altimeter
+gate: the filter stays `INVALID` and resets at every fix (and fsw sends
+`NAV_RESET` each time). A horizontal-only offset is confirmed after
+`confirm_fixes` fixes, and nothing in stage 2 detects it (single receiver).
+The attitude floor of step 4 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
+INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
+
+**Trade-offs.**
+
+* The altimeter rule cannot tell which sensor is wrong. An altimeter fault
+  with a healthy receiver also ends in `INVALID`, after
+  `altimeter_reject_limit` samples, and stays there until the altimeter
+  agrees again (every reset is refused by it), so fsw flies the IMU-loss
+  descent (icd.md section 9.1). Telling a bad altimeter from a bad receiver
+  is fault-isolation work for stage 3.
+* `altimeter_reject_limit` = 20 (200 ms): over the 10 `sil-hover` seeds every
+  altimeter rejection is isolated (the longest run is 1), so 20 leaves a wide
+  margin for wind, turbulence and dispersions, which the precision-landing
+  campaign checks again.
+* The altimeter sees height only. A horizontal-only receiver offset (for
+  example multipath) is confirmed after `confirm_fixes` fixes and the filter
+  reports `NOMINAL` with it for as long as it lasts; with a single receiver
+  nothing in stage 2 detects it, and guidance flies on it.
+* On the ground the altimeter reads below `altimeter.min_range_m`, so its
+  samples are skipped (section 4.3) and it cannot refuse a reset. A receiver
+  offset that persists after touchdown is confirmed from GNSS alone; in
+  flight the vehicle has aborted on `INVALID` by then. An offset already
+  present on the pad is confirmed there, before launch, and `LAUNCH` is
+  accepted (icd.md section 8.1 checks only for `NOMINAL`). With a vertical
+  offset the altimeter refuses once it is in range after lift-off and the
+  filter becomes `INVALID`, about 1.7 s after lift-off for a 20 m offset, so
+  fsw aborts; until then ascent guidance flies on the offset estimate. A
+  horizontal-only offset is never caught.
+
+The reference vector (section 11.1) exercises every detection, a reset
+deferred by a held IMU, a reset refused by the altimeter, a confirmed reset
+after each, and a fix used up while the IMU is held.
+
+### 7.5 Observability
+
+The sensors do not determine every state, and the covariance says so:
+
+* **Yaw and the gyro bias about body z are not observable** in this mission.
+  Yaw enters the measurements only through horizontal specific force
+  (`F[δv, δθ]`) and the GNSS lever arm; in a near-vertical hover the specific
+  force is along body z and the lever-arm terms are below the GNSS noise. The
+  heading is `alignment.initial_yaw_rad` with the 1-sigma
+  `alignment.yaw_sigma_rad`, and `attitude_sigma_rad[2]` stays near that
+  value for the whole flight. Guidance and FDIR MUST NOT gate on
+  `attitude_sigma_rad[2]` or on the yaw estimate's accuracy. hs-sim refuses a
+  scenario that starts on the pad with a yaw different from
+  `alignment.initial_yaw_rad` (more than 1e−9 rad apart), since nothing in
+  flight would correct it.
+* **Tilt and the horizontal accelerometer biases are not separable** while
+  the specific force is along body z: a tilt error `δθ_x` and a bias error
+  `δb_a,y` produce the same horizontal acceleration error. The filter
+  estimates their combination; `attitude_sigma_rad[0..1]` and
+  `accel_bias_est_mps2[0..1]` are individually only as good as the alignment
+  prior, and the tilt is good to about `alignment.tilt_sigma_rad`.
+* Position, velocity, `b_a,z` and the horizontal gyro biases are observable
+  from GNSS and the altimeter.
+
+The flight check (section 11.2) bounds the tilt by RMS and the yaw by
+3 × `yaw_sigma_rad` for this reason.
+
+## 8. Numerics and agreement
+
+### 8.1 Arithmetic
+
+* IEEE-754 binary64 for every quantity, including the IMU samples (the wire
+  carries f64). Constants (`0.5`, `2.0`, `1e−6`, …) are the nearest binary64
+  values.
+* No fused multiply-add contraction: C++ is built with `-ffp-contract=off`
+  (fsw/CMakeLists.txt); Rust does not contract by default; neither may call
+  `mul_add`/`std::fma` in the filter. No `-ffast-math` or equivalent.
+* **Sums.** Every sum over an index (matrix and matrix-vector products, dot
+  products, norms, the alignment sums, `d²`, the `B` of section 6.2) starts
+  at 0.0 and adds the terms in ascending index order, one at a time, without
+  compensation or reordering. A matrix product is
+  `(XY)_ij = Σ_k X_ik·Y_kj`; a product with a transpose reads the other
+  matrix's elements, it does not change the order of the sum. An
+  implementation MAY skip a term that is a structural zero of `F`, `H` or a
+  skew matrix (adding `±0` changes at most the sign of a zero result).
+* Expressions are evaluated as written in this document, left to right, with
+  the grouping shown; a division is a division (`/ c`, `/ n`, `/ L_ii`), never a
+  multiplication by a precomputed reciprocal.
+* **Symmetrization** `sym(M)` builds a **new** matrix with
+  `sym(M)_ij = 0.5 · (M_ij + M_ji)`, every element read from `M`. Updating `M`
+  in place while reading it gives different numbers and is not allowed.
+* `sqrt`, `sin`, `cos` and `atan2` come from the platform's math library.
+  `sqrt` is exact in IEEE-754; the others may differ in the last bit between
+  platforms, which is why agreement is defined by tolerance, not bit equality.
+
+### 8.2 Cholesky and triangular solves
+
+* **Cholesky** of an `m × m` matrix `S`: for `j = 0 … m−1`:
+  `d = S_jj`, then `d ← d − L_jk·L_jk` for `k = 0 … j−1`; if not `d > 0`,
+  fail; `L_jj = √d`; for `i = j+1 … m−1`: `t = S_ij`, then
+  `t ← t − L_ik·L_jk` for `k = 0 … j−1`, and `L_ij = t / L_jj`.
+* **Forward**, `L w = b`: for `i = 0 … m−1`: `t = b_i`, then
+  `t ← t − L_ik·w_k` for `k = 0 … i−1`, and `w_i = t / L_ii`.
+* **Backward**, `Lᵀ x = w`: for `i = m−1 … 0`: `t = w_i`, then
+  `t ← t − L_ki·x_k` for `k = i+1 … m−1`, and `x_i = t / L_ii`.
+
+With positive `R_m` a factorization failure is not expected (it needs a
+covariance that has lost positive definiteness); implementations MUST still
+handle it as a rejection. The reference vector does not exercise it.
+
+### 8.3 Agreement
+
+Two implementations agree on a sensor log if, for every frame, the records
+(section 10.2) have the same `tick`, `met_us`, `nav_status`, `fused_met_us`
+and `counts`, and, with `a` the implementation under test, `b` the reference
+and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
+`b_a` and `b_g` use 9–14):
+
+| Quantity | Condition |
+|---|---|
+| state except `q` | `|a_i − b_i| ≤ 1e−9 · (|b_i| + σ_i)` |
+| `q` | `|a_i − b_i| ≤ 1e−9` per component |
+| covariance | `|a_ij − b_ij| ≤ 1e−9 · √(b_ii b_jj)` |
+
+Before initialization the state and covariance are all zero (section 10.2) and
+compare exactly. A different `nav_status`, `fused_met_us` or count is a
+failure regardless of the numbers: it means a decision differed. Test data
+MUST NOT sit on a decision boundary: every gate `d²`, tilt, range, height,
+speed and stationarity test of the reference vector is at least 1e−6
+(relative) from its limit, which `make_reference_vector.py` checks.
+
+## 9. Configuration
+
+### 9.1 Files
+
+Every value comes from a configuration file. Implementations MUST read the
+files strictly (unknown, missing or mistyped keys are errors) and MUST NOT
+hard-code any value below.
+
+**config/nav.toml** (schema 1): the filter tuning.
+
+| Key | Used in | Default |
+|---|---|---|
+| `nav.schema_version` | | 1 |
+| `alignment.frames` | 7.1 | 100 |
+| `alignment.initial_yaw_rad` | 7.1, 7.5 | 0.0 |
+| `alignment.position_sigma_m` | 7.2 | [0.1, 0.1, 0.05] |
+| `alignment.velocity_sigma_mps` | 7.2 | 0.02 |
+| `alignment.tilt_sigma_rad` | 7.2 | 5e−4 |
+| `alignment.yaw_sigma_rad` | 7.2 | 0.05 |
+| `process.accel_bias_random_walk_mps2_rts` | 3.4 | 1e−5 |
+| `process.gyro_bias_random_walk_radps_rts` | 3.4 | 1e−6 |
+| `fusion.lag_frames` | 4.1 | 7 |
+| `fusion.max_gnss_latency_s` | 4.1 | 0.06 |
+| `fusion.gnss_outage_degraded_s` | 7.3 | 1.0 |
+| `gating.gnss_position_chi2` | 5.1 | 16.266236196238129 |
+| `gating.gnss_velocity_chi2` | 5.2 | 16.266236196238129 |
+| `gating.altimeter_chi2` | 5.3 | 10.827566170662733 |
+| `gating.zupt_chi2` | 5.4 | 16.266236196238129 |
+| `altimeter.min_range_m` | 4.3 | 0.2 |
+| `altimeter.max_tilt_rad` | 5.3 | 0.5235987755982988 |
+| `zupt.window_frames` | 5.4 | 10 |
+| `zupt.max_specific_force_error_mps2` | 5.4 | 0.05 |
+| `zupt.max_rate_radps` | 5.4 | 0.01 |
+| `zupt.max_base_height_m` | 5.4 | 0.2 |
+| `zupt.max_speed_mps` | 5.4 | 0.1 |
+| `zupt.sigma_mps` | 5.4 | 0.01 |
+| `recovery.gnss_reject_limit` | 7.4 | 5 |
+| `recovery.altimeter_reject_limit` | 7.4 | 20 |
+| `recovery.confirm_fixes` | 7.4 | 3 |
+| `recovery.max_imu_hold_frames` | 7.4 | 10 |
+| `recovery.reset_attitude_sigma_rad` | 7.4 | 0.05 |
+
+`alignment.tilt_sigma_rad` is the levelling accuracy with margin: averaging
+100 samples with the accelerometer noise of vehicle.toml levels to about
+1e−4 rad (1-sigma), the accelerometer bias instability over g0 adds 1e−5 rad,
+and 5e−4 rad is about five times their sum.
+
+**config/vehicle.toml**: `environment.g0_mps2`,
+`geometry.com_height_above_base_m`, `sensors.imu.*` (noise densities and bias
+instabilities), `sensors.gnss.position_sigma_m`, `velocity_sigma_mps`,
+`antenna_body_m`, `sensors.altimeter.max_range_m`, `sigma_m`, `mount_body_m`.
+
+**config/site.toml**: the launch pad's `position_m`.
+
+Nothing else: the filter does not use the sensor rates or the GNSS latency
+(measurement times come from the frame, icd.md section 6.2), and no fsw
+tuning.
+
+### 9.2 Checks
+
+Every reader of nav.toml (fsw's `load_nav_config`, the Rust crate
+[`hs-navcfg`](../crates/hs-navcfg/src/lib.rs) used by hs-sim and the replay
+tools, and `hs_nav_ref.validate_nav`) applies all of these at startup and
+refuses to run (exit code 2) if one fails:
+
+1. Every key of section 9.1 is present with the right type (integer keys are
+   TOML integers), and there are no others. `schema_version` is 1.
+2. `alignment.frames` is in [1, 10000]; `|alignment.initial_yaw_rad| ≤ π`.
+3. Every sigma, random walk, gate, `gnss_outage_degraded_s` and the ZUPT
+   thresholds are finite and > 0.
+4. `fusion.lag_frames` is in [1, 64]; `fusion.max_gnss_latency_s` is finite
+   and ≥ 0; and the **latency rule** of section 4.1 holds:
+   `(lag_frames − 1) × 10 000 ≥ us(max_gnss_latency_s)`, in integers.
+5. `altimeter.min_range_m` is finite and ≥ 0; `altimeter.max_tilt_rad` is in
+   (0, π/2).
+6. `zupt.window_frames`, `recovery.gnss_reject_limit`,
+   `recovery.altimeter_reject_limit`, `recovery.confirm_fixes` and
+   `recovery.max_imu_hold_frames` are ≥ 1.
+
+hs-sim additionally checks the scenario against nav.toml (section 4.1: the
+GNSS latency; section 7.5: the initial yaw) and refuses a scenario that does
+not fit.
+
+## 10. Replay files
+
+The cross-check runs both filters on the same recorded sensor stream and
+compares their outputs. Both file formats are implemented in
+[`crates/hs-sensorlog`](../crates/hs-sensorlog/src/lib.rs). All integers and
+floats are big-endian, like the wire format.
+
+### 10.1 Sensor replay log (`.hssens`)
+
+Written by `hs-sim --record-sensors <path>`: every `SensorFrame` packet the sim
+sends, once per frame, exactly the bytes fsw receives (retransmissions are not
+repeated). A 64-byte header, then records.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `HSSNS\0\r\n` |
+| 8 | 2 | format version, 1 |
+| 10 | 2 | `protocol_version` of the packets |
+| 12 | 4 | reserved, 0 |
+| 16 | 8 | `SCHEMA_HASH` of the packets |
+| 24 | 8 | config hash of `vehicle.toml` (icd.md section 11.3) |
+| 32 | 8 | config hash of `site.toml` |
+| 40 | 8 | sim seed |
+| 48 | 4 | `physics_rate_hz` |
+| 52 | 4 | `fsw_rate_divider` |
+| 56 | 8 | config hash of the scenario file |
+
+Each record is a `u16` length followed by that many bytes: one complete
+`SensorFrame` packet (header, payload, CRC). A reader MUST decode each packet
+with the generated codec, reject a record of length 0 or above 1024, and treat
+a truncated last record as the end of the file (the recorder was stopped). A
+reader SHOULD warn if the hashes in the header differ from the configuration
+it was given.
+
+### 10.2 Nav output (`.hsnav`)
+
+Written by each navigation replay tool: one record per `SensorFrame` of the
+input log, in order (ignored frames included, section 4.2). A 64-byte header,
+then fixed-size records.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `HSNAV\0\r\n` |
+| 8 | 2 | format version, 1 |
+| 10 | 2 | implementation: 1 = fsw C++, 2 = Rust, 3 = Python reference, 0 = unspecified |
+| 12 | 4 | reserved, 0 |
+| 16 | 8 | FNV-1a 64 of the whole input sensor-log file (raw bytes) |
+| 24 | 8 | config hash of `vehicle.toml` |
+| 32 | 8 | config hash of `site.toml` |
+| 40 | 8 | config hash of `nav.toml` |
+| 48 | 8 | `SCHEMA_HASH` of the writer |
+| 56 | 8 | reserved, 0 |
+
+Record, 1157 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `tick` (u64) of the frame |
+| 8 | 8 | `met_us` (u64) of the frame |
+| 16 | 1 | `nav_status` (u8, `NavStatus`) |
+| 17 | 8 | `fused_met_us` (u64): `t_f` after this frame; 0 before initialization |
+| 25 | 128 | output state, 16 × f64, section 2 order |
+| 153 | 960 | output covariance, 120 × f64: the upper triangle with the diagonal, by rows (`P_00 … P_0,14, P_11 … P_14,14`) |
+| 1113 | 44 | counts, 11 × u32, section 6.4 order |
+
+Before initialization the state and covariance are all zero. A partial record
+is an error (the tool failed).
+
+### 10.3 Replay tools
+
+Both replay tools take a sensor log and the three configuration files and
+write a nav output file; the comparison tool applies section 8.3 to two nav
+output files and reports the first frame and quantity that differ. They are
+stage-2 deliverables of the navigation work, not part of this baseline.
+
+## 11. Tests
+
+### 11.1 Reference test vector
+
+[`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json)
+is the conformance test for any implementation. It is generated by
+[`tools/nav/make_reference_vector.py`](../tools/nav/make_reference_vector.py)
+from a synthetic 10.5 s scenario and the Python reference filter, and checked by
+`python3 -m unittest discover -s tools/nav` in CI. Its inputs are synthesized
+from an analytic trajectory at 1 kHz with a fixed xorshift noise generator, so
+they regenerate within 1e−12 on any platform; IMU biases and noise are
+applied.
+
+Events, by frame `n` (`met_us = n × T`); "fused" is `L` = 7 frames later:
+
+| Frame | Input | Exercises |
+|---|---|---|
+| 0, 20 | IMU invalid | `UNINITIALIZED` at 0, `ALIGNING` from 1; alignment restarts at 20 and completes at 120 (`NOMINAL`) |
+| 120–200 | on the pad, unknown yaw 0.01 rad | ZUPTs accepted |
+| 140 | one-frame 5 m/s² east IMU spike | the stationary run restarts; the velocity error it leaves makes the ZUPTs fused at 157–207 fail their gate |
+| 130 | altimeter range 150 m | skipped (above `max_range_m`) |
+| 200 | lift-off: constant acceleration and body rate | ZUPT ends (height and speed checks) |
+| 230 | GNSS velocity +1 m/s | velocity rejected (fused at 237) |
+| 250 | altimeter +5 m | rejected (fused at 257) |
+| 280 | GNSS position +15 m east | position rejected (fused at 287) |
+| 300 | altimeter time stamp 80 ms old | `altimeter_late` |
+| 302 | altimeter with frame 301's time stamp | replaces frame 301's sample: `altimeter_late` |
+| 300 (fix) | GNSS fix with 80 ms latency | `gnss_late` at 308 |
+| 310 (fix) | GNSS time stamp 5 ms off the frame grid | `gnss_late` at 315 |
+| 320 (fix) | the same fix delivered at 30 and 50 ms | the first is replaced: `gnss_late` at 325 |
+| 330–490 | tilt manoeuvre beyond 30° (0.8 rad/s about body x, then back) | altimeter skipped while too tilted; a velocity rejection at its start (337) |
+| 350–352 | altimeter dropouts | not new samples: skipped |
+| 350–470 (fixes) | GNSS outage | `DEGRADED` at 441, `NOMINAL` again at 487 |
+| 510, 511 | frames never sent (frame gap) | a 20 ms propagation; the fix measured at 510 has no epoch: `gnss_late` at 515 |
+| after 515 | a copy of frame 514 | ignored (section 4.2) |
+| 530–570 (fixes) | GNSS jump of (15, 0, 0) m | 5 position rejections (537–577) |
+| 574–576 | IMU invalid (3 frames) | held epochs in the buffer at the 5th rejection: `INVALID` at 577 without a reset; the next fix resets (587), confirmed at 617 (`NOMINAL`) |
+| 650–700 (fixes) | GNSS jump of (15, 0, 8) m, altimeter in range | 5 position rejections (657–697) and a reset to the jumped fix at 697 (`INVALID`); the altimeter rejects it in the same epoch, dropping the confirmation; the next (jumped) fix resets again (707) and is refused again; the first good fix resets at 717, confirmed at 747 (`NOMINAL`) |
+| 770–829 | altimeter +8 m, receiver healthy | 20 consecutive rejections (777–796): `INVALID` at 796 without a reset; every reset (797–827) is refused by the altimeter; the reset at 837, after the fault, is confirmed at 867 |
+| 870–881 | IMU invalid | held epochs; `INVALID` at 879 (hold count 10); the fix fused at 887 is used up without a reset (held epoch); reset at 897, confirmed at 927 |
+| 950 on (fixes) | GNSS jump of (15, 0, 8) m to the end | 5 position rejections (957–997), then a reset at every fix (997, 1007, …), each refused by the altimeter: `INVALID` to the end |
+
+Every `NavStatus` value, every counter and every skip path occurs; the final
+counts are `[45, 16, 56, 2, 602, 134, 4, 2, 19, 51, 16]`. The unit tests check
+that each of these paths is exercised.
+
+```json
+{
+  "format": "hoverslam-nav-reference", "version": 1,
+  "spec": "docs/nav.md", "generator": "tools/nav/make_reference_vector.py", "description": "…",
+  "config_hashes": { "vehicle": "0x…", "site": "0x…", "nav": "0x…" },
+  "tolerance": { "state_relative": 1e-9, "quaternion_absolute": 1e-9, "covariance_relative": 1e-9 },
+  "params": { "g0_mps2": 9.80665, "lag_frames": 7, … },
+  "frames": [ { "tick": 0, "met_us": 0, "imu_valid": false,
+                "imu_specific_force_mps2": [x, y, z], "imu_angular_rate_radps": [x, y, z],
+                "gnss_position_m": [...], "gnss_velocity_mps": [...], "gnss_valid": false,
+                "gnss_fix_count": 0, "gnss_time_met_us": 0,
+                "altimeter_range_m": r, "altimeter_valid": true,
+                "altimeter_count": 1, "altimeter_time_met_us": 0 }, … ],
+  "expected": [ { "tick": 0, "met_us": 0, "nav_status": 0, "fused_met_us": 0,
+                  "state": [16 numbers], "counts": [11 numbers],
+                  "covariance": [120 numbers] }, … ]
+}
+```
+
+* `params` holds every value of section 9.1 under the names of
+  `hs_nav_ref.Params`; an implementation's test MUST run with these values,
+  not with the repository's configuration files (which may change later).
+  `config_hashes` records the files they were taken from.
+* `frames` hold the `SensorFrame` fields the filter reads, under their wire
+  names, in arrival order (1049 frames: the gap and the stale copy included).
+  Floats are written with Python's shortest round-trip repr, so they parse to
+  the exact doubles the reference used.
+* `expected` has one record per frame, each with the full covariance.
+* An implementation passes if its output for every frame agrees with
+  `expected` per section 8.3, using `tolerance`.
+
+When the specification changes, regenerate the vector with the script and
+commit it with the change; the unit tests fail if the committed vector no
+longer matches the reference filter or the repository configuration.
+
+### 11.2 Flight check
+
+The reference vector proves that implementations agree; the flight check
+shows that the filter they agree on is right on the real sensor stream. CI's
+`sil-hover` job flies seeds 1–10 of the hover scenario with
+`--record-sensors`, then runs
+[`tools/nav/check_flight.py`](../tools/nav/check_flight.py) on each run: it
+reads the sensor log, runs the reference filter over it and compares the
+output with the simulator truth (`sim/truth.csv`) at every frame from the
+first `NOMINAL` record (the end of alignment) through touchdown to the end
+of the run. Errors are truth minus estimate, in the error-state convention of
+section 2. A run fails if any bound is exceeded:
+
+| Metric | Bound | 10 seeds (worst) |
+|---|---|---|
+| mean NEES of position, velocity and attitude (9 states) | in [2, 18] | 4.4 – 9.4 |
+| fraction of frames with NEES above the 99.9 % chi-square quantile (27.88) | ≤ 1 % | 0 |
+| RMS position error | ≤ 0.25 m | 0.090 m |
+| RMS velocity error | ≤ 0.05 m/s | 0.014 m/s |
+| RMS tilt error (body x, y) | ≤ 2e−3 rad | 4.1e−4 rad |
+| largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.057 rad |
+| frames not `NOMINAL` | 0 | 0 |
+| late measurements (`gnss_late` + `altimeter_late`) | 0 | 0 |
+| altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 |
+| altimeter updates accepted | ≥ 100 | about 3 280 |
+| ZUPTs accepted | ≥ 10 | 318 |
+| GNSS positions accepted / new fixes the filter could fuse (measured after initialization, fused before the log ends) | ≥ 0.95 | 0.997 |
+
+The counter bounds fail a filter that skips a sensor path, which the NEES and
+RMS bounds cannot see on this profile. The campaign also fails if the
+**pooled mean NEES**, the mean of the 10 per-run means, is outside
+[5.5, 13] (7.23 for the 10 seeds). Samples within a run are strongly
+correlated, so the per-run means spread widely (4.4–9.4) and a per-run lower
+bound tight enough to catch a pessimistic covariance would be flaky; the
+pooled mean is not, and it fails a covariance inflated by a too-large `Q` or
+GNSS sigma. The pooled bound applies to campaigns of at least 10 runs.
+
+The NEES bounds test that the covariance is neither optimistic (the upper
+bounds) nor pessimistic (the lower bounds) for the 9 navigation states. The
+flight check does not test the Jacobians: on a hover, the terms of `F` and
+`H` that lever-arm rotation, tilt and the bias couplings excite are below the
+noise, and only the agreement on the reference vector (section 8.3) covers
+them. The report (`nav_check.json`, with the pooled value) is uploaded with
+the SIL artifacts.
+
+## 12. Out of scope
+
+* fsw's response to `nav_status` (refusing `LAUNCH` and `LAND_AT`, the
+  `NAV_INVALID` fault and its descent) is part of the interface, icd.md
+  sections 8.1 and 9.1, not of the filter.
+* The stage-1 cascaded estimator stays in fsw until the stage-2 filter replaces
+  it; until then the navigation fields of `TelemetryState` carry their "not
+  provided" values (icd.md section 7).
+* No magnetometer, no terrain model (the ground is the plane z = 0), no Earth
+  rotation or curvature.

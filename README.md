@@ -41,7 +41,8 @@ flowchart LR
 
 Details: [docs/architecture.md](docs/architecture.md),
 [docs/icd.md](docs/icd.md) (interface control document),
-[docs/messages.md](docs/messages.md) (generated field tables).
+[docs/messages.md](docs/messages.md) (generated field tables),
+[docs/nav.md](docs/nav.md) (stage-2 navigation filter specification).
 
 ## Results
 
@@ -79,6 +80,17 @@ percentiles are upper edges of 1 µs histogram bins. They vary from run to run w
 load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw budget is
 10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
 is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
+
+**Stage-2 navigation filter, on the same 10 flights.** The job also records each
+flight's sensor stream and runs the reference navigation filter
+([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2)
+against the simulator's truth from alignment through touchdown: mean NEES (position,
+velocity, attitude; 9 states) 4.4 to 9.4 (7.23 over the 10 flights), no frame above the
+99.9 % chi-square bound, RMS position error 0.04 to 0.09 m, velocity 0.008 to 0.014 m/s,
+tilt 0.3 to 0.4 mrad, the unobservable yaw within 0.057 rad of truth, and over 99.7 % of
+the altimeter samples and 99.7 % of the GNSS fixes it could fuse accepted. A run outside
+the stated bounds fails CI. Because yaw is unobservable, hs-sim refuses a scenario whose on-pad yaw differs
+from `alignment.initial_yaw_rad` in `config/nav.toml` (docs/nav.md section 7.5).
 
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
 and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover error
@@ -118,11 +130,13 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | [`fsw/`](fsw) | Flight software, C++20, CMake, GoogleTest |
 | [`sim/`](sim) | Vehicle simulator, Rust (`hs-sim`) |
 | [`ground/`](ground) | Ground station, Rust (`hs-ground`), and the web dashboard in `ground/web` |
-| [`interface/`](interface) | `messages.toml` and generated golden vectors |
+| [`interface/`](interface) | `messages.toml`, generated golden vectors, the navigation reference vector |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
 | [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`, Python standard library) |
+| [`tools/nav/`](tools/nav) | Python reference of the navigation filter and its reference vector generator |
+| [`crates/hs-site/`](crates/hs-site), [`crates/hs-sensorlog/`](crates/hs-sensorlog) | Site config reader; sensor replay log and nav output formats |
 | [`crates/hs-msgs/`](crates/hs-msgs) | Generated Rust packet codecs |
-| [`config/`](config) | `vehicle.toml` (shared by sim and fsw), command sequences |
+| [`config/`](config) | `vehicle.toml` (shared by sim and fsw), `site.toml` (landing pads, read by all three), `nav.toml` (navigation filter tuning), command sequences |
 | [`scripts/`](scripts) | Build, test, SIL and demo entry points (used by CI too) |
 | [`docs/`](docs) | Architecture, ICD, message reference, dev setup, demo |
 

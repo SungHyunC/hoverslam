@@ -4,8 +4,8 @@
 //! | Sensor | Model |
 //! |---|---|
 //! | IMU | Truth specific force and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N / sqrt(T)` (noise density `N`, averaging time `T`), a turn-on bias `~ N(0, bias instability)` and a bias random walk. Mounted at the CoM. |
-//! | GNSS | Antenna position and velocity (lever arm included) sampled at `rate_hz`, plus white noise, delivered `latency_s` later. `gnss_fix_count` counts delivered fixes. |
-//! | Altimeter | Slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid beyond `max_range_m` or when the beam points above the horizon. |
+//! | GNSS | Antenna position and velocity (lever arm included) sampled at `rate_hz`, plus white noise, delivered `latency_s` later. `gnss_fix_count` counts delivered fixes; `gnss_time_met_us` is the measurement time of the latest one. |
+//! | Altimeter | Sampled at `rate_hz` on frame ticks: slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid beyond `max_range_m`, when the beam is more than `max_incidence_rad` from vertical, or on a dropout (`dropout_probability`, own stream). Between samples the frame repeats the last one (`altimeter_count` unchanged). |
 //! | Chamber pressure | `p_max × T / T_max` plus white noise. |
 //! | Gimbal resolver | Actual gimbal angles plus white noise. |
 
@@ -117,6 +117,8 @@ impl Imu {
 /// One GNSS fix.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GnssFix {
+    /// Tick at which the fix was measured.
+    pub tick: u64,
     /// Antenna position, world [m].
     pub position: Vec3,
     /// Antenna velocity, world [m/s].
@@ -167,6 +169,7 @@ impl Gnss {
     /// Takes a measurement of the true state at `tick` (call only at epochs).
     pub fn measure(&mut self, tick: u64, s: &State) {
         let fix = GnssFix {
+            tick,
             position: Plant::point_world(s, self.antenna) + noise3(&mut self.rng, self.pos_sigma),
             velocity: Plant::point_velocity(s, self.antenna)
                 + noise3(&mut self.rng, Vec3::new(1.0, 1.0, 1.0) * self.vel_sigma),
@@ -187,44 +190,87 @@ impl Gnss {
     }
 }
 
-/// Slant-range altimeter.
+/// One altimeter sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AltimeterSample {
+    /// Tick at which it was taken.
+    pub tick: u64,
+    /// Measured slant range [m] (`max_range_m` when invalid).
+    pub range: f64,
+    /// A return within range and incidence, no dropout.
+    pub valid: bool,
+}
+
+/// Slant-range laser altimeter, beam along body −z.
 #[derive(Debug, Clone)]
 pub struct Altimeter {
     rng: Rng,
+    dropout_rng: Rng,
     mount: Vec3,
     sigma: f64,
     max_range: f64,
+    min_cos_incidence: f64,
+    dropout_probability: f64,
+    period_ticks: u64,
+    /// Latest sample, if any.
+    pub latest: Option<AltimeterSample>,
+    /// Number of samples taken.
+    pub count: u32,
 }
 
 impl Altimeter {
-    /// Altimeter from the vehicle file.
-    pub fn new(v: &VehicleConfig, p: &SensorParams, seed: u64) -> Self {
+    /// Altimeter from the vehicle file, for a physics rate of `rate_hz` ticks per second.
+    pub fn new(v: &VehicleConfig, p: &SensorParams, seed: u64, rate_hz: u32) -> Self {
         let a = &v.sensors.altimeter;
         Self {
             rng: Rng::new(seed, stream::ALTIMETER),
+            dropout_rng: Rng::new(seed, stream::ALTIMETER_DROPOUT),
             mount: Vec3::from_array(a.mount_body_m),
             sigma: a.sigma_m * p.noise_scale,
             max_range: a.max_range_m,
+            min_cos_incidence: a.max_incidence_rad.cos(),
+            dropout_probability: a.dropout_probability,
+            period_ticks: ((f64::from(rate_hz) / a.rate_hz).round() as u64).max(1),
+            latest: None,
+            count: 0,
         }
     }
 
-    /// True slant range along body −z from the mount to z = 0, if the beam hits the ground.
+    /// True slant range along body −z from the mount to z = 0, if the beam
+    /// hits the ground within the incidence limit.
     pub fn true_range(&self, s: &State) -> Option<f64> {
         let origin = Plant::point_world(s, self.mount);
         let dir_z = -s.q.rotate(Vec3::Z).z;
-        if dir_z >= -1e-9 {
+        if dir_z >= -1e-9 || -dir_z < self.min_cos_incidence {
             return None;
         }
         Some((origin.z / -dir_z).max(0.0))
     }
 
+    /// True if a sample is taken at `tick`.
+    pub fn is_epoch(&self, tick: u64) -> bool {
+        tick % self.period_ticks == 0
+    }
+
     /// Measured (range, valid).
     pub fn sample(&mut self, s: &State) -> (f64, bool) {
         let noise = self.rng.normal(self.sigma);
+        let dropout =
+            self.dropout_probability > 0.0 && self.dropout_rng.uniform() < self.dropout_probability;
         match self.true_range(s) {
-            Some(r) if r <= self.max_range => ((r + noise).max(0.0), true),
+            Some(r) if r <= self.max_range && !dropout => ((r + noise).max(0.0), true),
             Some(_) | None => (self.max_range, false),
         }
+    }
+
+    /// Takes a sample at `tick` if it is a sampling epoch; returns the latest sample.
+    pub fn update(&mut self, tick: u64, s: &State) -> AltimeterSample {
+        if self.is_epoch(tick) || self.latest.is_none() {
+            let (range, valid) = self.sample(s);
+            self.latest = Some(AltimeterSample { tick, range, valid });
+            self.count = self.count.wrapping_add(1);
+        }
+        self.latest.unwrap_or_default()
     }
 }
 
@@ -277,7 +323,7 @@ impl Sensors {
         Self {
             imu: Imu::new(v, p, seed, frame_dt),
             gnss: Gnss::new(v, p, seed, rate_hz),
-            altimeter: Altimeter::new(v, p, seed),
+            altimeter: Altimeter::new(v, p, seed, rate_hz),
             chamber: NoisyChannel::new(
                 seed,
                 stream::CHAMBER_PRESSURE,
@@ -297,7 +343,7 @@ impl Sensors {
     pub fn frame(&mut self, tick: u64, s: &State, thrust_n: f64, gimbal: [f64; 2]) -> SensorFrame {
         self.gnss.deliver(tick);
         let (sf, rate) = self.imu.sample();
-        let (range, alt_valid) = self.altimeter.sample(s);
+        let alt = self.altimeter.update(tick, s);
         let fix = self.gnss.latest.unwrap_or_default();
         let pc_true = if self.max_thrust > 0.0 {
             self.chamber_pressure_max * thrust_n / self.max_thrust
@@ -312,8 +358,15 @@ impl Sensors {
             gnss_velocity_mps: fix.velocity.to_array(),
             gnss_valid: self.gnss.latest.is_some(),
             gnss_fix_count: self.gnss.fix_count,
-            altimeter_range_m: range,
-            altimeter_valid: alt_valid,
+            gnss_time_met_us: if self.gnss.latest.is_some() {
+                crate::met_us(fix.tick)
+            } else {
+                0
+            },
+            altimeter_range_m: alt.range,
+            altimeter_valid: alt.valid,
+            altimeter_count: self.altimeter.count,
+            altimeter_time_met_us: crate::met_us(alt.tick),
             engine_chamber_pressure_pa: self.chamber.sample(pc_true),
             gimbal_angle_meas_rad: [
                 self.resolver.sample(gimbal[0]),

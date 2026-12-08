@@ -9,6 +9,7 @@ use hs_ground::recording::{RecordReader, RecordWriter};
 use hs_ground::replay::{self, Speed};
 use hs_ground::station::{self, CoreConfig, StationMode};
 use hs_ground::telemetry::{Processor, Source, Update};
+use hs_msgs::Message;
 
 fn temp_path(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -28,7 +29,7 @@ fn make_recording(path: &std::path::Path) -> u64 {
     for cycle in 0..3000u64 {
         let rx = Duration::from_micros(cycle * 10_000 + 1_500);
         for mut p in v.step() {
-            let corrupt = cycle == 700 && p.len() == 124;
+            let corrupt = cycle == 700 && p.len() == hs_msgs::TelemetryState::PACKET_SIZE;
             if corrupt {
                 p[30] ^= 0x40;
             } else if (1500..1650).contains(&cycle) || rng.unit() < 0.02 {
@@ -171,7 +172,7 @@ fn csv_export_has_every_packet() {
     let state = std::fs::read_to_string(dir.join("state.csv")).unwrap();
     let mut lines = state.lines();
     let header_cols = lines.next().unwrap().split(',').count();
-    assert_eq!(header_cols, 33);
+    assert_eq!(header_cols, 67);
     for l in lines {
         assert_eq!(l.split(',').count(), header_cols, "{l}");
     }
@@ -189,7 +190,7 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let info = TelemetryEvent {
         event_id: 1,
         kind: EventKind::Info.into(),
-        code: Open::Unknown(10),
+        code: Open::Unknown(12),
         value: 0.5,
         ..Default::default()
     };
@@ -228,9 +229,9 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
     let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
     let (code, mode_to, opcode) = (col("code"), col("mode_to"), col("cmd_opcode"));
-    assert_eq!(rows[1][code], "UNKNOWN(10)");
+    assert_eq!(rows[1][code], "UNKNOWN(12)");
     assert_eq!((rows[1][mode_to], rows[1][opcode]), ("", ""));
-    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(10) (value 0.500)");
+    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(12) (value 0.500)");
     assert_eq!((rows[2][code], rows[2][mode_to]), ("", "ARMED"));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();

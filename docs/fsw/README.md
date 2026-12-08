@@ -116,7 +116,7 @@ version) reports nothing with `fsw/.clang-tidy`.
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
 | Control | `controllers.hpp` | Horizontal PD, vertical PID with feedforward, attitude PD to gimbal. |
 | FDIR | `fault_monitor.hpp` | Persistence-filtered faults and the abort decision. |
-| Config | `config.hpp` | Strict loaders for `config/vehicle.toml` and `fsw/config/fsw.toml`. |
+| Config | `config.hpp` | Strict loaders for `config/vehicle.toml`, `config/site.toml` and `fsw/config/fsw.toml`. |
 
 ### Real-time rules
 
@@ -182,7 +182,24 @@ INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
 1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
 not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
-(critical).
+(critical), 10 DIVERT_ABANDONED (stage 2, not sent yet).
+
+### Stage-2 interface stubs
+
+Protocol 3 adds `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes and the navigation and
+guidance telemetry (ICD §7–§9). Until the stage-2 filter ([docs/nav.md](../nav.md)) and
+divert guidance land, fsw:
+
+* validates `LAND_AT` (`pad_id` ≥ 1, other arguments 0, mode ASCENT or HOVER) and then nacks
+  it `NOT_IMPLEMENTED`; the climb or hover and its timer carry on. `pad_id` on any other
+  opcode is `BAD_ARGUMENT`. Sequence files accept `opcode = "LAND_AT"` with `pad_id`.
+* never enters DIVERT or TERMINAL_DESCENT, but handles them everywhere a mode is switched on
+  (airborne, ABORT accepted, abort faults, touchdown from TERMINAL_DESCENT, propellant-low
+  descent from DIVERT), falling back to the vertical-descent guidance.
+* reports `nav_status` (UNINITIALIZED in BOOT, then NOMINAL, DEGRADED in the IMU-loss mode),
+  zero sigmas, biases and counters (not provided by the stage-1 estimator), guidance status
+  NONE, no target pad and no plan; it sends no `GuidancePlan`.
+* is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
 
 ### Touchdown assessment
 
@@ -304,6 +321,8 @@ sample dropouts every second.
 
 * `config/vehicle.toml` (shared with the sim): read strictly. Every key is required, and
   unknown keys, wrong types and out-of-range values are rejected with the dotted key name.
+* `config/site.toml` (shared with the sim and ground): the landing pads, read strictly with
+  the checks of ICD §11.2. Stage 2 loads and prints it; guidance will use it for `LAND_AT`.
 * `fsw/config/fsw.toml`: gains, guidance profile, touchdown and fault thresholds, and
   executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
   this file, and a test keeps the two in sync.
@@ -322,7 +341,9 @@ cargo run --release -p hs-sim -- --pacing afap
 fsw/tests/sil_smoke.sh $B/hs-fsw $B/tests/hs-fsw-fake-sim . 47100 --noise
 ```
 
-`hs-fsw --help` lists the options: `--vehicle`, `--config`, `--sequence`, `--port-base`,
+`hs-fsw --help` lists the options: `--vehicle`, `--site` (default: `site.toml` next to the
+vehicle file), `--nav` (default: `nav.toml` next to the vehicle file; checked at startup,
+docs/nav.md section 9.2, though the stage-2 filter does not fly yet), `--config`, `--sequence`, `--port-base`,
 `--handshake-timeout`, `--dry-run`, `--version`. Exit codes follow ICD §6.6. On exit,
 hs-fsw prints a summary with the final mode, the timing percentiles and the link counters.
 

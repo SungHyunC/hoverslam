@@ -28,6 +28,7 @@ constexpr std::array kOpcodes{
     OpcodeName{.name = "DISARM", .opcode = msgs::CommandOpcode::kDisarm},
     OpcodeName{.name = "LAUNCH", .opcode = msgs::CommandOpcode::kLaunch},
     OpcodeName{.name = "ABORT", .opcode = msgs::CommandOpcode::kAbort},
+    OpcodeName{.name = "LAND_AT", .opcode = msgs::CommandOpcode::kLandAt},
 };
 
 std::optional<msgs::CommandOpcode> parse_opcode(std::string_view name) {
@@ -44,7 +45,7 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
   for (const auto& [key, value] : table) {
     const std::string_view k = key.str();
     if (k != "met_us" && k != "cmd_seq" && k != "opcode" && k != "target_altitude_m" &&
-        k != "hover_duration_s") {
+        k != "hover_duration_s" && k != "pad_id") {
       return "unknown key '" + std::string(k) + "'";
     }
   }
@@ -60,7 +61,7 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
   const std::optional<msgs::CommandOpcode> opcode =
       name.has_value() ? parse_opcode(*name) : std::nullopt;
   if (!opcode.has_value()) {
-    return std::string("'opcode' must be one of NOOP, ARM, DISARM, LAUNCH, ABORT");
+    return std::string("'opcode' must be one of NOOP, ARM, DISARM, LAUNCH, ABORT, LAND_AT");
   }
   msgs::Command cmd{};
   cmd.cmd_seq = static_cast<std::uint32_t>(*seq);
@@ -78,6 +79,13 @@ std::optional<std::string> read_entry(const toml::table& table, SequenceEntry& o
       return std::string("'hover_duration_s' must be a number");
     }
     cmd.hover_duration_s = static_cast<float>(*v);
+  }
+  if (const toml::node* pad = table.get("pad_id"); pad != nullptr) {
+    const std::optional<std::int64_t> v = pad->value_exact<std::int64_t>();
+    if (!v.has_value() || *v < 0 || *v > UINT8_MAX) {
+      return std::string("'pad_id' must be an integer in [0, 255]");
+    }
+    cmd.pad_id = static_cast<std::uint8_t>(*v);
   }
   if (cmd.opcode == msgs::CommandOpcode::kLaunch &&
       (table.get("target_altitude_m") == nullptr || table.get("hover_duration_s") == nullptr)) {

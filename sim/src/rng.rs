@@ -23,6 +23,9 @@ pub mod stream {
     pub const CHAMBER_PRESSURE: u64 = 5;
     /// Gimbal resolver noise.
     pub const GIMBAL_RESOLVER: u64 = 6;
+    /// Altimeter dropouts (separate from its noise, so a dropout probability of
+    /// 0 leaves every other draw unchanged).
+    pub const ALTIMETER_DROPOUT: u64 = 7;
 }
 
 /// SplitMix64 step, used to expand a seed into generator state.

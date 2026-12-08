@@ -14,6 +14,8 @@ export const MODE_COLORS: Record<FlightMode, string> = {
   DESCENT: "#b48cff",
   LANDED: "#8b98a5",
   ABORT: "#f85149",
+  DIVERT: "#39c5cf",
+  TERMINAL_DESCENT: "#db61a2",
 };
 
 /** Color for a mode the dashboard does not know (striped in the timeline). */

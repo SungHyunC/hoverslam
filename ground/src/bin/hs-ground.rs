@@ -36,6 +36,12 @@ struct Cli {
     /// (default: the config/vehicle.toml this binary was built with).
     #[arg(long, global = true)]
     vehicle_config: Option<PathBuf>,
+    /// Site file with the landing pads (docs/icd.md, section 11)
+    /// (default: config/site.toml in the working directory if it exists, so
+    /// the map follows a site edit like fsw and hs-sim do; otherwise the copy
+    /// this binary was built with).
+    #[arg(long, global = true)]
+    site_config: Option<PathBuf>,
     #[command(subcommand)]
     mode: Mode,
 }
@@ -83,7 +89,7 @@ enum Mode {
     ///
     /// Exit code: 0 acked, 3 nacked, 4 timed out, 2 refused before uplink.
     Cmd {
-        /// NOOP, ARM, DISARM, LAUNCH or ABORT.
+        /// NOOP, ARM, DISARM, LAUNCH, ABORT or LAND_AT.
         #[arg(value_parser = parse_opcode_arg)]
         opcode: CommandOpcode,
         /// LAUNCH: hover altitude in m (1..50).
@@ -92,6 +98,9 @@ enum Mode {
         /// LAUNCH: hover duration in s (0..60).
         #[arg(long, default_value_t = 10.0)]
         hover_duration: f32,
+        /// LAND_AT: id of the target pad in the site file (1..255).
+        #[arg(long, default_value_t = 0)]
+        pad: u8,
         /// Station host (the dashboard port comes from --port-base).
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -176,6 +185,28 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `config/site.toml` of the working directory if present, warning when it
+/// differs from the built-in copy; the built-in copy otherwise.
+fn default_site() -> anyhow::Result<hs_site::SiteConfig> {
+    let path = std::path::Path::new(DEFAULT_SITE_PATH);
+    let builtin = hs_site::SiteConfig::baseline();
+    if !path.exists() {
+        tracing::info!("no {DEFAULT_SITE_PATH} here: using the built-in site file");
+        return Ok(builtin);
+    }
+    let site = hs_site::SiteConfig::load(path)?;
+    if site != builtin {
+        tracing::warn!(
+            "{DEFAULT_SITE_PATH} differs from the site file this hs-ground was built with; \
+             using {DEFAULT_SITE_PATH} (pass --site-config to choose explicitly)"
+        );
+    }
+    Ok(site)
+}
+
+/// Site file read by default, relative to the working directory.
+const DEFAULT_SITE_PATH: &str = "config/site.toml";
+
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let Some(ports) = Ports::from_base(cli.port_base) else {
         bail!("--port-base {} too high", cli.port_base);
@@ -184,6 +215,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(p) => VehicleConfig::load(p)?,
         None => VehicleConfig::builtin(),
     };
+    let site = match &cli.site_config {
+        Some(p) => hs_site::SiteConfig::load(p)?,
+        None => default_site()?,
+    };
+    let pads: Vec<String> = site
+        .pads
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} at E {} N {} (zone {} m)",
+                p.id, p.name, p.position_m[0], p.position_m[1], p.landing_zone_radius_m
+            )
+        })
+        .collect();
+    tracing::info!(
+        "site {}: launch pad {}; pads {}",
+        site.site.name,
+        site.site.launch_pad_id,
+        pads.join(", ")
+    );
     match cli.mode {
         Mode::Live { rec, web } => live(ports, rec, web, vehicle).await,
         Mode::Record { out, duration } => record(ports, &out, secs(duration)?, vehicle).await,
@@ -201,13 +252,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let records = reader.read_all()?;
             let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
-                "{}: {} states, {} events, {} truth, {} uplink, {} rejected, \
+                "{}: {} states, {} events, {} truth, {} uplink, {} plans, {} rejected, \
                  {} unknown enum values -> {}",
                 file.display(),
                 s.states,
                 s.events,
                 s.truths,
                 s.uplinks,
+                s.plans,
                 s.rejected,
                 s.unknown_enum_values,
                 out_dir.display()
@@ -218,10 +270,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             opcode,
             target_altitude,
             hover_duration,
+            pad,
             host,
         } => {
             let req = if opcode == CommandOpcode::Launch {
                 CommandRequest::launch(target_altitude, hover_duration)
+            } else if opcode == CommandOpcode::LandAt {
+                CommandRequest::land_at(pad)
             } else {
                 CommandRequest::simple(opcode)
             };
@@ -449,6 +504,7 @@ async fn send_command(host: &str, port: u16, req: CommandRequest) -> anyhow::Res
         "opcode": req.opcode.name(),
         "target_altitude_m": req.target_altitude_m,
         "hover_duration_s": req.hover_duration_s,
+        "pad_id": req.pad_id,
     });
     ws.send(WsMessage::text(msg.to_string())).await?;
     let mut cmd_seq: Option<u64> = None;

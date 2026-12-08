@@ -136,6 +136,17 @@ impl Default for Initial {
     }
 }
 
+/// Heading of the initial attitude [rad]: the yaw of its
+/// yaw-pitch-roll (z-y-x) decomposition, `atan2(R21, R11)`, in (-pi, pi]
+/// (docs/nav.md section 1).
+pub fn initial_yaw_rad(init: &Initial) -> f64 {
+    let q = crate::math::Quat::from_rotation_vector(crate::math::Vec3::from_array(
+        init.attitude_rotvec_rad,
+    ));
+    let x = q.rotate(crate::math::Vec3::new(1.0, 0.0, 0.0));
+    x.y.atan2(x.x)
+}
+
 /// `[wind]`: steady wind plus first-order Gauss-Markov gusts per axis.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -493,6 +504,25 @@ mod tests {
         assert!(s.initial.on_pad);
         assert_eq!(s.output.truth_log_hz, 100);
         assert_eq!(s.duration_ticks(), 5000);
+    }
+
+    #[test]
+    fn initial_yaw_is_the_zyx_heading() {
+        let mut init = Initial::default();
+        assert_eq!(initial_yaw_rad(&init), 0.0);
+        init.attitude_rotvec_rad = [0.0, 0.0, 0.7];
+        assert!((initial_yaw_rad(&init) - 0.7).abs() < 1e-15);
+        // A pure tilt has no heading.
+        init.attitude_rotvec_rad = [0.05, -0.03, 0.0];
+        assert!(initial_yaw_rad(&init).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bundled_scenarios_fit_the_nav_filter() {
+        let nav = hs_navcfg::NavConfig::baseline();
+        let s = Scenario::hover();
+        assert!(s.sensors.gnss.latency_s <= nav.fusion.max_gnss_latency_s);
+        assert_eq!(initial_yaw_rad(&s.initial), nav.alignment.initial_yaw_rad);
     }
 
     #[test]

@@ -255,16 +255,15 @@ impl Simulation {
             gimbal: self.engine.gimbal,
             wind: self.wind.velocity(),
         };
-        self.state = self.plant.rk4_step(&self.state, &self.inputs, DT);
+        let (next, imu) = self.plant.rk4_step_imu(&self.state, &self.inputs, DT);
+        self.state = next;
         self.tick += 1;
 
         // Post-step bookkeeping on the new state (inputs of the step held).
         self.loads = self.plant.loads(&self.state, &self.inputs);
-        let sf = self
-            .state
-            .q
-            .rotate_inv(self.loads.force_world / self.state.mass);
-        self.sensors.imu.accumulate(sf, self.state.omega);
+        // The IMU sees the step's mean, not the end-of-step value, so a
+        // frame's sample is the exact mean over its 10 ms (ICD §6.2).
+        self.sensors.imu.accumulate(imu.specific_force, imu.rate);
         if self.sensors.gnss.is_epoch(self.tick) {
             self.sensors.gnss.measure(self.tick, &self.state);
         }

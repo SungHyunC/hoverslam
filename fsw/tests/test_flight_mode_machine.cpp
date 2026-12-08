@@ -25,6 +25,9 @@ msgs::Command cmd(CommandOpcode op) {
     c.target_altitude_m = 20.0F;
     c.hover_duration_s = 10.0F;
   }
+  if (op == CommandOpcode::kLandAt) {
+    c.pad_id = 2;
+  }
   return c;
 }
 
@@ -223,24 +226,25 @@ TEST_F(ModeMachineTest, ZeroHoverDurationDescendsImmediately) {
 }
 
 /// Every (mode, opcode) pair: accepted exactly where docs/icd.md section 8.1 allows it,
-/// otherwise rejected with INVALID_IN_MODE and no state change or event.
+/// otherwise rejected with INVALID_IN_MODE and no state change or event. LAND_AT is valid in
+/// ASCENT and HOVER but NACKed NOT_IMPLEMENTED there until stage-2 guidance exists.
 TEST_F(ModeMachineTest, CommandMatrix) {
   struct Row {
     FlightMode mode;
-    std::array<bool, 5> allowed;  // NOOP, ARM, DISARM, LAUNCH, ABORT
+    std::array<bool, 6> allowed;  // NOOP, ARM, DISARM, LAUNCH, ABORT, LAND_AT
   };
   const std::array<Row, 7> rows{{
-      {FlightMode::kIdle, {true, true, false, false, false}},
-      {FlightMode::kArmed, {true, false, true, true, false}},
-      {FlightMode::kAscent, {true, false, false, false, true}},
-      {FlightMode::kHover, {true, false, false, false, true}},
-      {FlightMode::kDescent, {true, false, false, false, true}},
-      {FlightMode::kLanded, {true, false, false, false, false}},
-      {FlightMode::kAbort, {true, false, false, false, false}},
+      {FlightMode::kIdle, {true, true, false, false, false, false}},
+      {FlightMode::kArmed, {true, false, true, true, false, false}},
+      {FlightMode::kAscent, {true, false, false, false, true, true}},
+      {FlightMode::kHover, {true, false, false, false, true, true}},
+      {FlightMode::kDescent, {true, false, false, false, true, false}},
+      {FlightMode::kLanded, {true, false, false, false, false, false}},
+      {FlightMode::kAbort, {true, false, false, false, false, false}},
   }};
-  const std::array<CommandOpcode, 5> ops{CommandOpcode::kNoop, CommandOpcode::kArm,
+  const std::array<CommandOpcode, 6> ops{CommandOpcode::kNoop,   CommandOpcode::kArm,
                                          CommandOpcode::kDisarm, CommandOpcode::kLaunch,
-                                         CommandOpcode::kAbort};
+                                         CommandOpcode::kAbort,  CommandOpcode::kLandAt};
   for (const Row& row : rows) {
     for (std::size_t i = 0; i < ops.size(); ++i) {
       m = FlightModeMachine{ModeTimings{}};
@@ -248,7 +252,11 @@ TEST_F(ModeMachineTest, CommandMatrix) {
       ASSERT_EQ(m.mode(), row.mode);
       const NackReason r = exec(ops[i]);
       const char* what = msgs::to_string(ops[i]).data();
-      if (row.allowed[i]) {
+      if (row.allowed[i] && ops[i] == CommandOpcode::kLandAt) {
+        EXPECT_EQ(r, NackReason::kNotImplemented) << msgs::to_string(row.mode);
+        EXPECT_EQ(m.mode(), row.mode);
+        EXPECT_TRUE(events.empty());
+      } else if (row.allowed[i]) {
         EXPECT_EQ(r, NackReason::kNone) << msgs::to_string(row.mode) << " " << what;
       } else {
         EXPECT_EQ(r, NackReason::kInvalidInMode) << msgs::to_string(row.mode) << " " << what;
@@ -269,6 +277,8 @@ TEST(ModeMachine, AirborneModes) {
   EXPECT_TRUE(FlightModeMachine::is_airborne(FlightMode::kHover));
   EXPECT_TRUE(FlightModeMachine::is_airborne(FlightMode::kDescent));
   EXPECT_TRUE(FlightModeMachine::is_airborne(FlightMode::kAbort));
+  EXPECT_TRUE(FlightModeMachine::is_airborne(FlightMode::kDivert));
+  EXPECT_TRUE(FlightModeMachine::is_airborne(FlightMode::kTerminalDescent));
   EXPECT_FALSE(FlightModeMachine::is_airborne(FlightMode::kIdle));
   EXPECT_FALSE(FlightModeMachine::is_airborne(FlightMode::kArmed));
   EXPECT_FALSE(FlightModeMachine::is_airborne(FlightMode::kLanded));

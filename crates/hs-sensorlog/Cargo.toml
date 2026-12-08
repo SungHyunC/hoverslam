@@ -1,0 +1,14 @@
+[package]
+name = "hs-sensorlog"
+description = "Sensor replay log and nav output file formats (docs/nav.md section 10), and the config file hash"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hs-msgs.workspace = true
+
+[lints]
+workspace = true

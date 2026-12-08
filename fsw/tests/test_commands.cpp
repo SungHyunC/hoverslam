@@ -96,6 +96,26 @@ TEST(CommandArguments, LaunchRanges) {
             NackReason::kBadArgument);
 }
 
+TEST(CommandArguments, LandAtNamesAPadAndNothingElse) {
+  msgs::Command c = make(1, CommandOpcode::kLandAt);
+  EXPECT_EQ(validate_arguments(c), NackReason::kBadArgument) << "pad 0 is no pad";
+  c.pad_id = 2;
+  EXPECT_EQ(validate_arguments(c), NackReason::kNone);
+  c.pad_id = 255;
+  EXPECT_EQ(validate_arguments(c), NackReason::kNone) << "existence is the mode machine's job";
+  c.target_altitude_m = 5.0F;
+  EXPECT_EQ(validate_arguments(c), NackReason::kBadArgument);
+  for (const auto op : {CommandOpcode::kNoop, CommandOpcode::kArm, CommandOpcode::kDisarm,
+                        CommandOpcode::kAbort}) {
+    msgs::Command other = make(1, op);
+    other.pad_id = 1;
+    EXPECT_EQ(validate_arguments(other), NackReason::kBadArgument) << msgs::to_string(op);
+  }
+  msgs::Command launch = make(1, CommandOpcode::kLaunch, 20.0F, 10.0F);
+  launch.pad_id = 2;
+  EXPECT_EQ(validate_arguments(launch), NackReason::kBadArgument);
+}
+
 TEST(CommandArguments, UnusedArgumentsMustBeZero) {
   for (const auto op :
        {CommandOpcode::kNoop, CommandOpcode::kArm, CommandOpcode::kDisarm, CommandOpcode::kAbort}) {
@@ -262,6 +282,18 @@ TEST(CommandSequence, CursorReleasesEntriesByMet) {
   EXPECT_EQ(cursor.remaining(), 0U);
 }
 
+TEST(CommandSequence, LandAtTakesAPadId) {
+  std::vector<SequenceEntry> s;
+  const auto error = load_command_sequence(
+      write_temp("land_at", "[[command]]\nmet_us = 5\ncmd_seq = 1\nopcode = \"LAND_AT\"\n"
+                            "pad_id = 2\n"),
+      s);
+  ASSERT_FALSE(error.has_value()) << *error;
+  ASSERT_EQ(s.size(), 1U);
+  EXPECT_EQ(s[0].command.opcode, CommandOpcode::kLandAt);
+  EXPECT_EQ(s[0].command.pad_id, 2);
+}
+
 TEST(CommandSequence, EmptyFileIsValid) {
   std::vector<SequenceEntry> s{SequenceEntry{}};
   EXPECT_FALSE(load_command_sequence(write_temp("empty.toml", "# nothing\n"), s).has_value());
@@ -293,6 +325,13 @@ TEST(CommandSequence, RejectsInvalidFiles) {
        "hover_duration_s = 1.0\n",
        "out of range"},
       {"key", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"ARM\"\nwhen = 3\n", "unknown key"},
+      {"pad_type", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"LAND_AT\"\npad_id = 2.5\n",
+       "pad_id"},
+      {"pad_range", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"LAND_AT\"\npad_id = 256\n",
+       "pad_id"},
+      {"pad_missing", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"LAND_AT\"\n", "arguments"},
+      {"pad_on_arm", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"ARM\"\npad_id = 1\n",
+       "arguments"},
       {"top", "[settings]\nx = 1\n", "unknown top-level key"},
       {"met", "[[command]]\nmet_us = -1\ncmd_seq = 1\nopcode = \"ARM\"\n", "met_us"},
       {"syntax", "[[command]\n", "line"},

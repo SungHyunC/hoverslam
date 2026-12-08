@@ -1,0 +1,30 @@
+# hoverslam test site: the landing pads, shared by sim/, fsw/ and ground/.
+#
+# World frame (docs/icd.md section 1): ENU, x east, y north, z up, origin at the
+# center of the launch pad, on a flat ground plane z = 0.
+#
+# Readers: hs-sim (Rust, crates/hs-site), hs-ground (Rust, crates/hs-site) and
+# hs-fsw (C++, toml++). All three reject unknown or missing keys and apply the
+# same checks (docs/icd.md section 11), so they can never silently disagree on
+# where a pad is. The FNV-1a 64 hash of this file (section 11.3) goes into
+# every sensor replay log.
+
+[site]
+name = "range-a"
+schema_version = 1                  # [-] bump when keys are added, renamed or removed
+launch_pad_id = 1                   # [-] the pad the vehicle starts on; must be at the origin
+
+# One [[pad]] per landing pad. `id` is what LAND_AT names (Command.pad_id) and
+# what TelemetryState.target_pad_id and GuidancePlan.target_pad_id report.
+
+[[pad]]
+id = 1                              # [-] 1..255, unique; 0 means "no pad" on the wire
+name = "LP-1"                       # launch pad
+position_m = [0.0, 0.0, 0.0]        # [m] ENU position of the pad center (the origin)
+landing_zone_radius_m = 3.0         # [m] touchdown within this horizontal distance of the center lands on the pad
+
+[[pad]]
+id = 2
+name = "TP-1"                       # stage-2 target pad, 50 m from the launch pad
+position_m = [40.0, 30.0, 0.0]      # [m]
+landing_zone_radius_m = 3.0         # [m]

@@ -19,13 +19,13 @@ use serde::Serialize;
 use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
 use crate::seq::{SeqStats, SequenceTracker};
 use crate::vehicle::VehicleConfig;
-use crate::view::{describe_event, EventView, StateView, TruthView, UplinkView};
+use crate::view::{describe_event, EventView, PlanView, StateView, TruthView, UplinkView};
 
 /// Which socket a datagram came from (or went to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`.
+    /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`, `GuidancePlan`.
     Telemetry,
     /// sim truth port (+110): `TruthState`.
     Truth,
@@ -59,6 +59,7 @@ impl Source {
             (self, p),
             (Self::Telemetry, AnyPacket::TelemetryState(_))
                 | (Self::Telemetry, AnyPacket::TelemetryEvent(_))
+                | (Self::Telemetry, AnyPacket::GuidancePlan(_))
                 | (Self::Truth, AnyPacket::TruthState(_))
                 | (Self::Uplink, AnyPacket::Command(_))
         )
@@ -173,6 +174,8 @@ pub enum Update {
     Event(EventView),
     /// Decoded `TruthState`.
     Truth(TruthView),
+    /// Decoded `GuidancePlan`.
+    Plan(PlanView),
     /// Uplinked `Command` (from a recording).
     Uplink(UplinkView),
     /// Link state change.
@@ -212,6 +215,7 @@ pub struct Processor {
     last_event_id: Option<u32>,
     events_lost: u64,
     events_dropped_onboard: u16,
+    last_plan_id: Option<u32>,
     vehicle: VehicleConfig,
 }
 
@@ -242,6 +246,7 @@ impl Processor {
             last_event_id: None,
             events_lost: 0,
             events_dropped_onboard: 0,
+            last_plan_id: None,
         }
     }
 
@@ -342,6 +347,29 @@ impl Processor {
             }
             AnyPacket::TruthState(t) => {
                 out.push(Update::Truth(TruthView::new(&t, &meta, rx, &self.vehicle)));
+                Some(Decoded::Other)
+            }
+            AnyPacket::GuidancePlan(p) => {
+                let view = PlanView::new(&p, &meta, rx);
+                if self.last_plan_id != Some(p.plan_id) {
+                    self.last_plan_id = Some(p.plan_id);
+                    let (tgo, end) = view
+                        .points
+                        .last()
+                        .map_or((0.0, [0.0; 3]), |q| (q.t_s, q.position_m));
+                    tracing::info!(
+                        "guidance plan #{} to pad {} ({}): {} points, touchdown at \
+                         E {:.2} N {:.2} m after {:.2} s",
+                        p.plan_id,
+                        p.target_pad_id,
+                        p.status,
+                        view.points.len(),
+                        end[0],
+                        end[1],
+                        tgo
+                    );
+                }
+                out.push(Update::Plan(view));
                 Some(Decoded::Other)
             }
             AnyPacket::Command(c) => {
@@ -458,6 +486,73 @@ mod tests {
     }
 
     #[test]
+    fn guidance_plan_and_nav_fields_are_shown() {
+        use hs_msgs::{GuidancePlan, GuidanceStatus, NavStatus};
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        let mut plan = GuidancePlan {
+            plan_id: 7,
+            target_pad_id: 2,
+            status: GuidanceStatus::Solved.into(),
+            plan_met_us: 12_500_000,
+            point_count: 3,
+            ..Default::default()
+        };
+        for i in 0..3 {
+            plan.time_s[i] = 5.0 * i as f32;
+            plan.position_e_m[i] = 20.0 * i as f32;
+            plan.position_n_m[i] = 15.0 * i as f32;
+            plan.position_u_m[i] = 23.0 - 10.0 * i as f32;
+        }
+        plan.time_s[5] = 99.0; // beyond point_count: ignored
+        let meta = PacketMeta::default();
+        p.ingest(Source::Telemetry, ms(0), &plan.encode(&meta), &mut out)
+            .unwrap();
+        let Some(Update::Plan(v)) = out.last() else {
+            panic!("no plan update: {out:?}");
+        };
+        assert_eq!(
+            (v.plan_id, v.target_pad_id, v.status.as_str()),
+            (7, 2, "SOLVED")
+        );
+        assert_eq!(v.plan_met_s, 12.5);
+        assert_eq!(v.points.len(), 3);
+        assert_eq!(v.points[2].t_s, 10.0);
+        assert_eq!(v.points[2].position_m, [40.0, 30.0, 3.0]);
+        // Only fsw's downlink port carries plans.
+        assert!(p
+            .ingest(Source::Truth, ms(1), &plan.encode(&meta), &mut out)
+            .is_none());
+
+        let s = TelemetryState {
+            nav_status: NavStatus::Nominal.into(),
+            position_sigma_m: [0.1, 0.2, 0.3],
+            gnss_pos_accepted: 40,
+            gnss_pos_rejected: 1,
+            target_pad_id: 2,
+            guidance_status: GuidanceStatus::Suboptimal.into(),
+            guidance_plan_id: 7,
+            time_to_go_s: 9.5,
+            predicted_touchdown_valid: true,
+            predicted_touchdown_m: [40.1, 29.8],
+            ..Default::default()
+        };
+        p.ingest(Source::Telemetry, ms(2), &s.encode(&meta), &mut out)
+            .unwrap();
+        let Some(Update::State(v)) = out.last() else {
+            panic!("no state update");
+        };
+        assert_eq!(v.nav.status, "NOMINAL");
+        assert_eq!(v.nav.position_sigma_m, [0.1, 0.2, 0.3]);
+        assert_eq!(v.nav.gnss_pos, [40, 1]);
+        assert_eq!(v.guidance.status, "SUBOPTIMAL");
+        assert_eq!(v.guidance.predicted_touchdown_m, Some([40.1, 29.8]));
+        let json = serde_json::to_value(v).unwrap();
+        assert_eq!(json["guidance"]["target_pad_id"], 2);
+        assert_eq!(json["nav"]["status"], "NOMINAL");
+    }
+
+    #[test]
     fn wrong_port_is_rejected() {
         let mut p = Processor::default();
         let mut out = Vec::new();
@@ -563,7 +658,7 @@ mod tests {
         let e = TelemetryEvent {
             event_id: 1,
             kind: EventKind::Info.into(),
-            code: Open::Unknown(10),
+            code: Open::Unknown(12),
             ..Default::default()
         };
         let s = TelemetryState {
@@ -597,7 +692,7 @@ mod tests {
         assert_eq!(
             views,
             [
-                Some("UNKNOWN(10)".to_owned()),
+                Some("UNKNOWN(12)".to_owned()),
                 Some("UNKNOWN(200)".to_owned())
             ]
         );

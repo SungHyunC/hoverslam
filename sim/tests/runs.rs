@@ -26,6 +26,7 @@ fn run_to_csv(
             truth_log: Some(&mut csv),
             truth_udp: None,
             stop: None,
+            sensor_log: None,
         },
     );
     (out, csv)

@@ -3,6 +3,7 @@
 //! ```text
 //! hs-sim --scenario sim/scenarios/hover.toml --seed 7 --standalone      # no fsw
 //! hs-sim --scenario sim/scenarios/hover.toml --pacing afap               # with hs-fsw
+//! hs-sim --pacing afap --record-sensors out/run.hssens                   # plus a sensor replay log
 //! ```
 //!
 //! Exit codes follow docs/icd.md section 6.6.
@@ -17,10 +18,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
+use hs_sensorlog::{config_hash, SensorLogHeader, SensorLogWriter};
 use hs_sim::config::VehicleConfig;
 use hs_sim::control::{BuiltinController, FlightComputer, ScriptedProfile};
 use hs_sim::lockstep::{HandshakeError, LinkConfig, LockstepLink, Pacing, TruthSender};
-use hs_sim::runner::{run, summarize, RunOptions, Summary};
+use hs_sim::runner::{run, summarize, RunOptions, SensorSink, Summary};
 use hs_sim::scenario::{Scenario, StandaloneController};
 
 /// Exit code for usage and configuration errors.
@@ -57,6 +59,18 @@ struct Cli {
     /// Vehicle parameters shared with flight software.
     #[arg(long, default_value = "config/vehicle.toml")]
     vehicle: PathBuf,
+    /// Landing pads shared with flight software and the ground station.
+    #[arg(long, default_value = "config/site.toml")]
+    site: PathBuf,
+    /// Navigation filter tuning: the scenario must stay within its GNSS
+    /// latency bound and, on the pad, start at its initial yaw (docs/nav.md
+    /// section 9.2).
+    #[arg(long, default_value = "config/nav.toml")]
+    nav: PathBuf,
+    /// Write every SensorFrame sent to fsw to this sensor replay log
+    /// (docs/nav.md section 10.1).
+    #[arg(long, value_name = "PATH")]
+    record_sensors: Option<PathBuf>,
     /// Override the scenario's simulated duration limit [s].
     #[arg(long)]
     duration_s: Option<f64>,
@@ -80,6 +94,9 @@ struct Cli {
 
 struct Setup {
     vehicle: VehicleConfig,
+    vehicle_hash: u64,
+    site_hash: u64,
+    scenario_hash: u64,
     scenario: Scenario,
     seed: u64,
     pacing: Pacing,
@@ -88,7 +105,24 @@ struct Setup {
 
 fn setup(cli: &Cli) -> Result<Setup> {
     let vehicle = VehicleConfig::load(&cli.vehicle)?;
+    let vehicle_bytes = std::fs::read(&cli.vehicle)
+        .with_context(|| format!("reading vehicle file {}", cli.vehicle.display()))?;
+    // Loaded and checked so a bad site file fails here as in fsw and ground;
+    // the pads themselves are used by the stage-2 scoring.
+    let _site = hs_site::SiteConfig::load(&cli.site)?;
+    let site_bytes = std::fs::read(&cli.site)
+        .with_context(|| format!("reading site file {}", cli.site.display()))?;
     let mut scenario = Scenario::load(&cli.scenario)?;
+    let scenario_bytes = std::fs::read(&cli.scenario)
+        .with_context(|| format!("reading scenario file {}", cli.scenario.display()))?;
+    let nav = hs_navcfg::NavConfig::load(&cli.nav)?;
+    check_scenario_against_nav(&scenario, &nav).with_context(|| {
+        format!(
+            "scenario {} vs nav file {}",
+            cli.scenario.display(),
+            cli.nav.display()
+        )
+    })?;
     if let Some(d) = cli.duration_s {
         scenario.scenario.duration_s = d;
         scenario.validate().context("--duration-s")?;
@@ -110,11 +144,40 @@ fn setup(cli: &Cli) -> Result<Setup> {
         .unwrap_or_else(|| PathBuf::from(format!("out/sim/{}-seed{seed}", scenario.scenario.name)));
     Ok(Setup {
         vehicle,
+        vehicle_hash: config_hash(&vehicle_bytes),
+        site_hash: config_hash(&site_bytes),
+        scenario_hash: config_hash(&scenario_bytes),
         scenario,
         seed,
         pacing,
         out_dir,
     })
+}
+
+/// The sim-side checks of docs/nav.md section 9.2: the navigation filter is
+/// only built for GNSS fixes that fit in its fixed lag, and it takes its
+/// heading from `alignment.initial_yaw_rad` (yaw is unobservable on the pad).
+fn check_scenario_against_nav(scenario: &Scenario, nav: &hs_navcfg::NavConfig) -> Result<()> {
+    let latency_us = hs_navcfg::seconds_to_us(scenario.sensors.gnss.latency_s);
+    let max_us = hs_navcfg::seconds_to_us(nav.fusion.max_gnss_latency_s);
+    anyhow::ensure!(
+        latency_us <= max_us,
+        "sensors.gnss.latency_s = {} s exceeds the nav filter's fusion.max_gnss_latency_s = {} s",
+        scenario.sensors.gnss.latency_s,
+        nav.fusion.max_gnss_latency_s
+    );
+    if scenario.initial.on_pad {
+        let yaw = hs_sim::scenario::initial_yaw_rad(&scenario.initial);
+        let want = nav.alignment.initial_yaw_rad;
+        let d = (yaw - want + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        anyhow::ensure!(
+            d.abs() <= 1e-9,
+            "the vehicle starts on the pad with yaw {yaw} rad but alignment.initial_yaw_rad is \
+             {want} rad"
+        );
+    }
+    Ok(())
 }
 
 fn print_summary(s: &Summary) {
@@ -220,6 +283,30 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         )
     };
 
+    let mut sensor_log = match &cli.record_sensors {
+        None => None,
+        Some(path) => {
+            let header = SensorLogHeader {
+                protocol_version: hs_msgs::PROTOCOL_VERSION,
+                schema_hash: hs_msgs::SCHEMA_HASH,
+                vehicle_hash: su.vehicle_hash,
+                site_hash: su.site_hash,
+                scenario_hash: su.scenario_hash,
+                seed: su.seed,
+                physics_rate_hz: hs_sim::PHYSICS_RATE_HZ,
+                fsw_rate_divider: hs_sim::FSW_RATE_DIVIDER,
+            };
+            let file = File::create(path)
+                .with_context(|| format!("creating {}", path.display()))
+                .map_err(|e| (1, e))?;
+            Some(
+                SensorLogWriter::new(BufWriter::with_capacity(1 << 20, file), &header)
+                    .with_context(|| format!("writing {}", path.display()))
+                    .map_err(|e| (1, e))?,
+            )
+        }
+    };
+
     let file = File::create(&csv_path)
         .with_context(|| format!("creating {}", csv_path.display()))
         .map_err(|e| (1, e))?;
@@ -234,9 +321,19 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
             truth_log: Some(&mut csv),
             truth_udp: truth_udp.as_mut(),
             stop: Some(&stop),
+            sensor_log: sensor_log.as_mut().map(|w| w as &mut dyn SensorSink),
         },
     );
     drop(csv);
+    if let (Some(w), Some(path)) = (sensor_log, &cli.record_sensors) {
+        let records = w.records();
+        w.finish()
+            .with_context(|| format!("writing {}", path.display()))
+            .map_err(|e| (1, e))?;
+        if !cli.quiet {
+            eprintln!("hs-sim: wrote {records} SensorFrames to {}", path.display());
+        }
+    }
 
     let (link_stats, fsw_report) = match link.as_mut() {
         Some(l) => {

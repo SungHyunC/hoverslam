@@ -116,3 +116,96 @@ fn crash_exits_with_vehicle_lost() {
     let _ = std::fs::remove_file(&scenario);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn record_sensors_writes_every_frame_with_the_config_hashes() {
+    use hs_msgs::{Message, SensorFrame};
+    use hs_sensorlog::{config_hash, SensorLogReader};
+
+    let dir = out_dir("record");
+    let log_path = dir.join("run.hssens");
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = hs_sim()
+        .args([
+            "--scenario",
+            "sim/scenarios/hover.toml",
+            "--seed",
+            "5",
+            "--standalone",
+            "--duration-s",
+            "2",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg("--record-sensors")
+        .arg(&log_path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    let file = std::fs::File::open(&log_path).unwrap();
+    let mut log = SensorLogReader::new(std::io::BufReader::new(file)).unwrap();
+    let h = log.header();
+    let root = repo_root();
+    assert_eq!(h.protocol_version, hs_msgs::PROTOCOL_VERSION);
+    assert_eq!(h.schema_hash, hs_msgs::SCHEMA_HASH);
+    assert_eq!(
+        h.vehicle_hash,
+        config_hash(&std::fs::read(root.join("config/vehicle.toml")).unwrap())
+    );
+    assert_eq!(
+        h.site_hash,
+        config_hash(&std::fs::read(root.join("config/site.toml")).unwrap())
+    );
+    assert_eq!(
+        h.scenario_hash,
+        config_hash(&std::fs::read(root.join("sim/scenarios/hover.toml")).unwrap())
+    );
+    assert_eq!(
+        (h.seed, h.physics_rate_hz, h.fsw_rate_divider),
+        (5, 1000, 10)
+    );
+
+    let mut n = 0u64;
+    let mut last_alt_count = 0;
+    while let Some(bytes) = log.next_packet().unwrap() {
+        let (f, meta) = SensorFrame::decode(&bytes).expect("a valid SensorFrame");
+        assert_eq!(meta.tick, 10 * n);
+        assert_eq!(meta.met_us, 10_000 * n);
+        assert_eq!(meta.seq_count, n as u16);
+        // 100 Hz altimeter: a new sample, taken at the frame tick, in every frame.
+        assert_eq!(f.altimeter_count, last_alt_count + 1);
+        assert_eq!(f.altimeter_time_met_us, meta.met_us);
+        last_alt_count = f.altimeter_count;
+        // 10 Hz GNSS from t = 0 with 50 ms latency: the first fix arrives at
+        // 50 ms and every fix is 50 ms old when it arrives.
+        if meta.met_us < 50_000 {
+            assert!(!f.gnss_valid);
+            assert_eq!(f.gnss_time_met_us, 0);
+        } else {
+            assert!(f.gnss_valid);
+            let age = meta.met_us - f.gnss_time_met_us;
+            assert!((50_000..150_000).contains(&age), "fix age {age} us");
+            assert_eq!(f.gnss_time_met_us % 100_000, 0);
+        }
+        n += 1;
+    }
+    assert_eq!(n, 200, "frames at ticks 0..1990");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bad_site_file_is_a_usage_error() {
+    let dir = out_dir("badsite");
+    let bad = dir.with_extension("toml");
+    let site = std::fs::read_to_string(repo_root().join("config/site.toml")).unwrap();
+    std::fs::write(&bad, site.replace("id = 2", "id = 1")).unwrap();
+    let status = hs_sim()
+        .arg("--site")
+        .arg(&bad)
+        .arg("--standalone")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    let _ = std::fs::remove_file(&bad);
+}

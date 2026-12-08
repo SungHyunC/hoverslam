@@ -1,7 +1,8 @@
 //! CSV export of a recording: one file per packet type.
 //!
 //! `export` decodes every record and writes `state.csv`, `events.csv`,
-//! `truth.csv` and `uplink.csv` into a directory. Rejected datagrams are
+//! `truth.csv`, `uplink.csv` and `plans.csv` (one row per `GuidancePlan`
+//! point) into a directory. Rejected datagrams are
 //! counted, not exported. Enum columns hold the ICD name, or `UNKNOWN(n)` for
 //! a value this build does not define; kind-specific event columns are empty
 //! for kinds they do not belong to (docs/icd.md section 7).
@@ -27,6 +28,8 @@ pub struct ExportSummary {
     pub truths: u64,
     /// Uplinked `Command` rows.
     pub uplinks: u64,
+    /// `GuidancePlan` packets (each writes one row per valid point).
+    pub plans: u64,
     /// Records that failed to decode.
     pub rejected: u64,
     /// Undefined enum values written as `UNKNOWN(n)` (open messages).
@@ -37,14 +40,23 @@ const STATE_HEADER: &str =
     "rx_s,seq,tick,met_s,mode,active_faults,altitude_m,com_x_m,com_y_m,com_z_m,\
 vel_x_mps,vel_y_mps,vel_z_mps,q_w,q_x,q_y,q_z,tilt_deg,rate_x_radps,rate_y_radps,rate_z_radps,\
 engine_on,throttle,gimbal_x_rad,gimbal_y_rad,mass_kg,target_altitude_m,cycle_count,\
-exec_time_last_us,exec_time_max_us,overruns,last_cmd_seq,events_dropped";
+exec_time_last_us,exec_time_max_us,overruns,last_cmd_seq,events_dropped,nav_status,\
+pos_sigma_e_m,pos_sigma_n_m,pos_sigma_u_m,vel_sigma_e_mps,vel_sigma_n_mps,vel_sigma_u_mps,\
+att_sigma_x_rad,att_sigma_y_rad,att_sigma_z_rad,accel_bias_x_mps2,accel_bias_y_mps2,\
+accel_bias_z_mps2,gyro_bias_x_radps,gyro_bias_y_radps,gyro_bias_z_radps,gnss_pos_accepted,\
+gnss_pos_rejected,gnss_vel_accepted,gnss_vel_rejected,altimeter_accepted,altimeter_rejected,\
+gnss_late,altimeter_late,zupt_accepted,zupt_rejected,nav_resets,target_pad_id,guidance_status,guidance_plan_id,time_to_go_s,predicted_touchdown_valid,\
+predicted_touchdown_e_m,predicted_touchdown_n_m";
 const EVENT_HEADER: &str = "rx_s,seq,tick,met_s,event_id,kind,severity,mode_from,mode_to,fault,\
 cmd_seq,cmd_opcode,cmd_source,nack_reason,code,value,text";
 const TRUTH_HEADER: &str =
     "rx_s,seq,tick,met_s,altitude_m,com_x_m,com_y_m,com_z_m,vel_x_mps,vel_y_mps,\
 vel_z_mps,q_w,q_x,q_y,q_z,rate_x_radps,rate_y_radps,rate_z_radps,mass_kg,thrust_n,\
 gimbal_x_rad,gimbal_y_rad,ground_contact";
-const UPLINK_HEADER: &str = "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s";
+const UPLINK_HEADER: &str =
+    "rx_s,seq,tick,met_s,cmd_seq,opcode,target_altitude_m,hover_duration_s,pad_id";
+const PLAN_HEADER: &str = "rx_s,seq,tick,met_s,plan_id,target_pad_id,status,plan_met_s,\
+point_count,point,t_s,pos_e_m,pos_n_m,pos_u_m";
 
 fn join<T: std::fmt::Display>(v: &[T]) -> String {
     v.iter()
@@ -62,7 +74,7 @@ fn quote(s: &str) -> String {
     }
 }
 
-/// Writes the four CSV files into `dir` (created if missing). Altitude is
+/// Writes the five CSV files into `dir` (created if missing). Altitude is
 /// the base height above the pad (docs/icd.md section 1) using `vehicle`;
 /// `com_*` columns are the CoM position.
 pub fn export(
@@ -80,6 +92,7 @@ pub fn export(
     let mut events = open("events.csv", EVENT_HEADER)?;
     let mut truth = open("truth.csv", TRUTH_HEADER)?;
     let mut uplink = open("uplink.csv", UPLINK_HEADER)?;
+    let mut plans = open("plans.csv", PLAN_HEADER)?;
     let mut sum = ExportSummary::default();
 
     for r in records {
@@ -100,7 +113,8 @@ pub fn export(
                 let tilt = Attitude::from_quaternion(s.attitude_est_q.map(f64::from)).tilt_deg;
                 writeln!(
                     state,
-                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\
+                     ,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     s.mode,
                     s.active_faults,
                     vehicle.base_altitude(
@@ -123,6 +137,29 @@ pub fn export(
                     s.overruns,
                     s.last_cmd_seq,
                     s.events_dropped,
+                    s.nav_status,
+                    join(&s.position_sigma_m),
+                    join(&s.velocity_sigma_mps),
+                    join(&s.attitude_sigma_rad),
+                    join(&s.accel_bias_est_mps2),
+                    join(&s.gyro_bias_est_radps),
+                    s.gnss_pos_accepted,
+                    s.gnss_pos_rejected,
+                    s.gnss_vel_accepted,
+                    s.gnss_vel_rejected,
+                    s.altimeter_accepted,
+                    s.altimeter_rejected,
+                    s.gnss_late,
+                    s.altimeter_late,
+                    s.zupt_accepted,
+                    s.zupt_rejected,
+                    s.nav_resets,
+                    s.target_pad_id,
+                    s.guidance_status,
+                    s.guidance_plan_id,
+                    s.time_to_go_s,
+                    u8::from(s.predicted_touchdown_valid),
+                    join(&s.predicted_touchdown_m),
                 )?;
                 sum.states += 1;
             }
@@ -174,15 +211,34 @@ pub fn export(
             AnyPacket::Command(c) => {
                 writeln!(
                     uplink,
-                    "{head},{},{},{},{}",
-                    c.cmd_seq, c.opcode, c.target_altitude_m, c.hover_duration_s
+                    "{head},{},{},{},{},{}",
+                    c.cmd_seq, c.opcode, c.target_altitude_m, c.hover_duration_s, c.pad_id
                 )?;
                 sum.uplinks += 1;
+            }
+            AnyPacket::GuidancePlan(p) => {
+                let n = usize::from(p.point_count).min(p.time_s.len());
+                for i in 0..n {
+                    writeln!(
+                        plans,
+                        "{head},{},{},{},{},{},{i},{},{},{},{}",
+                        p.plan_id,
+                        p.target_pad_id,
+                        p.status,
+                        p.plan_met_us as f64 * 1e-6,
+                        p.point_count,
+                        p.time_s[i],
+                        p.position_e_m[i],
+                        p.position_n_m[i],
+                        p.position_u_m[i],
+                    )?;
+                }
+                sum.plans += 1;
             }
             _ => sum.rejected += 1,
         }
     }
-    for w in [&mut state, &mut events, &mut truth, &mut uplink] {
+    for w in [&mut state, &mut events, &mut truth, &mut uplink, &mut plans] {
         w.flush()?;
     }
     Ok(sum)

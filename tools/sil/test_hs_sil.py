@@ -281,6 +281,15 @@ class Campaign(unittest.TestCase):
         self.assertEqual(report["aggregate"]["passed"], 1)
         self.assertFalse(report["interrupted"])
 
+    def test_record_sensors_passes_a_per_run_log_path(self) -> None:
+        tools = dataclasses.replace(self.tools, record_sensors=True)
+        self.campaign((1,), tools=tools)
+        cmds = (self.tmp / "out/seed-0001/commands.txt").read_text()
+        self.assertIn("--record-sensors", cmds)
+        self.assertIn(str(Path("seed-0001") / "sim" / hs_sil.SENSOR_LOG), cmds)
+        self.campaign((1,))
+        self.assertNotIn("--record-sensors", (self.tmp / "out/seed-0001/commands.txt").read_text())
+
     def test_wrapped_children_die_with_the_run(self) -> None:
         tools = dataclasses.replace(self.tools, fsw=self.wrapper)
         report = self.campaign((1,), tools=tools)

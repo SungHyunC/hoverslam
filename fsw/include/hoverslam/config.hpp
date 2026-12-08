@@ -1,21 +1,27 @@
 #pragma once
 
-// Configuration loaded once at init: the shared vehicle model (config/vehicle.toml) and the
-// flight-software tuning (fsw/config/fsw.toml). Both loaders are strict: a missing key, an
-// unknown key or a value of the wrong type is an error, so fsw and sim never silently diverge.
+// Configuration loaded once at init: the shared vehicle model (config/vehicle.toml), the test
+// site (config/site.toml), the navigation filter tuning (config/nav.toml) and the
+// flight-software tuning (fsw/config/fsw.toml). All loaders are
+// strict: a missing key, an unknown key or a value of the wrong type is an error, so fsw and sim
+// never silently diverge.
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "hoverslam/linalg.hpp"
 
 namespace hoverslam {
 
-/// Mirror of config/vehicle.toml (schema_version 1). SI units.
+/// Mirror of config/vehicle.toml (schema_version 2). SI units.
 struct VehicleConfig {
   std::string name = "hopper-1";
-  int schema_version = 1;
+  int schema_version = 2;
 
   // [mass]
   double dry_mass_kg = 800.0;
@@ -66,8 +72,11 @@ struct VehicleConfig {
   Vec3 gnss_antenna_body_m{0.0, 0.0, 2.8};
 
   // [sensors.altimeter]
+  double altimeter_rate_hz = 100.0;
   double altimeter_max_range_m = 100.0;
+  double altimeter_max_incidence_rad = 0.5235987755982988;
   double altimeter_sigma_m = 0.02;
+  double altimeter_dropout_probability = 0.0;
   Vec3 altimeter_mount_body_m{0.0, 0.0, -3.0};
 
   // [sensors.chamber_pressure]
@@ -173,6 +182,97 @@ struct FswConfig {
   TouchdownConfig touchdown;
   FaultConfig faults;
 };
+
+/// One landing pad of config/site.toml (docs/icd.md section 11).
+struct Pad {
+  std::uint8_t id = 0;
+  std::string name;
+  Vec3 position_m;  ///< ENU pad center, z = 0.
+  double landing_zone_radius_m = 0.0;
+};
+
+/// Mirror of config/site.toml (schema_version 1).
+struct SiteConfig {
+  std::string name;
+  int schema_version = 1;
+  std::uint8_t launch_pad_id = 0;
+  std::vector<Pad> pads;  ///< Filled at init only; never resized in flight.
+
+  /// The pad with this id, or nullptr.
+  [[nodiscard]] const Pad* pad(std::uint8_t id) const noexcept;
+};
+
+/// Longest site or pad name (docs/icd.md section 11.2).
+inline constexpr std::size_t kMaxSiteNameLength = 32;
+
+/// The site and pad name rule shared with crates/hs-site (docs/icd.md section 11.2):
+/// 1 to kMaxSiteNameLength printable ASCII characters (0x20-0x7E), not all spaces.
+[[nodiscard]] bool valid_site_name(std::string_view name) noexcept;
+
+/// Mirror of config/nav.toml (schema_version 1): navigation filter tuning
+/// (docs/nav.md section 9). The defaults document the shipped file.
+struct NavConfig {
+  int schema_version = 1;
+  struct Alignment {
+    int frames = 100;
+    double initial_yaw_rad = 0.0;
+    Vec3 position_sigma_m{0.1, 0.1, 0.05};
+    double velocity_sigma_mps = 0.02;
+    double tilt_sigma_rad = 5.0e-4;
+    double yaw_sigma_rad = 0.05;
+  } alignment;
+  struct Process {
+    double accel_bias_random_walk_mps2_rts = 1.0e-5;
+    double gyro_bias_random_walk_radps_rts = 1.0e-6;
+  } process;
+  struct Fusion {
+    int lag_frames = 7;
+    double max_gnss_latency_s = 0.06;
+    double gnss_outage_degraded_s = 1.0;
+  } fusion;
+  struct Gating {
+    double gnss_position_chi2 = 16.266236196238129;
+    double gnss_velocity_chi2 = 16.266236196238129;
+    double altimeter_chi2 = 10.827566170662733;
+    double zupt_chi2 = 16.266236196238129;
+  } gating;
+  struct Altimeter {
+    double min_range_m = 0.2;
+    double max_tilt_rad = 0.5235987755982988;
+  } altimeter;
+  struct Zupt {
+    int window_frames = 10;
+    double max_specific_force_error_mps2 = 0.05;
+    double max_rate_radps = 0.01;
+    double max_base_height_m = 0.2;
+    double max_speed_mps = 0.1;
+    double sigma_mps = 0.01;
+  } zupt;
+  struct Recovery {
+    int gnss_reject_limit = 5;
+    int altimeter_reject_limit = 20;
+    int confirm_fixes = 3;
+    int max_imu_hold_frames = 10;
+    double reset_attitude_sigma_rad = 0.05;
+  } recovery;
+};
+
+/// SensorFrame period the nav filter is configured for [us] (docs/nav.md section 9.2).
+inline constexpr std::int64_t kNavFramePeriodUs = 10000;
+
+/// round(seconds * 1e6), halves away from zero (docs/nav.md section 9.2).
+[[nodiscard]] std::int64_t seconds_to_us(double seconds) noexcept;
+
+/// Loads config/nav.toml strictly and applies the checks of docs/nav.md section 9.2,
+/// the same as crates/hs-navcfg and tools/nav: among them (lag_frames - 1) x
+/// kNavFramePeriodUs >= max_gnss_latency_s. Returns an error message on failure.
+[[nodiscard]] std::optional<std::string> load_nav_config(const std::string& path,
+                                                         NavConfig& out);
+
+/// Loads and validates config/site.toml with the same checks as crates/hs-site
+/// (docs/icd.md section 11.2). Returns an error message on failure.
+[[nodiscard]] std::optional<std::string> load_site_config(const std::string& path,
+                                                          SiteConfig& out);
 
 /// Loads and validates config/vehicle.toml. Returns an error message on failure.
 [[nodiscard]] std::optional<std::string> load_vehicle_config(const std::string& path,

@@ -10,7 +10,9 @@ export type FlightMode =
   | "HOVER"
   | "DESCENT"
   | "LANDED"
-  | "ABORT";
+  | "ABORT"
+  | "DIVERT"
+  | "TERMINAL_DESCENT";
 
 export type Severity = "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
 
@@ -30,6 +32,8 @@ export const FLIGHT_MODES: readonly FlightMode[] = [
   "DESCENT",
   "LANDED",
   "ABORT",
+  "DIVERT",
+  "TERMINAL_DESCENT",
 ];
 
 export interface Header {
@@ -71,6 +75,38 @@ export interface StateMsg extends Header {
   overruns: number;
   last_cmd_seq: number;
   events_dropped: number;
+  /** Navigation filter status and health (docs/nav.md). Not shown yet. */
+  nav: NavView;
+  /** Guidance status (docs/icd.md section 7). Not shown yet. */
+  guidance: GuidanceView;
+}
+
+export interface NavView {
+  status: string;
+  position_sigma_m: [number, number, number];
+  velocity_sigma_mps: [number, number, number];
+  attitude_sigma_rad: [number, number, number];
+  accel_bias_mps2: [number, number, number];
+  gyro_bias_radps: [number, number, number];
+  /** [accepted, rejected] measurement counts. */
+  gnss_pos: [number, number];
+  gnss_vel: [number, number];
+  altimeter: [number, number];
+  /** Dropped for timing: [GNSS fixes, altimeter samples]. */
+  late: [number, number];
+  /** [accepted, rejected] zero-velocity updates. */
+  zupt: [number, number];
+  /** GNSS resets of the filter. */
+  resets: number;
+}
+
+export interface GuidanceView {
+  target_pad_id: number;
+  status: string;
+  plan_id: number;
+  time_to_go_s: number;
+  /** East/north of the predicted touchdown point, or null if not valid. */
+  predicted_touchdown_m: [number, number] | null;
 }
 
 /** Kind-specific fields are present only for the kinds they belong to. */
@@ -113,6 +149,17 @@ export interface UplinkMsg extends Header {
   type: "uplink";
   cmd_seq: number;
   opcode: string;
+}
+
+/** A divert plan (GuidancePlan, docs/icd.md section 7). Not shown yet. */
+export interface PlanMsg extends Header {
+  type: "plan";
+  plan_id: number;
+  target_pad_id: number;
+  status: string;
+  plan_met_s: number;
+  point_count: number;
+  points: { t_s: number; position_m: [number, number, number] }[];
 }
 
 export interface LinkMsg {
@@ -210,6 +257,7 @@ export type ServerMsg =
   | EventMsg
   | TruthMsg
   | UplinkMsg
+  | PlanMsg
   | LinkMsg
   | StatsMsg
   | CommandMsg

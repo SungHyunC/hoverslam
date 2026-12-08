@@ -276,3 +276,35 @@ fn inertia_follows_mass() {
     assert_eq!(p.inertia(800.0).to_array(), v.inertia.dry_kg_m2);
     assert!((p.inertia(1000.0).x - 3090.0).abs() < 1e-9);
 }
+
+/// The IMU mean of a step is the interval mean the ICD promises (§6.2):
+/// for an upright, non-rotating vehicle the step's Δv equals
+/// `(mean specific force − g) h` exactly, also in the step where the legs
+/// touch down part-way through (where an end-of-step sample is far off).
+#[test]
+fn step_imu_is_the_interval_mean_through_touchdown() {
+    let v = vehicle(false);
+    let p = plant(&v);
+    let g = Vec3::Z * v.environment.g0_mps2;
+    let mut s = high_state(1200.0);
+    s.pos = Vec3::new(0.0, 0.0, v.geometry.com_height_above_base_m + 0.01);
+    s.vel = Vec3::new(0.0, 0.0, -1.0);
+    let u = Inputs::default();
+    let mut worst_mean = 0.0f64;
+    let mut worst_end = 0.0f64;
+    for _ in 0..200 {
+        let (next, imu) = p.rk4_step_imu(&s, &u, DT);
+        let dv = next.vel - s.vel;
+        let from_mean = (imu.specific_force - g) * DT;
+        let end_sf = p.specific_force_body(&next, &u);
+        let from_end = (end_sf - g) * DT;
+        worst_mean = worst_mean.max((dv - from_mean).norm());
+        worst_end = worst_end.max((dv - from_end).norm());
+        s = next;
+    }
+    assert!(worst_mean < 1e-12, "interval mean off by {worst_mean}");
+    assert!(
+        worst_end > 1e-4,
+        "the test must cross a contact transition ({worst_end})"
+    );
+}

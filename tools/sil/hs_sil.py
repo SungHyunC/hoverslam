@@ -53,6 +53,10 @@ _FSW_STATS_RE = re.compile(
 )
 
 
+# Sensor replay log of a run with --record-sensors (docs/nav.md section 10.1).
+SENSOR_LOG = "sensors.hssens"
+
+
 @dataclasses.dataclass(frozen=True)
 class RunSpec:
     """One SIL flight. Everything that varies between runs of a campaign lives here."""
@@ -81,6 +85,7 @@ class Tools:
     sequence: Path
     vehicle: Path
     fsw_config: Path
+    record_sensors: bool = False  # hs-sim --record-sensors <run>/sim/sensors.hssens
 
 
 def parse_seeds(text: str) -> list[int]:
@@ -448,6 +453,7 @@ def fly(
         "--port-base", str(port_base),
         "--out-dir", str(sim_out),
         "--no-truth-udp",
+        *(["--record-sensors", str(sim_out / SENSOR_LOG)] if tools.record_sensors else []),
         *spec.sim_args,
     ]
     (run_dir / "commands.txt").write_text(shlex.join(fsw_cmd) + "\n" + shlex.join(sim_cmd) + "\n", encoding="utf-8")
@@ -618,6 +624,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-overruns", type=int, default=None, help="fail a run with more fsw overruns than this")
     p.add_argument("--sim-arg", action="append", default=[], help="extra hs-sim argument (repeatable)")
     p.add_argument("--fsw-arg", action="append", default=[], help="extra hs-fsw argument (repeatable)")
+    p.add_argument(
+        "--record-sensors",
+        action="store_true",
+        help=f"record each run's SensorFrames to <run>/sim/{SENSOR_LOG} (tools/nav/check_flight.py)",
+    )
     return p
 
 
@@ -649,6 +660,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         sequence=args.sequence,
         vehicle=args.vehicle,
         fsw_config=args.fsw_config,
+        record_sensors=args.record_sensors,
     )
     specs = [RunSpec(seed=s, sim_args=tuple(args.sim_arg), fsw_args=tuple(args.fsw_arg)) for s in seeds]
     args.out.mkdir(parents=True, exist_ok=True)

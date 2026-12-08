@@ -5,6 +5,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -42,6 +43,9 @@ TEST(VehicleConfig, LoadsSharedFile) {
   EXPECT_DOUBLE_EQ(v.gimbal_point_body_m.z, -2.5);
   EXPECT_DOUBLE_EQ(v.gnss_position_sigma_m.z, 1.0);
   EXPECT_DOUBLE_EQ(v.altimeter_mount_body_m.z, -3.0);
+  EXPECT_DOUBLE_EQ(v.altimeter_rate_hz, 100.0);
+  EXPECT_DOUBLE_EQ(v.altimeter_max_incidence_rad, 0.5235987755982988);
+  EXPECT_DOUBLE_EQ(v.altimeter_dropout_probability, 0.0);
   EXPECT_DOUBLE_EQ(v.max_touchdown_speed_mps, 2.0);
 }
 
@@ -94,7 +98,7 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
 
   error = load_vehicle_config(
       write_temp("schema.toml",
-                 std::regex_replace(base, std::regex("schema_version = 1"), "schema_version = 2")),
+                 std::regex_replace(base, std::regex("schema_version = 2"), "schema_version = 1")),
       v);
   ASSERT_TRUE(error.has_value());
 
@@ -105,6 +109,135 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
       v);
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("array of 3"), std::string::npos) << *error;
+}
+
+TEST(VehicleConfig, RejectsBadAltimeterSpecs) {
+  const std::string base = read_file(testing::repo_path("config/vehicle.toml"));
+  VehicleConfig v;
+  for (const auto& [from, to] : {
+           std::pair<std::string, std::string>{"rate_hz = 100.0  ", "rate_hz = 30.0   "},
+           {"rate_hz = 100.0  ", "rate_hz = 200.0  "},
+           {"max_incidence_rad = 0.5235987755982988", "max_incidence_rad = 1.6"},
+           {"dropout_probability = 0.0", "dropout_probability = 1.5"},
+       }) {
+    const std::string text = std::regex_replace(base, std::regex(from), to);
+    ASSERT_NE(text, base) << from;
+    EXPECT_TRUE(load_vehicle_config(write_temp("alt.toml", text), v).has_value()) << to;
+  }
+  const std::string ok =
+      std::regex_replace(base, std::regex("rate_hz = 100.0  "), "rate_hz = 25.0   ");
+  const auto error = load_vehicle_config(write_temp("alt_ok.toml", ok), v);
+  EXPECT_FALSE(error.has_value()) << *error;
+  EXPECT_DOUBLE_EQ(v.altimeter_rate_hz, 25.0);
+}
+
+TEST(SiteConfig, LoadsSharedFile) {
+  SiteConfig s;
+  const auto error = load_site_config(testing::repo_path("config/site.toml"), s);
+  ASSERT_FALSE(error.has_value()) << *error;
+  EXPECT_EQ(s.name, "range-a");
+  EXPECT_EQ(s.launch_pad_id, 1);
+  ASSERT_EQ(s.pads.size(), 2U);
+  const Pad* target = s.pad(2);
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(target->name, "TP-1");
+  EXPECT_DOUBLE_EQ(target->position_m.x, 40.0);
+  EXPECT_DOUBLE_EQ(target->position_m.y, 30.0);
+  EXPECT_DOUBLE_EQ(target->landing_zone_radius_m, 3.0);
+  EXPECT_EQ(s.pad(3), nullptr);
+}
+
+TEST(SiteConfig, RejectsWhatHsSiteRejects) {
+  const std::string base = read_file(testing::repo_path("config/site.toml"));
+  SiteConfig s;
+  const auto rejects = [&](const std::string& from, const std::string& to,
+                           const std::string& message) {
+    const std::string text = std::regex_replace(base, std::regex(from), to);
+    ASSERT_NE(text, base) << from;
+    const auto error = load_site_config(write_temp("site.toml", text), s);
+    ASSERT_TRUE(error.has_value()) << to;
+    EXPECT_NE(error->find(message), std::string::npos) << *error;
+  };
+  rejects("launch_pad_id = 1 ", "launch_pad_id = 3 ", "names no [[pad]]");
+  rejects("id = 2\n", "id = 1\n", "duplicate pad id 1");
+  rejects("id = 2\n", "id = 0\n", "out of range");
+  rejects(R"("TP-1")", R"("LP-1")", "duplicate pad name");
+  rejects(R"(\[40.0, 30.0, 0.0\])", "[4.0, 3.0, 0.0]", "overlap");
+  rejects(R"(\[40.0, 30.0, 0.0\])", "[40.0, 30.0, 1.0]", "must be 0");
+  rejects(R"(\[40.0, 30.0, 0.0\])", "[4000.0, 30.0, 0.0]", "within +/-1000 m");
+  rejects("landing_zone_radius_m = 3.0         #", "landing_zone_radius_m = 0.0 #", "(0, 50]");
+  rejects("schema_version = 1 ", "schema_version = 2 ", "out of range");
+  rejects(R"(\[\[pad\]\]\nid = 2)", "[[pad]]\nheight = 1\nid = 2", "unknown key 'pad[1].height'");
+  rejects(R"(\[site\])", "[site]\nextra = 1", "unknown key 'site.extra'");
+}
+
+TEST(SiteConfig, NameRuleMatchesHsSite) {
+  EXPECT_TRUE(valid_site_name("TP-1"));
+  EXPECT_TRUE(valid_site_name(" a "));
+  EXPECT_TRUE(valid_site_name(std::string(kMaxSiteNameLength, 'x')));
+  EXPECT_FALSE(valid_site_name(std::string(kMaxSiteNameLength + 1, 'x')));
+  for (const char* bad : {"", "   ", "\t", "a\nb", "caf\xc3\xa9", "pad\xc2\xa0"}) {
+    EXPECT_FALSE(valid_site_name(bad)) << bad;
+  }
+  const std::string base = read_file(testing::repo_path("config/site.toml"));
+  SiteConfig s;
+  const auto error =
+      load_site_config(write_temp("blank.toml", std::regex_replace(base, std::regex("\"TP-1\""),
+                                                                   "\"  \"")),
+                       s);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("printable ASCII"), std::string::npos) << *error;
+}
+
+TEST(NavConfig, LoadsSharedFileAndMatchesDefaults) {
+  NavConfig n;
+  n.fusion.lag_frames = 0;
+  const auto error = load_nav_config(testing::repo_path("config/nav.toml"), n);
+  ASSERT_FALSE(error.has_value()) << *error;
+  const NavConfig defaults;
+  EXPECT_EQ(n.fusion.lag_frames, defaults.fusion.lag_frames);
+  EXPECT_DOUBLE_EQ(n.fusion.max_gnss_latency_s, defaults.fusion.max_gnss_latency_s);
+  EXPECT_DOUBLE_EQ(n.alignment.tilt_sigma_rad, defaults.alignment.tilt_sigma_rad);
+  EXPECT_DOUBLE_EQ(n.gating.zupt_chi2, defaults.gating.zupt_chi2);
+  EXPECT_EQ(n.zupt.window_frames, defaults.zupt.window_frames);
+  EXPECT_DOUBLE_EQ(n.zupt.max_speed_mps, defaults.zupt.max_speed_mps);
+  EXPECT_EQ(n.recovery.confirm_fixes, defaults.recovery.confirm_fixes);
+  EXPECT_EQ(n.recovery.altimeter_reject_limit, defaults.recovery.altimeter_reject_limit);
+  EXPECT_DOUBLE_EQ(n.recovery.reset_attitude_sigma_rad, defaults.recovery.reset_attitude_sigma_rad);
+  EXPECT_DOUBLE_EQ(n.alignment.position_sigma_m.z, 0.05);
+}
+
+TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
+  const std::string base = read_file(testing::repo_path("config/nav.toml"));
+  const auto rejects = [&](const std::string& from, const std::string& to,
+                           const std::string& message) {
+    const std::string text = std::regex_replace(base, std::regex(from), to);
+    ASSERT_NE(text, base) << from;
+    NavConfig n;
+    const auto error = load_nav_config(write_temp("nav.toml", text), n);
+    ASSERT_TRUE(error.has_value()) << to;
+    EXPECT_NE(error->find(message), std::string::npos) << *error;
+  };
+  rejects("lag_frames = 7 ", "lag_frames = 6 ", "max_gnss_latency_s");
+  rejects("max_gnss_latency_s = 0.06 ", "max_gnss_latency_s = 0.060001 ", "max_gnss_latency_s");
+  rejects("lag_frames = 7 ", "lag_frames = 7.0 ", "must be an integer");
+  rejects(R"(\[zupt\])", "[zupt]\nextra = 1", "unknown key 'zupt.extra'");
+  rejects("confirm_fixes = 3 ", "", "'recovery.confirm_fixes' is missing");
+  rejects("altimeter_reject_limit = 20 ", "altimeter_reject_limit = 0 ", "out of range");
+  rejects("altimeter_reject_limit = 20 ", "", "'recovery.altimeter_reject_limit' is missing");
+  rejects("sigma_mps = 0.01 ", "sigma_mps = 0.0 ", "out of range");
+  rejects("tilt_sigma_rad = 5.0e-4", "tilt_sigma_rad = 0.0", "out of range");
+  rejects("max_tilt_rad = 0.5235987755982988", "max_tilt_rad = 1.6", "out of range");
+  rejects("initial_yaw_rad = 0.0 ", "initial_yaw_rad = 4.0 ", "out of range");
+  rejects("schema_version = 1 ", "schema_version = 2 ", "out of range");
+  // Exactly (lag_frames - 1) x 10 ms after rounding to whole microseconds is accepted.
+  NavConfig n;
+  const std::string ok = std::regex_replace(base, std::regex("max_gnss_latency_s = 0.06 "),
+                                            "max_gnss_latency_s = 0.0600004 ");
+  const auto error = load_nav_config(write_temp("nav_ok.toml", ok), n);
+  EXPECT_FALSE(error.has_value()) << *error;
+  EXPECT_EQ(seconds_to_us(0.0600004), 60000);
+  EXPECT_EQ(seconds_to_us(2.5), 2500000);
 }
 
 TEST(VehicleConfig, ReportsParseErrorsAndMissingFiles) {

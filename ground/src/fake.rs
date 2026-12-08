@@ -69,6 +69,7 @@ pub fn hover_demo_script() -> Vec<ScriptEntry> {
                 opcode: CommandOpcode::Launch,
                 target_altitude_m: 20.0,
                 hover_duration_s: 10.0,
+                ..Default::default()
             },
         },
     ]
@@ -335,12 +336,16 @@ impl FakeVehicle {
     fn apply(&mut self, cmd: &Command) -> NackReason {
         use FlightMode as M;
         let args_zero = cmd.target_altitude_m == 0.0 && cmd.hover_duration_s == 0.0;
+        if (cmd.opcode == CommandOpcode::LandAt) != (cmd.pad_id != 0) {
+            return NackReason::BadArgument;
+        }
         match cmd.opcode {
             CommandOpcode::Noop if args_zero => NackReason::None,
             CommandOpcode::Arm
             | CommandOpcode::Disarm
             | CommandOpcode::Abort
             | CommandOpcode::Noop
+            | CommandOpcode::LandAt
                 if !args_zero =>
             {
                 NackReason::BadArgument
@@ -368,6 +373,10 @@ impl FakeVehicle {
             CommandOpcode::Abort if matches!(self.mode, M::Ascent | M::Hover | M::Descent) => {
                 self.set_mode(M::Abort);
                 NackReason::None
+            }
+            // Like the stage-2 fsw stub: accepted modes, but no divert guidance yet.
+            CommandOpcode::LandAt if matches!(self.mode, M::Ascent | M::Hover) => {
+                NackReason::NotImplemented
             }
             _ => NackReason::InvalidInMode,
         }
@@ -569,6 +578,9 @@ impl FakeVehicle {
             overruns: 0,
             last_cmd_seq: self.last_cmd_seq,
             events_dropped: self.events_dropped,
+            // Stage-2 navigation and guidance fields stay at their defaults
+            // (NavStatus UNINITIALIZED, no divert): the fake vehicle has no filter.
+            ..Default::default()
         };
         let meta = PacketMeta {
             seq_count: self.seq_state,
@@ -782,6 +794,42 @@ mod tests {
     }
 
     #[test]
+    fn land_at_is_not_implemented_yet() {
+        let land = |seq: u32, pad_id: u8| {
+            Command {
+                cmd_seq: seq,
+                opcode: CommandOpcode::LandAt,
+                pad_id,
+                ..Default::default()
+            }
+            .encode(&PacketMeta::default())
+        };
+        let mut v = FakeVehicle::new(1, Vec::new());
+        run_cycles(&mut v, 60);
+        v.receive(&land(1, 2));
+        let e = events(&run_cycles(&mut v, 1));
+        assert_eq!(e[0].nack_reason, NackReason::InvalidInMode, "not airborne");
+        v.receive(&land(2, 0));
+        let e = events(&run_cycles(&mut v, 1));
+        assert_eq!(e[0].nack_reason, NackReason::BadArgument, "no pad");
+        v.receive(&cmd(3, CommandOpcode::Arm));
+        let launch = Command {
+            cmd_seq: 4,
+            opcode: CommandOpcode::Launch,
+            target_altitude_m: 20.0,
+            hover_duration_s: 10.0,
+            ..Default::default()
+        };
+        v.receive(&launch.encode(&PacketMeta::default()));
+        run_cycles(&mut v, 10);
+        assert_eq!(v.mode(), FlightMode::Ascent);
+        v.receive(&land(5, 2));
+        let e = events(&run_cycles(&mut v, 1));
+        assert_eq!(e[0].nack_reason, NackReason::NotImplemented);
+        assert_eq!(v.mode(), FlightMode::Ascent);
+    }
+
+    #[test]
     fn command_rules() {
         let mut v = FakeVehicle::new(1, Vec::new());
         run_cycles(&mut v, 60); // through BOOT
@@ -815,6 +863,7 @@ mod tests {
             opcode: CommandOpcode::Launch,
             target_altitude_m: 80.0,
             hover_duration_s: 1.0,
+            ..Default::default()
         };
         v.receive(&bad.encode(&PacketMeta::default()));
         let e = events(&run_cycles(&mut v, 1));

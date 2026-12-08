@@ -81,6 +81,9 @@ flowchart TB
     RS --> T2
     VEH["config/vehicle.toml"] --> FSWC["fsw (toml++)"]
     VEH --> SIMC["sim (toml crate)"]
+    SITE["config/site.toml"] --> FSWC
+    SITE --> SIMC
+    SITE --> GNDC["ground (crates/hs-site)"]
 ```
 
 * **Packets**: `interface/messages.toml` defines every packet. Generated code is
@@ -90,11 +93,19 @@ flowchart TB
 * **Vehicle**: `config/vehicle.toml` is read by both the simulator (truth model)
   and flight software (its own model of the vehicle). Stage 3 will perturb the
   simulator's copy for Monte Carlo dispersions while fsw keeps the nominal one.
+* **Site**: `config/site.toml` lists the landing pads (ICD §11). sim, fsw and
+  ground read it with the same checks, so a pad id means the same place to all
+  three.
+* **Navigation**: [nav.md](nav.md) specifies the stage-2 filter precisely
+  enough for the C++ (fsw) and Rust (replay) implementations to agree to 1e-9.
+  `hs-sim --record-sensors` records the `SensorFrame` stream fsw received;
+  both implementations replay it and CI compares their outputs.
 
 ## Repository layout
 
 ```
-interface/           messages.toml (packet definitions), golden/ (generated vectors)
+interface/           messages.toml (packet definitions), golden/ (generated vectors),
+                     nav/reference_vector.json (navigation conformance vector)
 tools/msggen/        code generator (Rust CLI)
 crates/hs-msgs/      generated Rust packet codecs (no_std) + framing
 fsw/                 flight software (C++20, CMake, GoogleTest)
@@ -102,7 +113,10 @@ fsw/                 flight software (C++20, CMake, GoogleTest)
 sim/                 simulator (Rust lib + hs-sim binary)
 ground/              ground station (Rust lib + hs-ground binary)
   web/               dashboard (TypeScript, Vite)
-config/              vehicle.toml, command sequences
+config/              vehicle.toml, site.toml, nav.toml, command sequences
+crates/hs-site/      site.toml reader (sim, ground)
+crates/hs-sensorlog/ sensor replay log and nav output file formats
+tools/nav/           Python reference navigation filter, reference vector
 scripts/             build/test entry points used locally and in CI
 docs/                ICD, architecture, message reference, dev setup
 ```
@@ -110,7 +124,7 @@ docs/                ICD, architecture, message reference, dev setup
 ## Design rules
 
 * **Module boundaries follow process boundaries.** The only coupling between
-  `fsw/`, `sim/` and `ground/` is the packet interface and `vehicle.toml`; each
+  `fsw/`, `sim/` and `ground/` is the packet interface, `vehicle.toml` and `site.toml`; each
   has its own CI job and can be changed independently.
 * **Real-time discipline in fsw**: fixed-size buffers, no heap allocation and no
   exceptions inside the GNC loop after init; execution time is measured every

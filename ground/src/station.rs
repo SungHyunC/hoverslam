@@ -297,6 +297,7 @@ impl Core {
             Update::State(v) => Some(v.header.rx_s),
             Update::Event(v) => Some(v.header.rx_s),
             Update::Truth(v) => Some(v.header.rx_s),
+            Update::Plan(v) => Some(v.header.rx_s),
             Update::Uplink(v) => Some(v.header.rx_s),
             Update::Link { rx_s, .. } => Some(*rx_s),
             Update::Stats(_) => None,

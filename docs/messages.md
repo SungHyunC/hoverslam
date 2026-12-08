@@ -5,8 +5,8 @@
 Generated from `interface/messages.toml`. Framing, timing and link behavior are in
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
-- Protocol version: `2`
-- Schema hash: `0x67B3B36258197D10`
+- Protocol version: `3`
+- Schema hash: `0x68A0C587C266C1A8`
 
 ## Packets
 
@@ -16,12 +16,13 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 | `0x011` | [FswHelloAck](#fswhelloack) | TM | fsw -> sim (lockstep) | 35 | strict |
 | `0x012` | [SimShutdown](#simshutdown) | TM | sim -> fsw (lockstep) | 33 | strict |
 | `0x013` | [FswShutdownAck](#fswshutdownack) | TM | fsw -> sim (lockstep) | 40 |  |
-| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 159 |  |
+| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 179 |  |
 | `0x021` | [ActuatorCommand](#actuatorcommand) | TM | fsw -> sim (lockstep) | 50 | strict |
 | `0x030` | [TruthState](#truthstate) | TM | sim -> ground (truth, optional) | 161 |  |
-| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 124 | open |
+| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 248 | open |
 | `0x101` | [TelemetryEvent](#telemetryevent) | TM | fsw -> ground (downlink) | 49 | open |
-| `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 37 | strict |
+| `0x102` | [GuidancePlan](#guidanceplan) | TM | fsw -> ground (downlink) | 359 | open |
+| `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 38 | strict |
 
 Enum decode (`enum_decode` in messages.toml, icd.md section 7): a `strict` decoder rejects a packet whose enum field holds an undefined value; an `open` decoder keeps the raw value and decodes the rest.
 
@@ -78,7 +79,7 @@ fsw confirms shutdown and reports run statistics, then exits 0.
 
 ### SensorFrame
 
-APID `0x020`, link sim -> fsw (lockstep), payload 135 B, packet 159 B.
+APID `0x020`, link sim -> fsw (lockstep), payload 155 B, packet 179 B.
 
 Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n.
 
@@ -91,10 +92,13 @@ Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The second
 | 73 | `gnss_velocity_mps` | `f64[3]` | m/s | world | GNSS velocity (latest fix). |
 | 97 | `gnss_valid` | `bool` |  |  | A valid fix is available. |
 | 98 | `gnss_fix_count` | `u32` |  |  | Increments on every new fix; equal values mean stale data. |
-| 102 | `altimeter_range_m` | `f64` | m | body | Slant range along body -z to the ground. |
-| 110 | `altimeter_valid` | `bool` |  |  | Range is within the sensor's valid span. |
-| 111 | `engine_chamber_pressure_pa` | `f64` | Pa |  | Measured chamber pressure (thrust ~ proportional). |
-| 119 | `gimbal_angle_meas_rad` | `f64[2]` | rad | body | Measured gimbal angles about body x and y (resolver). |
+| 102 | `gnss_time_met_us` | `u64` | us |  | MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. |
+| 110 | `altimeter_range_m` | `f64` | m | body | Laser slant range along body -z from the sensor mount to the ground plane (latest sample). |
+| 118 | `altimeter_valid` | `bool` |  |  | The latest sample has a return within the sensor's range and incidence limits (no dropout). |
+| 119 | `altimeter_count` | `u32` |  |  | Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame. |
+| 123 | `altimeter_time_met_us` | `u64` | us |  | MET at which the latest altimeter sample was taken. 0 before the first sample. |
+| 131 | `engine_chamber_pressure_pa` | `f64` | Pa |  | Measured chamber pressure (thrust ~ proportional). |
+| 139 | `gimbal_angle_meas_rad` | `f64[2]` | rad | body | Measured gimbal angles about body x and y (resolver). |
 
 ### ActuatorCommand
 
@@ -128,7 +132,7 @@ Simulator ground truth at about 50 Hz, for the dashboard and post-run scoring. N
 
 ### TelemetryState
 
-APID `0x100`, link fsw -> ground (downlink), payload 100 B, packet 124 B, enum decode open.
+APID `0x100`, link fsw -> ground (downlink), payload 224 B, packet 248 B, enum decode open.
 
 Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 
@@ -151,6 +155,29 @@ Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 | 90 | `overruns` | `u32` |  |  | Cycles over budget since boot. |
 | 94 | `last_cmd_seq` | `u32` |  |  | Highest processed uplink cmd_seq (ack or nack). |
 | 98 | `events_dropped` | `u16` |  |  | Events lost to event-queue overflow since boot. |
+| 100 | `nav_status` | `NavStatus` |  |  | Navigation filter state (docs/nav.md section 7.3). |
+| 101 | `position_sigma_m` | `f32[3]` | m | world | 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). |
+| 113 | `velocity_sigma_mps` | `f32[3]` | m/s | world | 1-sigma of the estimated velocity, E N U. |
+| 125 | `attitude_sigma_rad` | `f32[3]` | rad | body | 1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md). |
+| 137 | `accel_bias_est_mps2` | `f32[3]` | m/s^2 | body | Estimated accelerometer bias. |
+| 149 | `gyro_bias_est_radps` | `f32[3]` | rad/s | body | Estimated gyro bias. |
+| 161 | `gnss_pos_accepted` | `u32` |  |  | GNSS position updates applied since boot (docs/nav.md section 6.4). |
+| 165 | `gnss_pos_rejected` | `u32` |  |  | GNSS position updates rejected by the innovation gate or a failed factorization since boot; timing drops count in gnss_late. |
+| 169 | `gnss_vel_accepted` | `u32` |  |  | GNSS velocity updates applied since boot. |
+| 173 | `gnss_vel_rejected` | `u32` |  |  | GNSS velocity updates rejected by the innovation gate or a failed factorization since boot. |
+| 177 | `altimeter_accepted` | `u32` |  |  | Altimeter updates applied since boot. |
+| 181 | `altimeter_rejected` | `u32` |  |  | Altimeter updates rejected by the innovation gate or a failed factorization since boot; timing drops count in altimeter_late. |
+| 185 | `gnss_late` | `u32` |  |  | GNSS fixes dropped for timing since boot: no buffered epoch at their measurement time (older than the fixed lag, off the frame grid, in a frame gap) or replaced by a newer fix for the same epoch (docs/nav.md section 4.3). |
+| 189 | `altimeter_late` | `u32` |  |  | Altimeter samples dropped for timing since boot, as gnss_late. |
+| 193 | `zupt_accepted` | `u32` |  |  | Zero-velocity updates applied since boot (docs/nav.md section 5.4). |
+| 197 | `zupt_rejected` | `u32` |  |  | Zero-velocity updates rejected by the innovation gate or a failed factorization since boot. |
+| 201 | `nav_resets` | `u32` |  |  | GNSS resets of the navigation filter since boot (docs/nav.md section 7.4). |
+| 205 | `target_pad_id` | `u8` |  |  | Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none. |
+| 206 | `guidance_status` | `GuidanceStatus` |  |  | Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT. |
+| 207 | `guidance_plan_id` | `u32` |  |  | Id of the plan being flown (GuidancePlan.plan_id); 0 when none. |
+| 211 | `time_to_go_s` | `f32` | s |  | Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE. |
+| 215 | `predicted_touchdown_valid` | `bool` |  |  | predicted_touchdown_m holds a prediction. |
+| 216 | `predicted_touchdown_m` | `f32[2]` | m | world | Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown). |
 
 ### TelemetryEvent
 
@@ -173,9 +200,27 @@ Asynchronous event, sent in the fsw cycle it occurs. Fields not used by `kind` a
 | 17 | `code` | `InfoCode` |  |  | INFO: event code; NONE otherwise. |
 | 21 | `value` | `f32` |  |  | Optional numeric detail (for example the value that tripped a fault). |
 
+### GuidancePlan
+
+APID `0x102`, link fsw -> ground (downlink), payload 335 B, packet 359 B, enum decode open.
+
+The divert trajectory being flown, for the dashboard map: up to 20 points from the plan start to the planned touchdown. Sent at 2 Hz while guidance_plan_id is not 0.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `plan_id` | `u32` |  |  | Increments for every new plan adopted since boot; matches TelemetryState.guidance_plan_id. |
+| 4 | `target_pad_id` | `u8` |  |  | Pad the plan lands on. |
+| 5 | `status` | `GuidanceStatus` |  |  | Status of the solve that produced this plan (SOLVED or SUBOPTIMAL). |
+| 6 | `plan_met_us` | `u64` | us |  | MET of the plan's time origin (the GNC cycle that solved it). |
+| 14 | `point_count` | `u8` |  |  | Number of valid points, 2..20; entries from point_count on are zero. |
+| 15 | `time_s` | `f32[20]` | s |  | Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. |
+| 95 | `position_e_m` | `f32[20]` | m | world | Planned base-center position, east (docs/icd.md section 1: the landing-gear plane center, the point that touches down). |
+| 175 | `position_n_m` | `f32[20]` | m | world | Planned base-center position, north. |
+| 255 | `position_u_m` | `f32[20]` | m | world | Planned base-center height above the ground plane z = 0; 0 at the planned touchdown. |
+
 ### Command
 
-APID `0x180`, link ground -> fsw (uplink), payload 13 B, packet 37 B, enum decode strict.
+APID `0x180`, link ground -> fsw (uplink), payload 14 B, packet 38 B, enum decode strict.
 
 Ground command. Arguments not used by the opcode must be zero.
 
@@ -185,6 +230,7 @@ Ground command. Arguments not used by the opcode must be zero.
 | 4 | `opcode` | `CommandOpcode` |  |  | What to do. |
 | 5 | `target_altitude_m` | `f32` | m |  | LAUNCH: hover altitude, height of the base center (landing-gear plane) above the pad, not the CoM (docs/icd.md section 1); 1..50. |
 | 9 | `hover_duration_s` | `f32` | s |  | LAUNCH: time to hold altitude before descent (0..60). |
+| 13 | `pad_id` | `u8` |  |  | LAND_AT: id of the target pad in config/site.toml (1..255). |
 
 ## Enums
 
@@ -202,6 +248,8 @@ Flight-software mode (state machine state). Encoded as `u8`.
 | 5 | `DESCENT` | `Descent` | Controlled descent toward the pad. |
 | 6 | `LANDED` | `Landed` | Touchdown detected, engine off. |
 | 7 | `ABORT` | `Abort` | Abort: fastest safe descent, then engine off. |
+| 8 | `DIVERT` | `Divert` | Powered divert: flying the guidance plan toward the LAND_AT pad, down to the terminal gate above it. |
+| 9 | `TERMINAL_DESCENT` | `TerminalDescent` | Final vertical descent over the LAND_AT pad to touchdown. |
 
 ### CommandOpcode
 
@@ -214,6 +262,7 @@ Ground command opcodes. Encoded as `u8`.
 | 2 | `DISARM` | `Disarm` | ARMED -> IDLE. |
 | 3 | `LAUNCH` | `Launch` | ARMED -> ASCENT. Uses target_altitude_m and hover_duration_s. |
 | 4 | `ABORT` | `Abort` | Any powered mode -> ABORT. |
+| 5 | `LAND_AT` | `LandAt` | ASCENT or HOVER -> DIVERT: fly to the pad pad_id and land on it. |
 
 ### NackReason
 
@@ -226,6 +275,11 @@ Why a command was rejected. Encoded as `u8`.
 | 2 | `BAD_ARGUMENT` | `BadArgument` | Argument out of range (for example target altitude). |
 | 3 | `STALE_SEQUENCE` | `StaleSequence` | cmd_seq is lower than the last processed sequence number. |
 | 4 | `QUEUE_FULL` | `QueueFull` | Command queue overflow; retry later. |
+| 5 | `UNKNOWN_OPCODE` | `UnknownOpcode` | opcode is not a CommandOpcode this fsw knows (the event echoes the raw value). |
+| 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it yet. |
+| 7 | `UNKNOWN_PAD` | `UnknownPad` | LAND_AT: pad_id is not a pad of config/site.toml. |
+| 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits). |
+| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID). |
 
 ### CommandSource
 
@@ -276,6 +330,7 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
+| 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
 
 ### InfoCode
 
@@ -293,6 +348,32 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
 | 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
 | 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
+| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]. |
+| 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]. |
+
+### NavStatus
+
+Navigation filter state (docs/nav.md section 7.3). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `UNINITIALIZED` | `Uninitialized` | No valid IMU sample yet; the state is not meaningful. |
+| 1 | `ALIGNING` | `Aligning` | Averaging IMU samples on the pad; the state is not meaningful yet. |
+| 2 | `NOMINAL` | `Nominal` | Filter running with recent GNSS position updates accepted. |
+| 3 | `DEGRADED` | `Degraded` | Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter. |
+| 4 | `INVALID` | `Invalid` | The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, recovery.gnss_reject_limit consecutive GNSS position rejections, or recovery.altimeter_reject_limit consecutive altimeter rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes with no altimeter rejection in between (docs/nav.md section 7.4). |
+
+### GuidanceStatus
+
+Outcome of the latest powered-divert guidance solve. Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan. |
+| 1 | `SOLVED` | `Solved` | The latest solve converged; its plan is flown. |
+| 2 | `SUBOPTIMAL` | `Suboptimal` | The latest solve stopped at its iteration or time limit with a feasible plan, which is flown. |
+| 3 | `INFEASIBLE` | `Infeasible` | The latest solve found no feasible trajectory; the previous plan, if any, is still flown. |
+| 4 | `FAILED` | `Failed` | The latest solve failed numerically; the previous plan, if any, is still flown. |
 
 ### PacingMode
 

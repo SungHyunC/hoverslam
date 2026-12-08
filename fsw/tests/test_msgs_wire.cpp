@@ -49,7 +49,7 @@ TEST(Wire, BadEnumIsRejected) {
 TEST(Wire, OpenMessageKeepsOutOfRangeEnum) {
   const msgs::TelemetryEvent sent{.event_id = 4, .kind = msgs::EventKind::kInfo,
                                   .code = msgs::InfoCode::kImuDegraded, .value = 1.5F};
-  for (const std::uint32_t raw : {10U, 255U, 0xFFFFFFFFU}) {
+  for (const std::uint32_t raw : {12U, 255U, 0xFFFFFFFFU}) {
     auto bytes = msgs::encode(sent, {});
     const std::size_t at = bytes.size() - msgs::kCrcSize - 4 - 4;  // code before value
     msgs::wire::put<std::uint32_t>(bytes, at, raw);
@@ -75,7 +75,7 @@ TEST(Wire, StrictMessagesRejectOutOfRangeEnum) {
   msgs::ActuatorCommand a{};
   msgs::PacketMeta meta{};
   EXPECT_EQ(msgs::decode(act, a, meta), msgs::DecodeError::kBadEnum);
-  for (const int raw : {5, 0x7F, 0xFF}) {
+  for (const int raw : {6, 0x7F, 0xFF}) {
     auto bytes = msgs::encode(msgs::Command{}, {});
     bytes[msgs::kHeaderSize + 4] = static_cast<std::uint8_t>(raw);  // opcode
     msgs::wire::write_crc(bytes);

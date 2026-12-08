@@ -61,7 +61,7 @@ impl Default for RetryPolicy {
 /// An operator command before it gets a sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CommandRequest {
-    /// Opcode name: NOOP, ARM, DISARM, LAUNCH or ABORT.
+    /// Opcode name: NOOP, ARM, DISARM, LAUNCH, ABORT or LAND_AT.
     #[serde(with = "opcode_name")]
     pub opcode: CommandOpcode,
     /// LAUNCH: target altitude in m; must be 0 otherwise.
@@ -70,6 +70,9 @@ pub struct CommandRequest {
     /// LAUNCH: hover duration in s; must be 0 otherwise.
     #[serde(default)]
     pub hover_duration_s: f32,
+    /// LAND_AT: target pad id (1..=255, config/site.toml); must be 0 otherwise.
+    #[serde(default)]
+    pub pad_id: u8,
 }
 
 impl CommandRequest {
@@ -79,6 +82,15 @@ impl CommandRequest {
             opcode,
             target_altitude_m: 0.0,
             hover_duration_s: 0.0,
+            pad_id: 0,
+        }
+    }
+
+    /// A LAND_AT command.
+    pub fn land_at(pad_id: u8) -> Self {
+        Self {
+            pad_id,
+            ..Self::simple(CommandOpcode::LandAt)
         }
     }
 
@@ -88,6 +100,7 @@ impl CommandRequest {
             opcode: CommandOpcode::Launch,
             target_altitude_m,
             hover_duration_s,
+            pad_id: 0,
         }
     }
 
@@ -109,7 +122,19 @@ impl CommandRequest {
             }
         } else if self.target_altitude_m != 0.0 || self.hover_duration_s != 0.0 {
             return Err(CommandError::BadArgument(format!(
-                "{} takes no arguments",
+                "{} takes no altitude or hover duration",
+                self.opcode
+            )));
+        }
+        if self.opcode == CommandOpcode::LandAt {
+            if self.pad_id == 0 {
+                return Err(CommandError::BadArgument(
+                    "LAND_AT needs a pad_id (1..255)".into(),
+                ));
+            }
+        } else if self.pad_id != 0 {
+            return Err(CommandError::BadArgument(format!(
+                "{} takes no pad_id",
                 self.opcode
             )));
         }
@@ -360,6 +385,7 @@ impl CommandManager {
             opcode: req.opcode,
             target_altitude_m: req.target_altitude_m,
             hover_duration_s: req.hover_duration_s,
+            pad_id: req.pad_id,
         };
         let meta = PacketMeta {
             seq_count: self.next_packet_seq,
@@ -800,5 +826,24 @@ mod tests {
         let r: CommandRequest = serde_json::from_str(r#"{"opcode":"ABORT"}"#).unwrap();
         assert_eq!(r, CommandRequest::simple(CommandOpcode::Abort));
         assert!(serde_json::from_str::<CommandRequest>(r#"{"opcode":"FLY"}"#).is_err());
+        let r: CommandRequest = serde_json::from_str(r#"{"opcode":"LAND_AT","pad_id":2}"#).unwrap();
+        assert_eq!(r, CommandRequest::land_at(2));
+    }
+
+    #[test]
+    fn land_at_needs_a_pad_and_nothing_else() {
+        assert!(CommandRequest::land_at(2).validate().is_ok());
+        assert!(CommandRequest::land_at(0).validate().is_err());
+        let mut r = CommandRequest::land_at(2);
+        r.target_altitude_m = 10.0;
+        assert!(r.validate().is_err());
+        let mut a = arm();
+        a.pad_id = 1;
+        assert!(a.validate().is_err(), "pad_id is LAND_AT only");
+
+        let mut m = started(0);
+        let sent = m.submit(CommandRequest::land_at(2), ms(0)).unwrap();
+        let (c, _) = Command::decode(&sent.packet).unwrap();
+        assert_eq!((c.opcode, c.pad_id), (CommandOpcode::LandAt, 2));
     }
 }

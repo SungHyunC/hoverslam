@@ -1,6 +1,6 @@
 [package]
 name = "hs-nav"
-description = "Navigation filter of docs/nav.md (15-state error-state EKF): the Rust implementation, used for replay and the cross-check"
+description = "Navigation filter of docs/nav.md (19-state error-state EKF): the Rust implementation, used for replay and the cross-check"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

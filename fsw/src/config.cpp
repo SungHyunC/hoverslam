@@ -593,7 +593,7 @@ constexpr double kTiny = std::numeric_limits<double>::denorm_min();
 
 void read_nav(Section& root, NavConfig& n) {
   Section nav = root.sub("nav");
-  nav.integer("schema_version", n.schema_version, 1, 1);
+  nav.integer("schema_version", n.schema_version, 2, 2);
   nav.finish();
   Section a = root.sub("alignment");
   a.integer("frames", n.alignment.frames, 1, 10000);
@@ -602,10 +602,15 @@ void read_nav(Section& root, NavConfig& n) {
   a.number("velocity_sigma_mps", n.alignment.velocity_sigma_mps, kTiny);
   a.number("tilt_sigma_rad", n.alignment.tilt_sigma_rad, kTiny);
   a.number("yaw_sigma_rad", n.alignment.yaw_sigma_rad, kTiny);
+  a.vec3("gnss_bias_sigma_m", n.alignment.gnss_bias_sigma_m, kTiny);
+  a.number("altimeter_bias_sigma_m", n.alignment.altimeter_bias_sigma_m, kTiny);
   a.finish();
   Section p = root.sub("process");
   p.number("accel_bias_random_walk_mps2_rts", n.process.accel_bias_random_walk_mps2_rts, kTiny);
   p.number("gyro_bias_random_walk_radps_rts", n.process.gyro_bias_random_walk_radps_rts, kTiny);
+  // 0 makes the bias a random constant (docs/nav.md section 3.4).
+  p.number("gnss_bias_random_walk_m_rts", n.process.gnss_bias_random_walk_m_rts, 0.0);
+  p.number("altimeter_bias_random_walk_m_rts", n.process.altimeter_bias_random_walk_m_rts, 0.0);
   p.finish();
   Section f = root.sub("fusion");
   f.integer("lag_frames", n.fusion.lag_frames, 1, kMaxLagFrames);

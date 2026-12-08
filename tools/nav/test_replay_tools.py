@@ -85,7 +85,8 @@ class FormatTest(unittest.TestCase):
         self.assertIn(f"pub const PROTOCOL_VERSION: u16 = {navfiles.protocol_version()};", text)
         layout = navfiles.message_layout("SensorFrame")
         self.assertIn(f"APID 0x{layout.apid:03X}, {layout.packet_size} bytes.", text)
-        self.assertEqual(navfiles.NAV_RECORD_SIZE, 1157)
+        self.assertEqual(navfiles.NAV_RECORD_SIZE, 1749)
+        self.assertEqual((navfiles.ERROR_STATES, navfiles.STATE_NUMBERS), (ref.N, ref.STATE_NUMBERS))
 
     def test_packets_round_trip(self):
         layout = navfiles.message_layout("SensorFrame")
@@ -161,6 +162,13 @@ class FormatTest(unittest.TestCase):
         bad[60] = 1
         with self.assertRaisesRegex(navfiles.FormatError, "reserved"):
             navfiles.NavOutputHeader.decode(bytes(bad))
+        # Version 1 (15 error states, 1157-byte records) and any other version are refused.
+        self.assertEqual(navfiles.NAV_OUTPUT_VERSION, 2)
+        for version in (1, 3):
+            old = bytearray(data)
+            old[8:10] = struct.pack(">H", version)
+            with self.assertRaisesRegex(navfiles.FormatError, f"nav output version {version}, this tool reads 2"):
+                navfiles.read_nav_output(bytes(old) + bytes(navfiles.NAV_RECORD_SIZE))
 
 
 class ReplayTest(unittest.TestCase):
@@ -201,8 +209,10 @@ class ReplayTest(unittest.TestCase):
         for n, (got, want) in enumerate(zip(records, expected)):
             for k in ("tick", "met_us", "nav_status", "fused_met_us", "counts"):
                 self.assertEqual(got[k], want[k], f"frame {n}: {k}")
-            self.assertEqual(struct.pack(">16d", *got["state"]), struct.pack(">16d", *want["state"]), f"frame {n}")
-            self.assertEqual(struct.pack(">120d", *got["covariance"]), struct.pack(">120d", *want["covariance"]),
+            state = f">{navfiles.STATE_NUMBERS}d"
+            cov = f">{navfiles.COVARIANCE_ENTRIES}d"
+            self.assertEqual(struct.pack(state, *got["state"]), struct.pack(state, *want["state"]), f"frame {n}")
+            self.assertEqual(struct.pack(cov, *got["covariance"]), struct.pack(cov, *want["covariance"]),
                              f"frame {n}")
 
     def test_replay_warns_about_a_log_of_another_configuration(self):

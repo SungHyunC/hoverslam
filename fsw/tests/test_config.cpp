@@ -203,6 +203,13 @@ TEST(NavConfig, LoadsSharedFileAndMatchesDefaults) {
   EXPECT_EQ(n.recovery.altimeter_reject_limit, defaults.recovery.altimeter_reject_limit);
   EXPECT_DOUBLE_EQ(n.recovery.reset_attitude_sigma_rad, defaults.recovery.reset_attitude_sigma_rad);
   EXPECT_DOUBLE_EQ(n.alignment.position_sigma_m.z, 0.05);
+  EXPECT_DOUBLE_EQ(n.alignment.gnss_bias_sigma_m.x, defaults.alignment.gnss_bias_sigma_m.x);
+  EXPECT_DOUBLE_EQ(n.alignment.gnss_bias_sigma_m.z, defaults.alignment.gnss_bias_sigma_m.z);
+  EXPECT_DOUBLE_EQ(n.alignment.altimeter_bias_sigma_m, defaults.alignment.altimeter_bias_sigma_m);
+  EXPECT_DOUBLE_EQ(n.process.gnss_bias_random_walk_m_rts,
+                   defaults.process.gnss_bias_random_walk_m_rts);
+  EXPECT_DOUBLE_EQ(n.process.altimeter_bias_random_walk_m_rts,
+                   defaults.process.altimeter_bias_random_walk_m_rts);
 }
 
 TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
@@ -227,7 +234,28 @@ TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
   rejects("tilt_sigma_rad = 5.0e-4", "tilt_sigma_rad = 0.0", "out of range");
   rejects("max_tilt_rad = 0.5235987755982988", "max_tilt_rad = 1.6", "out of range");
   rejects("initial_yaw_rad = 0.0 ", "initial_yaw_rad = 4.0 ", "out of range");
-  rejects("schema_version = 1 ", "schema_version = 2 ", "out of range");
+  rejects("schema_version = 2 ", "schema_version = 1 ", "out of range");
+  rejects("schema_version = 2 ", "schema_version = 3 ", "out of range");
+  rejects("altimeter_bias_sigma_m = 0.02 ", "", "'alignment.altimeter_bias_sigma_m' is missing");
+  rejects(R"(gnss_bias_sigma_m = \[0.3, 0.3, 0.5\])", "gnss_bias_sigma_m = [0.3, 0.0, 0.5]",
+          "in range");
+  rejects("altimeter_bias_sigma_m = 0.02 ", "altimeter_bias_sigma_m = -0.02 ", "out of range");
+  rejects("gnss_bias_random_walk_m_rts = 0.025 ", "gnss_bias_random_walk_m_rts = -0.025 ",
+          "out of range");
+  rejects("altimeter_bias_random_walk_m_rts = 0.003 ", "altimeter_bias_random_walk_m_rts = nan ",
+          "out of range");
+  {
+    // A bias random walk of 0 makes the bias a random constant: accepted.
+    std::string zero = std::regex_replace(base, std::regex("gnss_bias_random_walk_m_rts = 0.025 "),
+                                          "gnss_bias_random_walk_m_rts = 0.0 ");
+    zero = std::regex_replace(zero, std::regex("altimeter_bias_random_walk_m_rts = 0.003 "),
+                              "altimeter_bias_random_walk_m_rts = 0.0 ");
+    NavConfig z;
+    const auto zero_error = load_nav_config(write_temp("nav_zero.toml", zero), z);
+    EXPECT_FALSE(zero_error.has_value()) << *zero_error;
+    EXPECT_EQ(z.process.gnss_bias_random_walk_m_rts, 0.0);
+    EXPECT_EQ(z.process.altimeter_bias_random_walk_m_rts, 0.0);
+  }
   // Exactly (lag_frames - 1) x 10 ms after rounding to whole microseconds is accepted.
   NavConfig n;
   const std::string ok = std::regex_replace(base, std::regex("max_gnss_latency_s = 0.06 "),

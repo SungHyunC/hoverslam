@@ -18,8 +18,9 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
-/// Nav file schema version this reader understands.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Nav file schema version this reader understands (2: the GNSS and
+/// altimeter bias keys).
+pub const SCHEMA_VERSION: u32 = 2;
 /// SensorFrame period of the stage-2 configuration [us]: `fsw_rate_divider /
 /// physics_rate_hz` = 10 / 1000 Hz (docs/icd.md section 3).
 pub const FRAME_PERIOD_US: u64 = 10_000;
@@ -67,6 +68,8 @@ pub struct Alignment {
     pub velocity_sigma_mps: f64,
     pub tilt_sigma_rad: f64,
     pub yaw_sigma_rad: f64,
+    pub gnss_bias_sigma_m: [f64; 3],
+    pub altimeter_bias_sigma_m: f64,
 }
 
 /// `[process]`
@@ -76,6 +79,8 @@ pub struct Alignment {
 pub struct Process {
     pub accel_bias_random_walk_mps2_rts: f64,
     pub gyro_bias_random_walk_radps_rts: f64,
+    pub gnss_bias_random_walk_m_rts: f64,
+    pub altimeter_bias_random_walk_m_rts: f64,
 }
 
 /// `[fusion]`
@@ -147,6 +152,14 @@ fn positive(name: &str, v: f64) -> Result<()> {
     Ok(())
 }
 
+fn non_negative(name: &str, v: f64) -> Result<()> {
+    ensure!(
+        v.is_finite() && v >= 0.0,
+        "{name} must be finite and >= 0 (is {v})"
+    );
+    Ok(())
+}
+
 impl NavConfig {
     /// Reads and validates a nav file for the stage-2 frame period.
     pub fn load(path: &Path) -> Result<Self> {
@@ -196,13 +209,27 @@ impl NavConfig {
         positive("alignment.velocity_sigma_mps", a.velocity_sigma_mps)?;
         positive("alignment.tilt_sigma_rad", a.tilt_sigma_rad)?;
         positive("alignment.yaw_sigma_rad", a.yaw_sigma_rad)?;
+        for (i, s) in a.gnss_bias_sigma_m.iter().enumerate() {
+            positive(&format!("alignment.gnss_bias_sigma_m[{i}]"), *s)?;
+        }
+        positive("alignment.altimeter_bias_sigma_m", a.altimeter_bias_sigma_m)?;
+        let pr = &self.process;
         positive(
             "process.accel_bias_random_walk_mps2_rts",
-            self.process.accel_bias_random_walk_mps2_rts,
+            pr.accel_bias_random_walk_mps2_rts,
         )?;
         positive(
             "process.gyro_bias_random_walk_radps_rts",
-            self.process.gyro_bias_random_walk_radps_rts,
+            pr.gyro_bias_random_walk_radps_rts,
+        )?;
+        // 0 makes the bias a random constant.
+        non_negative(
+            "process.gnss_bias_random_walk_m_rts",
+            pr.gnss_bias_random_walk_m_rts,
+        )?;
+        non_negative(
+            "process.altimeter_bias_random_walk_m_rts",
+            pr.altimeter_bias_random_walk_m_rts,
         )?;
 
         let f = &self.fusion;
@@ -295,6 +322,8 @@ mod tests {
         assert_eq!(n.zupt.window_frames, 10);
         assert_eq!(n.recovery.gnss_reject_limit, 5);
         assert_eq!(n.recovery.altimeter_reject_limit, 20);
+        assert_eq!(n.alignment.gnss_bias_sigma_m, [0.3, 0.3, 0.5]);
+        assert_eq!(n.process.gnss_bias_random_walk_m_rts, 0.025);
     }
 
     #[test]
@@ -303,8 +332,10 @@ mod tests {
         assert!(NavConfig::parse(&BASE.replace("confirm_fixes = 3 ", "")).is_err());
         assert!(NavConfig::parse(&BASE.replace("lag_frames = 7 ", "lag_frames = 7.0 ")).is_err());
         assert!(
-            err(&BASE.replace("schema_version = 1 ", "schema_version = 2 ")).contains("schema")
+            err(&BASE.replace("schema_version = 2 ", "schema_version = 1 ")).contains("schema")
         );
+        // Schema 1 had no bias keys: a schema-1 file is refused either way.
+        assert!(NavConfig::parse(&BASE.replace("altimeter_bias_sigma_m = 0.02 ", "")).is_err());
     }
 
     #[test]
@@ -338,10 +369,46 @@ mod tests {
                 "altimeter_reject_limit = 20 ",
                 "altimeter_reject_limit = 0 ",
             ),
+            (
+                "gnss_bias_sigma_m = [0.3, 0.3, 0.5]",
+                "gnss_bias_sigma_m = [0.3, 0.0, 0.5]",
+            ),
+            (
+                "altimeter_bias_sigma_m = 0.02 ",
+                "altimeter_bias_sigma_m = -0.02 ",
+            ),
+            (
+                "gnss_bias_random_walk_m_rts = 0.025 ",
+                "gnss_bias_random_walk_m_rts = -0.025 ",
+            ),
+            (
+                "altimeter_bias_random_walk_m_rts = 0.003 ",
+                "altimeter_bias_random_walk_m_rts = nan ",
+            ),
+            (
+                "accel_bias_random_walk_mps2_rts = 1.0e-5 ",
+                "accel_bias_random_walk_mps2_rts = 0.0 ",
+            ),
         ] {
             let text = BASE.replace(from, to);
             assert_ne!(text, BASE, "{from}");
             assert!(NavConfig::parse(&text).is_err(), "{to}");
         }
+    }
+
+    #[test]
+    fn a_bias_random_walk_of_zero_is_a_random_constant() {
+        let text = BASE
+            .replace(
+                "gnss_bias_random_walk_m_rts = 0.025 ",
+                "gnss_bias_random_walk_m_rts = 0.0 ",
+            )
+            .replace(
+                "altimeter_bias_random_walk_m_rts = 0.003 ",
+                "altimeter_bias_random_walk_m_rts = 0.0 ",
+            );
+        let n = NavConfig::parse(&text).unwrap();
+        assert_eq!(n.process.gnss_bias_random_walk_m_rts, 0.0);
+        assert_eq!(n.process.altimeter_bias_random_walk_m_rts, 0.0);
     }
 }

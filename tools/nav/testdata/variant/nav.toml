@@ -18,7 +18,7 @@
 # every nav output file.
 
 [nav]
-schema_version = 1                  # [-] bump when keys are added, renamed or removed
+schema_version = 2                  # [-] bump when keys are added, renamed or removed
 
 [alignment]
 # Pad alignment (docs/nav.md section 7): average the first `frames` valid IMU
@@ -29,12 +29,16 @@ position_sigma_m = [0.12, 0.08, 0.06] # [m] 1-sigma of the pad-derived CoM posit
 velocity_sigma_mps = 0.03           # [m/s] 1-sigma per axis (vehicle at rest)
 tilt_sigma_rad = 6.0e-4             # [rad] 1-sigma of the levelled roll and pitch (body x, y); levelling noise is about 1e-4
 yaw_sigma_rad = 0.07                # [rad] 1-sigma of the assumed heading (body z)
+gnss_bias_sigma_m = [0.32, 0.28, 0.48] # [m] 1-sigma of the GNSS position bias, E N U
+altimeter_bias_sigma_m = 0.018      # [m] 1-sigma of the altimeter range bias (the repository's equals the altimeter noise sigma)
 
 [process]
 # Bias random walks assumed by the filter. White-noise densities and the
 # initial bias sigmas are the [sensors.imu] values of vehicle.toml.
 accel_bias_random_walk_mps2_rts = 1.2e-5  # [m/s^2/sqrt(s)]
 gyro_bias_random_walk_radps_rts = 1.4e-6  # [rad/s/sqrt(s)]
+gnss_bias_random_walk_m_rts = 0.022       # [m/sqrt(s)]
+altimeter_bias_random_walk_m_rts = 0.0021 # [m/sqrt(s)]
 
 [fusion]
 # Fixed-lag fusion (docs/nav.md section 4). A GNSS fix measured at t arrives

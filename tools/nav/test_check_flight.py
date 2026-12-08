@@ -27,7 +27,7 @@ class CheckFlightTest(unittest.TestCase):
             self.assertAlmostEqual(g, w, places=12)
 
     def test_nees_uses_the_upper_triangle_of_the_record(self):
-        # Diagonal covariance with variances 1..15: NEES of err is sum err_i^2 / (i + 1).
+        # Diagonal covariance with variances 1..N: NEES of err is sum err_i^2 / (i + 1).
         cov = []
         for i in range(ref.N):
             for j in range(i, ref.N):

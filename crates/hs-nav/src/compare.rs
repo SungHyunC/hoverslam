@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use hs_sensorlog::{NavRecord, ERROR_STATES, NAV_COUNTS};
+use hs_sensorlog::{NavRecord, ERROR_STATES, NAV_COUNTS, STATE_NUMBERS};
 use serde::Deserialize;
 
 use crate::count;
@@ -47,10 +47,10 @@ impl Default for Tolerance {
     }
 }
 
-/// Names of the 16 state numbers (docs/nav.md section 2).
-pub const STATE_NAMES: [&str; 16] = [
+/// Names of the 20 state numbers (docs/nav.md section 2).
+pub const STATE_NAMES: [&str; STATE_NUMBERS] = [
     "p_x", "p_y", "p_z", "v_x", "v_y", "v_z", "q_w", "q_x", "q_y", "q_z", "ba_x", "ba_y", "ba_z",
-    "bg_x", "bg_y", "bg_z",
+    "bg_x", "bg_y", "bg_z", "bp_x", "bp_y", "bp_z", "bh",
 ];
 
 /// One quantity of a record.
@@ -212,7 +212,7 @@ pub struct Comparison {
     /// The first difference, if any.
     pub first: Option<Difference>,
     /// Largest normalized difference per state number.
-    pub state: [Worst; 16],
+    pub state: [Worst; STATE_NUMBERS],
     /// Largest normalized difference over the covariance.
     pub covariance: Worst,
 }
@@ -225,7 +225,7 @@ impl Comparison {
             frames: 0,
             differing_frames: 0,
             first: None,
-            state: [Worst::default(); 16],
+            state: [Worst::default(); STATE_NUMBERS],
             covariance: Worst::default(),
         }
     }
@@ -292,12 +292,12 @@ impl Comparison {
             }
         }
         let tol = self.tolerance;
-        for s in 0..16 {
+        for s in 0..STATE_NUMBERS {
             let (scale, t) = match s {
                 // p, v: error states 0-5.
                 0..=5 => (b.state[s].abs() + b.cov(s, s).sqrt(), tol.state_relative),
                 6..=9 => (1.0, tol.quaternion_absolute),
-                // b_a, b_g: error states 9-14.
+                // b_a, b_g, b_p, b_h: error states 9-18.
                 _ => (
                     b.state[s].abs() + b.cov(s - 1, s - 1).sqrt(),
                     tol.state_relative,
@@ -395,6 +395,7 @@ mod tests {
         };
         r.state = [
             1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 1e-4, 2e-4, 3e-4, 1e-5, 2e-5, 3e-5,
+            0.3, -0.2, 0.4, 0.015,
         ];
         // sigma_i = 0.01 (i + 1): a wrong state-to-error-state mapping shows.
         for i in 0..ERROR_STATES {

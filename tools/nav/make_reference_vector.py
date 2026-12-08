@@ -7,9 +7,9 @@ a restart, ZUPTs on the pad (also while the vehicle rocks about its base), late,
 off-grid and replaced measurements, every gate rejection and altimeter skip, a
 GNSS outage, a frame gap, a stale frame, a GNSS jump that forces a reset and an
 IMU hold that makes the filter INVALID until a confirmed reset. Its sensor
-frames are synthesized from an analytic truth at 1 kHz, with deterministic
-noise (no library RNG, only IEEE arithmetic), and run through the reference
-filter (hs_nav_ref.py). The vector embeds the frames, the parameters and the
+frames are synthesized from an analytic truth at 1 kHz, with IMU, GNSS and
+altimeter biases and deterministic noise (no library RNG, only IEEE
+arithmetic), and run through the reference filter (hs_nav_ref.py). The vector embeds the frames, the parameters and the
 expected output, so implementations need nothing else.
 
     python3 tools/nav/make_reference_vector.py            # rewrite the file
@@ -52,6 +52,8 @@ ROCK_RATE_RADPS = 0.005
 ROCK_AXIS_BODY = [0.8, -0.6, 0.0]
 ACCEL_BIAS = [2.0e-4, -1.0e-4, 3.0e-4]
 GYRO_BIAS = [2.0e-5, -1.0e-5, 1.0e-5]
+GNSS_POSITION_BIAS = [0.3, -0.2, 0.4]  # [m] in every fix: the receiver's bias (section 5.1)
+ALTIMETER_BIAS = 0.015  # [m] in every range: the altimeter's bias (section 5.3)
 
 # Events, by frame number n (met = n x 10 ms) or GNSS measurement time [us].
 # UNINITIALIZED; restart; a 3-frame hold over the 5th GNSS rejection; a hold -> INVALID
@@ -208,7 +210,8 @@ def synthesize(params: ref.Params) -> list[dict]:
         if t_us % GNSS_PERIOD_US == 0 and t_us > 0:
             ant = ref.matvec(r, params.gnss_antenna_body_m)
             ant_v = ref.matvec(r, ref.cross(w, params.gnss_antenna_body_m))
-            pos = [p[i] + ant[i] + params.gnss_position_sigma_m[i] * noise.gauss() for i in range(3)]
+            pos = [p[i] + ant[i] + GNSS_POSITION_BIAS[i] + params.gnss_position_sigma_m[i] * noise.gauss()
+                   for i in range(3)]
             vel = [v[i] + ant_v[i] + params.gnss_velocity_sigma_mps * noise.gauss() for i in range(3)]
             for i in range(3):
                 pos[i] += GNSS_POSITION_OUTLIER.get(t_us, [0.0] * 3)[i]
@@ -249,7 +252,7 @@ def synthesize(params: ref.Params) -> list[dict]:
             for t_stamp, pos, vel in deliveries.pop(t_us, []):
                 gnss = {"count": gnss["count"] + 1, "time": t_stamp, "pos": pos, "vel": vel, "valid": True}
             mount = ref.matvec(r, params.altimeter_mount_body_m)
-            rng = (p[2] + mount[2]) / r[2][2] + params.altimeter_sigma_m * noise.gauss()
+            rng = (p[2] + mount[2]) / r[2][2] + ALTIMETER_BIAS + params.altimeter_sigma_m * noise.gauss()
             rng = max(rng, 0.0) + ALTIMETER_OUTLIER.get(n, 0.0)
             if ALTIMETER_FAULT[0] <= n <= ALTIMETER_FAULT[1]:
                 rng += ALTIMETER_FAULT[2]

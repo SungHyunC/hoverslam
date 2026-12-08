@@ -29,12 +29,16 @@ DEGRADED = 3
 INVALID = 4
 
 # Error-state layout (section 2).
-N = 15
+N = 19
 P_ = 0  # position
 V_ = 3  # velocity
 TH = 6  # attitude
 BA = 9  # accelerometer bias
 BG = 12  # gyro bias
+BP = 15  # GNSS position bias
+BH = 18  # altimeter range bias
+STATE_NUMBERS = 20  # the nominal state (q has 4 numbers, its error 3)
+COVARIANCE_ENTRIES = N * (N + 1) // 2  # the upper triangle with the diagonal
 
 # Counter indices (section 6.4) in the order of TelemetryState and NavRecord.
 GNSS_POS_ACCEPTED = 0
@@ -281,8 +285,12 @@ class Params:
     velocity_sigma_mps: float
     tilt_sigma_rad: float
     yaw_sigma_rad: float
+    gnss_bias_sigma_m: list
+    altimeter_bias_sigma_m: float
     accel_bias_random_walk_mps2_rts: float
     gyro_bias_random_walk_radps_rts: float
+    gnss_bias_random_walk_m_rts: float
+    altimeter_bias_random_walk_m_rts: float
     lag_frames: int
     max_gnss_latency_s: float
     gnss_outage_degraded_s: float
@@ -318,9 +326,11 @@ NAV_KEYS = {
     "alignment": {
         "frames": "int", "initial_yaw_rad": "float", "position_sigma_m": "float3",
         "velocity_sigma_mps": "float", "tilt_sigma_rad": "float", "yaw_sigma_rad": "float",
+        "gnss_bias_sigma_m": "float3", "altimeter_bias_sigma_m": "float",
     },
     "process": {
         "accel_bias_random_walk_mps2_rts": "float", "gyro_bias_random_walk_radps_rts": "float",
+        "gnss_bias_random_walk_m_rts": "float", "altimeter_bias_random_walk_m_rts": "float",
     },
     "fusion": {"lag_frames": "int", "max_gnss_latency_s": "float", "gnss_outage_degraded_s": "float"},
     "gating": {
@@ -339,7 +349,7 @@ NAV_KEYS = {
         "reset_attitude_sigma_rad": "float",
     },
 }
-NAV_SCHEMA_VERSION = 1
+NAV_SCHEMA_VERSION = 2
 MAX_LAG_FRAMES = 64
 
 
@@ -384,6 +394,10 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
         if not (math.isfinite(v) and v > 0):
             fail(f"{sec}.{k} must be finite and > 0")
 
+    def nonneg(sec, k):
+        if not (math.isfinite(nav[sec][k]) and nav[sec][k] >= 0):
+            fail(f"{sec}.{k} must be finite and >= 0")
+
     if nav["nav"]["schema_version"] != NAV_SCHEMA_VERSION:
         fail("unsupported nav schema_version")
     a = nav["alignment"]
@@ -391,12 +405,15 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
         fail("alignment.frames must be in [1, 10000]")
     if not (math.isfinite(a["initial_yaw_rad"]) and abs(a["initial_yaw_rad"]) <= math.pi):
         fail("alignment.initial_yaw_rad must be in [-pi, pi]")
-    for v in a["position_sigma_m"]:
-        pos("alignment", "position_sigma_m", v)
-    for k in ("velocity_sigma_mps", "tilt_sigma_rad", "yaw_sigma_rad"):
+    for k in ("position_sigma_m", "gnss_bias_sigma_m"):
+        for v in a[k]:
+            pos("alignment", k, v)
+    for k in ("velocity_sigma_mps", "tilt_sigma_rad", "yaw_sigma_rad", "altimeter_bias_sigma_m"):
         pos("alignment", k)
-    for k in NAV_KEYS["process"]:
+    for k in ("accel_bias_random_walk_mps2_rts", "gyro_bias_random_walk_radps_rts"):
         pos("process", k)
+    for k in ("gnss_bias_random_walk_m_rts", "altimeter_bias_random_walk_m_rts"):
+        nonneg("process", k)  # 0: a random constant
     f = nav["fusion"]
     if not 1 <= f["lag_frames"] <= MAX_LAG_FRAMES:
         fail(f"fusion.lag_frames must be in [1, {MAX_LAG_FRAMES}]")
@@ -455,8 +472,12 @@ def params_from_config(vehicle: dict, site: dict, nav: dict) -> Params:
         velocity_sigma_mps=float(a["velocity_sigma_mps"]),
         tilt_sigma_rad=float(a["tilt_sigma_rad"]),
         yaw_sigma_rad=float(a["yaw_sigma_rad"]),
+        gnss_bias_sigma_m=[float(x) for x in a["gnss_bias_sigma_m"]],
+        altimeter_bias_sigma_m=float(a["altimeter_bias_sigma_m"]),
         accel_bias_random_walk_mps2_rts=float(nav["process"]["accel_bias_random_walk_mps2_rts"]),
         gyro_bias_random_walk_radps_rts=float(nav["process"]["gyro_bias_random_walk_radps_rts"]),
+        gnss_bias_random_walk_m_rts=float(nav["process"]["gnss_bias_random_walk_m_rts"]),
+        altimeter_bias_random_walk_m_rts=float(nav["process"]["altimeter_bias_random_walk_m_rts"]),
         lag_frames=int(nav["fusion"]["lag_frames"]),
         max_gnss_latency_s=float(nav["fusion"]["max_gnss_latency_s"]),
         gnss_outage_degraded_s=float(nav["fusion"]["gnss_outage_degraded_s"]),
@@ -492,12 +513,15 @@ class State:
     q: list
     ba: list
     bg: list
+    bp: list  # GNSS position bias, world E N U [m]
+    bh: float  # altimeter range bias [m]
 
     def copy(self) -> "State":
-        return State(list(self.p), list(self.v), list(self.q), list(self.ba), list(self.bg))
+        return State(list(self.p), list(self.v), list(self.q), list(self.ba), list(self.bg),
+                     list(self.bp), self.bh)
 
     def vector(self) -> list:
-        return self.p + self.v + self.q + self.ba + self.bg
+        return self.p + self.v + self.q + self.ba + self.bg + self.bp + [self.bh]
 
 
 def inject(x: State, dx) -> State:
@@ -508,6 +532,8 @@ def inject(x: State, dx) -> State:
         q=qnormalize(qmul(x.q, qexp(dx[TH : TH + 3]))),
         ba=[x.ba[i] + dx[BA + i] for i in range(3)],
         bg=[x.bg[i] + dx[BG + i] for i in range(3)],
+        bp=[x.bp[i] + dx[BP + i] for i in range(3)],
+        bh=x.bh + dx[BH],
     )
 
 
@@ -529,7 +555,7 @@ def propagate_state(x: State, f_meas, w_meas, dt: float, g0: float):
     a[2] -= g0
     p1 = [x.p[i] + x.v[i] * dt + 0.5 * a[i] * dt * dt for i in range(3)]
     v1 = [x.v[i] + a[i] * dt for i in range(3)]
-    return State(p1, v1, q1, list(x.ba), list(x.bg)), rb, f, dq
+    return State(p1, v1, q1, list(x.ba), list(x.bg), list(x.bp), x.bh), rb, f, dq
 
 
 def transition_matrix(rb, f, dq, dt: float):
@@ -554,6 +580,8 @@ def process_noise(p: Params, dt: float):
         qd[TH + i] = p.gyro_noise_density_radps_rthz * p.gyro_noise_density_radps_rthz * dt
         qd[BA + i] = p.accel_bias_random_walk_mps2_rts * p.accel_bias_random_walk_mps2_rts * dt
         qd[BG + i] = p.gyro_bias_random_walk_radps_rts * p.gyro_bias_random_walk_radps_rts * dt
+        qd[BP + i] = p.gnss_bias_random_walk_m_rts * p.gnss_bias_random_walk_m_rts * dt
+    qd[BH] = p.altimeter_bias_random_walk_m_rts * p.altimeter_bias_random_walk_m_rts * dt
     return qd
 
 
@@ -579,13 +607,15 @@ def interval_s(t1_us: int, t0_us: int) -> float:
 
 
 def h_gnss_position(p: Params, x: State):
+    """The antenna position plus the receiver's bias (section 5.1)."""
     r = rot(x.q)
     ra = p.gnss_antenna_body_m
     rr = matvec(r, ra)
-    h = [x.p[i] + rr[i] for i in range(3)]
+    h = [(x.p[i] + rr[i]) + x.bp[i] for i in range(3)]
     hm = zeros(3, N)
     for i in range(3):
         hm[i][P_ + i] = 1.0
+        hm[i][BP + i] = 1.0
     set_block(hm, 0, TH, [[-e for e in row] for row in matmul(r, skew(ra))])
     return h, hm
 
@@ -615,18 +645,19 @@ def h_gnss_velocity(p: Params, x: State, w_meas):
 
 
 def h_altimeter(p: Params, x: State):
-    """Slant range and its Jacobian (section 5.3). Returns (h, H, c)."""
+    """Slant range plus the altimeter's bias, and its Jacobian (section 5.3). Returns (h, H, c)."""
     r = rot(x.q)
     rm = p.altimeter_mount_body_m
     c = r[2][2]
     rho = list(r[2])  # R^T e_z: the third row of R
-    h = ieee_div(x.p[2] + dot(r[2], rm), c)  # c = 0 at 90 deg tilt
+    s = ieee_div(x.p[2] + dot(r[2], rm), c)  # the slant range; c = 0 at 90 deg tilt
     hm = zeros(1, N)
     hm[0][P_ + 2] = ieee_div(1.0, c)
-    jt = cross(rho, [-rm[0], -rm[1], h - rm[2]])
+    jt = cross(rho, [-rm[0], -rm[1], s - rm[2]])
     for j in range(3):
         hm[0][TH + j] = ieee_div(jt[j], c)
-    return h, hm, c
+    hm[0][BH] = 1.0
+    return s + x.bh, hm, c
 
 
 def base_arm(p: Params) -> list:
@@ -726,8 +757,8 @@ class NavRecord:
     met_us: int
     nav_status: int
     fused_met_us: int
-    state: list  # 16: p, v, q, ba, bg
-    covariance: list  # 120: upper triangle by rows
+    state: list  # 20: p, v, q, ba, bg, bp, bh
+    covariance: list  # 190: upper triangle by rows
     counts: list  # 11, section 6.4
 
 
@@ -797,7 +828,8 @@ class NavFilter:
         q = qnormalize(qmul(qmul(qz, qy), qx))
         lever = matvec(rot(q), [0.0, 0.0, p.com_height_above_base_m])
         pos = [p.launch_pad_position_m[i] + lever[i] for i in range(3)]
-        self.x = State(pos, [0.0, 0.0, 0.0], q, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+        self.x = State(pos, [0.0, 0.0, 0.0], q, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+                       [0.0, 0.0, 0.0], 0.0)
         d = (
             [s * s for s in p.position_sigma_m]
             + [p.velocity_sigma_mps * p.velocity_sigma_mps] * 3
@@ -805,6 +837,8 @@ class NavFilter:
             + [p.yaw_sigma_rad * p.yaw_sigma_rad]
             + [p.accel_bias_instability_mps2 * p.accel_bias_instability_mps2] * 3
             + [p.gyro_bias_instability_radps * p.gyro_bias_instability_radps] * 3
+            + [s * s for s in p.gnss_bias_sigma_m]
+            + [p.altimeter_bias_sigma_m * p.altimeter_bias_sigma_m]
         )
         self.cov = zeros(N, N)
         for i in range(N):
@@ -873,7 +907,7 @@ class NavFilter:
         rw = matvec(r, cross(w, ra))
         zp = e.gnss["position"]
         zv = e.gnss["velocity"]
-        x.p = [zp[i] - rr[i] for i in range(3)]
+        x.p = [(zp[i] - rr[i]) - x.bp[i] for i in range(3)]
         x.v = [zv[i] - rw[i] for i in range(3)]
         cov = self.cov
         for i in range(6):
@@ -1055,7 +1089,8 @@ class NavFilter:
     def _record(self, frame) -> NavRecord:
         if self.x is None:
             return NavRecord(
-                frame["tick"], frame["met_us"], self.status, 0, [0.0] * 16, [0.0] * 120,
+                frame["tick"], frame["met_us"], self.status, 0, [0.0] * STATE_NUMBERS,
+                [0.0] * COVARIANCE_ENTRIES,
                 list(self.counts),
             )
         x, cov = self.output()

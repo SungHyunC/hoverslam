@@ -35,11 +35,13 @@ def sample_state() -> ref.State:
         q=q,
         ba=[0.01, -0.02, 0.005],
         bg=[0.001, 0.002, -0.0015],
+        bp=[0.2, -0.15, 0.35],
+        bh=0.012,
     )
 
 
 def numeric_jacobian(fn, x: ref.State, eps: float = 1e-6):
-    """d fn(x (+) dx) / d dx by central differences over the 15 error states."""
+    """d fn(x (+) dx) / d dx by central differences over the error states."""
     cols = []
     for j in range(ref.N):
         dx = [0.0] * ref.N
@@ -84,7 +86,7 @@ class Jacobians(unittest.TestCase):
         bg = [1e-5, -2e-5, 3e-5]
         arm = [0.0, 0.0, p.com_height_above_base_m]  # the CoM above the base
         v = ref.matvec(ref.rot(q), ref.cross(w_true, arm))
-        x = ref.State(p=[0.0, 0.0, 3.0], v=v, q=q, ba=[0.0] * 3, bg=bg)
+        x = ref.State(p=[0.0, 0.0, 3.0], v=v, q=q, ba=[0.0] * 3, bg=bg, bp=[0.1, 0.2, 0.3], bh=0.01)
         h, _ = ref.h_zupt(p, x, [w_true[i] + bg[i] for i in range(3)])
         for e in h:
             self.assertAlmostEqual(e, 0.0, delta=1e-15)
@@ -95,16 +97,24 @@ class Jacobians(unittest.TestCase):
         _, hm, _ = ref.h_altimeter(p, x)
         self.assert_close(hm, numeric_jacobian(lambda s: [ref.h_altimeter(p, s)[0]], x))
 
-    def test_altimeter_range_is_the_slant_range(self):
+    def test_altimeter_range_is_the_slant_range_plus_the_bias(self):
         p = params()
         x = sample_state()
         h, _, c = ref.h_altimeter(p, x)
         r = ref.rot(x.q)
         mount = [x.p[i] + ref.matvec(r, p.altimeter_mount_body_m)[i] for i in range(3)]
         beam = ref.matvec(r, [0.0, 0.0, -1.0])
-        hit = [mount[i] + h * beam[i] for i in range(3)]
+        hit = [mount[i] + (h - x.bh) * beam[i] for i in range(3)]
         self.assertAlmostEqual(hit[2], 0.0, places=12)
         self.assertAlmostEqual(c, r[2][2])
+
+    def test_gnss_position_is_the_antenna_plus_the_bias(self):
+        p = params()
+        x = sample_state()
+        h, _ = ref.h_gnss_position(p, x)
+        ant = ref.matvec(ref.rot(x.q), p.gnss_antenna_body_m)
+        for i in range(3):
+            self.assertAlmostEqual(h[i], x.p[i] + ant[i] + x.bp[i], places=12)
 
     def test_transition_matrix_is_first_order_accurate(self):
         """F of section 3.3 predicts how a small error propagates, to O(dt^2)."""
@@ -124,6 +134,8 @@ class Jacobians(unittest.TestCase):
                 + th
                 + [a.ba[i] - b.ba[i] for i in range(3)]
                 + [a.bg[i] - b.bg[i] for i in range(3)]
+                + [a.bp[i] - b.bp[i] for i in range(3)]
+                + [a.bh - b.bh]
             )
 
         eps = 1e-5
@@ -261,9 +273,19 @@ class Pieces(unittest.TestCase):
         bad("recovery", "confirm_fixes", 0)
         bad("recovery", "altimeter_reject_limit", 0)
         bad("altimeter", "max_tilt_rad", 1.6)
-        bad("nav", "schema_version", 2)
+        bad("nav", "schema_version", 1)
+        bad("alignment", "gnss_bias_sigma_m", [0.3, 0.0, 0.5])
+        bad("alignment", "gnss_bias_sigma_m", [0.3, 0.3])
+        bad("alignment", "altimeter_bias_sigma_m", 0.0)
+        bad("process", "gnss_bias_random_walk_m_rts", -1e-3)
+        bad("process", "altimeter_bias_random_walk_m_rts", float("nan"))
+        bad("process", "accel_bias_random_walk_mps2_rts", 0.0)
         ok = {k: dict(v) for k, v in base.items()}
         ok["fusion"]["max_gnss_latency_s"] = 0.0600004  # rounds to 60000 us
+        ref.validate_nav(ok)
+        # A bias random walk of 0 makes the bias a random constant (section 9.2).
+        ok["process"]["gnss_bias_random_walk_m_rts"] = 0.0
+        ok["process"]["altimeter_bias_random_walk_m_rts"] = 0.0
         ref.validate_nav(ok)
 
     def test_interval_is_integer_subtraction_then_scale(self):
@@ -345,7 +367,7 @@ class ReferenceVector(unittest.TestCase):
             )
             sig = [math.sqrt(rec.covariance[ref.N * i - i * (i - 1) // 2]) for i in range(ref.N)]
             # State index -> error-state index for the sigma: q has 4 entries, 3 errors.
-            sigma = sig[0:6] + [0.0] * 4 + sig[9:15]
+            sigma = sig[0:6] + [0.0] * 4 + sig[9:]
             for i, (a, b) in enumerate(zip(rec.state, exp["state"])):
                 if 6 <= i < 10:
                     self.assertLessEqual(abs(a - b), tol["quaternion_absolute"], where)

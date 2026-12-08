@@ -3,6 +3,7 @@
 // sequence file. These are the acceptance numbers quoted in docs/fsw/README.md.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -723,6 +724,137 @@ TEST_F(ClosedLoop, SensorFaultsInHoverAbortOnTheGatedBackup) {
     }
     EXPECT_GE(events, 1);
     EXPECT_GT(nav_resets(fc), static_cast<std::uint32_t>(events));
+  }
+}
+
+// Review of #13: a finite but absurd IMU sample passes the IMU checks, fsw's and the filter's
+// (1e300 rad/s is finite), and turns the filter's attitude, then its covariance, into NaN. The
+// filter's own status stays NOMINAL until it has rejected enough GNSS fixes to reset, about
+// 0.5 s, and in a GNSS outage for good: the NaN tilt cosine skips the altimeter, so nothing is
+// rejected. fsw leaves the filter on the first cycle whose estimate is not finite and treats it
+// as INVALID (docs/icd.md section 9.1): NAV_INVALID, the ABORT, and the fallback descent on the
+// backup to touchdown.
+//
+// The backup takes the same sample (docs/fsw/README.md, Limits of the fallback), so how the
+// flights end is checked only with GNSS. Measured on seed 42: with GNSS the vehicle lands, 5.0 m
+// off the pad, because the backup passes the sample on as its body rate for one cycle and that
+// puts the gimbal trim at its clamp until touchdown; in the outage it touches down at 1.2 m/s
+// lateral, a HARD_IMPACT. The sample goes into the frame after a GNSS fix: in a frame that also
+// brings a fix it makes the backup's velocity and position absurd as well.
+TEST_F(ClosedLoop, ANonFiniteFilterEstimateIsFlownAsNavInvalid) {
+  // The numbers guidance and control fly on, and the bias estimates (NavEstimator's check).
+  const auto finite_estimate = [](const FlightComputer& f) {
+    const NavState& s = f.estimator().filter_state();
+    const nav::State& x = f.estimator().record().state;
+    const auto all = [](const auto& v) {
+      return std::all_of(v.begin(), v.end(), [](double e) { return std::isfinite(e); });
+    };
+    return is_finite(s.position_m) && is_finite(s.velocity_mps) &&
+           all(std::array{s.attitude.w, s.attitude.x, s.attitude.y, s.attitude.z}) &&
+           is_finite(s.body_rate_radps) && is_finite(s.accel_world_mps2) && all(x.ba) &&
+           all(x.bg) && all(x.bp) && std::isfinite(x.bh);
+  };
+  for (const bool gnss : {true, false}) {
+    const char* const name = gnss ? "gyro 1e300 rad/s" : "gyro 1e300 rad/s, GNSS out";
+    SCOPED_TRACE(name);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 42;
+    Plant plant(vehicle, options);
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    int cycle = 0;             // flight computer steps so far
+    int spike = -1;            // the step on the frame with the corrupt sample
+    int first_nonfinite = -1;  // the first step whose filter estimate is not finite
+    int own_invalid = -1;      // the first step from the spike on that the filter calls INVALID
+    std::uint32_t fixes_before = 0;  // GNSS fixes the backup has tested, as of the step before
+    bool fix_at_spike = false;
+    bool flagged = false;  // NavEstimator::estimate_finite() false on that step
+    bool on_backup = false;
+    bool nav_invalid = false;
+    bool telemetry_invalid = false;
+    msgs::NavStatus own_status = msgs::NavStatus::kUninitialized;
+    int airborne_on_filter = 0;  // airborne steps from the spike on that fly the filter
+    double outage_start = -1.0;
+    const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+      ++cycle;
+      const std::uint32_t fixes = f.estimator().backup_gates().gnss_tested;
+      const bool fix = fixes != fixes_before;  // this step's frame brought a GNSS fix
+      fixes_before = fixes;
+      if (first_nonfinite < 0 && !finite_estimate(f)) {
+        first_nonfinite = cycle;
+      }
+      if (cycle == spike) {
+        fix_at_spike = fix;
+        flagged = !f.estimator().estimate_finite();
+        on_backup = f.estimator().on_backup();
+        nav_invalid = f.faults().active(msgs::FaultCode::kNavInvalid);
+        telemetry_invalid = f.telemetry().nav_status == msgs::NavStatus::kInvalid;
+        own_status = f.estimator().filter().status();
+      }
+      if (spike > 0 && cycle >= spike) {
+        if (p.airborne() && !f.estimator().on_backup()) {
+          ++airborne_on_filter;
+        }
+        if (own_invalid < 0 && f.estimator().filter().status() == msgs::NavStatus::kInvalid) {
+          own_invalid = cycle;
+        }
+      }
+      // 2 s into HOVER: the outage of the second run begins. The corrupt sample goes into the
+      // frame after the next GNSS fix (with GNSS), or into the frame 0.5 s into the outage.
+      if (spike < 0 && f.mode() == FlightMode::kHover &&
+          p.time_s() - f.modes().mode_entry_met_s() >= 2.0) {
+        if (!gnss && outage_start < 0.0) {
+          p.set_gnss_enabled(false);
+          outage_start = p.time_s();
+        }
+        if (gnss ? fix : p.time_s() - outage_start >= 0.5) {
+          p.set_next_imu_rate(Vec3{1e300, 0.0, 0.0});
+          spike = cycle + 1;
+        }
+      }
+    };
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+    print(name, r);
+    std::printf(
+        "  [%s] filter estimate not finite from step %d (the corrupt sample: step %d); "
+        "the filter's own status INVALID %d steps later (-1: never); NAV_INVALID raised "
+        "%d, IMU_INVALID %d, GNSS_LOST %d, HARD_IMPACT %d; the abort began %.2f m from "
+        "where the vehicle ended\n",
+        name, first_nonfinite, spike, own_invalid < 0 ? -1 : own_invalid - spike,
+        count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kNavInvalid),
+        count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kImuInvalid),
+        count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kGnssLost),
+        count_info(r, msgs::InfoCode::kHardImpact), r.abort_lateral_m);
+    ASSERT_GT(spike, 0);
+    EXPECT_FALSE(fix_at_spike);
+    // fsw leaves the filter on the first step whose estimate is not finite, the corrupt
+    // sample's, while the filter still reports itself NOMINAL.
+    EXPECT_EQ(first_nonfinite, spike);
+    EXPECT_TRUE(flagged);
+    EXPECT_TRUE(on_backup);
+    EXPECT_TRUE(nav_invalid);
+    EXPECT_TRUE(telemetry_invalid);
+    EXPECT_EQ(own_status, msgs::NavStatus::kNominal);
+    // Its own status: INVALID 0.5 s later with GNSS (51 steps); in the outage, never.
+    if (gnss) {
+      EXPECT_GT(own_invalid, spike);
+    } else {
+      EXPECT_EQ(own_invalid, -1);
+    }
+    // The fallback descent: the ABORT, on the backup to touchdown.
+    EXPECT_TRUE(r.aborted);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kNavInvalid), 1);
+    EXPECT_EQ(airborne_on_filter, 0);
+    EXPECT_TRUE(plant.touched_down());
+    // The IMU checks pass the sample.
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kImuInvalid), 0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kImuDegraded), 0);
+    if (gnss) {
+      EXPECT_TRUE(r.landed);
+      EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+      EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
+    }
   }
 }
 

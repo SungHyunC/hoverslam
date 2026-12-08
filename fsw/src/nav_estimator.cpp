@@ -39,6 +39,17 @@ constexpr std::array<nav::Counter, 5> kGnssFusionCounters{
               std::sqrt(p(first + 2, first + 2))};
 }
 
+/// The numbers guidance and control fly on (the sigmas are diagnostics), and the biases.
+[[nodiscard]] bool finite(const NavState& s, const nav::State& x) noexcept {
+  const auto all = [](const auto& v) {
+    return std::ranges::all_of(v, [](double e) { return std::isfinite(e); });
+  };
+  return is_finite(s.position_m) && is_finite(s.velocity_mps) &&
+         all(std::array{s.attitude.w, s.attitude.x, s.attitude.y, s.attitude.z}) &&
+         is_finite(s.body_rate_radps) && is_finite(s.accel_world_mps2) && all(x.ba) && all(x.bg) &&
+         all(x.bp) && std::isfinite(x.bh);
+}
+
 }  // namespace
 
 NavEstimator::NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& backup,
@@ -63,6 +74,7 @@ void NavEstimator::update(const msgs::SensorFrame& frame, const msgs::PacketMeta
   }
   if (!filter_.initialized()) {
     output_ = NavState{};
+    finite_ = true;
     return;
   }
   const nav::State& x = r.state;
@@ -77,11 +89,12 @@ void NavEstimator::update(const msgs::SensorFrame& frame, const msgs::PacketMeta
   output_.velocity_sigma_mps = sigma(r.covariance, nav::kVel);
   output_.imu_outage_cycles = filter_.imu_hold();
   output_.initialized = true;
+  finite_ = finite(output_, x);
 }
 
 bool NavEstimator::filter_usable() const noexcept {
   const msgs::NavStatus s = filter_.status();
-  return s == msgs::NavStatus::kNominal || s == msgs::NavStatus::kDegraded;
+  return finite_ && (s == msgs::NavStatus::kNominal || s == msgs::NavStatus::kDegraded);
 }
 
 bool NavEstimator::select(bool backup) noexcept {

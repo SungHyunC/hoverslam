@@ -452,7 +452,11 @@ class StructuralZeros(unittest.TestCase):
             ref.matmul(fm, fm, a_rows=ref.F_ROWS, b_cols=ref.F_ROWS)
 
     def test_runs_are_bit_identical_with_and_without_the_skip(self):
-        """The vector's frames, and extreme inputs that put an infinity or a NaN into the covariance."""
+        """The vector's frames, and extreme inputs that put an infinity or a NaN into the covariance.
+
+        Bit for bit, NaN signs and payloads included: both runs are this implementation, with one
+        operand order. Section 8.3 does not compare NaNs (a NaN never agrees).
+        """
         doc = json.loads(VECTOR.read_text(encoding="utf-8"))
         p = ref.Params.from_dict(doc["params"])
         start, n = p.alignment_frames + 2, p.alignment_frames + 4 * p.lag_frames

@@ -645,7 +645,10 @@ TEST(NavFilter, HeldImuMakesTheFilterInvalid) {
 // infinities, or a rotation rate of 1e300 rad/s, which makes the attitude NaN, then F and P.
 // From the next step on, every element of F P Fᵀ has a term 0 · inf or 0 · NaN, so the full
 // sums, which the reference computes, are NaN everywhere. Skipping those terms left finite
-// values in 25 records of each run.
+// values in 25 records of each run. The test checks that the elements are NaN, not their bits:
+// against the reference these runs compare bit for bit except for the sign of NaN elements,
+// which follows the compiled operand order of a NaN + NaN and is outside docs/nav.md section
+// 8.3 (a NaN never agrees there).
 TEST(NavFilter, AStructuralZeroOfFNextToAnInfinityOrANaNIsAdded) {
   const Configs c = load_configs();
   const auto start = static_cast<std::uint64_t>(c.params.alignment_frames) + 2;

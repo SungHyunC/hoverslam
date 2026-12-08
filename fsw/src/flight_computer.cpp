@@ -623,8 +623,9 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   t.last_cmd_seq = commands_.last_uplink_seq();
   t.events_dropped = events_.dropped();
   // Navigation fields (docs/icd.md section 7, docs/nav.md section 2): the filter's status
-  // (or a test's injected one) and its uncertainty, biases and counters, cast to f32. Zero
-  // until the filter has aligned.
+  // (INVALID while its estimate is not finite, docs/icd.md section 9.1; or a test's injected
+  // one) and its uncertainty, biases and counters, cast to f32. Zero until the filter has
+  // aligned.
   t.nav_status = nav_status();
   const auto sigma = [&rec](std::size_t k) {
     return static_cast<float>(std::sqrt(rec.covariance(k, k)));

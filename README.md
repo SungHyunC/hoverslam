@@ -228,11 +228,12 @@ estimator, whose innovation gates keep the bad fixes or samples out (docs/icd.md
 recovers 2.9 s after it became `INVALID`; the descent stays on the backup to touchdown. A
 receiver offset ramped in over 20 s is caught later and lands 0.42 to 0.70 m from the
 abort start. Ramped in over 60 s it is not caught while it matters: the filter takes the
-drift into its receiver-bias estimate and first becomes `INVALID` 0.7 to 1.9 s before
-touchdown, so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch
-point (docs/nav.md section 7.4; the 15-state filter caught it 10.8 to 12.7 s after its
-onset). A GNSS outage of 3 or 8 s aborts on `GNSS_LOST` and lands on the filter. All 21
-flights end LANDED within the touchdown limits. Details:
+drift into its receiver-bias estimate, so the vehicle lands where the filter put it, 0.79
+to 1.02 m from the launch point. It may be caught only after touchdown, or not in flight
+at all: the filter became `INVALID` 0.7 to 1.9 s before touchdown on seeds 1 to 3, but
+only 0.16 s after `LANDED` on seed 7 (docs/nav.md section 7.4; the 15-state filter caught
+the ramp 10.8 to 12.7 s after its onset). A GNSS outage of 3 or 8 s aborts on `GNSS_LOST`
+and lands on the filter. All 21 flights end LANDED within the touchdown limits. Details:
 [docs/fsw/README.md](docs/fsw/README.md).
 
 **Rust and C++ navigation filters, cross-checked on the same flights.** The `nav

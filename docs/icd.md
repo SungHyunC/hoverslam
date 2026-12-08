@@ -315,7 +315,7 @@ both modes.
 
   | Fields | Meaning |
   |---|---|
-  | `nav_status` | `NavStatus` of the navigation filter (nav.md section 7.3): `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`; the estimate drifts but is usable), `INVALID` (divergence detected; the estimate MUST NOT be used, section 9.1) |
+  | `nav_status` | `NavStatus` of the navigation filter (nav.md section 7.3): `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`; the estimate drifts but is usable), `INVALID` (divergence detected, or an estimate that is not finite; the estimate MUST NOT be used, section 9.1) |
   | `position_sigma_m`, `velocity_sigma_mps`, `attitude_sigma_rad` | 1-sigma of the filter's position (E N U), velocity (E N U) and attitude error (body x y z), the square roots of the covariance diagonal (nav.md section 2); 0 until the filter has aligned (nav.md section 10.2) |
   | `accel_bias_est_mps2`, `gyro_bias_est_radps` | the filter's estimated accelerometer and gyro biases, body axes; 0 until it has aligned |
   | `gnss_pos_accepted` … `nav_resets` | the filter's 11 counters since boot (nav.md section 6.4): updates accepted and rejected by the gate per sensor and for the zero-velocity update, measurements dropped as late (`gnss_late`, `altimeter_late`: no buffered epoch at their measurement time, or replaced), and GNSS resets |
@@ -391,7 +391,7 @@ fault cleared:
 | 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget | |
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
-| 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
+| 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4, or an estimate that is not finite: section 9.1); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
 
 Codes are never reused (section 10); a new code is a new enum value and changes
 the schema hash.
@@ -622,8 +622,23 @@ Events that cause **no** transition, so that every case is decided:
 |---|---|---|
 | `UNINITIALIZED`, `ALIGNING` | `LAUNCH` nacked (`NAV_NOT_READY`) | cannot happen: the filter initializes once, on the pad |
 | `NOMINAL` | normal | normal |
-| `DEGRADED` | `LAUNCH` nacked | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
-| `INVALID` | `LAUNCH` nacked; `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the fallback descent until touchdown |
+| `DEGRADED` | `LAUNCH` nacked (`NAV_NOT_READY`) | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
+| `INVALID` | `LAUNCH` nacked (`FAULT_ACTIVE`: `NAV_INVALID` is flight-blocking, section 8.1); `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the fallback descent until touchdown |
+
+**An estimate that is not finite** is `INVALID`, whatever status the filter
+reports: while any number of the estimate guidance and control fly on
+(position, velocity, attitude, body rate, acceleration) or any bias estimate is
+NaN or infinite, `nav_status` is `INVALID`, `NAV_INVALID` is raised, and fsw
+responds as in the table. A finite but absurd IMU sample does this: a rate of
+1e300 rad/s passes the IMU checks and turns the filter's attitude, then its
+covariance, into NaN. The filter's own status stays `NOMINAL` until it has
+rejected enough GNSS fixes to reset (about 0.5 s), and in a GNSS outage for
+good: with a NaN tilt the altimeter is skipped, so nothing is rejected.
+Telemetry shows the case as `nav_status` `INVALID` from the cycle the
+estimate stops being finite, with `NAV_INVALID` raised in that cycle; the
+filter's sigmas and bias estimates show what it computes, NaN included. The
+backup takes the same sample (docs/fsw/README.md, "Limits of the
+fallback").
 
 **The fallback descent** is the ABORT descent flown on fsw's backup
 estimator, the stage-1 cascaded estimator (docs/fsw/README.md), instead of
@@ -681,7 +696,8 @@ The cases:
   `body_rate_est_radps` carry the estimate fsw flies on: the backup's while
   the filter is not usable (before it has aligned, while `INVALID`) and in
   the fallback descent, the filter's otherwise. The navigation fields of
-  section 7 are always the filter's.
+  section 7 are always the filter's, except `nav_status`, which is `INVALID`
+  while the filter's estimate is not finite (above).
 
 Guidance and FDIR MUST NOT use the yaw estimate's sigma
 (`attitude_sigma_rad[2]`) in any of these decisions: yaw is not observable

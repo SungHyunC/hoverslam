@@ -3,11 +3,12 @@
 // The flight estimator (docs/fsw/README.md, Estimation).
 //
 // The error-state EKF of docs/nav.md (nav::NavFilter) is the primary estimate: guidance and
-// control fly on its output whenever it is usable (NOMINAL or DEGRADED). The stage-1
-// CascadedEstimator runs beside it on every frame as an independent backup, for the cases in
-// which the filter's estimate must not or cannot be used (docs/icd.md section 9.1):
+// control fly on its output whenever it is usable (NOMINAL or DEGRADED, and finite). The
+// stage-1 CascadedEstimator runs beside it on every frame as an independent backup, for the
+// cases in which the filter's estimate must not or cannot be used (docs/icd.md section 9.1):
 //
-//   * the fallback descent: the IMU lost in flight (IMU_INVALID) or the filter INVALID;
+//   * the fallback descent: the IMU lost in flight (IMU_INVALID) or the filter INVALID, which
+//     includes an estimate that is not finite (status());
 //   * the touchdown zone of a descent flown on the backup (FlightComputer::backup_required);
 //   * on the pad until the filter has aligned (UNINITIALIZED, ALIGNING).
 //
@@ -50,9 +51,21 @@ class NavEstimator {
     return on_backup_ ? backup_.state() : output_;
   }
   [[nodiscard]] bool on_backup() const noexcept { return on_backup_; }
-  /// Initialized and valid: NOMINAL or DEGRADED (docs/nav.md section 7.3).
+  /// Initialized and valid, NOMINAL or DEGRADED (docs/nav.md section 7.3), with a finite
+  /// estimate (estimate_finite()).
   [[nodiscard]] bool filter_usable() const noexcept;
-  [[nodiscard]] msgs::NavStatus status() const noexcept { return filter_.status(); }
+  /// The filter's status, or INVALID while its estimate is not finite, whatever the filter
+  /// reports (docs/icd.md section 9.1). A finite but absurd IMU sample (a rate of 1e300 rad/s)
+  /// passes the IMU checks and makes the attitude, then P, NaN; the filter's own status stays
+  /// NOMINAL until it has rejected enough GNSS fixes to reset, and without GNSS for good. FDIR,
+  /// the modes and telemetry read this status.
+  [[nodiscard]] msgs::NavStatus status() const noexcept {
+    return finite_ ? filter_.status() : msgs::NavStatus::kInvalid;
+  }
+  /// Every number of filter_state() that guidance and control use (position, velocity,
+  /// attitude, body rate, acceleration) and the bias estimates are finite. True before
+  /// alignment.
+  [[nodiscard]] bool estimate_finite() const noexcept { return finite_; }
   /// The filter's output record of the last frame (docs/nav.md sections 4.5 and 10.2).
   [[nodiscard]] const nav::Record& record() const noexcept { return filter_.record(); }
   [[nodiscard]] const nav::NavFilter& filter() const noexcept { return filter_; }
@@ -73,6 +86,7 @@ class NavEstimator {
   CycleStats filter_time_;
   CycleStats filter_gnss_time_;
   bool on_backup_ = true;
+  bool finite_ = true;
 };
 
 }  // namespace hoverslam

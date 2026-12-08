@@ -77,12 +77,12 @@ class FlightComputer {
   /// The plan being flown, for GuidancePlan (docs/icd.md section 7); false without one.
   [[nodiscard]] bool guidance_plan(msgs::GuidancePlan& out) const noexcept;
 
-  /// Navigation status (docs/icd.md section 7): the navigation filter's, unless a test has
-  /// injected one.
+  /// Navigation status (docs/icd.md section 7): the navigation filter's, INVALID while its
+  /// estimate is not finite (NavEstimator::status()), unless a test has injected one.
   [[nodiscard]] msgs::NavStatus nav_status() const noexcept;
   /// Test hook: overrides nav_status() (nullopt restores the filter's). The command checks,
   /// the DIVERT and TERMINAL_DESCENT rules and telemetry use the override; FDIR (NAV_INVALID)
-  /// and the choice of estimate use the filter's own status.
+  /// and the choice of estimate use the estimator's (NavEstimator::status()).
   void inject_nav_status(std::optional<msgs::NavStatus> status) noexcept {
     nav_status_override_ = status;
   }

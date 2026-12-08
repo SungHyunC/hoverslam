@@ -108,8 +108,12 @@ fsw receives from 2 s into HOVER, `fsw/tests/sil_faults.py`). A jump, the altime
 and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
 the gated backup to touchdown (docs/icd.md section 9.1). The 60 s ramp is not caught while
 it matters: the filter takes the drift into its receiver bias estimate `b_p` and stays
-`NOMINAL` until 19.8 to 21.1 s after the onset, 0.7 to 1.9 s before touchdown (docs/nav.md
-§7.4), so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch point.
+`NOMINAL`, so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch
+point. The ramp may be caught only after touchdown, or not in flight at all (docs/nav.md
+§7.4). On seeds 1 to 3 the filter became `INVALID` 19.8 to 21.1 s after the onset, 0.7 to
+1.9 s before touchdown; those times are observations, not a bound. On seed 7 `NAV_INVALID`
+came 0.16 s after `LANDED` (0.83 m from the launch point) and cleared 0.3 s later; while it
+is active it refuses a `LAUNCH` with `FAULT_ACTIVE`.
 A GNSS outage aborts on `GNSS_LOST` with the filter DEGRADED, so that ABORT flies the
 filter. The largest `NAV_RESET` value is the largest position change a reset reported; the
 reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md section 7.1):
@@ -120,7 +124,7 @@ reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md sec
 | Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | 0.09 to 0.19 m | none | NAV_INVALID | 1 (cleared on the ground) | 12 / 114 to 115 | 15.85 to 17.70 m |
 | Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.02 to 0.16 m | 0.05 to 0.20 m | none | NAV_INVALID | 1 (never cleared) | 14 to 15 / 140 to 141 | 2.43 to 4.12 m |
 | Receiver offset ramped to (15, 0, 8) m over 20 s | 0.52 to 0.53 / 0.01 to 0.04 m/s | 0.42 to 0.70 m | 0.41 to 0.57 m | none | NAV_INVALID | 3 | 4 to 6 / 17 to 27 | 4.47 to 5.56 m |
-| The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, 0.7 to 1.9 s before touchdown | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
+| The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, possibly only after touchdown or not in flight at all (seed 7: 0.16 s after `LANDED`); on seeds 1 to 3 0.7 to 1.9 s before touchdown, observed, not a bound | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
 | No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.04 to 0.17 m | 0.10 to 0.19 m | none | GNSS_LOST | 0 | 0 / 0 | none |
 | No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.06 m/s | 0.03 to 0.11 m | 0.10 to 0.22 m | none | GNSS_LOST | 0 | 0 / 0 | none |
 
@@ -229,10 +233,12 @@ off-nominal paths, with **0 allocations**:
 
 **Stack**: without a heap, the filter's 19 × 19 temporaries (2,888 bytes each) live on the
 stack. `StackUse.LandAtFlightCyclesAndFilterSteps` flies a LAND_AT flight (the divert demo,
-5,000 cycles) on a thread whose stack it paints first, then steps the filter alone over the
-same frames, and reports the deepest use: 33.2 kB per cycle in release (33.3 kB in Debug),
-31.3 kB of it the filter's step. The test's budget is 64 KiB; the main thread's default
-stack is 8 MiB.
+5,000 cycles) and a fault flight (the hover demo, aborted by the operator, then a receiver
+jump for good: NAV_INVALID switches the ABORT onto the backup, and the filter resets 100
+times) on a thread whose stack it paints first, then steps the filter alone over the LAND_AT
+flight's frames, and reports the deepest use: 33.2 to 33.3 kB per cycle on both flights, in
+release and in Debug, 31.3 kB of it the filter's step. The test's budget is 64 KiB; the main
+thread's default stack is 8 MiB.
 
 **IMU loss in hover** (`ClosedLoop.ImuLossInHoverLandsUprightInLimits`, test plant, the IMU
 lost 2 s into HOVER for good). `IMU_INVALID` and `NAV_INVALID` are raised in the same cycle,
@@ -549,7 +555,10 @@ own (`nav/matrix.hpp`), fixed-size, with every sum starting at 0.0 and running i
 index order, divisions as written, and `sym()` building a new matrix. The products with `F`
 skip its structural zeros only when the other factor is finite throughout (nav.md §8.1):
 next to an infinity or a NaN the skipped term would be NaN, so the product is the full sum
-either way (`NavFilter.AStructuralZeroOfFNextToAnInfinityOrANaNIsAdded`). The state dimension
+either way (`NavFilter.AStructuralZeroOfFNextToAnInfinityOrANaNIsAdded`). Against the Python
+reference those extreme-input runs agree bit for bit except for the sign of NaN elements,
+which follows the compiled operand order of a NaN + NaN and is outside nav.md §8.3 (a NaN
+never agrees there). The state dimension
 and the first index of each block (position, velocity, attitude, accelerometer bias, gyro
 bias, GNSS bias, and the altimeter bias, the one block of 1) are constants in one place,
 `nav/nav_filter.hpp`. There is no heap after construction (the filter is 15 kB of
@@ -649,9 +658,23 @@ status, sigmas, biases and counters (ICD §7, §9.1).
   touchdown, the vehicle follows the backup: after the 20 s ramp it lands 0.42 to 0.70 m
   from where the abort began in SIL. The filter follows such a drift too, into its bias
   estimate `b_p`, until its gate trips (3 INVALID episodes with the 20 s ramp). The 60 s
-  ramp trips it only 0.7 to 1.9 s before touchdown, so that flight lands on the filter's
-  estimate, 0.79 to 1.02 m from the launch point (docs/nav.md §7.4).
+  ramp may trip it only after touchdown, or not in flight at all, so that flight lands on
+  the filter's estimate, 0.79 to 1.02 m from the launch point (docs/nav.md §7.4). On seeds
+  1 to 3 it tripped 0.7 to 1.9 s before touchdown, on seed 7 0.16 s after `LANDED`.
 * GNSS velocity is not gated, so a velocity fault pulls the backup.
+* A finite but absurd IMU sample (a rate of 1e300 rad/s) passes the IMU checks of fsw, the
+  filter and the backup alike. The filter's estimate turns NaN and fsw leaves it in that
+  cycle (`NAV_INVALID`, docs/icd.md section 9.1), but the backup takes the sample too. Its
+  attitude resets to level at yaw 0 (the rotation vector overflows, and `normalized()`
+  falls back to the identity), and it passes the rate on as its body rate for that cycle.
+  The attitude controller's trim observer integrates that rate, and the gimbal trim sits at
+  its clamp (0.05 rad) until touchdown. In the test plant
+  (`ClosedLoop.ANonFiniteFilterEstimateIsFlownAsNavInvalid`, seed 42) the vehicle then lands
+  5.0 m off the pad with GNSS, and without GNSS touches down at 1.2 m/s lateral, a
+  `HARD_IMPACT`. If the frame also brings a GNSS fix, the rate enters the backup's lever-arm
+  correction: its velocity and position become absurd, and the vehicle hits the ground at
+  19.7 m/s (the same flight, the sample moved onto such a frame). A plausibility check of
+  the IMU sample, a range limit in front of all three, is planned for stage 3.
 * An IMU loss together with a GNSS or altimeter fault is not covered: once `IMU_INVALID` is
   active the gates are off.
 

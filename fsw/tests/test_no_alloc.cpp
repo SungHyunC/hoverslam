@@ -538,9 +538,9 @@ TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
 
 // --- Stack use ---------------------------------------------------------------------------------
 
-/// The stack one GNC cycle may use. A LAND_AT flight's cycles use about 33 kB in Debug and in
-/// release, 31 kB of it the navigation filter's step (docs/fsw/README.md); 64 KiB leaves room
-/// for both and catches a large array put on the stack.
+/// The stack one GNC cycle may use. A LAND_AT flight's cycles, and a fault flight's, use about
+/// 33 kB in Debug and in release, 31 kB of it the navigation filter's step (docs/fsw/README.md);
+/// 64 KiB leaves room for both and catches a large array put on the stack.
 constexpr std::size_t kStackBudgetBytes = std::size_t{64} << 10U;
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -590,9 +590,10 @@ std::size_t peak_stack_bytes(F& body, std::size_t size) {
 }
 
 // The stack of the GNC cycle, measured on a whole LAND_AT flight (the divert-demo sequence, with
-// the first plan, re-plans, the tracker and TERMINAL_DESCENT), and of the navigation filter's
-// steps alone over the same sensor frames. ASan's redzones make every frame larger than in
-// flight, so the ASan build only flies the flight.
+// the first plan, re-plans, the tracker and TERMINAL_DESCENT) and on a fault flight (an ABORT
+// switched onto the backup by NAV_INVALID, the filter's resets, the fallback descent), and of
+// the navigation filter's steps alone over the LAND_AT flight's frames. ASan's redzones make
+// every frame larger than in flight, so the ASan build only flies the flights.
 TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
@@ -640,23 +641,89 @@ TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
     }
   };
 
+  // The fault path: a hover-demo flight the operator aborts 2 s into HOVER, whose receiver then
+  // jumps (15, 0, 8) m for good. NAV_INVALID switches the ABORT onto the backup, the filter
+  // resets to the receiver, and the fallback descent flies the backup to touchdown.
+  const std::vector<SequenceEntry> hover_sequence = testing::hover_demo_sequence();
+  auto fault_fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, hover_sequence,
+                                                   testing::repo_site());
+  auto fault_clock = std::make_unique<FakeClock>();
+  auto fault_transport = std::make_unique<FakeTransport>(*fault_clock);
+  auto fault_exec =
+      std::make_unique<Executive>(*fault_fc, *fault_transport, *fault_clock, config.executive);
+  testing::PlantOptions fault_options;
+  fault_options.noise = true;
+  fault_options.seed = 42;
+  auto fault_plant = std::make_unique<testing::Plant>(vehicle, fault_options);
+  fault_transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(fault_exec->poll_once().has_value());
+  int fault_lost = 0;
+  bool abort_on_filter = false;    // an ABORT cycle flew the filter ...
+  bool switched_in_abort = false;  // ... and a later one the backup
+  auto fault_flight = [&] {
+    double hover_start_s = -1.0;
+    double abort_sent_s = -1.0;
+    for (int i = 0; i < kCycles; ++i) {
+      const double t = fault_plant->time_s();
+      if (hover_start_s < 0.0 && fault_fc->mode() == msgs::FlightMode::kHover) {
+        hover_start_s = t;
+      }
+      if (abort_sent_s < 0.0 && hover_start_s >= 0.0 && t - hover_start_s >= 2.0) {
+        msgs::Command abort{};
+        abort.cmd_seq = 1;
+        abort.opcode = msgs::CommandOpcode::kAbort;
+        fault_transport->inject_msg(Link::kUplink, abort, msgs::PacketMeta{});
+        (void)fault_exec->poll_once();
+        abort_sent_s = t;
+      }
+      if (abort_sent_s >= 0.0 && t - abort_sent_s >= 1.0) {
+        fault_plant->set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+      }
+      fault_transport->inject_msg(Link::kLockstep, fault_plant->sense(), fault_plant->meta());
+      (void)fault_exec->poll_once();
+      const std::optional<msgs::ActuatorCommand> cmd =
+          fault_transport->last<msgs::ActuatorCommand>();
+      if (!cmd.has_value()) {
+        ++fault_lost;
+        continue;
+      }
+      if (fault_fc->mode() == msgs::FlightMode::kAbort) {
+        abort_on_filter = abort_on_filter || !fault_fc->estimator().on_backup();
+        switched_in_abort =
+            switched_in_abort || (abort_on_filter && fault_fc->estimator().on_backup());
+      }
+      fault_plant->advance(*cmd);
+    }
+  };
+
   constexpr std::size_t kThreadStack = std::size_t{8} << 20U;  // the main thread's default
   const std::size_t cycle_bytes = peak_stack_bytes(flight, kThreadStack);
   EXPECT_EQ(lost, 0);
   EXPECT_TRUE(saw_terminal);
   EXPECT_TRUE(plant->touched_down());
+  const std::size_t fault_bytes = peak_stack_bytes(fault_flight, kThreadStack);
+  const std::uint32_t resets =
+      fault_fc->estimator().record().counts.at(static_cast<std::size_t>(nav::Counter::kNavResets));
+  EXPECT_EQ(fault_lost, 0);
+  EXPECT_TRUE(switched_in_abort);
+  EXPECT_GT(resets, 0U);
+  EXPECT_TRUE(fault_plant->touched_down());
   if (kAddressSanitizer) {
     GTEST_SKIP() << "ASan's redzones enlarge every frame: stack use is measured in Debug and release";
   }
   const std::size_t filter_bytes = peak_stack_bytes(filter_steps, kThreadStack);
-  std::printf("[stack] LAND_AT flight, %d cycles: %zu bytes; nav filter steps alone (%zu frames, "
-              "%u GNSS positions accepted): %zu bytes; a 19 x 19 covariance is %zu bytes\n",
-              kCycles, cycle_bytes, frames.size(), gnss_updates, filter_bytes,
-              sizeof(nav::Covariance));
+  std::printf(
+      "[stack] LAND_AT flight, %d cycles: %zu bytes; the fault flight (ABORT, NAV_INVALID, "
+      "the backup, %u resets): %zu bytes; nav filter steps alone (%zu frames, %u GNSS "
+      "positions accepted): %zu bytes; a 19 x 19 covariance is %zu bytes\n",
+      kCycles, cycle_bytes, resets, fault_bytes, frames.size(), gnss_updates, filter_bytes,
+      sizeof(nav::Covariance));
   RecordProperty("cycle_stack_bytes", std::to_string(cycle_bytes));
+  RecordProperty("fault_cycle_stack_bytes", std::to_string(fault_bytes));
   RecordProperty("filter_stack_bytes", std::to_string(filter_bytes));
   EXPECT_GT(gnss_updates, 100U);
   EXPECT_LT(cycle_bytes, kStackBudgetBytes);
+  EXPECT_LT(fault_bytes, kStackBudgetBytes);
   EXPECT_LT(filter_bytes, kStackBudgetBytes);
 }
 

@@ -206,8 +206,8 @@ follow an east drift of 0.02 m/s (the bias moving by its 1-sigma of 0.3 m in
 `hover_dispersed.toml`, its 30 s pad hold and `precision_landing.toml` pass
 the flight check, and with `σ_bp = 0` 1, 30 and 22 of them fail (section
 11.2, whose drift test pins this in CI). The same walk also takes a slow
-receiver fault into `b_p` instead of detecting it: a ramp of 0.25 m/s first
-makes the filter `INVALID` 0.7–2.0 s before touchdown (section 7.4,
+receiver fault into `b_p` instead of detecting it: a ramp of 0.25 m/s may be
+caught only after touchdown, or not in flight at all (section 7.4,
 trade-offs). `σ_bh = 0.003 m/√s` is chosen the same way for an altimeter
 drift of 1.3 mm/s (its 1-sigma of 0.02 m in 15 s): it is the smallest of 0,
 0.0016, 0.003, 0.005 and 0.01 m/√s with which all 60 flights of
@@ -769,9 +769,11 @@ an `INVALID` episode (icd.md section 7.1).
   follows faster ones too: a fix that ramps to an offset of (15, 0, 8) m over
   60 s (0.25 m/s horizontally, 0.13 m/s vertically) is taken into `b_p`. The
   filter stays `NOMINAL` with a position error of at most 1.08 m
-  horizontally and 0.02 m vertically, and first becomes `INVALID` 19.8–21.1 s
-  after the onset, 0.7–2.0 s before touchdown; at touchdown `b_p` is
-  2.2–2.6 m east and 1.2–1.4 m up, 7 to 9 times its prior sigma east.
+  horizontally and 0.02 m vertically. It may become `INVALID` only after
+  touchdown, or not in flight at all: on seeds 1–3 it first did 19.8–21.1 s
+  after the onset, 0.7–2.0 s before touchdown (observations, not a bound), but
+  on seed 7 only 0.16 s after `LANDED`. At touchdown `b_p` is 2.2–2.6 m east and
+  1.2–1.4 m up, 7 to 9 times its prior sigma east.
   Without the bias states the filter detected that ramp after 10.8–12.7 s,
   but its reset was confirmed and it flew on, `NOMINAL`, with the offset in
   its position: about 3 m at the reset, up to 4.2–5.9 m by touchdown. So the
@@ -911,9 +913,10 @@ and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
 | covariance | `|a_ij − b_ij| ≤ 1e−9 · √(b_ii b_jj)` |
 
 Before initialization the state and covariance are all zero (section 10.2) and
-compare exactly. Equal values always agree (infinities included); a NaN never
-agrees with anything, another NaN included. If the scale (`|b_i| + σ_i` or
-`√(b_ii b_jj)`) is not finite, the values agree only if they are equal. A
+compare exactly. Equal values always agree (infinities included). A NaN
+agrees with nothing, another NaN included, and its sign does not matter.
+If the scale (`|b_i| + σ_i` or `√(b_ii b_jj)`) is not finite, the values
+agree only if they are equal. A
 different `nav_status`, `fused_met_us` or count is a failure regardless of the
 numbers: it means a decision differed. Test data MUST NOT sit on a decision
 boundary: every gate `d²`, tilt, range, height, speed and stationarity test of

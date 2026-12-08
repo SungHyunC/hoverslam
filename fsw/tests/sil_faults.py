@@ -15,9 +15,10 @@ and injects a sensor fault 2 s into HOVER through the relay (fsw/tests/fault_rel
 The jumps, the altimeter and the 20 s ramp make the navigation filter INVALID; fsw aborts
 into the fallback descent on the gated backup estimator and stays on it until touchdown
 (docs/icd.md section 9.1). The 60 s ramp is not detected while it matters: the filter takes the
-slow drift into its receiver bias estimate b_p (docs/nav.md section 7.4) and stays NOMINAL
-until 0.7 to 2.0 s before touchdown, when it becomes INVALID. The vehicle lands off the launch
-pad by the part of the drift b_p has not taken up. An outage aborts on GNSS_LOST with the
+slow drift into its receiver bias estimate b_p (docs/nav.md section 7.4) and stays NOMINAL. It
+may be caught only after touchdown, or not in flight at all: on seeds 1 to 3 the filter became
+INVALID 0.7 to 2.0 s before touchdown, on seed 7 0.16 s after LANDED. The vehicle lands off the
+launch pad by the part of the drift b_p has not taken up. An outage aborts on GNSS_LOST with the
 filter DEGRADED, not INVALID. Per case the script reports the touchdown
 speeds (hs-sim's assessment), the horizontal distances from where the abort began and from
 the launch point to where the vehicle touched down (hs-sim's truth.csv), whether fsw sent

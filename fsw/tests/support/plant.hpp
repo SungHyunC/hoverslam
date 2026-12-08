@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <random>
 
 #include "hoverslam/config.hpp"
@@ -74,6 +75,10 @@ class Plant {
     Vec3 rate = imu_rate_;
     force += noise3(v_.accel_noise_density_mps2_rthz / std::sqrt(avg_s));
     rate += noise3(v_.gyro_noise_density_radps_rthz / std::sqrt(avg_s));
+    if (next_imu_rate_.has_value()) {  // after the noise draws, so the rest is unchanged
+      rate = *next_imu_rate_;
+      next_imu_rate_.reset();
+    }
     f.imu_specific_force_mps2 = force.to_array();
     f.imu_angular_rate_radps = rate.to_array();
     f.imu_valid = imu_valid_;
@@ -149,6 +154,8 @@ class Plant {
   [[nodiscard]] double touchdown_tilt() const noexcept { return touchdown_tilt_; }
 
   void set_imu_valid(bool valid) noexcept { imu_valid_ = valid; }
+  /// The next sense() reports this rotation rate as a valid IMU sample, once (a corrupt sample).
+  void set_next_imu_rate(const Vec3& rate) noexcept { next_imu_rate_ = rate; }
   [[nodiscard]] double thrust_n() const noexcept { return throttle_ * v_.max_thrust_n; }
   void set_gnss_enabled(bool enabled) noexcept { gnss_enabled_ = enabled; }
   /// Receiver position error added to every fix measured from now on (e.g. a jump).
@@ -258,6 +265,7 @@ class Plant {
   bool fix_pending_ = false;
   std::uint32_t fix_count_ = 0;
   bool imu_valid_ = true;
+  std::optional<Vec3> next_imu_rate_;
   bool gnss_enabled_ = true;
   bool engine_failed_ = false;
   bool airborne_ = false;

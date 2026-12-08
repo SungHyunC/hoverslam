@@ -224,18 +224,22 @@ margins do not have to cover host noise, only real changes: a change that moves 
 case by more than its margin is a finding. The same 200 runs are then flown again under
 the bounds file and must all pass (`scripts/stage2-results.sh`, step `precision`).
 
-The bounds, derived by `scripts/stage2-results.sh --write-bounds` on this branch (based on 81f1890); "Before" is the previous file, whose fsw-estimated miss did not exist and whose guidance-relative miss was ungated. The same 200 runs flown again under them: 200 of 200 pass.
+The bounds, derived by `scripts/stage2-results.sh --write-bounds --jobs 4` on commit d5005f2
+(main at 13bbe59, #21, with this PR's tools). "Before" is the file on 13bbe59, whose
+fsw-estimated miss did not exist and whose guidance-relative miss was ungated. The same 200
+runs flown again under them: 200 of 200 pass, and none raises any fault, LOOP_OVERRUN
+included.
 
 | Scenario (seeds) | Quantity | Worst in the campaign | Bound | Before |
 |---|---|---|---|---|
-| `precision_landing` (1-100) | truth miss | 0.394 m (seed 25) | 0.5 m | 0.95 m |
-|  | fsw-estimated miss | 0.199 m (seed 25) | 0.25 m | ungated |
+| `precision_landing` (1-100) | truth miss | 0.283 m (seed 36) | 0.4 m | 0.95 m |
+|  | fsw-estimated miss | 0.134 m (seed 12) | 0.2 m | ungated |
 |  | touchdown down | 0.528 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.106 m/s (seed 94) | 0.15 m/s | 0.25 m/s |
+|  | touchdown lateral | 0.082 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
 | `precision_headwind` (1-50) | truth miss | 0.300 m (seed 36) | 0.45 m | 0.95 m |
-|  | fsw-estimated miss | 0.185 m (seed 45) | 0.25 m | ungated |
+|  | fsw-estimated miss | 0.107 m (seed 28) | 0.15 m | ungated |
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.076 m/s (seed 45) | 0.1 m/s | 0.25 m/s |
+|  | touchdown lateral | 0.074 m/s (seed 36) | 0.1 m/s | 0.25 m/s |
 | `precision_crosswind` (1-50) | truth miss | 0.285 m (seed 36) | 0.4 m | 1 m |
 |  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m | ungated |
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
@@ -316,18 +320,18 @@ the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 **Results** on the stage-2 filter (fsw flies the 19-state EKF since #13), fsw judging the
 touchdown at contact with a 5-cycle look-back and the gate failing any HARD_IMPACT or
 IMPACT_* event and accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is
-the CI gate's criteria above, without its regression bounds (draft: the stage-2 results run of
-this branch on 81f1890; `scripts/stage2-results.sh` regenerates it, `out/stage2/wind/`):
+the CI gate's criteria above, without its regression bounds (the stage-2 results run on
+d5005f2, main at 13bbe59; `scripts/stage2-results.sh` regenerates it in `out/stage2/wind/`):
 
 | Mean wind (= W20) | Headwind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max | Crosswind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max |
 |---|---|---|---|---|---|---|
-| 0 m/s | 10/10 | 0.09 (0.16) / 0.04 (0.12) m | 0.08 m/s | (the same runs) | | |
-| 5 m/s | 10/10 | 0.08 (0.15) / 0.04 (0.07) m | 0.07 m/s | 10/10 | 0.09 (0.17) / 0.05 (0.11) m | 0.08 m/s |
-| 10 m/s | 10/10 | 0.10 (0.17) / 0.05 (0.09) m | 0.07 m/s | 10/10 | 0.10 (0.21) / 0.07 (0.12) m | 0.06 m/s |
-| 15 m/s | 10/10 | 0.14 (0.23) / 0.11 (0.15) m | 0.11 m/s | 10/10 | 0.18 (0.28) / 0.15 (0.22) m | 0.09 m/s |
-| 20 m/s | 10/10 | 0.21 (0.32) / 0.18 (0.29) m | 0.18 m/s | 10/10 | 0.25 (0.39) / 0.23 (0.32) m | 0.14 m/s |
-| 25 m/s | 10/10 | 0.31 (0.48) / 0.26 (0.46) m | 0.25 m/s | 10/10 | 0.42 (0.56) / 0.37 (0.55) m | 0.19 m/s |
-| 30 m/s | 10/10 | 0.50 (0.80) / 0.45 (0.75) m | 0.29 m/s | 10/10 | 0.61 (0.77) / 0.50 (0.70) m | 0.28 m/s |
+| 0 m/s | 10/10 | 0.09 (0.16) / 0.04 (0.06) m | 0.08 m/s | (the same runs) | | |
+| 5 m/s | 10/10 | 0.08 (0.15) / 0.04 (0.07) m | 0.07 m/s | 10/10 | 0.08 (0.17) / 0.05 (0.07) m | 0.08 m/s |
+| 10 m/s | 10/10 | 0.10 (0.17) / 0.05 (0.09) m | 0.07 m/s | 10/10 | 0.10 (0.21) / 0.07 (0.12) m | 0.07 m/s |
+| 15 m/s | 10/10 | 0.14 (0.23) / 0.11 (0.15) m | 0.11 m/s | 10/10 | 0.17 (0.28) / 0.15 (0.22) m | 0.09 m/s |
+| 20 m/s | 10/10 | 0.21 (0.32) / 0.18 (0.29) m | 0.18 m/s | 10/10 | 0.25 (0.39) / 0.23 (0.37) m | 0.14 m/s |
+| 25 m/s | 10/10 | 0.31 (0.48) / 0.26 (0.46) m | 0.25 m/s | 10/10 | 0.38 (0.56) / 0.33 (0.55) m | 0.19 m/s |
+| 30 m/s | 10/10 | 0.46 (0.75) / 0.42 (0.71) m | 0.29 m/s | 10/10 | 0.61 (0.79) / 0.50 (0.78) m | 0.28 m/s |
 | 35 m/s | 7/10 | 0.69 (1.05) / 0.61 (1.02) m | 0.47 m/s | 7/10 | 0.61 (1.07) / 0.51 (1.04) m | 0.55 m/s |
 | 40 m/s | 2/10 | 0.75 (1.39) / 1.01 (1.33) m | 0.90 m/s | 4/10 | 0.62 (1.39) / 0.83 (1.34) m | 0.84 m/s |
 
@@ -514,5 +518,6 @@ fsw sends the navigation filter's σ and update counters ([icd.md](icd.md) secti
 the panel shows them. The dashboard must be built first
 (`cd ground/web && npm ci && npm run build`).
 
-The stage-2 images (results table, sweep, track plot, GIF) are regenerated on the final
-main for the README; drafts stay out of the repository.
+The stage-2 images (the track plot, the flight plots, the two sweep charts and the GIF) in
+`docs/img/stage2/` come from `scripts/stage2-results.sh --publish`, with every number of the
+README's stage-2 section (`docs/stage2-results.md`).

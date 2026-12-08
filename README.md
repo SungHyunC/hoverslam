@@ -143,8 +143,8 @@ offset, on the 15-state filter) the trim changes the flight metrics by at most 0
 the precision shown, only seed 6's touchdown lateral speed, from 0.009 to 0.010 m/s (on the
 stage-1 estimator none changed). After an IMU loss with a lateral CoM offset, the backup
 estimator's IMU-free model starts from the torque of the learned trim: on the test plant a
-loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands in all 45 flights with offsets up to 20 mm, where
-before it landed hard from 5 or 10 mm on
+loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands in all 45 flights (offsets 0 to
+20 mm, seeds 1-3), against 14 of 45 without the seed, which landed hard from 5 or 10 mm on
 (docs/fsw/README.md, "IMU loss with a lateral CoM offset").
 
 ## Stage 2: precision landing in wind
@@ -157,9 +157,11 @@ position bias of 0.3 m 1σ per axis). fsw flies on a 19-state navigation filter
 on board ([docs/fsw/guidance.md](docs/fsw/guidance.md)) and judges the touchdown itself.
 
 **Every number and figure in this section comes from one command**,
-`scripts/stage2-results.sh --write-bounds` ([docs/sil.md](docs/sil.md), "Stage-2
-results"), run on commit **DRAFT: this branch on 81f1890, before #21; phase 2 regenerates every number on the final commit** on the development host (AMD Ryzen 7 7800X3D, WSL 2, Ubuntu 24.04, g++ 13.3, rustc 1.100). It flies 651 SIL
-flights and runs the navigation cross-check, the timing runs and fsw's allocation and stack
+`scripts/stage2-results.sh --write-bounds --publish --jobs 4` ([docs/sil.md](docs/sil.md),
+"Stage-2 results"), run on commit d5005f2 (main at 13bbe59 with this PR's tools; the PR's
+later commits change only the bounds file it wrote and the docs) on the development host
+(AMD Ryzen 7 7800X3D, 8 cores and 16 threads, WSL 2 on Windows 11, Ubuntu 24.04, g++ 13.3,
+rustc 1.100). It flies 651 SIL flights and runs the navigation cross-check, the timing runs and fsw's allocation and stack
 tests. Its full output, with the seeds of every campaign and the commands that flew them,
 is [docs/stage2-results.md](docs/stage2-results.md).
 
@@ -174,14 +176,14 @@ status and the 1σ of its position, velocity and attitude estimate.*
 The bounds campaigns: `precision_landing` seeds 1-100 and the same scenario in a steady
 6 m/s headwind and crosswind (W20 6 m/s), seeds 1-50 each. Every flight flies HOVER >
 DIVERT > TERMINAL_DESCENT > LANDED, never enters ABORT and raises no fault except
-LOOP_OVERRUN (a wall-clock fault that measures the host in as-fast-as-possible SIL), and
-lands inside the regression bounds.
+LOOP_OVERRUN (a wall-clock fault that measures the host in as-fast-as-possible SIL; no run
+raised it here), and lands inside the regression bounds.
 
 | Scenario | Seeds | Passed the gate | Truth miss median / max | fsw-estimated miss median / max | Touchdown down median / max | Touchdown lateral median / max | Propellant LAND_AT → touchdown, median (range) |
 |---|---|---|---|---|---|---|---|
-| Calm | 1-100 | 100/100 | 0.11 / 0.39 m | 0.06 / 0.20 m | 0.51 / 0.53 m/s | 0.03 / 0.11 m/s | 91.6 (90.1-98.2) kg |
-| Headwind 6 m/s | 1-50 | 50/50 | 0.10 / 0.30 m | 0.06 / 0.18 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.4 (90.4-93.4) kg |
-| Crosswind 6 m/s | 1-50 | 50/50 | 0.10 / 0.29 m | 0.06 / 0.14 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.6-94.1) kg |
+| Calm | 1-100 | 100/100 | 0.11 / 0.28 m | 0.05 / 0.13 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.1-93.2) kg |
+| Headwind 6 m/s | 1-50 | 50/50 | 0.09 / 0.30 m | 0.05 / 0.11 m | 0.51 / 0.53 m/s | 0.03 / 0.07 m/s | 91.4 (90.4-93.0) kg |
+| Crosswind 6 m/s | 1-50 | 50/50 | 0.10 / 0.29 m | 0.06 / 0.14 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.4 (90.6-92.8) kg |
 
 Truth miss: base centre at touchdown to the TP-1 centre, from the simulator's truth.
 fsw-estimated miss: fsw's own estimate of the base centre in its first LANDED telemetry
@@ -201,14 +203,14 @@ bounds, pass 200 of 200.
 
 | Scenario (seeds) | Quantity | Worst in the campaign | Bound | Before |
 |---|---|---|---|---|
-| `precision_landing` (1-100) | truth miss | 0.394 m (seed 25) | 0.5 m | 0.95 m |
-|  | fsw-estimated miss | 0.199 m (seed 25) | 0.25 m | ungated |
+| `precision_landing` (1-100) | truth miss | 0.283 m (seed 36) | 0.4 m | 0.95 m |
+|  | fsw-estimated miss | 0.134 m (seed 12) | 0.2 m | ungated |
 |  | touchdown down | 0.528 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.106 m/s (seed 94) | 0.15 m/s | 0.25 m/s |
+|  | touchdown lateral | 0.082 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
 | `precision_headwind` (1-50) | truth miss | 0.300 m (seed 36) | 0.45 m | 0.95 m |
-|  | fsw-estimated miss | 0.185 m (seed 45) | 0.25 m | ungated |
+|  | fsw-estimated miss | 0.107 m (seed 28) | 0.15 m | ungated |
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.076 m/s (seed 45) | 0.1 m/s | 0.25 m/s |
+|  | touchdown lateral | 0.074 m/s (seed 36) | 0.1 m/s | 0.25 m/s |
 | `precision_crosswind` (1-50) | truth miss | 0.285 m (seed 36) | 0.4 m | 1 m |
 |  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m | ungated |
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
@@ -235,7 +237,7 @@ not by the bias.
 
 ### Navigation
 
-fsw's filter, checked against the simulator's truth on all 200 precision flights by the reference filter ([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2, from alignment to touchdown): the horizontal navigation error at touchdown is 0.083 m median and 0.287 m max. The mean NEES over position, velocity and attitude (9 states, expected 9 if the covariance is honest) is 2.85 to 8.84 per flight and 5.70 pooled, and no frame of any flight is above the 99.9 % chi-square bound. RMS position error 0.032 to 0.201 m. All 200 flights pass the flight check's bounds.
+fsw's filter, checked against the simulator's truth on all 200 precision flights by the reference filter ([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2, from alignment to touchdown): the horizontal navigation error at touchdown is 0.086 m median and 0.287 m max. The mean NEES over position, velocity and attitude (9 states, expected 9 if the covariance is honest) is 2.85 to 8.95 per flight and 5.70 pooled, and no frame of any flight is above the 99.9 % chi-square bound. RMS position error 0.032 to 0.201 m. All 200 flights pass the flight check's bounds.
 
 **Sensor biases.** The filter has 19 error states: besides position, velocity,
 attitude and the IMU biases it estimates the receiver's position bias and the
@@ -256,7 +258,7 @@ altimeter's range bias, which the dispersed scenarios draw per seed (1σ 0.3, 0.
 reference ([`tools/nav`](tools/nav)), a Rust port ([`crates/hs-nav`](crates/hs-nav)) and
 fsw's C++ filter, the one that flies ([`fsw/src/nav`](fsw/src/nav)). The cross-check
 replays every recorded sensor stream through all three and compares every pair frame by
-frame (docs/nav.md sections 8.3 and 10.3). On the 62 SIL flights CI records (hover, dispersed, precision landings and the sensor-fault flights as fsw received them), a synthetic log, the reference vector and a truncated conformance log, 65 logs and 233,115 frames, the three agree bit for bit in all 195 pairwise comparisons (699,345 frame comparisons, largest normalized difference 0 against a limit of 1e-9), and all three refuse the 5 malformed conformance logs. A second pass replays the same logs (without the conformance log) in a
+frame (docs/nav.md sections 8.3 and 10.3). On the 62 SIL flights CI records (hover, dispersed, precision landings and the sensor-fault flights as fsw received them), a synthetic log, the reference vector and a truncated conformance log, 65 logs and 233,097 frames, the three agree bit for bit in all 195 pairwise comparisons (699,291 frame comparisons, largest normalized difference 0 against a limit of 1e-9), and all three refuse the 5 malformed conformance logs. A second pass replays the same logs (without the conformance log) in a
 variant configuration ([`tools/nav/testdata/variant`](tools/nav/testdata/variant):
 off-axis lever arms, every value distinct, gates that reject some measurements of every
 kind), which exercises the terms the repository's configuration leaves at zero: 64 logs,
@@ -265,9 +267,9 @@ the second (docs/nav.md section 10.3).
 
 ### Real time
 
-**DRAFT, not valid:** the phase-1 timing runs shared the host with other builds and test runs (load average about 17 on 16 threads), so their cycle times (p99 up to 4.1 ms, worst cycle 25.8 ms, 87 overruns) measure that load, not fsw. Phase 2 times the 18 CI precision runs one at a time on an idle host: ⟨cycle p99, worst cycle with the planner, against the 10 ms budget⟩. fsw allocates nothing after initialisation: the allocation tests count
+The 18 CI precision runs, flown again one at a time (`--jobs 1`) as the last step, on the development host above at a WSL load average of 0.53 before and 0.72 after (1 min; 16 hardware threads), with Windows at about 24 % CPU (mean, 33 % max) from desktop applications: fsw's cycle p99 is 0.76 to 0.89 ms, its mean 85 to 98 µs. The worst cycle of a flight, the first divert-plan cycle after LAND_AT (docs/fsw/README.md), is 2.2 to 3.4 ms against the 10 ms budget, and no cycle overruns. The cycle is timed from SensorFrame receipt to ActuatorCommand sent; the percentiles are upper edges of 1 µs histogram bins. fsw allocates nothing after initialisation: the allocation tests count
 every `operator new` through whole flights, 0 allocations in 10,000 cycles (hover flight), 0 allocations in 5,000 cycles (LAND_AT), 0 allocations in 10,000 cycles (off-nominal), 0 allocations in 1,256 cycles (guidance). The deepest stack, measured by painting the thread stack, is 33,336 bytes on the LAND_AT flight and 33,352 bytes on the fault flight, against a 64 KiB budget. The divert plan is solved
-inside the 100 Hz cycle; its first solve is the worst cycle of every flight.
+inside the 100 Hz cycle, spread over cycles in fixed units of work.
 
 ### Sensor faults
 
@@ -304,7 +306,7 @@ touchdown limits, the full mode sequence, no ABORT and no HARD_IMPACT.
 
 ![Truth miss per wind speed among the landed runs, median and max](docs/img/stage2/sweep-miss.svg)
 
-Up to 30 m/s every run lands in both directions, 10 of 10; the median truth miss grows from 0.09 m calm to 0.50 m (headwind) and 0.61 m (crosswind) at 30 m/s. At 35 m/s 7 of 10 land in each direction, at 40 m/s 2 (headwind) and 4 (crosswind). Every failure is the simulator's verdict, a miss over 1 m or a touchdown over the 0.5 m/s lateral limit: no run enters ABORT, refuses LAND_AT or sends HARD_IMPACT. At 35-40 m/s the vehicle runs out of lateral authority against the wind and the turbulence (σ_u about 6.3 m/s at 20 m in a 35 m/s wind); the tracker's 16° tilt limit is reached. Per-point numbers: [docs/stage2-results.md](docs/stage2-results.md); the failed runs one by one and the touchdown analysis: [docs/sil.md](docs/sil.md), "Wind-envelope sweep".
+Up to 30 m/s every run lands in both directions, 10 of 10; the median truth miss grows from 0.09 m calm to 0.46 m (headwind) and 0.61 m (crosswind) at 30 m/s. At 35 m/s 7 of 10 land in each direction, at 40 m/s 2 (headwind) and 4 (crosswind). Every failure is the simulator's verdict, a miss over 1 m or a touchdown over the 0.5 m/s lateral limit: no run enters ABORT, refuses LAND_AT or sends HARD_IMPACT. At 35-40 m/s the vehicle runs out of lateral authority against the wind and the turbulence (σ_u about 6.3 m/s at 20 m in a 35 m/s wind); the tracker's 16° tilt limit is reached. Per-point numbers: [docs/stage2-results.md](docs/stage2-results.md); the failed runs one by one and the touchdown analysis: [docs/sil.md](docs/sil.md), "Wind-envelope sweep".
 
 ### Determinism
 
@@ -330,6 +332,9 @@ What stage 2 does not do yet, all on the stage-3 list:
 * **Touchdown judging.** A sustained altimeter under-read confirms touchdown in the air,
   a false LANDED (#18). On a tilted vehicle, the footprint circle takes contact up to 0.2 s
   early and freezes the touchdown speed before the feet touch (#20).
+* **The planner's solver rules are tested only through flights.** The step undo, the dual
+  acceptance and the failed-solve window rule have no deterministic unit tests of their own
+  (#24).
 * **No redundancy.** One GNSS receiver and one IMU. A lost or wrong sensor is handled by
   falling back to the stage-1 estimator or to an abort, not by voting.
 * **The planner runs inside the 100 Hz loop.** Its first solve is the longest cycle of
@@ -369,7 +374,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | 0 | Repository, interface contract, code generator, CI | done |
 | 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind: navigation filter with sensor-bias estimation, on-board divert planning, sensor-fault campaign | done |
-| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fixes of #18 and #20, redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI | next |
+| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fixes of #18 and #20, deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI | next |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
 
 ## Repository layout

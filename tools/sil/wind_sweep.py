@@ -65,7 +65,8 @@ def landing_gate(bounds_file: Path = BOUNDS_FILE) -> hs_sil.Bounds:
     """
     gate = hs_sil.load_bounds(bounds_file)["precision_landing"]
     return dataclasses.replace(gate, max_truth_miss_m=None, max_fsw_miss_m=None,
-                               max_touchdown_vertical_mps=None, max_touchdown_lateral_mps=None)
+                               max_touchdown_vertical_mps=None, max_touchdown_lateral_mps=None,
+                               max_median_truth_miss_m=None, max_median_fsw_miss_m=None)
 
 
 def make_scenario(base_text: str, name: str, wind_e: float, wind_n: float, speed: float) -> str:

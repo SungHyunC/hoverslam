@@ -36,6 +36,7 @@ cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
 | `--site <file>` | `config/site.toml` | Landing pads (ICD §11), validated at start |
 | `--nav <file>` | `config/nav.toml` | Navigation filter tuning: the scenario must fit its GNSS latency bound and, on the pad, its initial yaw (docs/nav.md §4.1, §7.5) |
 | `--record-sensors <file>` | off | Write every `SensorFrame` sent to fsw to a sensor replay log (docs/nav.md §10.1) |
+| `--sensor-noise-salt <n>` | scenario's `[sensors] noise_salt` (0) | Re-seed the sensor noise only: dispersions and wind stay as the seed draws them; 0 changes nothing (docs/sim/models.md, Sensors) |
 | `--duration-s <s>` | scenario's | Simulated time limit |
 | `--port-base <p>` | 47100 | UDP ports are fixed offsets from it, up to +180 (ICD §2), so 1 to 65355; anything else is a usage error (exit 2) |
 | `--out-dir <dir>` | `out/sim/<scenario>-seed<seed>` | Where `truth.csv` and `summary.json` go |

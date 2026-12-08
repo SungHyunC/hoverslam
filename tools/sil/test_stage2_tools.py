@@ -187,6 +187,16 @@ class Plots(unittest.TestCase):
             self.assertIn("TP-1 close up", svg)
             self.assertIn("LP-1 (3 m zone)", svg)
             self.assertIn("(seeds 1-2)", svg)
+            # Review #23 item 6: the footer quotes the command without local paths.
+            self.assertNotIn(tmp, svg)
+            self.assertIn(".../tracks.svg", svg)
+            self.assertIn("--site config/site.toml", svg)
+
+    def test_public_arg(self) -> None:
+        self.assertEqual(plot_tracks.public_arg("out/x"), "out/x")
+        self.assertEqual(plot_tracks.public_arg(str(REPO / "out" / "a b")), "out/a b")
+        self.assertEqual(plot_tracks.public_arg("/elsewhere/tracks.svg"), ".../tracks.svg")
+        self.assertEqual(plot_tracks.public_arg(f"--out={REPO / 'x.svg'}"), "--out=x.svg")
 
     def test_track_plot_needs_fsws_landed_estimate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -259,6 +269,53 @@ class DeriveBoundsTest(unittest.TestCase):
             self.assertIn("| truth miss | 0.300 m (seed 3) | 0.4 m | 0.95 m |", md)
             self.assertIn("| fsw-estimated miss | 0.060 m (seed 3) | 0.1 m | ungated |", md)
 
+    def _salt_campaign(self, root: Path, salt: int, scale: float, seeds: tuple[int, ...] = (1, 2, 3, 4)) -> Path:
+        camp = root / f"salt-{salt}" / "precision_landing"
+        camp.mkdir(parents=True)
+        runs = [run(s, landing_miss_m=scale * 0.1 * s, fsw_miss_m=scale * 0.02 * s) for s in seeds]
+        (camp / "report.json").write_text(json.dumps(report(runs)))
+        for r in runs:
+            sim = camp / r["name"] / "sim"
+            sim.mkdir(parents=True)
+            (sim / "summary.json").write_text(json.dumps({"sensor_noise_salt": salt} if salt else {}))
+        return camp
+
+    def test_median_bounds_from_salted_campaigns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camps = [self._salt_campaign(root, 0, 1.0), self._salt_campaign(root, 1, 1.5)]
+            (d,) = derive_bounds.derive_medians(camps)
+            q = {x["key"]: x for x in d["quantities"]}
+            self.assertEqual((d["seeds"], d["salts"]), ("1-4", [0, 1]))
+            # Salt 1's medians: truth 1.5 x 0.25 = 0.375, fsw 1.5 x 0.05 = 0.075.
+            self.assertAlmostEqual(q["max_median_truth_miss_m"]["worst"], 0.375)
+            self.assertEqual(q["max_median_truth_miss_m"]["salt"], 1)
+            self.assertEqual(q["max_median_truth_miss_m"]["bound"], 0.45)  # 0.375 x 1.2 = 0.450
+            self.assertEqual(q["max_median_fsw_miss_m"]["bound"], 0.09)  # 0.075 x 1.2 = 0.090
+            self.assertAlmostEqual(q["max_median_fsw_miss_m"]["low"], 0.05)
+            toml = root / "bounds.toml"
+            toml.write_text('[precision_landing]\nderivation = "kept"\nmedian_derivation = "old"\n'
+                            "max_median_truth_miss_m = 1.0\nmax_median_fsw_miss_m = 1.0\n")
+            derive_bounds.write_bounds(toml, [], "abc123", [d])
+            data = tomllib.loads(toml.read_text())["precision_landing"]
+            self.assertEqual((data["max_median_truth_miss_m"], data["max_median_fsw_miss_m"]), (0.45, 0.09))
+            self.assertEqual(data["derivation"], "kept")
+            self.assertEqual(data["median_derivation"], "commit abc123, seeds 1-4 under sensor-noise salts 0-1, "
+                             "largest campaign median truth miss 0.375 m (salt 1), fsw-estimated miss 0.075 m (salt 1)")
+            md = derive_bounds.render([], None, [d])
+            self.assertIn("| fsw-estimated miss | 0.050-0.075 m (largest: salt 1) | 0.09 m |", md)
+            self.assertIn("(0-1; salt 0 is the unchanged noise)", md)
+
+    def test_median_campaigns_must_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = self._salt_campaign(root, 0, 1.0)
+            with self.assertRaisesRegex(ValueError, "salt flown twice"):
+                derive_bounds.derive_medians([a, a])
+            b = self._salt_campaign(root, 2, 1.0, seeds=(1, 2, 3))
+            with self.assertRaisesRegex(ValueError, "different seeds"):
+                derive_bounds.derive_medians([a, b])
+
     def test_refuses_a_campaign_that_did_not_land(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "seed 2 did not land on target"):
@@ -304,7 +361,7 @@ class Stage2ResultsTest(unittest.TestCase):
             self.assertEqual([a["allocations"] for a in r["timing"]["allocations"]], [0, 0])
             self.assertTrue(r["timing"]["alloc_test_passed"])
             md = (out / "results.md").read_text()
-            self.assertIn("| Calm | 1-3 | 3/3 | 0.20 / 0.30 m |", md)
+            self.assertIn("| Nominal (2.2 m/s) | 1-3 | 3/3 | 0.20 / 0.30 m |", md)
             self.assertIn("| precision_headwind | missing |", md)
             self.assertIn("missing (nav_check.json)", md)
             self.assertIn("| gnss_dropout | 3/3 | LANDED | GNSS_STALE |", md)

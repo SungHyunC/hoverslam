@@ -250,6 +250,13 @@ impl Default for TurbulenceParams {
 pub struct SensorParams {
     /// Multiplies every noise and bias term (0 gives perfect sensors).
     pub noise_scale: f64,
+    /// Re-seeds the sensor noise without touching the dispersions or the
+    /// wind: the IMU, GNSS, altimeter (and its dropouts), chamber-pressure and
+    /// resolver streams draw from the seed mixed with this salt. 0 (the
+    /// default) leaves every stream as it was. Used to check that bounds hold
+    /// under other noise (docs/sil.md, Precision-landing bounds); `hs-sim
+    /// --sensor-noise-salt` sets it.
+    pub noise_salt: u64,
     /// `[sensors.imu]`
     pub imu: ImuParams,
     /// `[sensors.gnss]`
@@ -262,6 +269,7 @@ impl Default for SensorParams {
     fn default() -> Self {
         Self {
             noise_scale: 1.0,
+            noise_salt: 0,
             imu: ImuParams::default(),
             gnss: GnssParams::default(),
             gimbal_resolver: ResolverParams::default(),

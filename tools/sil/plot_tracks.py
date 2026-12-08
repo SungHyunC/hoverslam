@@ -64,6 +64,24 @@ def find_runs(dirs: Iterable[Path]) -> list[Path]:
     return runs
 
 
+REPO = Path(__file__).resolve().parents[2]
+
+
+def public_arg(arg: str) -> str:
+    """An argument as the published footer may show it: an absolute path inside the repository
+    relative to it, one outside it by its name only (no local paths in published figures)."""
+    if "=" in arg and arg.startswith("--"):
+        key, value = arg.split("=", 1)
+        return f"{key}={public_arg(value)}"
+    p = Path(arg)
+    if not p.is_absolute():
+        return arg
+    try:
+        return p.resolve().relative_to(REPO).as_posix()
+    except ValueError:
+        return f".../{p.name}"
+
+
 def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, command: str) -> str:
     c = svgplot.Canvas(1120, 610)
     c.text(20, 26, title, 15, "start", svgplot.INK, "bold")
@@ -191,7 +209,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     seeds = [r["summary"]["seed"] for r in runs]
     title = args.title or (f"{', '.join(scen_names)}: {len(runs)} SIL precision landings "
                            f"(seeds {stage2_table.seed_ranges(seeds)})")
-    svg = render(runs, load_site(args.site), title, shlex.join(["tools/sil/plot_tracks.py", *argv_list]))
+    svg = render(runs, load_site(args.site), title, shlex.join(["tools/sil/plot_tracks.py", *map(public_arg, argv_list)]))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(svg, encoding="utf-8")
     print(f"plot_tracks: {len(runs)} runs -> {args.out}", file=sys.stderr)

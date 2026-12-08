@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import stage2_table  # noqa: E402
 
-SCENARIOS = (("Calm", "precision_landing"), ("Headwind 6 m/s", "precision_headwind"),
+SCENARIOS = (("Nominal (2.2 m/s)", "precision_landing"), ("Headwind 6 m/s", "precision_headwind"),
              ("Crosswind 6 m/s", "precision_crosswind"))
 STACK_BUDGET_BYTES = 64 * 1024  # fsw/tests/test_no_alloc.cpp kStackBudgetBytes
 CYCLE_BUDGET_US = 10_000
@@ -66,6 +66,8 @@ def provenance() -> dict[str, Any]:
         "rustc": _run(["rustc", "--version"]),
         "cxx": (_run(["c++", "--version"]).splitlines() or [""])[0],
         "python": platform.python_version(),
+        # scripts/stage2-results.sh exports its options as used (--out relative to the repository).
+        "command": os.environ.get("HS_STAGE2_COMMAND") or "scripts/stage2-results.sh",
     }
 
 
@@ -211,7 +213,7 @@ def render(r: dict[str, Any]) -> str:
     lines = ["# Stage-2 results", "",
              f"Commit `{p['commit'][:12] if re.fullmatch(r'[0-9a-f]{40}', p['commit']) else p['commit']}`{' (with local changes)' if p['dirty'] else ''}, {p['cpu']}, "
              f"{p['os']}; {p['rustc']}; {p['cxx']}; Python {p['python']}. Command: "
-             "`scripts/stage2-results.sh`.", "",
+             f"`{p.get('command') or 'scripts/stage2-results.sh'}`.", "",
              "## Precision landing on TP-1 (under the bounds)", "",
              "| Scenario | Seeds | Passed | Truth miss median / max | fsw-estimated miss median / max | "
              "Touchdown down median / max | Touchdown lateral median / max | Propellant LAND_AT → touchdown "
@@ -228,6 +230,8 @@ def render(r: dict[str, Any]) -> str:
             f"{_f(v and v['median'])} / {_f(v and v['max'])} m/s | {_f(la and la['median'])} / {_f(la and la['max'])} m/s | "
             f"{_f(pr and pr['median'], '{:.1f}')} ({_f(pr and pr['min'], '{:.1f}')}-{_f(pr and pr['max'], '{:.1f}')}) kg | "
             f"{', '.join(row['faults']) or 'none'} |")
+    lines += ["", "Faults raised: LOOP_OVERRUN is a wall-clock fault, so whether a run raises it depends on "
+              "the host's load during the campaign; the bounds allow it. Any other fault fails the run."]
     bmd = r.get("bounds_md")
     lines += ["", "## Regression bounds", "", bmd if bmd else "missing (bounds.md)", ""]
     n = r["nav"]

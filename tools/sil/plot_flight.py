@@ -104,6 +104,21 @@ def load_flight(run: Path, hsnav: Path) -> dict[str, Any]:
             "bias": hs_sil.gnss_bias(summary) or [0.0, 0.0, 0.0]}
 
 
+LABEL_CHAR_PX = 6.2  # [px] width of an upper-case character at 9.5 px, generously
+PLOT_HZ = 10.0  # [Hz] samples drawn in the time plots (the filter runs at 100 Hz)
+
+
+def decimate(nav: Sequence[dict[str, Any]], hz: float = PLOT_HZ) -> list[dict[str, Any]]:
+    """Every sample at least 1/hz after the last one kept, and always the last (touchdown)."""
+    out: list[dict[str, Any]] = []
+    for n in nav:
+        if not out or n["t"] - out[-1]["t"] >= 1.0 / hz - 1e-9:
+            out.append(n)
+    if nav and out[-1] is not nav[-1]:
+        out.append(nav[-1])
+    return out
+
+
 def _shade_modes(ax: svgplot.Axes, spans: Sequence[tuple[str, float, float]], label: bool = True) -> None:
     for name, a, b in spans:
         col = MODE_COLORS.get(name)
@@ -112,9 +127,12 @@ def _shade_modes(ax: svgplot.Axes, spans: Sequence[tuple[str, float, float]], la
         a, b = max(a, ax.xlim[0]), min(b, ax.xlim[1])
         x0, x1 = ax.px(a), ax.px(b)
         ax.c.add(f'<rect x="{x0:.1f}" y="{ax.y0}" width="{x1 - x0:.1f}" height="{ax.h}" fill="{col}"/>')
-        if label and x1 - x0 > 28:
-            short = {"TERMINAL_DESCENT": "TERMINAL", "ASCENT": "ASCENT"}.get(name, name)
-            ax.c.text((x0 + x1) / 2, ax.y0 + 13, short, 9.5, "middle", svgplot.MUTED)
+        if not label or x1 - x0 < 8:
+            continue
+        if len(name) * LABEL_CHAR_PX + 6 <= x1 - x0:  # fits across the band
+            ax.c.text((x0 + x1) / 2, ax.y0 + 13, name, 9.5, "middle", svgplot.MUTED)
+        else:  # a narrow band: the name reads upwards inside it, from the bottom
+            ax.c.text((x0 + x1) / 2 + 3.5, ax.y0 + ax.h - 4, name, 9.5, "start", svgplot.MUTED, rotate=-90)
 
 
 def render_divert(f: dict[str, Any], site: dict[str, Any], title: str) -> str:
@@ -176,19 +194,20 @@ def render_nav_error(f: dict[str, Any], title: str) -> str:
         _shade_modes(ax, spans, label=(i == 0))
         ax.frame("mission elapsed time [s]" if i == 2 else "", f"{name} [m]",
                  f"{name.capitalize()} position error, truth − estimate")
-        ts = [n["t"] for n in nav]
-        up = [3 * n["sig"][i] for n in nav]
+        drawn = decimate(nav)
+        ts = [n["t"] for n in drawn]
+        up = [3 * n["sig"][i] for n in drawn]
         pts = " ".join(f"{ax.px(t):.1f},{ax.py(u):.1f}" for t, u in zip(ts, up))
         pts += " " + " ".join(f"{ax.px(t):.1f},{ax.py(-u):.1f}" for t, u in zip(reversed(ts), reversed(up)))
         c.add(f'<polygon points="{pts}" fill="{COLORS[i]}" fill-opacity="0.15" stroke="none"/>')
         ax.line(ts, up, COLORS[i], 0.8, opacity=0.6)
         ax.line(ts, [-u for u in up], COLORS[i], 0.8, opacity=0.6)
-        ax.line(ts, [n["err"][i] for n in nav], svgplot.INK, 1.1)
+        ax.line(ts, [n["err"][i] for n in drawn], svgplot.INK, 1.1)
         inside += sum(1 for n in nav if abs(n["err"][i]) <= 3 * n["sig"][i])
     share = inside / (3 * len(nav))
     c.text(80, 612, f"Band: ±3σ from the filter's covariance. {100 * share:.2f} % of the {3 * len(nav)} "
            f"axis samples lie inside it, from the end of alignment (MET {t0:.1f} s) to touchdown "
-           f"(MET {t1:.1f} s).", 11, "start", svgplot.MUTED)
+           f"(MET {t1:.1f} s); drawn at {PLOT_HZ:g} Hz.", 11, "start", svgplot.MUTED)
     return c.svg()
 
 
@@ -207,15 +226,16 @@ def render_gnss_bias(f: dict[str, Any], title: str) -> str:
         ax = svgplot.Axes(c, 80, 60 + i * 180, 1000, 140, (t0, t1), (lo, hi))
         _shade_modes(ax, spans, label=(i == 0))
         ax.frame("mission elapsed time [s]" if i == 2 else "", f"{name} [m]", f"GNSS position bias, {name}")
-        ts = [n["t"] for n in nav]
-        up = [n["bp"][i] + 3 * n["bp_sig"][i] for n in nav]
-        dn = [n["bp"][i] - 3 * n["bp_sig"][i] for n in nav]
+        drawn = decimate(nav)
+        ts = [n["t"] for n in drawn]
+        up = [n["bp"][i] + 3 * n["bp_sig"][i] for n in drawn]
+        dn = [n["bp"][i] - 3 * n["bp_sig"][i] for n in drawn]
         pts = " ".join(f"{ax.px(t):.1f},{ax.py(min(max(u, lo), hi)):.1f}" for t, u in zip(ts, up))
         pts += " " + " ".join(f"{ax.px(t):.1f},{ax.py(min(max(d, lo), hi)):.1f}"
                               for t, d in zip(reversed(ts), reversed(dn)))
         c.add(f'<polygon points="{pts}" fill="{COLORS[i]}" fill-opacity="0.15" stroke="none"/>')
         ax.hline(bias[i], svgplot.INK, "6 4", f"drawn bias {bias[i]:+.3f} m")
-        ax.line(ts, [n["bp"][i] for n in nav], COLORS[i], 1.6)
+        ax.line(ts, [n["bp"][i] for n in drawn], COLORS[i], 1.6)
         if launch is not None:
             ax.c.add(f'<line x1="{ax.px(launch):.1f}" y1="{ax.y0}" x2="{ax.px(launch):.1f}" '
                      f'y2="{ax.y0 + ax.h}" stroke="{svgplot.MUTED}" stroke-dasharray="2 3"/>')

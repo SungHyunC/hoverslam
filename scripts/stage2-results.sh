@@ -5,8 +5,9 @@
 #   precision   precision_landing seeds 1-100, precision_headwind and precision_crosswind
 #               seeds 1-50 each (the bounds campaigns), recorded; the regression bounds are
 #               derived from them (tools/sil/derive_bounds.py; --write-bounds updates
-#               tools/sil/precision_bounds.toml), then the 200 runs are flown again under
-#               the bounds file and must all pass
+#               tools/sil/precision_bounds.toml); CI's 18 seeds are flown once per sensor-noise
+#               salt 0-15 (hs-sim --sensor-noise-salt) for the median bounds; then the 200 runs
+#               are flown again under the bounds file and must all pass, medians included
 #   nav         the reference filter against truth on those 200 flights (tools/nav/check_flight.py)
 #   ci          the CI SIL campaigns (hover 1-10, hover_dispersed 1-10 and hold30 1-3, the 18
 #               sil-precision runs, the 21 sensor-fault flights) and the navigation cross-check of
@@ -25,8 +26,9 @@
 #                             [--publish]
 #                             [--only STEP[,STEP...]]   (steps: precision nav ci timing wind figures summary)
 #
-# About 40 min with --jobs 8 on the development host (most of it the Python reference filter
+# About 25 min with --jobs 4 on the development host (most of it the Python reference filter
 # in nav and ci). Exit code: 0 everything ran and every gate passed, 1 a gate failed, 2 usage.
+# --port-base must be at most 48975: the fault flights use up to 16380 ports above it.
 set -euo pipefail
 { # parsed whole before it runs, so editing this file during a run cannot change the run
 . "$(dirname "$0")/env.sh"
@@ -53,21 +55,47 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# The highest port: the ci step's fault flights (sil_faults.py) run at port_base + 8000 + 400 per
+# run, 21 runs, each pair using 380 ports; the wind sweep at port_base + 10000 + 200 per job.
+top=$(( 16380 > 10180 + 200 * jobs ? 16380 : 10180 + 200 * jobs ))
+if ! [[ "$port_base" =~ ^[0-9]+$ && "$jobs" =~ ^[0-9]+$ ]] || [ "$jobs" -lt 1 ] || [ "$port_base" -lt 1024 ] \
+   || [ $((port_base + top)) -gt 65355 ]; then
+  echo "stage2-results: --port-base must be 1024-$((65355 - top)) and --jobs >= 1 (got $port_base, $jobs)" >&2
+  exit 2
+fi
 step() { [ -z "$only" ] || [[ "$only" == *",$1,"* ]]; }
 log() { echo "stage2-results: $*" >&2; }
 status=0
 fail() { log "FAILED: $*"; status=1; }
 
+# Published files must not carry local paths: --out inside the repository is used relative to it,
+# and --publish refuses one outside it (its campaign commands would quote the path).
+case "$out" in
+  "$REPO_ROOT"/*) out=${out#"$REPO_ROOT"/} ;;
+esac
+if [ "$publish" = 1 ] && [[ "$out" == /* || "$out" == ../* ]]; then
+  echo "stage2-results: --publish needs --out inside the repository (got $out)" >&2
+  exit 2
+fi
+# The command line with every option as used, for results.md (stage2_results.py).
+cmd="scripts/stage2-results.sh --jobs $jobs --out $out --port-base $port_base"
+[ "$write_bounds" = 1 ] && cmd+=" --write-bounds"
+[ "$gif" = 0 ] && cmd+=" --no-gif"
+[ "$publish" = 1 ] && cmd+=" --publish"
+[ -n "$only" ] && cmd+=" --only ${only:1:${#only}-2}"
+export HS_STAGE2_COMMAND="$cmd"
+
 seq_p=config/sequences/precision_landing.toml
 bounds=tools/sil/precision_bounds.toml
+salts=$(seq -s " " 0 15)   # sensor-noise salts of the median-bound campaigns (0: the noise CI flies)
 fsw_dir="$HS_BUILD_ROOT/fsw-sil"
 replay="$fsw_dir/hs-fsw-nav-replay"
 mkdir -p "$out"
 
 log "building hs-fsw, hs-fsw-nav-replay, hs-sim and the Rust replay tools (release)"
 cmake -S fsw -B "$fsw_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHS_BUILD_TESTS=OFF >/dev/null
-cmake --build "$fsw_dir" --target hs_fsw hs_fsw_nav_replay
-cargo build --release --locked -p hs-sim -p hs-nav-replay
+cmake --build "$fsw_dir" --target hs_fsw hs_fsw_nav_replay -j "$jobs"
+cargo build --release --locked -j "$jobs" -p hs-sim -p hs-nav-replay
 
 precision() {  # precision <dir> [--bounds FILE]: the three bounds campaigns
   local dir=$1; shift
@@ -84,16 +112,29 @@ precision() {  # precision <dir> [--bounds FILE]: the three bounds campaigns
 if step precision; then
   log "precision: the bounds campaigns (200 runs)"
   precision "$out/precision" || true   # no bounds yet: a run fails only on the simulator's verdict
+  log "precision: CI's 18 seeds under sensor-noise salts 0-15 (median bounds)"
+  medians=()
+  for salt in $salts; do
+    for spec in precision_landing:1-10 precision_headwind:1-3,6 precision_crosswind:1-3,6; do
+      name=${spec%%:*}
+      scripts/sil.sh --no-build --scenario "sim/scenarios/$name.toml" --sequence "$seq_p" --seeds "${spec#*:}" \
+        --jobs "$jobs" --port-base "$((port_base + 6000))" --out "$out/medians/salt-$salt/$name" \
+        --sim-arg=--sensor-noise-salt="$salt" >/dev/null || true   # derive_bounds refuses a run that failed
+      medians+=("$out/medians/salt-$salt/$name")
+    done
+  done
   derive=(python3 tools/sil/derive_bounds.py "$out/precision/precision_landing"
-          "$out/precision/precision_headwind" "$out/precision/precision_crosswind" --out "$out/bounds.md")
+          "$out/precision/precision_headwind" "$out/precision/precision_crosswind"
+          --medians "${medians[@]}" --out "$out/bounds.md")
   before=$out/bounds-before.toml   # the committed bounds, for a "Before" column (needs git)
-  if git show HEAD:"$bounds" > "$before" 2>/dev/null; then derive+=(--before "$before"); fi
+  if git show HEAD:"$bounds" > "$before" 2>/dev/null; then derive+=(--before "$before")
+  else log "precision: no git checkout, so bounds.md has no Before column"; fi
   commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "${HS_COMMIT:-unknown}")
   if [ "$write_bounds" = 1 ]; then derive+=(--write "$bounds" --commit "$commit"); fi
   "${derive[@]}" >/dev/null || fail "derive_bounds"
   log "precision: the same 200 runs under $bounds"
   precision "$out/precision-gated" --bounds "$bounds" || fail "a precision run failed its bounds"
-  python3 tools/sil/stage2_table.py "Calm=$out/precision-gated/precision_landing" \
+  python3 tools/sil/stage2_table.py "Nominal (2.2 m/s)=$out/precision-gated/precision_landing" \
     "Headwind 6 m/s=$out/precision-gated/precision_headwind" \
     "Crosswind 6 m/s=$out/precision-gated/precision_crosswind" --out "$out/table.md"
 fi
@@ -152,7 +193,7 @@ if step timing; then
   cat /proc/loadavg > "$out/timing/loadavg-after.txt"
   rel="$HS_BUILD_ROOT/fsw-release"
   cmake -S fsw -B "$rel" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
-  cmake --build "$rel" --target hs_fsw_alloc_test >/dev/null
+  cmake --build "$rel" --target hs_fsw_alloc_test -j "$jobs" >/dev/null
   "$rel/tests/hs_fsw_alloc_test" > "$out/timing/alloc_test.txt" 2>&1 || fail "hs_fsw_alloc_test"
 fi
 

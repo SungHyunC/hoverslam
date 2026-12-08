@@ -256,7 +256,10 @@ jobs:
   # regression bounds of tools/sil/precision_bounds.toml, which say how each was
   # derived. The sim is deterministic per seed and bit-identical between CI and
   # the development host (docs/sil.md, Determinism), and the bounds' margins cover
-  # the spread of a 50-100 seed campaign. Overruns are reported, not gated: they measure the
+  # the spread of a 50-100 seed campaign. Each campaign's median truth and
+  # fsw-estimated miss must also stay within the file's median bounds, which catch a
+  # systematic error the per-run worst cases let through (docs/sil.md, Median
+  # bounds). Overruns are reported, not gated: they measure the
   # runner. Each campaign step runs even if an earlier one failed, and the sensor
   # logs go to the nav cross-check (the divert excites the variant pass's lever
   # arms). The host fingerprint (CPU, glibc dispatch, toolchains, libm results on

@@ -588,6 +588,56 @@ class BoundsData(unittest.TestCase):
             hs_sil.Bounds.from_table("p", dict(full, allowed_faults=["LOOP_OVERRUNS"]))
 
 
+class MedianBounds(unittest.TestCase):
+    """Review #23 item 1: a systematic aim error moves the campaign median before any worst case."""
+
+    bounds = {"precision_landing": hs_sil.Bounds(max_median_truth_miss_m=0.15, max_median_fsw_miss_m=0.08)}
+
+    @staticmethod
+    def runs(truth: list[float | None], fsw: list[float | None], scenario: str = "precision_landing") -> list[dict]:
+        return [{"seed": i + 1, "metrics": {"scenario": scenario, "landing_miss_m": t, "fsw_miss_m": f}}
+                for i, (t, f) in enumerate(zip(truth, fsw))]
+
+    def test_median_within_bounds_passes_with_a_note(self) -> None:
+        # One run far out (a worst case) does not move the median.
+        failures, notes = hs_sil.campaign_failures(self.bounds, self.runs([0.1, 0.1, 0.12, 0.4], [0.05, 0.06, 0.07, 0.3]))
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, ["median truth miss 0.110 m over 4 runs <= 0.15 m",
+                                 "median fsw-estimated miss 0.065 m over 4 runs <= 0.08 m"])
+
+    def test_a_shifted_median_fails_the_campaign(self) -> None:
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([0.1] * 4, [0.08, 0.09, 0.09, 0.1]))
+        self.assertEqual(failures, ["median bound: median fsw-estimated miss 0.090 m over 4 runs > 0.08 m"])
+
+    def test_runs_without_a_value_are_left_out_and_none_at_all_fails(self) -> None:
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([0.1, None, 0.1, 0.1], [0.05, None, float("nan"), 0.05]))
+        self.assertEqual(failures, [])
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([None] * 4, [None] * 4))
+        self.assertEqual(failures, ["median bound: no truth miss in any run",
+                                    "median bound: no fsw-estimated miss in any run"])
+
+    def test_small_campaigns_and_ungated_tables_are_not_checked(self) -> None:
+        self.assertEqual(hs_sil.campaign_failures(self.bounds, self.runs([0.5] * 3, [0.5] * 3)),
+                         ([], ["median bounds not checked: 3 run(s), fewer than 4"]))
+        self.assertEqual(hs_sil.campaign_failures(None, self.runs([0.5] * 4, [0.5] * 4)), ([], []))
+        plain = {"precision_landing": hs_sil.Bounds(max_truth_miss_m=1.0)}
+        self.assertEqual(hs_sil.campaign_failures(plain, self.runs([0.5] * 4, [0.5] * 4)), ([], []))
+
+    def test_committed_median_bounds_are_below_the_per_run_bounds(self) -> None:
+        for name, b in hs_sil.load_bounds(REPO / "tools/sil/precision_bounds.toml").items():
+            with self.subTest(name=name):
+                self.assertLess(b.max_median_fsw_miss_m, b.max_fsw_miss_m)
+                self.assertLess(b.max_median_truth_miss_m, b.max_truth_miss_m)
+
+    def test_report_and_exit_code(self) -> None:
+        report = {"config": {"scenario": "s", "sequence": "q", "jobs": 1, "bounds": "b.toml", "max_overruns": None},
+                  "wall_time_s": 1.0, "aggregate": {"runs": 0, "passed": 0, "failed": 0, "stats": {}}, "runs": [],
+                  "campaign": {"failures": ["median bound: x"], "notes": ["y"]}}
+        md = hs_sil.render_markdown(report)
+        self.assertIn("**Campaign FAIL**: median bound: x.", md)
+        self.assertIn("Campaign: y.", md)
+
+
 class AggregateAndReport(unittest.TestCase):
     def test_aggregate_and_markdown(self) -> None:
         fsw = hs_sil.parse_fsw_output(FSW_STDOUT)

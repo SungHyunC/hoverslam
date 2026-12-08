@@ -319,6 +319,11 @@ class Bounds:
     max_fsw_miss_m: float | None = None
     max_touchdown_vertical_mps: float | None = None
     max_touchdown_lateral_mps: float | None = None
+    # Campaign-level: the median over the campaign's runs (campaign_failures). The
+    # per-run maxima above come from the worst of 50-100 seeds; a systematic error
+    # moves every run, so the median of even a few seeds sees it first.
+    max_median_truth_miss_m: float | None = None
+    max_median_fsw_miss_m: float | None = None
 
     @property
     def needs_events(self) -> bool:
@@ -328,7 +333,7 @@ class Bounds:
     def from_table(cls, name: str, table: dict[str, Any]) -> "Bounds":
         """Bounds from one TOML table: every field set, or named in `ungated` with a reason in a comment."""
         fields = [f.name for f in dataclasses.fields(cls)]
-        unknown = sorted(set(table) - set(fields) - {"derivation", "ungated"})
+        unknown = sorted(set(table) - set(fields) - {"derivation", "median_derivation", "ungated"})
         if unknown:
             raise ValueError(f"bounds for {name!r}: unknown keys {unknown}")
         ungated = table.get("ungated", [])
@@ -612,6 +617,50 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
     return failures
 
 
+# A median bound applies to a campaign of at least this many runs (CI's smallest
+# campaign flies 4 seeds): the median of one or two seeds is a worst case, which the
+# per-run bounds already cover.
+MEDIAN_MIN_RUNS = 4
+MEDIAN_BOUNDS = (
+    ("max_median_truth_miss_m", "landing_miss_m", "truth miss"),
+    ("max_median_fsw_miss_m", "fsw_miss_m", "fsw-estimated miss"),
+)
+
+
+def campaign_failures(bounds: dict[str, Bounds] | None, runs: Sequence[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """(failures, notes) of the campaign-level median bounds over every run of one scenario.
+
+    A run without the value (it did not land, or sent no LANDED packet) is left out of
+    the median; it fails on its own. No value at all fails the bound.
+    """
+    if bounds is None or not runs:
+        return [], []
+    names = {r["metrics"].get("scenario") for r in runs} - {None}
+    if len(names) != 1:
+        return [], []  # nothing flew (each run fails), or the scenario check failed the runs
+    b = bounds.get(next(iter(names)))
+    gated = [(k, m, label) for k, m, label in MEDIAN_BOUNDS if b is not None and getattr(b, k) is not None]
+    if not gated:
+        return [], []
+    if len(runs) < MEDIAN_MIN_RUNS:
+        return [], [f"median bounds not checked: {len(runs)} run(s), fewer than {MEDIAN_MIN_RUNS}"]
+    failures, notes = [], []
+    for key, metric, label in gated:
+        limit = getattr(b, key)
+        values = [r["metrics"][metric] for r in runs
+                  if isinstance(r["metrics"].get(metric), (int, float)) and math.isfinite(r["metrics"][metric])]
+        if not values:
+            failures.append(f"median bound: no {label} in any run")
+            continue
+        med = statistics.median(values)
+        text = f"median {label} {med:.3f} m over {len(values)} runs"
+        if med > limit:
+            failures.append(f"median bound: {text} > {limit:g} m")
+        else:
+            notes.append(f"{text} <= {limit:g} m")
+    return failures, notes
+
+
 def evaluate(
     spec: RunSpec,
     sim_rc: int | None,
@@ -802,6 +851,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     precision = any(r["metrics"].get("target_pad_id") is not None and r["metrics"].get("landing_scored")
                     for r in report["runs"])
     bounds_file = report["config"].get("bounds")
+    camp = report.get("campaign") or {}
     lines = [
         "# SIL report" if precision else "# SIL hover report",
         "",
@@ -816,6 +866,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             else []
         ),
         *([f"Regression bounds from `{bounds_file}` (docs/sil.md).", ""] if bounds_file else []),
+        *[f"**Campaign FAIL**: {t}." for t in camp.get("failures", [])],
+        *[f"Campaign: {t}." for t in camp.get("notes", [])],
+        *([""] if camp.get("failures") or camp.get("notes") else []),
         (
             "| Seed | Result | Pad | Truth / fsw-estimated miss | Touchdown vertical / lateral | "
             "Propellant LAND_AT → touchdown | fsw p50 / p99 / p99.9 / max | Overruns |"
@@ -861,7 +914,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             else ". fsw overruns are reported, not scored: in afap SIL they measure the host."
         )
         + (
-            f" Each run is also held to its scenario's regression bounds in `{bounds_file}`."
+            f" Each run is also held to its scenario's regression bounds in `{bounds_file}`,"
+            f" and a campaign of at least {MEDIAN_MIN_RUNS} runs to its median bounds."
             if bounds_file
             else ""
         ),
@@ -1172,6 +1226,9 @@ def run_campaign(
         pool.shutdown(wait=True, cancel_futures=True)
     interrupted = procs.stopping.is_set()
     ordered = [results.get(s.name) or unscored(s, "not run (interrupted)") for s in specs]
+    c_failures, c_notes = ([], []) if interrupted else campaign_failures(criteria.bounds, ordered)
+    for text in c_failures:
+        print(f"hs-sil: campaign: FAIL ({text})", file=log, flush=True)
     return {
         "schema": "hoverslam.sil-report/1",
         "config": {
@@ -1195,6 +1252,7 @@ def run_campaign(
         "interrupted": interrupted,
         "wall_time_s": time.monotonic() - start,
         "aggregate": aggregate(ordered),
+        "campaign": {"failures": c_failures, "notes": c_notes},
         "runs": ordered,
     }
 
@@ -1312,10 +1370,13 @@ def main(argv: Iterable[str] | None = None) -> int:
     (args.out / "report.md").write_text(md, encoding="utf-8")
     print(md)
     agg = report["aggregate"]
-    print(f"hs-sil: {agg['passed']}/{agg['runs']} passed; report in {args.out}/report.md", file=sys.stderr)
+    c_failures = report["campaign"]["failures"]
+    print(f"hs-sil: {agg['passed']}/{agg['runs']} passed"
+          + (f", campaign FAIL ({'; '.join(c_failures)})" if c_failures else "")
+          + f"; report in {args.out}/report.md", file=sys.stderr)
     if report["interrupted"]:
         return EXIT_INTERRUPTED
-    return EXIT_OK if agg["failed"] == 0 else EXIT_FAILED
+    return EXIT_OK if agg["failed"] == 0 and not c_failures else EXIT_FAILED
 
 
 if __name__ == "__main__":

@@ -517,6 +517,14 @@ class ReferenceVector(unittest.TestCase):
         p = ref.Params.from_dict(self.doc["params"])
         records = ref.run(p, self.doc["frames"])
         self.assertEqual(len(records), len(self.doc["expected"]))
+        # Largest deviation of each kind, relative to the scale its tolerance multiplies
+        # (|expected| + sigma, 1, sqrt(P_ii P_jj)), printed so a pass shows its margin.
+        worst = {"state_relative": (0.0, ""), "quaternion_absolute": (0.0, ""), "covariance_relative": (0.0, "")}
+
+        def note(kind: str, value: float, where: str) -> None:
+            if value > worst[kind][0]:
+                worst[kind] = (value, where)
+
         for rec, exp in zip(records, self.doc["expected"]):
             where = f"tick {exp['tick']}"
             self.assertEqual(
@@ -529,18 +537,27 @@ class ReferenceVector(unittest.TestCase):
             sigma = sig[0:6] + [0.0] * 4 + sig[9:]
             for i, (a, b) in enumerate(zip(rec.state, exp["state"])):
                 if 6 <= i < 10:
+                    note("quaternion_absolute", abs(a - b), f"{where}, state {i}")
                     self.assertLessEqual(abs(a - b), tol["quaternion_absolute"], where)
                 else:
-                    self.assertLessEqual(abs(a - b), tol["state_relative"] * (abs(b) + sigma[i]), where)
+                    scale = abs(b) + sigma[i]
+                    if scale > 0.0:
+                        note("state_relative", abs(a - b) / scale, f"{where}, state {i}")
+                    self.assertLessEqual(abs(a - b), tol["state_relative"] * scale, where)
             if "covariance" in exp:
                 c = exp["covariance"]
                 diag = [c[ref.N * i - i * (i - 1) // 2] for i in range(ref.N)]
                 k = 0
                 for i in range(ref.N):
                     for j in range(i, ref.N):
-                        bound = tol["covariance_relative"] * math.sqrt(diag[i] * diag[j])
-                        self.assertLessEqual(abs(rec.covariance[k] - c[k]), bound, where)
+                        scale = math.sqrt(diag[i] * diag[j])
+                        if scale > 0.0:
+                            note("covariance_relative", abs(rec.covariance[k] - c[k]) / scale, f"{where}, P[{i}][{j}]")
+                        self.assertLessEqual(abs(rec.covariance[k] - c[k]), tol["covariance_relative"] * scale, where)
                         k += 1
+        print(f"\nreference vector, {len(records)} frames: largest deviation against each tolerance")
+        for kind, (value, where) in worst.items():
+            print(f"  {kind}: {value:.3e} (tolerance {tol[kind]:.0e}){f', at {where}' if where else ''}")
 
     def test_every_frame_carries_the_covariance(self):
         self.assertTrue(all("covariance" in e for e in self.doc["expected"]))

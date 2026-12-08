@@ -333,6 +333,13 @@ pub struct Sensors {
     resolver_bias: [f64; 2],
 }
 
+/// The seed of the sensor-noise streams: `seed` itself for salt 0, else the
+/// seed mixed with the salt ([`crate::scenario::SensorParams::noise_salt`]).
+#[must_use]
+pub fn noise_seed(seed: u64, salt: u64) -> u64 {
+    seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 impl Sensors {
     /// Sensor suite for a run.
     pub fn new(
@@ -342,6 +349,7 @@ impl Sensors {
         rate_hz: u32,
         frame_dt: f64,
     ) -> Self {
+        let seed = noise_seed(seed, p.noise_salt);
         Self {
             imu: Imu::new(v, p, seed, frame_dt),
             gnss: Gnss::new(v, p, seed, rate_hz),
@@ -405,5 +413,21 @@ impl Sensors {
                 biased(self.resolver.sample(gimbal[1]), self.resolver_bias[1]),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod noise_seed_tests {
+    use super::noise_seed;
+
+    #[test]
+    fn salt_zero_keeps_the_seed_and_salts_differ() {
+        for seed in [0, 1, 7, u64::MAX] {
+            assert_eq!(noise_seed(seed, 0), seed);
+            assert_ne!(noise_seed(seed, 1), seed);
+            assert_ne!(noise_seed(seed, 1), noise_seed(seed, 2));
+        }
+        // Not a seed shift: salt 1 on seed 1 is not seed 0 or 2.
+        assert!(![0, 2].contains(&noise_seed(1, 1)));
     }
 }

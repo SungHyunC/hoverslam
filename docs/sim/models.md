@@ -235,7 +235,12 @@ run seed and a fixed stream id, so changing one model never perturbs the
 random numbers of another. `[sensors] noise_scale` scales every noise term and
 the IMU turn-on biases and bias random walk (0 gives perfect sensors). The
 constant sensor biases of `[dispersions]` are not scaled: they are part of
-the draw, applied whatever `noise_scale` is.
+the draw, applied whatever `noise_scale` is. `[sensors] noise_salt` (or `hs-sim
+--sensor-noise-salt`) re-seeds the IMU, GNSS, altimeter (and its dropouts),
+chamber-pressure and resolver streams with the run seed mixed with the salt,
+and leaves the dispersion draw and the wind alone; 0, the default, changes
+nothing. It flies the same seed under other noise, which is how the
+precision-landing median bounds are derived (docs/sil.md, "Median bounds").
 
 | Sensor | Model | Parameters |
 |---|---|---|

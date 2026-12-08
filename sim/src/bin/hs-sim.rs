@@ -71,6 +71,10 @@ struct Cli {
     /// (docs/nav.md section 10.1).
     #[arg(long, value_name = "PATH")]
     record_sensors: Option<PathBuf>,
+    /// Re-seed the sensor noise only (`[sensors] noise_salt`; 0 changes
+    /// nothing): dispersions and wind stay as the seed draws them.
+    #[arg(long, value_name = "SALT")]
+    sensor_noise_salt: Option<u64>,
     /// Override the scenario's simulated duration limit [s].
     #[arg(long)]
     duration_s: Option<f64>,
@@ -129,6 +133,9 @@ fn setup(cli: &Cli) -> Result<Setup> {
             cli.nav.display()
         )
     })?;
+    if let Some(salt) = cli.sensor_noise_salt {
+        scenario.sensors.noise_salt = salt;
+    }
     if let Some(d) = cli.duration_s {
         scenario.scenario.duration_s = d;
         scenario.validate().context("--duration-s")?;

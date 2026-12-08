@@ -743,8 +743,16 @@ centre at touchdown to the TP-1 centre (from the sim's truth, matching `summary.
 bias − pad|, the part guidance controls while the estimate carries the whole bias (the
 stage-1 estimator and the 15-state filter). The 19-state filter estimates the bias, so its
 rows give |touchdown + GNSS bias − `b_p` − pad|, with `b_p` at the touchdown tick from
-replaying the recorded sensors through `hs-fsw-nav-replay`, and the first form in brackets;
-`sil-precision` no longer bounds the first form (docs/sil.md). The rows on the filter were
+replaying the recorded sensors through `hs-fsw-nav-replay`, and the first form in brackets.
+Neither form is gated. Since stage 2's final gate `sil-precision` bounds the **fsw-estimated
+miss** instead: the distance from fsw's own estimate of the base centre in its first LANDED
+telemetry packet (CoM estimate minus the body axis times the CoM height, `vehicle.toml`) to
+the pad. That is the miss as fsw believes it, so it is guidance's and the touchdown logic's
+error on fsw's own picture, with no bias formula and no replay. The truth miss, which adds
+the navigation error, is bounded beside it (docs/sil.md, "Precision-landing bounds"). Both
+are also bounded as a median over each CI campaign, which catches a systematic aiming error
+of 0.05 m on CI's seeds (docs/sil.md, "Median bounds"). The
+rows on the filter were
 flown on this branch; the rows marked *stage-1 estimator* were flown on `main` before the
 filter replaced it.
 

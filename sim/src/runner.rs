@@ -432,6 +432,9 @@ pub struct Summary {
     pub scenario: String,
     /// Seed.
     pub seed: u64,
+    /// Sensor-noise salt (`[sensors] noise_salt`); absent when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub sensor_noise_salt: u64,
     /// `standalone-builtin`, `standalone-script` or `lockstep`.
     pub mode: String,
     /// What flew the vehicle and on what it fed back:
@@ -519,6 +522,11 @@ pub fn controller_kind(mode: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Builds the summary of a finished run.
 pub fn summarize(
     scenario: &Scenario,
@@ -561,6 +569,7 @@ pub fn summarize(
     Summary {
         scenario: scenario.scenario.name.clone(),
         seed,
+        sensor_noise_salt: scenario.sensors.noise_salt,
         mode: mode.to_owned(),
         controller: controller_kind(mode).to_owned(),
         pacing,

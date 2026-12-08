@@ -190,23 +190,54 @@ def precision_summary(**over: object) -> dict:
     return s
 
 
+# fsw's first LANDED telemetry state, its base estimate 0.1 m east of TP-1.
+LANDED = {"tick": 34600, "met_s": 34.6, "base_m": [40.1, 30.0, 0.0]}
+
+
+def state_packet(mode: int, position: tuple, q: tuple = (1.0, 0.0, 0.0, 0.0), tick: int = 34600) -> bytes:
+    """A TelemetryState packet as fsw encodes it: the fields the gate reads, zeros elsewhere."""
+    payload = struct.pack(">BI3f3f4f", mode, 0, *position, 0.0, 0.0, 0.0, *q)
+    payload += bytes(224 - len(payload))
+    body = struct.pack(">QQ", tick, tick * 1000) + payload
+    head = struct.pack(">HHH", (1 << 11) | 0x100, (0b11 << 14) | 1, len(body) + 2 - 1)
+    data = head + body
+    return data + struct.pack(">H", hs_sil.crc16_ccitt_false(data))
+
+
 class PrecisionBounds(unittest.TestCase):
     spec = hs_sil.RunSpec(seed=3)
     fsw = hs_sil.parse_fsw_output(FSW_STDOUT)
     bounds = {"precision_landing": hs_sil.Bounds(
-        target_pad_id=2, fsw_final_mode="LANDED", max_truth_miss_m=0.95, max_guidance_miss_m=0.35,
+        target_pad_id=2, fsw_final_mode="LANDED", max_truth_miss_m=0.95, max_fsw_miss_m=0.35,
         max_touchdown_vertical_mps=0.65, max_touchdown_lateral_mps=0.30)}
 
-    def test_guidance_miss_adds_the_gnss_bias(self) -> None:
-        # (39.6 + 0.3 - 40, 30.5 - 0.4 - 30) = (-0.1, 0.1)
-        self.assertAlmostEqual(hs_sil.guidance_miss(precision_summary()), 0.14142, places=4)
-        self.assertAlmostEqual(hs_sil.guidance_miss(precision_summary(dispersions=None)), 0.6403, places=4)
-        self.assertIsNone(hs_sil.guidance_miss(summary()))
+    def test_fsw_miss_is_the_landed_base_estimate_to_the_pad(self) -> None:
+        self.assertAlmostEqual(hs_sil.fsw_miss(precision_summary(), [40.3, 29.6, 0.0]), 0.5)
+        self.assertIsNone(hs_sil.fsw_miss(precision_summary(), None))
+        self.assertIsNone(hs_sil.fsw_miss(summary(), [0.0, 0.0, 0.0]))
+
+    def test_base_centre_is_the_com_minus_the_body_axis(self) -> None:
+        self.assertEqual(hs_sil.base_centre([1.0, 2.0, 3.0], [1.0, 0.0, 0.0, 0.0], 3.0), [1.0, 2.0, 0.0])
+        # Pitched 10 degrees about +y: body +z tips towards +x, so the base sits 3 sin 10 deg towards -x.
+        a = math.radians(10.0)
+        b = hs_sil.base_centre([0.0, 0.0, 3.0], [math.cos(a / 2), 0.0, math.sin(a / 2), 0.0], 3.0)
+        self.assertAlmostEqual(b[0], -3.0 * math.sin(a))
+        self.assertAlmostEqual(b[1], 0.0)
+        self.assertAlmostEqual(b[2], 3.0 - 3.0 * math.cos(a))
+        # An f32 quaternion slightly off unit length is normalised.
+        self.assertEqual(hs_sil.base_centre([0.0, 0.0, 3.0], [2.0, 0.0, 0.0, 0.0], 3.0), [0.0, 0.0, 0.0])
+        self.assertTrue(all(math.isnan(v) for v in hs_sil.base_centre([0.0] * 3, [0.0] * 4, 3.0)))
+
+    def test_com_height_from_the_vehicle_file(self) -> None:
+        self.assertEqual(hs_sil.vehicle_com_height(REPO / "config/vehicle.toml"), 3.0)
 
     def test_within_bounds_passes(self) -> None:
-        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                            fsw_landed=LANDED)
         self.assertTrue(r["pass"], r["failures"])
         self.assertAlmostEqual(r["metrics"]["gnss_bias_horizontal_m"], 0.5)
+        self.assertAlmostEqual(r["metrics"]["fsw_miss_m"], 0.1)
+        self.assertEqual(r["metrics"]["fsw_landed_met_s"], 34.6)
         self.assertTrue(r["metrics"]["landed_on_target"])
 
     def test_each_bound_fails_the_run(self) -> None:
@@ -215,11 +246,12 @@ class PrecisionBounds(unittest.TestCase):
         s["landing"]["touchdown_position_m"] = [39.0, 30.5]
         s["touchdown"] = dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31)
         fsw = dict(self.fsw, final_mode="ABORT")
-        r = hs_sil.evaluate(self.spec, 0, 0, s, fsw, hs_sil.Criteria(bounds=self.bounds))
+        r = hs_sil.evaluate(self.spec, 0, 0, s, fsw, hs_sil.Criteria(bounds=self.bounds),
+                            fsw_landed=dict(LANDED, base_m=[40.5, 30.5, 0.0]))
         self.assertEqual(r["failures"], [
             "bounds: fsw final mode ABORT (expected LANDED, or IDLE after LANDED)",
             "bounds: truth miss 0.970 m > 0.95 m",
-            "bounds: guidance-relative miss 0.707 m > 0.35 m",
+            "bounds: fsw-estimated miss (first LANDED packet) 0.707 m > 0.35 m",
             "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
             "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
         ])
@@ -230,7 +262,7 @@ class PrecisionBounds(unittest.TestCase):
         self.assertEqual(r["failures"], ["bounds: none for scenario 'hover'"])
         s = precision_summary()
         s["landing"]["target_pad_id"] = 1
-        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds), fsw_landed=LANDED)
         self.assertEqual(r["failures"], ["bounds: not scored against pad 2 (pad 1, scored True)"])
 
     def test_committed_bounds_file_covers_the_ci_scenarios(self) -> None:
@@ -241,8 +273,10 @@ class PrecisionBounds(unittest.TestCase):
                 b = bounds[name]
                 self.assertEqual((b.target_pad_id, b.fsw_final_mode), (2, "LANDED"))
                 self.assertLessEqual(b.max_truth_miss_m, 1.0, "at most the scenario's precision limit")
-                # Ungated since the 19-state filter estimates the GNSS bias (precision_bounds.toml).
-                self.assertIsNone(b.max_guidance_miss_m)
+                # Every quantity is gated since part B (no ungated list).
+                self.assertIsNotNone(b.max_fsw_miss_m)
+                self.assertNotIn("ungated", tomllib.loads(
+                    (REPO / "tools/sil/precision_bounds.toml").read_text(encoding="utf-8"))[name])
 
     def test_unknown_bounds_key_is_refused(self) -> None:
         with self.assertRaises(ValueError):
@@ -266,7 +300,7 @@ class PrecisionBounds(unittest.TestCase):
 
     def test_precision_report_columns(self) -> None:
         r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds),
-                            truth={"propellant_land_at_to_touchdown_kg": 91.04})
+                            truth={"propellant_land_at_to_touchdown_kg": 91.04}, fsw_landed=LANDED)
         report = {
             "config": {"scenario": "p.toml", "sequence": "q.toml", "jobs": 1, "max_overruns": None,
                        "bounds": "tools/sil/precision_bounds.toml"},
@@ -274,7 +308,7 @@ class PrecisionBounds(unittest.TestCase):
         }
         md = hs_sil.render_markdown(report)
         self.assertIn("# SIL report", md)
-        self.assertIn("| 3 | PASS | TP-1 | 0.64 / 0.14 m | 0.51 / 0.03 m/s | 91.0 kg |", md)
+        self.assertIn("| 3 | PASS | TP-1 | 0.64 / 0.10 m | 0.51 / 0.03 m/s | 91.0 kg |", md)
         self.assertIn("regression bounds in `tools/sil/precision_bounds.toml`", md)
 
 
@@ -459,6 +493,44 @@ class ModeAndEventGate(unittest.TestCase):
         bad[-1] ^= 1
         self.assertIsNone(hs_sil.decode_event(bytes(bad)))
 
+    def test_state_codec_matches_the_interface(self) -> None:
+        schema = tomllib.loads((REPO / "interface/messages.toml").read_text(encoding="utf-8"))
+        enums = {e["name"]: e for e in schema["enum"]}
+        sizes = {"u8": 1, "bool": 1, "u16": 2, "u32": 4, "f32": 4}
+        msg = next(m for m in schema["message"] if m["name"] == "TelemetryState")
+        offsets, at = {}, 0
+        for f in msg["fields"]:
+            t, n = f["type"], 1
+            if "[" in t:
+                t, n = t[:-1].split("[")[0], int(t[:-1].split("[")[1])
+            offsets[f["name"]] = at
+            at += n * sizes[enums[t]["repr"] if t in enums else t]
+        self.assertEqual(at, 224)
+        self.assertEqual((offsets["mode"], offsets["position_est_m"], offsets["attitude_est_q"]), (0, 5, 29))
+        golden = tomllib.loads((REPO / "interface/golden/vectors.toml").read_text(encoding="utf-8"))["TelemetryState"]
+        s = hs_sil.decode_state(bytes.fromhex(golden["bytes"]))
+        self.assertIsNotNone(s)
+        self.assertEqual(s["tick"], golden["tick"])
+        bad = bytearray(bytes.fromhex(golden["bytes"]))
+        bad[-1] ^= 1
+        self.assertIsNone(hs_sil.decode_state(bytes(bad)))
+        s = hs_sil.decode_state(state_packet(MODES["LANDED"], (40.25, 29.5, 3.0)))
+        self.assertEqual((s["mode"], s["position_est_m"], s["attitude_est_q"]),
+                         ("LANDED", [40.25, 29.5, 3.0], [1.0, 0.0, 0.0, 0.0]))
+
+    def test_listener_keeps_the_first_landed_state(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        listener = hs_sil.EventListener(port)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            tx.sendto(state_packet(MODES["TERMINAL_DESCENT"], (40.0, 30.0, 4.0), tick=34500), ("127.0.0.1", port))
+            tx.sendto(state_packet(MODES["LANDED"], (40.5, 30.0, 3.0), tick=34600), ("127.0.0.1", port))
+            tx.sendto(state_packet(MODES["LANDED"], (41.0, 30.0, 3.0), tick=34620), ("127.0.0.1", port))
+        listener.close()
+        self.assertEqual((listener.first_landed["tick"], listener.first_landed["position_est_m"]),
+                         (34600, [40.5, 30.0, 3.0]))
+
     def test_listener_collects_events_from_the_ground_port(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(("127.0.0.1", 0))
@@ -479,26 +551,19 @@ class BoundsData(unittest.TestCase):
     fsw = hs_sil.parse_fsw_output(FSW_STDOUT)
     bounds = PrecisionBounds.bounds
 
-    def test_missing_gnss_bias_fails_and_null_dispersions_mean_zero_bias(self) -> None:
-        s = precision_summary()
-        del s["dispersions"]
-        self.assertIsNone(hs_sil.guidance_miss(s))
-        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
-        self.assertEqual(r["failures"], ["bounds: no GNSS bias"])
-        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(dispersions={"imu": 1}), self.fsw,
-                            hs_sil.Criteria(bounds=self.bounds))
-        self.assertEqual(r["failures"], ["bounds: no GNSS bias"])
-        s = precision_summary(dispersions=None)
-        s["landing"]["touchdown_position_m"] = [39.9, 30.1]
-        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
-        self.assertTrue(r["pass"], r["failures"])
-        self.assertAlmostEqual(r["metrics"]["guidance_miss_m"], math.hypot(0.1, 0.1))
+    def test_a_run_without_a_landed_state_fails_the_fsw_miss_bound(self) -> None:
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        self.assertEqual(r["failures"], ["bounds: no fsw-estimated miss (first LANDED packet)"])
+        nan = dict(LANDED, base_m=hs_sil.base_centre([40.0, 30.0, 3.0], [0.0] * 4, 3.0))
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                            fsw_landed=nan)
+        self.assertEqual(r["failures"], ["bounds: fsw-estimated miss (first LANDED packet) nan m > 0.35 m"])
 
     def test_nan_fails_the_bounds(self) -> None:
         s = precision_summary()
         s["landing"]["miss_distance_m"] = float("nan")
         s["touchdown"] = dict(s["touchdown"], lateral_speed_mps=float("nan"))
-        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds))
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds), fsw_landed=LANDED)
         self.assertEqual(r["failures"], ["bounds: truth miss nan m > 0.95 m",
                                          "bounds: touchdown lateral speed nan m/s > 0.3 m/s"])
 
@@ -507,21 +572,70 @@ class BoundsData(unittest.TestCase):
         shipped = table["precision_landing"]
         self.assertEqual(hs_sil.Bounds.from_table("p", shipped), hs_sil.load_bounds(
             REPO / "tools/sil/precision_bounds.toml")["precision_landing"])
-        # The shipped table lists max_guidance_miss_m as ungated: set it to have every key set.
-        full = {k: v for k, v in shipped.items() if k != "ungated"} | {"max_guidance_miss_m": 0.3}
-        dropped = {k: v for k, v in full.items() if k != "max_guidance_miss_m"}
-        with self.assertRaisesRegex(ValueError, r"missing keys \['max_guidance_miss_m'\]"):
+        full = dict(shipped)
+        dropped = {k: v for k, v in full.items() if k != "max_fsw_miss_m"}
+        with self.assertRaisesRegex(ValueError, r"missing keys \['max_fsw_miss_m'\]"):
             hs_sil.Bounds.from_table("p", dropped)
-        b = hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_guidance_miss_m"]))
-        self.assertIsNone(b.max_guidance_miss_m)
+        b = hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_fsw_miss_m"]))
+        self.assertIsNone(b.max_fsw_miss_m)
         with self.assertRaisesRegex(ValueError, "both set and listed as ungated"):
-            hs_sil.Bounds.from_table("p", dict(full, ungated=["max_guidance_miss_m"]))
+            hs_sil.Bounds.from_table("p", dict(full, ungated=["max_fsw_miss_m"]))
         with self.assertRaisesRegex(ValueError, "ungated must list bound keys"):
-            hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_guidance_mis_m"]))
+            hs_sil.Bounds.from_table("p", dict(dropped, ungated=["max_fsw_mis_m"]))
         with self.assertRaisesRegex(ValueError, "unknown names"):
             hs_sil.Bounds.from_table("p", dict(full, forbidden_modes=["ABROT"]))
         with self.assertRaisesRegex(ValueError, "unknown names"):
             hs_sil.Bounds.from_table("p", dict(full, allowed_faults=["LOOP_OVERRUNS"]))
+
+
+class MedianBounds(unittest.TestCase):
+    """Review #23 item 1: a systematic aim error moves the campaign median before any worst case."""
+
+    bounds = {"precision_landing": hs_sil.Bounds(max_median_truth_miss_m=0.15, max_median_fsw_miss_m=0.08)}
+
+    @staticmethod
+    def runs(truth: list[float | None], fsw: list[float | None], scenario: str = "precision_landing") -> list[dict]:
+        return [{"seed": i + 1, "metrics": {"scenario": scenario, "landing_miss_m": t, "fsw_miss_m": f}}
+                for i, (t, f) in enumerate(zip(truth, fsw))]
+
+    def test_median_within_bounds_passes_with_a_note(self) -> None:
+        # One run far out (a worst case) does not move the median.
+        failures, notes = hs_sil.campaign_failures(self.bounds, self.runs([0.1, 0.1, 0.12, 0.4], [0.05, 0.06, 0.07, 0.3]))
+        self.assertEqual(failures, [])
+        self.assertEqual(notes, ["median truth miss 0.110 m over 4 runs <= 0.15 m",
+                                 "median fsw-estimated miss 0.065 m over 4 runs <= 0.08 m"])
+
+    def test_a_shifted_median_fails_the_campaign(self) -> None:
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([0.1] * 4, [0.08, 0.09, 0.09, 0.1]))
+        self.assertEqual(failures, ["median bound: median fsw-estimated miss 0.090 m over 4 runs > 0.08 m"])
+
+    def test_runs_without_a_value_are_left_out_and_none_at_all_fails(self) -> None:
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([0.1, None, 0.1, 0.1], [0.05, None, float("nan"), 0.05]))
+        self.assertEqual(failures, [])
+        failures, _ = hs_sil.campaign_failures(self.bounds, self.runs([None] * 4, [None] * 4))
+        self.assertEqual(failures, ["median bound: no truth miss in any run",
+                                    "median bound: no fsw-estimated miss in any run"])
+
+    def test_small_campaigns_and_ungated_tables_are_not_checked(self) -> None:
+        self.assertEqual(hs_sil.campaign_failures(self.bounds, self.runs([0.5] * 3, [0.5] * 3)),
+                         ([], ["median bounds not checked: 3 run(s), fewer than 4"]))
+        self.assertEqual(hs_sil.campaign_failures(None, self.runs([0.5] * 4, [0.5] * 4)), ([], []))
+        plain = {"precision_landing": hs_sil.Bounds(max_truth_miss_m=1.0)}
+        self.assertEqual(hs_sil.campaign_failures(plain, self.runs([0.5] * 4, [0.5] * 4)), ([], []))
+
+    def test_committed_median_bounds_are_below_the_per_run_bounds(self) -> None:
+        for name, b in hs_sil.load_bounds(REPO / "tools/sil/precision_bounds.toml").items():
+            with self.subTest(name=name):
+                self.assertLess(b.max_median_fsw_miss_m, b.max_fsw_miss_m)
+                self.assertLess(b.max_median_truth_miss_m, b.max_truth_miss_m)
+
+    def test_report_and_exit_code(self) -> None:
+        report = {"config": {"scenario": "s", "sequence": "q", "jobs": 1, "bounds": "b.toml", "max_overruns": None},
+                  "wall_time_s": 1.0, "aggregate": {"runs": 0, "passed": 0, "failed": 0, "stats": {}}, "runs": [],
+                  "campaign": {"failures": ["median bound: x"], "notes": ["y"]}}
+        md = hs_sil.render_markdown(report)
+        self.assertIn("**Campaign FAIL**: median bound: x.", md)
+        self.assertIn("Campaign: y.", md)
 
 
 class AggregateAndReport(unittest.TestCase):

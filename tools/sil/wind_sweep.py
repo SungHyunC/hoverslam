@@ -13,7 +13,8 @@ Writes, under --out:
   scenarios/<name>.toml       the generated scenarios
   <dir>-<speed>/              one hs_sil campaign per point (report.json, runs)
   sweep.json, sweep.md        per point: landed fraction, misses, touchdown, why runs failed
-  sweep.svg                   landed fraction, truth miss and guidance-relative miss vs wind
+  sweep-landed.svg            landed runs per wind speed, and why the others failed
+  sweep-miss.svg              truth miss per wind speed, median and max over the landed runs
 
     tools/sil/wind_sweep.py --speeds 0,3,6,9,12 --seeds 1-10 --jobs 8 --out out/wind-sweep
 
@@ -63,8 +64,9 @@ def landing_gate(bounds_file: Path = BOUNDS_FILE) -> hs_sil.Bounds:
     limits derived from calm-wind campaigns) are left out.
     """
     gate = hs_sil.load_bounds(bounds_file)["precision_landing"]
-    return dataclasses.replace(gate, max_truth_miss_m=None, max_guidance_miss_m=None,
-                               max_touchdown_vertical_mps=None, max_touchdown_lateral_mps=None)
+    return dataclasses.replace(gate, max_truth_miss_m=None, max_fsw_miss_m=None,
+                               max_touchdown_vertical_mps=None, max_touchdown_lateral_mps=None,
+                               max_median_truth_miss_m=None, max_median_fsw_miss_m=None)
 
 
 def make_scenario(base_text: str, name: str, wind_e: float, wind_n: float, speed: float) -> str:
@@ -158,6 +160,35 @@ def classify(run: dict[str, Any], summary: dict[str, Any] | None, truth_csv: Pat
     return why or [("other", "; ".join(run["failures"]))]
 
 
+# The failure categories of the landed chart, in legend order: the first cause classify()
+# gives for a run decides its category (a run that misses by over 1 m and also touches
+# down too fast counts as "touchdown too fast": its first cause).
+CATEGORIES = (
+    ("touchdown over the lateral limit", ("touchdown too fast (lateral)",)),
+    ("touchdown over the vertical limit or tilted", ("touchdown too fast (vertical)", "touchdown tilt", "tipped over")),
+    ("missed TP-1 by more than 1 m", ("missed the pad centre",)),
+    ("LAND_AT refused", ("LAND_AT refused",)),
+    ("fsw ABORT, fault or mode", ("fsw ", "left the LAND_AT mode sequence")),
+)
+OTHER = "other"
+
+
+def category(why: list[tuple[str, str]]) -> str:
+    """The chart category of a failed run (its first cause), or OTHER."""
+    if not why:
+        return ""
+    first = why[0][0]
+    # Speeds come before the miss: a fast or tilted touchdown is the worse outcome.
+    for cause, _ in why:
+        for name, prefixes in CATEGORIES[:2]:
+            if any(cause.startswith(pre) for pre in prefixes):
+                return name
+    for name, prefixes in CATEGORIES:
+        if any(first.startswith(pre) for pre in prefixes):
+            return name
+    return OTHER
+
+
 def point_stats(report: dict[str, Any], out_dir: Path, land_at_met_s: float) -> dict[str, Any]:
     runs = report["runs"]
 
@@ -165,6 +196,7 @@ def point_stats(report: dict[str, Any], out_dir: Path, land_at_met_s: float) -> 
         return [r["metrics"][key] for r in runs if r["metrics"].get(key) is not None]
 
     causes: dict[str, list[int]] = {}
+    categories: dict[str, int] = {}
     details: list[str] = []
     tilts: list[float] = []
     for r in runs:
@@ -178,14 +210,21 @@ def point_stats(report: dict[str, Any], out_dir: Path, land_at_met_s: float) -> 
         for cause, _detail in why:
             causes.setdefault(cause, []).append(r["seed"])
         if why:
+            cat = category(why)
+            categories[cat] = categories.get(cat, 0) + 1
+        if why:
             details.append(f"seed {r['seed']}: " + "; ".join(f"{c} ({d})" if d else c for c, d in why))
     stats: dict[str, Any] = {"runs": len(runs), "landed": sum(1 for r in runs if r["pass"]),
-                             "causes": causes, "details": details,
+                             "causes": causes, "categories": categories, "details": details,
                              "max_tilt_deg": {"median": statistics.median(tilts), "max": max(tilts)} if tilts else None}
-    for key in ("landing_miss_m", "guidance_miss_m", "touchdown_vertical_mps", "touchdown_lateral_mps",
+    for key in ("landing_miss_m", "fsw_miss_m", "touchdown_vertical_mps", "touchdown_lateral_mps",
                 "propellant_land_at_to_touchdown_kg"):
         v = vals(key)
         stats[key] = {"min": min(v), "median": statistics.median(v), "max": max(v)} if v else None
+    landed = [r["metrics"]["landing_miss_m"] for r in runs
+              if r["pass"] and r["metrics"].get("landing_miss_m") is not None]
+    stats["landed_truth_miss_m"] = (
+        {"min": min(landed), "median": statistics.median(landed), "max": max(landed)} if landed else None)
     return stats
 
 
@@ -201,7 +240,8 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
         "5 s timer), never enters ABORT, flies "
         "HOVER > DIVERT > TERMINAL_DESCENT > LANDED after LAND_AT and raises no fault "
         f"(`{BOUNDS_FILE}`, `[precision_landing]`). "
-        "Misses are over every run with a touchdown (min / median / max). "
+        "Misses are min / median / max, over the landed runs or over every run with a touchdown; the "
+        "fsw-estimated miss is fsw's base-centre estimate in its first LANDED packet to TP-1. "
         "The 0 m/s point has no turbulence at all (W20 = 0), unlike the calm CI scenario "
         "(2.24 m/s steady wind, Dryden W20 = 7.7 m/s); it is shared by both directions. "
         "The steady wind is uniform with height (MIL-F-8785C's logarithmic mean-wind profile would give "
@@ -214,9 +254,10 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
         lines += [
             f"## {desc[0].upper() + desc[1:]}",
             "",
-            "| Wind | Landed | Truth miss | Guidance-relative miss | Touchdown down / lateral (max) | "
+            "| Wind | Landed | Truth miss (landed runs) | Truth miss (all) | fsw-estimated miss | "
+            "Touchdown down / lateral (max) | "
             "Max tilt airborne (median / max) | Propellant LAND_AT → touchdown (median) | Why runs failed (seeds) |",
-            "|---|---|---|---|---|---|---|---|",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
         for speed in sorted(points[d]):
             p = points[d][speed]
@@ -230,8 +271,8 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
             why = "; ".join(f"{k} ({', '.join(map(str, s))})" for k, s in p["causes"].items()) or "none"
             tilt = p.get("max_tilt_deg")
             lines.append(
-                f"| {speed:g} m/s | {p['landed']}/{p['runs']} | {mmm('landing_miss_m')} m | "
-                f"{mmm('guidance_miss_m')} m | "
+                f"| {speed:g} m/s | {p['landed']}/{p['runs']} | {mmm('landed_truth_miss_m')} m | "
+                f"{mmm('landing_miss_m')} m | {mmm('fsw_miss_m')} m | "
                 + (f"{v['max']:.2f} / {lat['max']:.2f} m/s" if v and lat else "n/a")
                 + " | "
                 + (f"{tilt['median']:.1f} / {tilt['max']:.1f} deg" if tilt else "n/a")
@@ -256,57 +297,81 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
     return "\n".join(lines)
 
 
-def render_svg(points: dict[str, dict[float, dict[str, Any]]], title: str) -> str:
+def _bar_axes(c: svgplot.Canvas, x0: float, title: str, speeds: list[float], runs: int) -> svgplot.Axes:
+    step = speeds[1] - speeds[0] if len(speeds) > 1 else 1.0
+    ax = svgplot.Axes(c, x0, 70, 420, 260, (speeds[0] - 0.6 * step, speeds[-1] + 0.6 * step), (0.0, runs))
+    ax.frame("mean wind = W20 [m/s]", "runs", title, xticks=speeds, yticks=list(range(0, runs + 1, 2)))
+    return ax
+
+
+def render_landed_svg(points: dict[str, dict[float, dict[str, Any]]], title: str) -> str:
+    """Stacked bars per wind speed and direction: landed runs, then each failure category."""
     speeds = sorted({s for d in points.values() for s in d})
-    xmax = max(speeds) if speeds else 1.0
-    xlim = (-0.6, xmax + 0.6)
-    c = svgplot.Canvas(1080, 410)
+    runs = max(p["runs"] for d in points.values() for p in d.values())
+    names = ["landed (passes the gate)"] + [n for n, _ in CATEGORIES] + [OTHER]
+    colors = dict(zip(names, (svgplot.PALETTE[2], svgplot.PALETTE[1], svgplot.PALETTE[3], svgplot.PALETTE[4],
+                              svgplot.PALETTE[0], svgplot.PALETTE[7], svgplot.MUTED)))
+    used = {"landed (passes the gate)"} | {k for d in points.values() for p in d.values() for k in p["categories"]}
+    c = svgplot.Canvas(1000, 450)
     c.text(20, 24, title, 14, "start", svgplot.INK, "bold")
+    step = speeds[1] - speeds[0] if len(speeds) > 1 else 1.0
+    for i, d in enumerate(d for d in DIRECTIONS if d in points):
+        ax = _bar_axes(c, 70 + i * 480, DIRECTIONS[d][1].split(" (")[0].capitalize(), speeds, runs)
+        half = 0.32 * step
+        for speed in sorted(points[d]):
+            p = points[d][speed]
+            stack = [("landed (passes the gate)", p["landed"])]
+            stack += [(n, p["categories"].get(n, 0)) for n in names[1:]]
+            y = 0
+            for name, n in stack:
+                if n:
+                    x0, x1 = ax.px(speed - half), ax.px(speed + half)
+                    c.add(f'<rect x="{x0:.1f}" y="{ax.py(y + n):.1f}" width="{x1 - x0:.1f}" '
+                          f'height="{ax.py(y) - ax.py(y + n):.1f}" fill="{colors[name]}" stroke="#ffffff" '
+                          'stroke-width="0.8"/>')
+                    y += n
+            ax.label(speed, p["landed"], f"{p['landed']}", dx=0, dy=-4 if p["landed"] < runs else 14,
+                     size=10, color="#ffffff" if p["landed"] >= 2 else svgplot.INK, anchor="middle")
+    items = [(n, colors[n], "s") for n in names if n in used]
+    for j, item in enumerate(items):
+        svgplot.legend(c, 70 + (j % 3) * 300, 384 + (j // 3) * 18, [item])
+    c.text(70, 438, "Each bar: one wind speed, N seeds of precision_landing with only the wind changed. Landed: "
+           "the sil-precision gate without its regression bounds. A failed run counts once, by its main cause.",
+           10.5, "start", svgplot.MUTED)
+    return c.svg()
+
+
+def render_miss_svg(points: dict[str, dict[float, dict[str, Any]]], title: str) -> str:
+    """Truth miss per wind speed over the landed runs: median (line) and max (open marker)."""
+    speeds = sorted({s for d in points.values() for s in d})
+    step = speeds[1] - speeds[0] if len(speeds) > 1 else 1.0
+    top = max([1.0] + [p["landed_truth_miss_m"]["max"] for d in points.values() for p in d.values()
+                       if p.get("landed_truth_miss_m")])
+    c = svgplot.Canvas(1000, 420)
+    c.text(20, 24, title, 14, "start", svgplot.INK, "bold")
+    ax = svgplot.Axes(c, 70, 70, 880, 250, (speeds[0] - 0.6 * step, speeds[-1] + 0.6 * step), (0.0, top * 1.08))
+    ax.frame("mean wind = W20 [m/s]", "truth miss [m]", "Truth miss of the landed runs", xticks=speeds)
+    ax.hline(1.0, label="1.0 m precision limit")
     colors = {"head": svgplot.PALETTE[0], "cross": svgplot.PALETTE[1]}
     shapes = {"head": "o", "cross": "s"}
-    offset = {"head": -0.12 * xmax / 12, "cross": 0.12 * xmax / 12}
-    panels = (
-        ("Landed on TP-1", "fraction of seeds", None),
-        ("Truth miss", "m (median, min-max)", "landing_miss_m"),
-        ("Guidance-relative miss", "m (median, min-max)", "guidance_miss_m"),
-    )
-    # Misses beyond MISS_AXIS_M (a run that never diverted lands tens of metres
-    # away) are drawn at the top edge with an open triangle, so the axis stays
-    # readable around the 1.0 m limit.
-    for i, (ptitle, ylabel, key) in enumerate(panels):
-        x0 = 70 + i * 345
-        ylim = (0.0, 1.05) if key is None else (0.0, MISS_AXIS_M)
-        ax = svgplot.Axes(c, x0, 80, 270, 250, xlim, ylim)
-        ax.frame("mean wind = W20 [m/s]", ylabel, ptitle, xticks=speeds)
-        if key == "landing_miss_m":
-            ax.hline(1.0, label="1.0 m precision limit")
-        for d, series in points.items():
-            col, shp = colors.get(d, svgplot.PALETTE[2]), shapes.get(d, "o")
-            off = offset.get(d, 0.0)
-            xs = sorted(series)
-            if key is None:
-                ys = [series[s]["landed"] / series[s]["runs"] for s in xs]
-                ax.line([s + off for s in xs], ys, col)
-                for s, y in zip(xs, ys):
-                    ax.marker(s + off, y, col, 4, shp)
-            else:
-                pts = [(s, series[s][key]) for s in xs if series[s].get(key)]
-                clip = [(s, {k: min(v[k], MISS_AXIS_M) for k in ("min", "median", "max")}) for s, v in pts]
-                ax.line([s + off for s, _ in clip], [v["median"] for _, v in clip], col)
-                for (s, v), (_s, raw) in zip(clip, pts):
-                    ax.vbar(s + off, v["min"], v["max"], col, 1.2, 3)
-                    ax.marker(s + off, v["median"], col, 4, shp)
-                    if raw["max"] > MISS_AXIS_M:
-                        ax.marker(s + off, MISS_AXIS_M, col, 5, "^", filled=False)
-                        ax.label(s + off, MISS_AXIS_M, f"{raw['max']:.0f} m", dx=0, dy=-8, size=9.5,
-                                 color=col, anchor="middle")
-    svgplot.legend(c, 70, 52, [(f"{d}wind", colors.get(d, svgplot.PALETTE[2]), shapes.get(d, "o"))
-                               for d in points][:1])
-    svgplot.legend(c, 180, 52, [(f"{d}wind", colors.get(d, svgplot.PALETTE[2]), shapes.get(d, "o"))
-                                for d in points][1:2])
-    c.text(70, 395, "Each point: N seeds of precision_landing with only the wind changed; bars span min to max "
-           f"over the runs with a touchdown; open triangles: max beyond {MISS_AXIS_M:g} m (value above).",
-           11, "start", svgplot.MUTED)
+    off = {"head": -0.08 * step, "cross": 0.08 * step}
+    items = []
+    for d in (d for d in DIRECTIONS if d in points):
+        col, shp = colors[d], shapes[d]
+        pts = [(s, points[d][s]["landed_truth_miss_m"]) for s in sorted(points[d])
+               if points[d][s].get("landed_truth_miss_m")]
+        xs = [s + off[d] for s, _ in pts]
+        ax.line(xs, [v["median"] for _, v in pts], col)
+        ax.line(xs, [v["max"] for _, v in pts], col, 1.0, dash="4 3")
+        for x, (_s, v) in zip(xs, pts):
+            ax.marker(x, v["median"], col, 4, shp)
+            ax.marker(x, v["max"], col, 4, shp, filled=False)
+        name = DIRECTIONS[d][1].split(" (")[0]
+        items += [(f"{name}: median", col, "line"), (f"{name}: max", col, "dash")]
+    for j, item in enumerate(items):
+        svgplot.legend(c, 70 + j * 220, 374, [item])
+    c.text(70, 405, "Over the runs that pass the gate at each speed (the landed chart gives their number); "
+           "solid: median, dashed with open markers: max.", 10.5, "start", svgplot.MUTED)
     return c.svg()
 
 
@@ -331,7 +396,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=120.0)
     p.add_argument("--fsw", type=Path, default=build_root / "fsw-sil/hs-fsw")
     p.add_argument("--sim", type=Path, default=target / "release/hs-sim")
-    p.add_argument("--report-only", action="store_true", help="re-render sweep.{md,json,svg} from existing campaigns")
+    p.add_argument("--report-only", action="store_true", help="re-render sweep.md, sweep.json and the charts from existing campaigns")
     args = p.parse_args(argv_list)
     try:
         speeds = parse_speeds(args.speeds)
@@ -397,8 +462,11 @@ def main(argv: Iterable[str] | None = None) -> int:
         encoding="utf-8")
     md = render_md(points, args.seeds, command)
     (args.out / "sweep.md").write_text(md, encoding="utf-8")
-    (args.out / "sweep.svg").write_text(
-        render_svg(points, f"Precision landing vs steady wind (Dryden W20 = mean wind), seeds {args.seeds}"),
+    (args.out / "sweep-landed.svg").write_text(
+        render_landed_svg(points, f"Precision landings that pass the gate, per steady wind (Dryden W20 = mean "
+                                  f"wind), seeds {args.seeds}"), encoding="utf-8")
+    (args.out / "sweep-miss.svg").write_text(
+        render_miss_svg(points, f"Truth miss on TP-1 per steady wind (Dryden W20 = mean wind), seeds {args.seeds}"),
         encoding="utf-8")
     print(md)
     return 0

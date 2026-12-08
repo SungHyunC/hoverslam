@@ -86,6 +86,11 @@ class FlightComputer {
   void inject_nav_status(std::optional<msgs::NavStatus> status) noexcept {
     nav_status_override_ = status;
   }
+  /// Test hook: adds `error` to the estimate guidance, control and the touchdown assessment
+  /// use (NavEstimator::inject_error); a zero error removes it.
+  void inject_estimate_error(const EstimateError& error) noexcept {
+    estimator_.inject_error(error);
+  }
   /// Engine-off command used when the executive must safe the vehicle (lockstep lost).
   [[nodiscard]] msgs::ActuatorCommand safe_command() const noexcept;
 
@@ -122,11 +127,16 @@ class FlightComputer {
   [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s, double height_m,
                                             double vz_mps) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
-  /// Speed, tilt and tip-over checks of the touchdown; returns false for an out-of-limits
-  /// impact (the vehicle is then not reported LANDED).
-  [[nodiscard]] bool touchdown_in_limits(double tilt_rad) const noexcept;
-  void track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
-                    double height) noexcept;
+  /// Touchdown criteria out of limits (ImpactCause bits): peak sink rate in the zone,
+  /// horizontal speed at contact, tilt (while the IMU is valid) and tip-over. 0 for a
+  /// touchdown in limits.
+  [[nodiscard]] unsigned impact_causes(double tilt_rad) const noexcept;
+  /// HARD_IMPACT, then one IMPACT_* event per criterion out of limits (docs/icd.md 7.1).
+  void report_hard_impact(unsigned causes, double tilt_rad) noexcept;
+  /// Feeds the ImpactMonitor from the selected estimate (`height`, `tilt_rad`: this cycle's,
+  /// after the source selection) and counts the GNSS tip-over fixes.
+  void track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending, double height,
+                    double tilt_rad, bool source_changed) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
   /// Whether guidance and control must fly the backup estimator even if the filter is usable:
@@ -148,6 +158,7 @@ class FlightComputer {
   FaultMonitor faults_;
   Guidance guidance_;
   TouchdownDetector touchdown_;
+  ImpactMonitor impact_;
   HorizontalController horizontal_;
   VerticalController vertical_;
   AttitudeController attitude_;
@@ -174,8 +185,6 @@ class FlightComputer {
   bool reset_reported_ = false;        ///< NAV_RESET sent in the current INVALID episode.
   double reset_event_met_s_ = 0.0;     ///< MET of the last NAV_RESET event.
   bool crashed_ = false;               ///< Out-of-limits impact: engine off, never LANDED.
-  double approach_vz_max_ = 0.0;       ///< Peak estimated sink rate in the touchdown zone.
-  double approach_lateral_max_ = 0.0;  ///< Peak estimated horizontal speed there.
   int tipped_fixes_ = 0;  ///< Consecutive GNSS fixes with the antenna far below upright.
 };
 

@@ -190,7 +190,7 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let info = TelemetryEvent {
         event_id: 1,
         kind: EventKind::Info.into(),
-        code: Open::Unknown(12),
+        code: Open::Unknown(250),
         value: 0.5,
         ..Default::default()
     };
@@ -229,9 +229,9 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
     let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
     let (code, mode_to, opcode) = (col("code"), col("mode_to"), col("cmd_opcode"));
-    assert_eq!(rows[1][code], "UNKNOWN(12)");
+    assert_eq!(rows[1][code], "UNKNOWN(250)");
     assert_eq!((rows[1][mode_to], rows[1][opcode]), ("", ""));
-    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(12) (value 0.500)");
+    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(250) (value 0.500)");
     assert_eq!((rows[2][code], rows[2][mode_to]), ("", "ARMED"));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();

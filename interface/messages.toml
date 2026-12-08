@@ -150,10 +150,14 @@ variants = [
   { name = "STALE_SENSOR_FRAME", value = 5, doc = "Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead." },
   { name = "HOVER_START", value = 6, doc = "Hover timer started. value: hover duration [s]." },
   { name = "PROPELLANT_DESCENT", value = 7, doc = "Descent started early on low propellant. value: propellant remaining [kg]." },
-  { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]." },
+  { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s]." },
   { name = "IMU_DEGRADED", value = 9, doc = "IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m]." },
   { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1)." },
   { name = "NAV_RESET", value = 11, doc = "The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m]." },
+  { name = "IMPACT_SINK_RATE", value = 12, doc = "Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s]." },
+  { name = "IMPACT_HORIZONTAL_SPEED", value = 13, doc = "Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s]." },
+  { name = "IMPACT_TILT", value = 14, doc = "Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad]." },
+  { name = "IMPACT_TIP_OVER", value = 15, doc = "Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes." },
 ]
 
 [[enum]]

@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,11 +58,13 @@ struct FlightResult {
 
 /// Called before every cycle, e.g. to inject sensor failures into the plant.
 using CycleHook = std::function<void(Plant&, const FlightComputer&)>;
+/// Edits the sensor frame fsw is about to see (after `CycleHook`), e.g. a bad GNSS fix.
+using FrameHook = std::function<void(msgs::SensorFrame&, const Plant&, const FlightComputer&)>;
 
 /// Flies until `max_s`, or until the vehicle has been LANDED and back in IDLE.
 FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s,
                  const std::vector<std::pair<double, msgs::Command>>& uplink = {},
-                 const CycleHook& hook = {}) {
+                 const CycleHook& hook = {}, const FrameHook& frame_hook = {}) {
   FlightResult r;
   double sq_sum = 0.0;
   int hover_samples = 0;
@@ -111,6 +115,9 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
       hook(plant, fc);
     }
     frame = plant.sense();
+    if (frame_hook) {
+      frame_hook(frame, plant, fc);
+    }
   }
   r.hover_time_s = hover_samples * 0.01;
   r.hover_err_rms_m = hover_samples > 0 ? std::sqrt(sq_sum / hover_samples) : 0.0;
@@ -875,10 +882,317 @@ TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {
   EXPECT_FALSE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kAbort);
   EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kImpactSinkRate), 1);
   EXPECT_EQ(count_info(r, msgs::InfoCode::kTouchdown), 0);
   // Engine off after the impact.
   const msgs::ActuatorCommand last = fc.step(plant.sense(), plant.meta());
   EXPECT_FALSE(last.engine_on);
+}
+
+/// Estimate errors fsw sees but the plant does not, injected through
+/// FlightComputer::inject_estimate_error on the way down (once the vehicle has been above
+/// 2 m). Heights are the true base height.
+struct EstimateFaults {
+  /// Horizontal velocity error while the base is in [lateral_low_m, lateral_high_m).
+  double lateral_mps = 0.0;
+  double lateral_low_m = 0.0;
+  double lateral_high_m = 0.0;
+  /// A glitch of `glitch_cycles` cycles when the base first goes below `glitch_at_m`
+  /// (< 0: none): height and vertical speed offsets.
+  double glitch_at_m = -1.0;
+  int glitch_cycles = 0;
+  double glitch_dz_m = 0.0;
+  double glitch_dvz_mps = 0.0;
+  /// Tilt error about body x while the base is below `tilt_below_m` (< 0: none).
+  double tilt_rad = 0.0;
+  double tilt_below_m = -1.0;
+};
+
+/// Sets the EstimateFaults error for the coming cycle from the plant's truth.
+class FaultInjector {
+ public:
+  explicit FaultInjector(const EstimateFaults& f) : f_(f) {}
+  [[nodiscard]] EstimateError next(const Plant& plant) {
+    const double base_m = plant.base_height();
+    // Faults act on the way down only: armed once the vehicle has been above 2 m.
+    armed_ = armed_ || base_m > 2.0;
+    EstimateError e;
+    if (!armed_) {
+      return e;
+    }
+    if (base_m >= f_.lateral_low_m && base_m < f_.lateral_high_m) {
+      e.velocity_mps.x = f_.lateral_mps;
+    }
+    if (!glitch_started_ && f_.glitch_at_m > 0.0 && base_m < f_.glitch_at_m) {
+      glitch_started_ = true;
+      glitch_left_ = f_.glitch_cycles;
+    }
+    if (glitch_left_ > 0) {
+      --glitch_left_;
+      e.position_m.z = f_.glitch_dz_m;
+      e.velocity_mps.z = f_.glitch_dvz_mps;
+    }
+    if (f_.tilt_below_m > 0.0 && base_m < f_.tilt_below_m) {
+      e.roll_rad = f_.tilt_rad;
+    }
+    return e;
+  }
+
+ private:
+  EstimateFaults f_;
+  bool armed_ = false;
+  bool glitch_started_ = false;
+  int glitch_left_ = 0;
+};
+
+std::vector<msgs::TelemetryEvent> infos(const FlightResult& r, msgs::InfoCode code) {
+  std::vector<msgs::TelemetryEvent> out;
+  std::copy_if(r.events.begin(), r.events.end(), std::back_inserter(out), [&](const auto& e) {
+    return e.kind == msgs::EventKind::kInfo && e.code == code;
+  });
+  return out;
+}
+
+/// The INFO codes that follow the (single) HARD_IMPACT, in order.
+std::vector<msgs::InfoCode> impact_causes_after_hard_impact(const FlightResult& r) {
+  std::vector<msgs::InfoCode> out;
+  bool after = false;
+  for (const auto& e : r.events) {
+    if (e.kind != msgs::EventKind::kInfo) {
+      continue;
+    }
+    if (e.code == msgs::InfoCode::kHardImpact) {
+      after = true;
+    } else if (after && (e.code == msgs::InfoCode::kImpactSinkRate ||
+                         e.code == msgs::InfoCode::kImpactHorizontalSpeed ||
+                         e.code == msgs::InfoCode::kImpactTilt ||
+                         e.code == msgs::InfoCode::kImpactTipOver)) {
+      out.push_back(e.code);
+    }
+  }
+  return out;
+}
+
+/// Flies the hover demo with `faults` in the estimate (and `hook` on the plant).
+FlightResult fly_with(const VehicleConfig& vehicle, const FswConfig& config,
+                      const std::vector<SequenceEntry>& sequence, const EstimateFaults& faults,
+                      const char* name, const CycleHook& hook = {},
+                      const FrameHook& frame_hook = {}) {
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FaultInjector injector(faults);
+  // The CycleHook sees a const flight computer; the injection goes through this one.
+  FlightComputer* const target = &fc;
+  const CycleHook inject = [&](Plant& p, const FlightComputer& f) {
+    if (hook) {
+      hook(p, f);
+    }
+    target->inject_estimate_error(injector.next(p));
+  };
+  FlightResult r = fly(plant, fc, 20.0, 90.0, {}, inject, frame_hook);
+  print(name, r);
+  const std::string_view mode = msgs::to_string(fc.mode());
+  std::printf("[%s] truth at first contact: %.2f m/s sink, %.2f m/s lateral; fsw mode %.*s\n",
+              name, plant.touchdown_speed(), plant.touchdown_lateral(),
+              static_cast<int>(mode.size()), mode.data());
+  return r;
+}
+
+EstimateFaults lateral_over_last(double bias_mps, double below_m) {
+  EstimateFaults f;
+  f.lateral_mps = bias_mps;
+  f.lateral_low_m = -1.0;
+  f.lateral_high_m = below_m;
+  return f;
+}
+
+TEST_F(ClosedLoop, LateralExcursionBrakedBeforeContactLands) {
+  // fsw sees 0.6 m/s sideways between 0.9 and 0.6 m (over the 0.5 m/s limit), and nothing
+  // below: braked before contact. Only the speed at contact is judged (docs/icd.md 7.1).
+  EstimateFaults f;
+  f.lateral_mps = 0.6;
+  f.lateral_low_m = 0.6;
+  f.lateral_high_m = 0.9;
+  const FlightResult r = fly_with(vehicle, config, sequence, f, "lateral excursion");
+  EXPECT_TRUE(r.landed);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kTouchdown), 1);
+}
+
+TEST_F(ClosedLoop, LateralSpeedAtContactIsAHardImpact) {
+  // fsw sees 0.7 m/s sideways over the last 0.3 m: HARD_IMPACT (value: sink rate), followed by
+  // IMPACT_HORIZONTAL_SPEED with the speed; the sink rate was in limits, so no
+  // IMPACT_SINK_RATE.
+  const FlightResult r =
+      fly_with(vehicle, config, sequence, lateral_over_last(0.7, 0.3), "lateral at contact");
+  EXPECT_FALSE(r.landed);
+  const auto hard = infos(r, msgs::InfoCode::kHardImpact);
+  ASSERT_EQ(hard.size(), 1U);
+  EXPECT_LT(hard[0].value, vehicle.max_touchdown_speed_mps);
+  const auto lateral = infos(r, msgs::InfoCode::kImpactHorizontalSpeed);
+  ASSERT_EQ(lateral.size(), 1U);
+  EXPECT_GT(lateral[0].value, vehicle.max_touchdown_lateral_mps);
+  EXPECT_EQ(lateral[0].event_id, hard[0].event_id + 1);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactHorizontalSpeed});
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kTouchdown), 0);
+}
+
+// Review of #17, Must fix 1: an estimate that looks arrested and low for a cycle or two while
+// the vehicle is still airborne must not disable the touchdown assessment for the rest of the
+// descent. Each glitch below reads the lowest foot at 0.05-0.10 m and |vz| at 0.05 m/s.
+
+TEST_F(ClosedLoop, GlitchAtHalfAMetreThenLateralAtContactIsAHardImpact) {
+  EstimateFaults f = lateral_over_last(0.7, 0.3);
+  f.glitch_at_m = 0.5;
+  f.glitch_cycles = 2;
+  f.glitch_dz_m = -0.45;
+  f.glitch_dvz_mps = 0.45;
+  const FlightResult r = fly_with(vehicle, config, sequence, f, "glitch 0.5 m, lateral");
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactHorizontalSpeed});
+}
+
+TEST_F(ClosedLoop, GlitchThenEngineOutIsAHardImpact) {
+  // A 2-cycle glitch at 0.9 m, then the engine dies at 0.7 m: a 3.5 m/s fall.
+  EstimateFaults f;
+  f.glitch_at_m = 0.9;
+  f.glitch_cycles = 2;
+  f.glitch_dz_m = -0.85;
+  f.glitch_dvz_mps = 0.45;
+  const CycleHook engine_out = [](Plant& p, const FlightComputer& c) {
+    if (c.mode() == FlightMode::kDescent && p.base_height() < 0.7) {
+      p.set_engine_failed(true);
+    }
+  };
+  const FlightResult r =
+      fly_with(vehicle, config, sequence, f, "glitch 0.9 m, engine out", engine_out);
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  const auto sink = infos(r, msgs::InfoCode::kImpactSinkRate);
+  ASSERT_EQ(sink.size(), 1U);
+  EXPECT_GT(sink[0].value, vehicle.max_touchdown_speed_mps);
+  // fast_ground_contact does not evaluate the other criteria: IMPACT_SINK_RATE only.
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactSinkRate});
+}
+
+TEST_F(ClosedLoop, BounceLikeArrestThenLateralAtContactIsAHardImpact) {
+  // At 0.35 m the estimate reads 2 cycles of an arrested descent with the foot at 0.10 m (one
+  // leg kissing the ground, then lifting), then 0.7 m/s sideways at the real contact.
+  EstimateFaults f = lateral_over_last(0.7, 0.3);
+  f.glitch_at_m = 0.35;
+  f.glitch_cycles = 2;
+  f.glitch_dz_m = -0.25;
+  f.glitch_dvz_mps = 0.45;
+  const FlightResult r = fly_with(vehicle, config, sequence, f, "bounce 0.35 m, lateral");
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactHorizontalSpeed});
+}
+
+TEST_F(ClosedLoop, TiltAtConfirmationIsAHardImpact) {
+  // The estimate shows 12 deg of tilt (limit 10) over the last 0.12 m.
+  EstimateFaults f;
+  f.tilt_rad = 12.0 * M_PI / 180.0;
+  f.tilt_below_m = 0.12;
+  const FlightResult r = fly_with(vehicle, config, sequence, f, "tilt at confirmation");
+  EXPECT_FALSE(r.landed);
+  const auto tilt = infos(r, msgs::InfoCode::kImpactTilt);
+  ASSERT_EQ(tilt.size(), 1U);
+  EXPECT_GT(tilt[0].value, vehicle.max_touchdown_tilt_rad);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactTilt});
+}
+
+TEST_F(ClosedLoop, SeveralCausesFollowHardImpactInCodeOrder) {
+  // 0.7 m/s sideways at contact and 12 deg of tilt at confirmation: HARD_IMPACT, then
+  // IMPACT_HORIZONTAL_SPEED (13), then IMPACT_TILT (14), as consecutive events.
+  EstimateFaults f = lateral_over_last(0.7, 0.3);
+  f.tilt_rad = 12.0 * M_PI / 180.0;
+  f.tilt_below_m = 0.12;
+  const FlightResult r = fly_with(vehicle, config, sequence, f, "lateral and tilt");
+  EXPECT_FALSE(r.landed);
+  const auto hard = infos(r, msgs::InfoCode::kHardImpact);
+  ASSERT_EQ(hard.size(), 1U);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            (std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactHorizontalSpeed,
+                                         msgs::InfoCode::kImpactTilt}));
+  EXPECT_EQ(infos(r, msgs::InfoCode::kImpactHorizontalSpeed)[0].event_id, hard[0].event_id + 1);
+  EXPECT_EQ(infos(r, msgs::InfoCode::kImpactTilt)[0].event_id, hard[0].event_id + 2);
+}
+
+// A switch of the estimate source in the touchdown zone (filter to backup: NAV_INVALID, a
+// non-finite filter estimate, the ABORT latch) steps the height and the vertical speed. If
+// the step makes the new source look arrested and low, a latch on that cycle would freeze the
+// horizontal speed of the approach, and a sideways speed at the real contact would pass. The
+// switch is forced as in ANonFiniteFilterEstimateIsFlownAsNavInvalid (a 1e300 rad/s gyro
+// sample) with the base 0.22 m up; on that cycle the selected estimate reads 0.12 m low and
+// 0.45 m/s slower (the step), and from the next one on 0.7 m/s sideways. Allowed to latch on
+// the switch cycle, fsw reports LANDED with no event.
+TEST_F(ClosedLoop, NoContactIsLatchedOnASourceSwitch) {
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FlightComputer* const target = &fc;
+  int cycle = 0;
+  int spike = -1;
+  bool switched_on_spike = false;
+  const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+    ++cycle;
+    if (cycle == spike) {
+      switched_on_spike = f.estimator().on_backup();
+    }
+    EstimateError e;
+    const bool descending = f.mode() == FlightMode::kDescent ||
+                            f.mode() == FlightMode::kAbort ||
+                            f.mode() == FlightMode::kTerminalDescent;
+    if (spike < 0 && descending && p.base_height() < 0.22) {
+      p.set_next_imu_rate(Vec3{1e300, 0.0, 0.0});
+      spike = cycle + 1;
+      e.position_m.z = -0.12;
+      e.velocity_mps.z = 0.45;
+    } else if (spike > 0) {
+      e.velocity_mps.x = 0.7;
+    }
+    target->inject_estimate_error(e);
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("source switch at 0.22 m", r);
+  ASSERT_GT(spike, 0);
+  EXPECT_TRUE(switched_on_spike);
+  EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kNavInvalid), 1);
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactHorizontalSpeed});
+}
+
+TEST_F(ClosedLoop, TipOverIsAHardImpact) {
+  // The GNSS antenna reads 3.2 m below its height from 0.6 m down (as if the vehicle lay
+  // over; the check needs it 2.5 m below upright): after 3 such fixes, before the filter has
+  // rejected enough of them to reset (nav.toml gnss_reject_limit), the tip-over check fires
+  // on its own, IMPACT_TIP_OVER only.
+  bool armed = false;  // the vehicle has been above 2 m
+  const FrameHook low_antenna = [&armed](msgs::SensorFrame& frame, const Plant& p,
+                                         const FlightComputer&) {
+    armed = armed || p.base_height() > 2.0;
+    if (armed && p.base_height() < 0.6) {
+      frame.gnss_position_m[2] -= 3.2;
+    }
+  };
+  const FlightResult r =
+      fly_with(vehicle, config, sequence, EstimateFaults{}, "tip-over", {}, low_antenna);
+  EXPECT_FALSE(r.landed);
+  const auto tip = infos(r, msgs::InfoCode::kImpactTipOver);
+  ASSERT_EQ(tip.size(), 1U);
+  EXPECT_GE(tip[0].value, 3.0F);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactTipOver});
 }
 
 TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {

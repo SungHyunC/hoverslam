@@ -68,6 +68,13 @@ FAULT_CODES = (
     "NONE", "IMU_INVALID", "GNSS_LOST", "ALTIMETER_INVALID", "ENGINE_PRESSURE", "ATTITUDE_LIMIT",
     "LOOP_OVERRUN", "LOCKSTEP_LOST", "PROPELLANT_LOW", "NAV_INVALID",
 )
+INFO_CODES = (
+    "NONE", "BOOT_COMPLETE", "LOCKSTEP_GAP", "TOUCHDOWN", "ENGINE_CUTOFF", "STALE_SENSOR_FRAME", "HOVER_START",
+    "PROPELLANT_DESCENT", "HARD_IMPACT", "IMU_DEGRADED", "DIVERT_ABANDONED", "NAV_RESET", "IMPACT_SINK_RATE",
+    "IMPACT_HORIZONTAL_SPEED", "IMPACT_TILT", "IMPACT_TIP_OVER",
+)
+# fsw's own out-of-limits touchdown verdict (docs/icd.md section 7.1): any of these fails a gated run.
+IMPACT_INFO = ("HARD_IMPACT", "IMPACT_SINK_RATE", "IMPACT_HORIZONTAL_SPEED", "IMPACT_TILT", "IMPACT_TIP_OVER")
 GROUND_PORT_OFFSET = 100  # fsw sends TelemetryEvent here (docs/icd.md section 2)
 EVENT_LOG = "events.csv"
 
@@ -176,10 +183,15 @@ def event_failures(
     forbid_faults: bool,
     allowed_faults: Sequence[str] = (),
 ) -> list[str]:
-    """Gate failures from fsw's event stream: forbidden mode entries, raised faults, lost events."""
+    """Gate failures from fsw's event stream: forbidden mode entries, raised faults, fsw's own
+    HARD_IMPACT verdict, lost events."""
     failures: list[str] = []
     for e in events:
-        if e["kind"] == "MODE_CHANGE" and e["mode_to"] in forbidden_modes:
+        info = _name(INFO_CODES, e["code"]) if e["kind"] == "INFO" else ""
+        if info in IMPACT_INFO:
+            # Defence in depth: HARD_IMPACT also leaves fsw in ABORT, which the mode checks catch.
+            failures.append(f"fsw event: INFO {info} at MET {e['met_s']:.2f} s (value {e['value']:g})")
+        elif e["kind"] == "MODE_CHANGE" and e["mode_to"] in forbidden_modes:
             failures.append(f"fsw event: MODE_CHANGE {e['mode_from']} -> {e['mode_to']} at MET {e['met_s']:.2f} s")
         elif e["kind"] == "FAULT_RAISED" and forbid_faults and e["fault"] not in allowed_faults:
             failures.append(f"fsw event: FAULT_RAISED {e['fault']} at MET {e['met_s']:.2f} s (value {e['value']:g})")
@@ -225,13 +237,19 @@ class Bounds:
     """
 
     target_pad_id: int | None = None  # the run must be scored against this pad
-    fsw_final_mode: str | None = None  # e.g. LANDED: HARD_IMPACT leaves fsw in ABORT
+    # e.g. LANDED: HARD_IMPACT leaves fsw in ABORT. A final IDLE passes for LANDED
+    # when truth.csv's mode sequence ends LANDED > IDLE, or LANDED (fsw switched after
+    # the last logged row): fsw leaves LANDED for IDLE
+    # 5 s after touchdown (docs/icd.md, mode transitions), so a run that ends later
+    # than that ends in IDLE.
+    fsw_final_mode: str | None = None
     # Modes the flight must never enter: neither in truth.csv's commanded mode nor
     # as a MODE_CHANGE event. A commanded or fault ABORT still ends in LANDED.
     forbidden_modes: tuple[str, ...] | None = None
     # The collapsed truth.csv mode sequence from the mode before the first entry of
     # land_at_modes[1] to the end must be exactly this (HOVER, DIVERT,
-    # TERMINAL_DESCENT, LANDED): no DESCENT after LAND_AT, so DIVERT_ABANDONED fails.
+    # TERMINAL_DESCENT, LANDED), optionally followed by IDLE when it ends in LANDED:
+    # no DESCENT after LAND_AT, so DIVERT_ABANDONED fails.
     land_at_modes: tuple[str, ...] | None = None
     forbid_faults: bool | None = None  # fail on a FAULT_RAISED event from fsw...
     # ...unless its fault is listed here. LOOP_OVERRUN is wall-clock: in afap SIL it
@@ -445,6 +463,24 @@ def gnss_bias(summary: dict[str, Any]) -> list[float] | None:
     return bias
 
 
+def landed_then_idle(seq: list[str] | None) -> bool:
+    """True when a mode sequence ends LANDED > IDLE: fsw's timed return to IDLE after a landing."""
+    return bool(seq) and len(seq) >= 2 and seq[-2:] == ["LANDED", "IDLE"]
+
+
+def final_mode_ok(want: str, final: Any, seq: list[str] | None) -> bool:
+    """fsw's final mode matches `want`; IDLE counts as LANDED only right after LANDED.
+
+    truth.csv's sequence must end LANDED > IDLE, or LANDED when fsw went to IDLE after
+    the simulator's last logged row.
+    """
+    if final == want:
+        return True
+    if want != "LANDED" or final != "IDLE" or not seq:
+        return False
+    return seq[-1] == "LANDED" or landed_then_idle(seq)
+
+
 def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
     """Failure texts of one run against its scenario's bounds (a missing or non-finite value fails)."""
     failures: list[str] = []
@@ -454,9 +490,10 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
                 f"bounds: not scored against pad {bounds.target_pad_id} "
                 f"(pad {metrics.get('target_pad_id')}, scored {metrics.get('landing_scored')})"
             )
-    if bounds.fsw_final_mode is not None and metrics.get("final_mode") != bounds.fsw_final_mode:
-        failures.append(f"bounds: fsw final mode {metrics.get('final_mode')} (expected {bounds.fsw_final_mode})")
     seq = metrics.get("mode_sequence")
+    if bounds.fsw_final_mode is not None and not final_mode_ok(bounds.fsw_final_mode, metrics.get("final_mode"), seq):
+        expected = bounds.fsw_final_mode + (", or IDLE after LANDED" if bounds.fsw_final_mode == "LANDED" else "")
+        failures.append(f"bounds: fsw final mode {metrics.get('final_mode')} (expected {expected})")
     if bounds.forbidden_modes or bounds.land_at_modes:
         if not seq:
             failures.append("bounds: no mode sequence (truth.csv)")
@@ -467,7 +504,10 @@ def check_bounds(bounds: Bounds, metrics: dict[str, Any]) -> list[str]:
     if bounds.land_at_modes and seq:
         want = list(bounds.land_at_modes)
         i = seq.index(want[1]) if want[1] in seq else -1
-        if i < 1 or seq[i - 1 :] != want:
+        tail = seq[i - 1 :]
+        if want[-1] == "LANDED" and landed_then_idle(tail):
+            tail = tail[:-1]
+        if i < 1 or tail != want:
             failures.append(
                 f"bounds: mode sequence from LAND_AT {' > '.join(seq[i - 1 :]) if i >= 1 else f'has no {want[1]}'} "
                 f"(expected {' > '.join(want)})"

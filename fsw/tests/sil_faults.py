@@ -22,7 +22,7 @@ launch pad by the part of the drift b_p has not taken up. An outage aborts on GN
 filter DEGRADED, not INVALID. Per case the script reports the touchdown
 speeds (hs-sim's assessment), the horizontal distances from where the abort began and from
 the launch point to where the vehicle touched down (hs-sim's truth.csv), whether fsw sent
-HARD_IMPACT, the faults fsw raised, and its NAV_INVALID, NAV_RESET and backup-gate numbers,
+HARD_IMPACT and which IMPACT_* events followed it, the faults fsw raised, and its NAV_INVALID, NAV_RESET and backup-gate numbers,
 per run and per case. A NAV_RESET event's value is the distance the reset moved the position
 estimate; the reset subtracts the bias estimate b_p from the fix, so the distance includes it.
 
@@ -35,7 +35,8 @@ gets <case>-seed-<n>.hssens: hs-sim's log header and the frames fsw received (th
 
 The tables also go to <out>/report.md, and every run's numbers to <out>/results.json.
 
-Exit code 0: every case touched down inside hs-sim's limits without HARD_IMPACT; 1 otherwise.
+Exit code 0: every case touched down inside hs-sim's limits without HARD_IMPACT or any IMPACT_*
+event (as the precision gate, tools/sil/hs_sil.py); 1 otherwise.
 """
 
 from __future__ import annotations
@@ -196,6 +197,11 @@ def score(case: str, seed: int, run_dir: Path) -> dict:
             else None
         ),
         "hard_impact": sum(1 for e in events if e["kind"] == "INFO" and e["code"] == "HARD_IMPACT"),
+        "impact_events": [
+            f"{e['code']} {e['value']:.2f}"
+            for e in events
+            if e["kind"] == "INFO" and str(e["code"]).startswith("IMPACT_")
+        ],
         "touchdown_event": sum(1 for e in events if e["kind"] == "INFO" and e["code"] == "TOUCHDOWN"),
         "fault_start_met_s": relay.get("fault_start_met_s"),
         "nav_invalid_raised_met_s": first("FAULT_RAISED", "NAV_INVALID"),
@@ -236,17 +242,18 @@ def span(values: list, digits: int = 2) -> str:
 def run_table(results: list[dict]) -> list[str]:
     lines = [
         "| Case | Seed | Touchdown vertical [m/s] | lateral [m/s] | Abort start to touchdown [m] | "
-        "Launch point to touchdown [m] | HARD_IMPACT | Faults raised | NAV_INVALID episodes / cleared | "
+        "Launch point to touchdown [m] | HARD_IMPACT | IMPACT_* | Faults raised | NAV_INVALID episodes / cleared | "
         "first raised / cleared [s] | NAV_RESET events / resets | Largest NAV_RESET [m] | "
         "Backup rejected GNSS / altimeter | Final mode |",
-        "|---|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---|---|",
+        "|---|---:|---:|---:|---:|---:|---|---|---|---|---|---|---:|---|---|",
     ]
     for r in results:
         lines.append(
             f"| {r['case']} | {r['seed']} | {fmt(r['touchdown_vertical_mps'])} | "
             f"{fmt(r['touchdown_lateral_mps'])} | {fmt(r['abort_to_touchdown_m'])} | "
             f"{fmt(r['start_to_touchdown_m'])} | "
-            f"{'yes' if r['hard_impact'] else 'no'} | {', '.join(r['faults_raised']) or '-'} | "
+            f"{'yes' if r['hard_impact'] else 'no'} | {', '.join(r['impact_events']) or '-'} | "
+            f"{', '.join(r['faults_raised']) or '-'} | "
             f"{r['nav_invalid_episodes']} / {r['nav_invalid_cleared']} | "
             f"{fmt(r['nav_invalid_raised_met_s'])} / {fmt(r['nav_invalid_cleared_met_s'])} | "
             f"{r['nav_reset_events']} / {fmt(r['nav_resets'])} | {fmt(r['nav_reset_max_m'])} | "
@@ -259,9 +266,9 @@ def case_table(results: list[dict], cases: list[str]) -> list[str]:
     """One row per case over its seeds, in the format of the PR #13 review."""
     lines = [
         "| Case | Touchdown v / lateral [m/s] | Abort start \u2192 touchdown [m] | "
-        "Launch point \u2192 touchdown [m] | HARD_IMPACT | Faults raised | NAV_INVALID episodes | "
+        "Launch point \u2192 touchdown [m] | HARD_IMPACT | IMPACT_* | Faults raised | NAV_INVALID episodes | "
         "NAV_RESET events / resets | Largest NAV_RESET [m] |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for case in cases:
         rs = [r for r in results if r["case"] == case]
@@ -275,12 +282,14 @@ def case_table(results: list[dict], cases: list[str]) -> list[str]:
         if still:
             episodes += f" ({still} of {len(rs)} active at the end)"
         hard = sum(1 for r in rs if r["hard_impact"])
+        impacts = sum(1 for r in rs if r["impact_events"])
         lines.append(
             f"| {case} | {span([r['touchdown_vertical_mps'] for r in rs])} / "
             f"{span([r['touchdown_lateral_mps'] for r in rs])} | "
             f"{span([r['abort_to_touchdown_m'] for r in rs])} | "
             f"{span([r['start_to_touchdown_m'] for r in rs])} | "
-            f"{f'{hard} of {len(rs)}' if hard else 'none'} | {', '.join(faults) or '-'} | {episodes} | "
+            f"{f'{hard} of {len(rs)}' if hard else 'none'} | "
+            f"{f'{impacts} of {len(rs)}' if impacts else 'none'} | {', '.join(faults) or '-'} | {episodes} | "
             f"{span([r['nav_reset_events'] for r in rs])} / {span([r['nav_resets'] for r in rs])} | "
             f"{span([r['nav_reset_max_m'] for r in rs])} |"
         )
@@ -311,7 +320,7 @@ def main() -> int:
     minutes = (time.monotonic() - started) / 60.0
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    ok = all(r["touchdown_ok"] and not r["hard_impact"] for r in results)
+    ok = all(r["touchdown_ok"] and not r["hard_impact"] and not r["impact_events"] for r in results)
     report = [
         f"## SIL sensor faults: {len(cases)} cases, seeds {args.seeds}, "
         f"{'PASS' if ok else 'FAIL'} ({minutes:.1f} min, {args.jobs} in parallel)",

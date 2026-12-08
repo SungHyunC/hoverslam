@@ -7,7 +7,7 @@
 #   scripts/sil-faults.sh [--no-build] [sil_faults.py options...]   (--no-build may appear anywhere)
 #   scripts/sil-faults.sh --seeds 1-3 --jobs 4 --out out/sil-faults
 #
-# Exit code: 0 every run touched down inside hs-sim's limits without HARD_IMPACT, 1 otherwise,
+# Exit code: 0 every run touched down inside hs-sim's limits without HARD_IMPACT or IMPACT_*, 1 otherwise,
 # 2 usage error. Options are documented in fsw/tests/sil_faults.py (--help).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"

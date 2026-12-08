@@ -48,8 +48,11 @@ constexpr double kSettleTimeConstants = 5.0;
 /// Below this measured throttle the engine is not burning (the minimum running throttle is
 /// 0.4; chamber-pressure noise is 0.0025 of full scale).
 constexpr double kMinBurnThrottle = 0.1;
-/// Touchdown assessment: sink rate and horizontal speed are tracked below this base height.
-constexpr double kTouchdownZoneM = 1.0;
+/// ImpactCause bits: the touchdown criteria of HARD_IMPACT (docs/icd.md section 7.1).
+constexpr unsigned kCauseSink = 1U;
+constexpr unsigned kCauseHorizontal = 2U;
+constexpr unsigned kCauseTilt = 4U;
+constexpr unsigned kCauseTipOver = 8U;
 /// Tip-over: the GNSS antenna this far below its upright height on the pad, for
 /// kTipOverFixes consecutive fixes (4 sigma of the averaged vertical GNSS noise), means the
 /// vehicle is lying over by more than about 60 degrees.
@@ -123,6 +126,7 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
               vehicle.ignition_delay_s + (kSettleTimeConstants * vehicle.throttle_time_constant_s)),
       guidance_(config.guidance),
       touchdown_(config.touchdown),
+      impact_(config.touchdown, vehicle.leg_footprint_radius_m),
       horizontal_(config.horizontal),
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                 vehicle.throttle_max),
@@ -368,17 +372,19 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 
   // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
   // stays in ABORT with the engine off and a HARD_IMPACT event.
-  track_impact(frame, new_fix, descending, height);
+  track_impact(frame, new_fix, descending, height, tilt, source_changed);
   bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
   const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
-                                   approach_vz_max_ > vehicle_.max_touchdown_speed_mps;
+                                   impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
   const bool tipped_over = descending && tipped_fixes_ >= kTipOverFixes;
-  if (!crashed_ &&
-      (fast_ground_contact || tipped_over || (touchdown && !touchdown_in_limits(tilt)))) {
-    crashed_ = true;
-    touchdown = false;
-    events_.info(msgs::InfoCode::kHardImpact, msgs::Severity::kCritical,
-                 static_cast<float>(approach_vz_max_));
+  if (!crashed_ && (fast_ground_contact || tipped_over || touchdown)) {
+    unsigned causes = touchdown ? impact_causes(tilt) : 0U;
+    causes |= (fast_ground_contact ? kCauseSink : 0U) | (tipped_over ? kCauseTipOver : 0U);
+    if (causes != 0U) {
+      crashed_ = true;
+      touchdown = false;
+      report_hard_impact(causes, tilt);
+    }
   }
 
   ModeConditions mc;
@@ -455,16 +461,13 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 }
 
 void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
-                                  double height) noexcept {
+                                  double height, double tilt_rad, bool source_changed) noexcept {
   const NavState& nav = estimator_.state();
-  if (!descending) {
-    approach_vz_max_ = 0.0;
-    approach_lateral_max_ = 0.0;
-  } else if (height < kTouchdownZoneM) {
-    approach_vz_max_ = std::max(approach_vz_max_, -nav.velocity_mps.z);
-    approach_lateral_max_ =
-        std::max(approach_lateral_max_, std::hypot(nav.velocity_mps.x, nav.velocity_mps.y));
-  }
+  // Without the IMU the tilt is not observable: contact is then judged on the base height
+  // alone (later on one leg, so the conservative side). On a cycle whose estimate source
+  // changed, the height and the vertical speed step: no contact is latched on it.
+  impact_.update(descending, height, imu_degraded_ ? 0.0 : tilt_rad, nav.velocity_mps.z,
+                 std::hypot(nav.velocity_mps.x, nav.velocity_mps.y), !source_changed);
   // Tip-over from the raw GNSS antenna height, independent of the IMU and the estimator.
   if (new_fix && frame.gnss_valid) {
     const double upright_m = vehicle_.com_height_above_base_m + vehicle_.gnss_antenna_body_m.z;
@@ -488,15 +491,46 @@ bool FlightComputer::backup_required() const noexcept {
   const FlightMode m = modes_.mode();
   const bool descending =
       m == FlightMode::kDescent || m == FlightMode::kAbort || m == FlightMode::kTerminalDescent;
-  return descending && estimator_.on_backup() && height_m() < kTouchdownZoneM;
+  return descending && estimator_.on_backup() && height_m() < ImpactMonitor::kZoneM;
 }
 
-bool FlightComputer::touchdown_in_limits(double tilt_rad) const noexcept {
-  const bool speed_ok = approach_vz_max_ <= vehicle_.max_touchdown_speed_mps &&
-                        approach_lateral_max_ <= vehicle_.max_touchdown_lateral_mps;
+unsigned FlightComputer::impact_causes(double tilt_rad) const noexcept {
+  unsigned causes = 0U;
+  if (impact_.sink_mps() > vehicle_.max_touchdown_speed_mps) {
+    causes |= kCauseSink;
+  }
+  if (impact_.horizontal_mps() > vehicle_.max_touchdown_lateral_mps) {
+    causes |= kCauseHorizontal;
+  }
   // Without the IMU the tilt is not observable; the speeds and the GNSS tip-over check remain.
-  const bool tilt_ok = imu_degraded_ || tilt_rad <= vehicle_.max_touchdown_tilt_rad;
-  return speed_ok && tilt_ok && tipped_fixes_ < kTipOverFixes;
+  if (!imu_degraded_ && tilt_rad > vehicle_.max_touchdown_tilt_rad) {
+    causes |= kCauseTilt;
+  }
+  if (tipped_fixes_ >= kTipOverFixes) {
+    causes |= kCauseTipOver;
+  }
+  return causes;
+}
+
+void FlightComputer::report_hard_impact(unsigned causes, double tilt_rad) noexcept {
+  events_.info(msgs::InfoCode::kHardImpact, msgs::Severity::kCritical,
+               static_cast<float>(impact_.sink_mps()));
+  if ((causes & kCauseSink) != 0U) {
+    events_.info(msgs::InfoCode::kImpactSinkRate, msgs::Severity::kCritical,
+                 static_cast<float>(impact_.sink_mps()));
+  }
+  if ((causes & kCauseHorizontal) != 0U) {
+    events_.info(msgs::InfoCode::kImpactHorizontalSpeed, msgs::Severity::kCritical,
+                 static_cast<float>(impact_.horizontal_mps()));
+  }
+  if ((causes & kCauseTilt) != 0U) {
+    events_.info(msgs::InfoCode::kImpactTilt, msgs::Severity::kCritical,
+                 static_cast<float>(tilt_rad));
+  }
+  if ((causes & kCauseTipOver) != 0U) {
+    events_.info(msgs::InfoCode::kImpactTipOver, msgs::Severity::kCritical,
+                 static_cast<float>(tipped_fixes_));
+  }
 }
 
 void FlightComputer::control(double dt) noexcept {

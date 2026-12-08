@@ -10,6 +10,7 @@
 //            rate-limited; the reference keeps going down at touchdown speed until contact
 //   ABORT    the same profile with the faster abort descent rate, holding the abort point
 
+#include <array>
 #include <cstdint>
 
 #include "hoverslam/config.hpp"
@@ -65,6 +66,70 @@ class TouchdownDetector {
  private:
   TouchdownConfig config_;
   int count_ = 0;
+};
+
+/// Touchdown assessment inputs (docs/icd.md section 7.1, HARD_IMPACT): the sink rate and the
+/// horizontal speed at contact, from the estimates.
+///
+/// Contact is a cycle in the touchdown zone (base height below `kZoneM` while descending) in
+/// which the descent is arrested: |vz| below `TouchdownConfig::speed_mps` with the lowest foot
+/// below `TouchdownConfig::height_m`. The lowest foot is the base height minus the leg
+/// footprint radius times sin(tilt), so a tilted vehicle that lands on one leg, with its base
+/// centre still above `height_m`, is in contact too (the caller passes tilt 0 when the tilt is
+/// not observable). The footprint is the vehicle.toml circle; the four legs on it put the real
+/// lowest foot up to r sin(tilt) (1 - cos 45 deg) higher (7.7 cm at 10 deg), so this contact
+/// comes early. For the contact that is the conservative side, but the horizontal speed is
+/// then frozen early too: in the sweep two landings tilted 7-8 deg latch about 0.2 s before
+/// the first foot touches (docs/sil.md; issue #20).
+///
+/// * horizontal speed: the largest estimated horizontal speed over the contact cycle and the
+///   `kLookbackCycles` before it, frozen while the vehicle stays on its feet. The descent is
+///   arrested 1-4 cycles after the first foot touches (sweep on the filter: 158 of 160
+///   landings; the other two latch early, see above); the look-back reaches back to that foot
+///   fall without reaching up into the approach, where gusts may
+///   push the speed over the limit before guidance brakes it (docs/sil.md, wind sweep). What
+///   the vehicle does on its legs afterwards (rocking, pivoting about a planted foot) is not
+///   an approach speed; tilt at confirmation and the GNSS tip-over check judge it.
+/// * the contact is released when the lowest foot is clearly airborne again (more than
+///   `kReleaseM` above `height_m`) or the base leaves the zone: an estimate glitch that looked
+///   arrested and low for a cycle or two, or a bounce, then does not hide the next contact.
+///   No contact is latched on a cycle on which the estimate source changed (filter to backup
+///   or back, docs/icd.md section 9.1): the source step is such a glitch.
+/// * sink rate: the largest estimated sink rate in the zone, never frozen, so a fall after
+///   a glitch is still caught.
+class ImpactMonitor {
+ public:
+  /// Touchdown zone: the assessment tracks the approach below this base height [m].
+  static constexpr double kZoneM = 1.0;
+  /// Cycles before contact whose horizontal speed counts as the speed at contact.
+  static constexpr int kLookbackCycles = 5;
+  /// The contact is released when the lowest foot rises this far above `height_m` [m].
+  static constexpr double kReleaseM = 0.10;
+
+  ImpactMonitor(const TouchdownConfig& config, double leg_footprint_radius_m) noexcept
+      : config_(config), foot_radius_m_(leg_footprint_radius_m) {}
+
+  void reset() noexcept;
+  /// One cycle: estimated base height [m], tilt [rad], vertical speed (up positive) and
+  /// horizontal speed [m/s]. `may_latch` false (a cycle on which the estimate source changed,
+  /// so the height and the vertical speed step) samples the cycle but latches no contact.
+  void update(bool descending, double height_m, double tilt_rad, double vz_mps,
+              double horizontal_mps, bool may_latch = true) noexcept;
+
+  [[nodiscard]] bool contact() const noexcept { return contact_; }
+  /// Largest sink rate in the zone so far this descent [m/s] (0 before the zone).
+  [[nodiscard]] double sink_mps() const noexcept { return sink_max_; }
+  /// Horizontal speed at contact; before contact, the largest of the latest cycles [m/s].
+  [[nodiscard]] double horizontal_mps() const noexcept;
+
+ private:
+  TouchdownConfig config_;
+  double foot_radius_m_;
+  bool contact_ = false;
+  double sink_max_ = 0.0;
+  std::array<double, kLookbackCycles + 1> recent_{};  ///< Horizontal speed, ring buffer.
+  int recent_count_ = 0;
+  int recent_next_ = 0;
 };
 
 }  // namespace hoverslam

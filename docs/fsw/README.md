@@ -385,7 +385,7 @@ IDLE is the safe state ("SAFE"): engine off, disarmed.
 | ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT, NAV_INVALID) |
 | DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
 | DESCENT → ABORT | out-of-limits impact (INFO `HARD_IMPACT`); the engine is cut and the vehicle stays in ABORT |
-| LANDED → IDLE | 5 s after touchdown with the engine off |
+| LANDED → IDLE | 5 s after touchdown with the engine off (a timer: fsw does not check that the vehicle has settled) |
 
 Every command not listed for the current mode is nacked with `INVALID_IN_MODE` and changes
 nothing (BOOT accepts only NOOP). `NOOP` is acked in every mode. Arguments are checked
@@ -404,7 +404,8 @@ INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum
 1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
 not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
 (critical), 10 DIVERT_ABANDONED (value: reason code, ICD §7.1), 11 NAV_RESET (rate-limited, see
-FDIR).
+FDIR), and 12-15 IMPACT_SINK_RATE, IMPACT_HORIZONTAL_SPEED, IMPACT_TILT, IMPACT_TIP_OVER
+(critical, after HARD_IMPACT: which check tripped).
 
 ### Stage 2: LAND_AT
 
@@ -491,17 +492,44 @@ fsw is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the fil
 
 An out-of-limits impact is never reported as LANDED. fsw cuts the engine, raises INFO
 `HARD_IMPACT` and stays in ABORT (DESCENT goes to ABORT). The ICD has no CRASH mode;
-ABORT with the engine off is the closest truthful state. Any of these checks trips it:
+ABORT with the engine off is the closest truthful state. `HARD_IMPACT` is followed by one
+INFO event per check that tripped (`IMPACT_SINK_RATE`, `IMPACT_HORIZONTAL_SPEED`,
+`IMPACT_TILT`, `IMPACT_TIP_OVER`, codes 12-15, each with its value), so the ground sees
+which one, in code order. The horizontal speed is judged at **contact** (`ImpactMonitor`):
+a cycle below 1 m base height in which the descent is arrested (\|v_z\| < 0.25 m/s) with
+the lowest foot (base height − 1.5 m × sin tilt; tilt 0 while the IMU is invalid) below
+0.15 m, so a landing on one leg counts. The speed stays frozen while the vehicle is on its
+feet. The contact is released when the lowest foot rises more than 0.10 m above 0.15 m or
+the base leaves the 1 m zone: an estimate glitch that looked arrested and low for a cycle
+or two, or a bounce, then does not hide the real contact (`ClosedLoop.GlitchAtHalfAMetre…`,
+`ClosedLoop.GlitchThenEngineOut…`, `ClosedLoop.BounceLikeArrest…`). No contact is taken
+on a cycle on which the estimate source changed (filter to backup or back: NAV_INVALID, a
+non-finite filter estimate, the ABORT latch), because the source step is such a glitch
+(`ClosedLoop.NoContactIsLatchedOnASourceSwitch`). The closed-loop tests put errors into the
+estimate with the test hook `FlightComputer::inject_estimate_error`
+(`NavEstimator::inject_error`), which adds them to the selected source's output. Any of
+these checks trips it:
 
-* the peak estimated sink rate below 1 m base height exceeds `max_touchdown_speed_mps`
-  (checked as soon as the vehicle is near the ground, so a fall is caught on impact)
-* the peak horizontal speed there exceeds `max_touchdown_lateral_mps`
-* the estimated tilt exceeds `max_touchdown_tilt_rad` (only while the IMU is valid)
+* the peak estimated sink rate below 1 m base height this descent (never frozen) exceeds
+  `max_touchdown_speed_mps`; it is also checked as soon as the base is below 0.15 m, so a
+  fall is caught on impact. That path does not evaluate the other criteria and emits only
+  `IMPACT_SINK_RATE`
+* the estimated horizontal speed at contact (the largest over the contact cycle and the 5
+  cycles before it: in the wind sweep on the filter the descent is arrested 1-4 cycles after
+  the first foot touches, docs/sil.md) exceeds `max_touchdown_lateral_mps`. A gust that pushes the vehicle over
+  the limit higher up but is braked before the feet touch passes, and so does a vehicle
+  rocking or pivoting about a planted foot after contact; until this change the maximum
+  over the whole last metre was judged, and the wind sweep's nine HARD_IMPACTs at
+  25-40 m/s were all of those two kinds (docs/sil.md, wind sweep)
+* the estimated tilt at touchdown confirmation exceeds `max_touchdown_tilt_rad` (only
+  while the IMU is valid)
 * tip-over, which is independent of the IMU and the estimator: the raw GNSS antenna height is
   more than 2.5 m below its upright height on the pad for 3 consecutive fixes. That is 4 σ of
   the averaged GNSS vertical noise, and it means the vehicle lies over by more than about 60°.
+  Before touchdown confirmation it emits only `IMPACT_TIP_OVER`.
 
-The estimates are those of the source the cycle flies on (Estimation).
+The estimates, and the tilt, are those of the source the cycle flies on, after the source
+selection (Estimation).
 
 ## Estimation
 

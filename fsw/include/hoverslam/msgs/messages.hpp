@@ -17,7 +17,7 @@ namespace hoverslam::msgs {
 /// meta.protocol_version of interface/messages.toml.
 inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0xE7747B9D1F59A20BULL;
+inline constexpr std::uint64_t kSchemaHash = 0xC216957F884C03A4ULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -312,10 +312,14 @@ enum class InfoCode : std::uint32_t {
   kStaleSensorFrame = 5,  ///< Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead.
   kHoverStart = 6,  ///< Hover timer started. value: hover duration [s].
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
-  kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
+  kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s].
   kImuDegraded = 9,  ///< IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
   kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
   kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
+  kImpactSinkRate = 12,  ///< Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s].
+  kImpactHorizontalSpeed = 13,  ///< Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s].
+  kImpactTilt = 14,  ///< Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad].
+  kImpactTipOver = 15,  ///< Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes.
 };
 
 /// True if `value` is a defined InfoCode enumerator.
@@ -333,6 +337,10 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kImuDegraded:
     case InfoCode::kDivertAbandoned:
     case InfoCode::kNavReset:
+    case InfoCode::kImpactSinkRate:
+    case InfoCode::kImpactHorizontalSpeed:
+    case InfoCode::kImpactTilt:
+    case InfoCode::kImpactTipOver:
       return true;
   }
   return false;
@@ -353,6 +361,10 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kImuDegraded: return "IMU_DEGRADED";
     case InfoCode::kDivertAbandoned: return "DIVERT_ABANDONED";
     case InfoCode::kNavReset: return "NAV_RESET";
+    case InfoCode::kImpactSinkRate: return "IMPACT_SINK_RATE";
+    case InfoCode::kImpactHorizontalSpeed: return "IMPACT_HORIZONTAL_SPEED";
+    case InfoCode::kImpactTilt: return "IMPACT_TILT";
+    case InfoCode::kImpactTipOver: return "IMPACT_TIP_OVER";
   }
   return "UNKNOWN";
 }

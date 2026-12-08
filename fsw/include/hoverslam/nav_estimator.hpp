@@ -28,6 +28,20 @@
 
 namespace hoverslam {
 
+/// Test hook (NavEstimator::inject_error): an error added to the selected estimate, as a
+/// sensor or filter fault would put it there. Zero is no error.
+struct EstimateError {
+  Vec3 position_m;
+  Vec3 velocity_mps;
+  double roll_rad = 0.0;  ///< Attitude error about body x.
+
+  [[nodiscard]] bool any() const noexcept {
+    return position_m.x != 0.0 || position_m.y != 0.0 || position_m.z != 0.0 ||
+           velocity_mps.x != 0.0 || velocity_mps.y != 0.0 || velocity_mps.z != 0.0 ||
+           roll_rad != 0.0;
+  }
+};
+
 class NavEstimator {
  public:
   NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& backup,
@@ -48,7 +62,17 @@ class NavEstimator {
 
   /// The estimate guidance and control use.
   [[nodiscard]] const NavState& state() const noexcept {
-    return on_backup_ ? backup_.state() : output_;
+    if (error_.any()) {
+      return shown_;
+    }
+    return selected();
+  }
+  /// Test hook: adds `error` to state() from now on, through update() and select(), until it
+  /// is replaced (a zero error removes it). The filter, the backup and status() are untouched,
+  /// so this is an estimate that is wrong while the navigation reports nothing.
+  void inject_error(const EstimateError& error) noexcept {
+    error_ = error;
+    refresh_shown();
   }
   [[nodiscard]] bool on_backup() const noexcept { return on_backup_; }
   /// Initialized and valid, NOMINAL or DEGRADED (docs/nav.md section 7.3), with a finite
@@ -85,6 +109,13 @@ class NavEstimator {
   NavState output_;
   CycleStats filter_time_;
   CycleStats filter_gnss_time_;
+  [[nodiscard]] const NavState& selected() const noexcept {
+    return on_backup_ ? backup_.state() : output_;
+  }
+  void refresh_shown() noexcept;
+
+  EstimateError error_;
+  NavState shown_;  ///< selected() plus error_, while error_.any().
   bool on_backup_ = true;
   bool finite_ = true;
 };

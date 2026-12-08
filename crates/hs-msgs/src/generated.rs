@@ -8,7 +8,7 @@ use crate::wire::{
 /// `meta.protocol_version` of interface/messages.toml.
 pub const PROTOCOL_VERSION: u16 = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0xE7747B9D1F59A20B;
+pub const SCHEMA_HASH: u64 = 0xC216957F884C03A4;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -595,7 +595,7 @@ pub enum InfoCode {
     HoverStart = 6,
     /// Descent started early on low propellant. value: propellant remaining [kg].
     PropellantDescent = 7,
-    /// Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
+    /// Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s].
     HardImpact = 8,
     /// IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
@@ -603,11 +603,19 @@ pub enum InfoCode {
     DivertAbandoned = 10,
     /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
     NavReset = 11,
+    /// Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s].
+    ImpactSinkRate = 12,
+    /// Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s].
+    ImpactHorizontalSpeed = 13,
+    /// Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad].
+    ImpactTilt = 14,
+    /// Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes.
+    ImpactTipOver = 15,
 }
 
 impl InfoCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 12] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned, Self::NavReset];
+    pub const ALL: [Self; 16] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned, Self::NavReset, Self::ImpactSinkRate, Self::ImpactHorizontalSpeed, Self::ImpactTilt, Self::ImpactTipOver];
 
     /// Wire value.
     pub const fn to_repr(self) -> u32 {
@@ -629,6 +637,10 @@ impl InfoCode {
             9 => Some(Self::ImuDegraded),
             10 => Some(Self::DivertAbandoned),
             11 => Some(Self::NavReset),
+            12 => Some(Self::ImpactSinkRate),
+            13 => Some(Self::ImpactHorizontalSpeed),
+            14 => Some(Self::ImpactTilt),
+            15 => Some(Self::ImpactTipOver),
             _ => None,
         }
     }
@@ -648,6 +660,10 @@ impl InfoCode {
             Self::ImuDegraded => "IMU_DEGRADED",
             Self::DivertAbandoned => "DIVERT_ABANDONED",
             Self::NavReset => "NAV_RESET",
+            Self::ImpactSinkRate => "IMPACT_SINK_RATE",
+            Self::ImpactHorizontalSpeed => "IMPACT_HORIZONTAL_SPEED",
+            Self::ImpactTilt => "IMPACT_TILT",
+            Self::ImpactTipOver => "IMPACT_TIP_OVER",
         }
     }
 }

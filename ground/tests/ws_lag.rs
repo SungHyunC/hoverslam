@@ -18,6 +18,7 @@ fn record(status: CommandStatus) -> CommandRecord {
         opcode: "ARM",
         target_altitude_m: 0.0,
         hover_duration_s: 0.0,
+        pad_id: 0,
         status,
         transmissions: 1,
         submitted_s: 1.0,

@@ -293,3 +293,54 @@ pub fn export(
     }
     Ok(sum)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use hs_msgs::{PacketMeta, TelemetryState, TruthState};
+
+    use super::*;
+
+    /// A stage-1 state (sigmas 0) paired with truth: the error is there, the
+    /// sigmas are "not provided" (null in the JSON, empty in the CSV).
+    #[test]
+    fn sigmas_not_provided_are_null_and_empty() {
+        let meta = PacketMeta {
+            seq_count: 0,
+            tick: 20,
+            met_us: 20_000,
+        };
+        let mut t = NavErrorTracker::new();
+        t.on_truth(
+            &TruthState {
+                attitude_q: [1.0, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            &meta,
+            Duration::ZERO,
+        );
+        let s = TelemetryState {
+            position_est_m: [0.5, 0.0, 0.0],
+            attitude_est_q: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let e = t.on_state(&s, &meta, Duration::ZERO).unwrap();
+        assert_eq!(e.position_m[0], 0.5);
+        assert_eq!(e.position_sigma_m, [None; 3]);
+        let json = serde_json::to_value(&e).unwrap();
+        assert!(json["position_sigma_m"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_null()));
+
+        let mut out = Vec::new();
+        write_nav_error(&mut out, &e).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        let cols: Vec<&str> = line.trim_end().split(',').collect();
+        assert_eq!(cols.len(), NAV_ERROR_HEADER.split(',').count());
+        assert_eq!(cols[6], "0.5");
+        assert!(cols[15..24].iter().all(|c| c.is_empty()), "{line}");
+    }
+}

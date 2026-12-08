@@ -233,6 +233,8 @@ pub struct CommandRecord {
     pub target_altitude_m: f32,
     /// LAUNCH hover duration, s.
     pub hover_duration_s: f32,
+    /// LAND_AT target pad (0 for other opcodes).
+    pub pad_id: u8,
     /// Status.
     pub status: CommandStatus,
     /// Transmissions so far (1 + retransmissions).
@@ -399,6 +401,7 @@ impl CommandManager {
             opcode: req.opcode.name(),
             target_altitude_m: req.target_altitude_m,
             hover_duration_s: req.hover_duration_s,
+            pad_id: req.pad_id,
             status: CommandStatus::Pending,
             transmissions: 1,
             submitted_s: now.as_secs_f64(),
@@ -845,5 +848,9 @@ mod tests {
         let sent = m.submit(CommandRequest::land_at(2), ms(0)).unwrap();
         let (c, _) = Command::decode(&sent.packet).unwrap();
         assert_eq!((c.opcode, c.pad_id), (CommandOpcode::LandAt, 2));
+        // The history (dashboard, commands.jsonl) names the pad too.
+        assert_eq!((sent.record.opcode, sent.record.pad_id), ("LAND_AT", 2));
+        let json = serde_json::to_value(&sent.record).unwrap();
+        assert_eq!(json["pad_id"], 2);
     }
 }

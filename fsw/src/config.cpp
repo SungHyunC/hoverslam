@@ -531,7 +531,7 @@ std::optional<std::string> validate_site(const SiteConfig& s) {
       if (o.name == p.name) {
         return "duplicate pad name '" + p.name + "'";
       }
-      const double d = std::hypot(p.position_m.x - o.position_m.x, p.position_m.y - o.position_m.y);
+      const double d = hypot2(p.position_m.x - o.position_m.x, p.position_m.y - o.position_m.y);
       if (!(d > o.landing_zone_radius_m + p.landing_zone_radius_m)) {
         return "landing zones of pads " + std::to_string(o.id) + " and " + std::to_string(p.id) +
                " overlap";

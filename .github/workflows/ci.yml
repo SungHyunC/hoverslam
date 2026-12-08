@@ -163,6 +163,14 @@ jobs:
           path: out/sil/seed-*/sim/sensors.hssens
           if-no-files-found: error
           retention-days: 14
+      - name: Upload the truth logs (cross-host identity, docs/sil.md Determinism)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: truth-hover
+          path: out/sil/seed-*/sim/truth.csv
+          if-no-files-found: warn
+          retention-days: 14
 
   # The navigation filter on flights whose receiver and altimeter carry the
   # biases of hover_dispersed.toml (docs/nav.md section 11.2): 10 seeds, and 3
@@ -230,6 +238,14 @@ jobs:
           path: out/sil-dispersed/*/seed-*/sim/sensors.hssens
           if-no-files-found: error
           retention-days: 14
+      - name: Upload the truth logs (cross-host identity, docs/sil.md Determinism)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: truth-dispersed
+          path: out/sil-dispersed/*/seed-*/sim/truth.csv
+          if-no-files-found: warn
+          retention-days: 14
 
   # Stage-2 precision landing (docs/sil.md): LAND_AT TP-1 from a hover over LP-1,
   # flown by hs-fsw against hs-sim. Every run must pass the simulator's verdict
@@ -237,9 +253,9 @@ jobs:
   # in LANDED, never enter ABORT, fly HOVER > DIVERT > TERMINAL_DESCENT > LANDED
   # after LAND_AT, raise no fault but LOOP_OVERRUN, and stay within the
   # regression bounds of tools/sil/precision_bounds.toml, which say how each was
-  # derived. The sim is deterministic per seed on a given host (not bit-identical
-  # across CPUs, docs/sil.md), and the bounds' margins cover the spread of a
-  # 50-100 seed campaign. Overruns are reported, not gated: they measure the
+  # derived. The sim is deterministic per seed and bit-identical between CI and
+  # the development host (docs/sil.md, Determinism), and the bounds' margins cover
+  # the spread of a 50-100 seed campaign. Overruns are reported, not gated: they measure the
   # runner. Each campaign step runs even if an earlier one failed, and the sensor
   # logs go to the nav cross-check (the divert excites the variant pass's lever
   # arms). The host fingerprint (CPU, glibc dispatch, toolchains, libm results on
@@ -318,6 +334,14 @@ jobs:
           path: out/sil-precision/*/seed-*/sim/sensors.hssens
           if-no-files-found: error
           retention-days: 14
+      - name: Upload the truth logs (cross-host identity, docs/sil.md Determinism)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: truth-precision
+          path: out/sil-precision/*/seed-*/sim/truth.csv
+          if-no-files-found: warn
+          retention-days: 14
 
   # The sensor-fault cases of fsw/tests/sil_faults.py: hs-fsw-fault-relay between
   # hs-sim and hs-fsw offsets or drops GNSS fixes or offsets the altimeter in
@@ -361,6 +385,14 @@ jobs:
           name: sensor-logs-faults
           path: out/sil-faults/*/*.hssens
           if-no-files-found: error
+          retention-days: 14
+      - name: Upload the truth logs (cross-host identity, docs/sil.md Determinism)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: truth-faults
+          path: out/sil-faults/*/sim/truth.csv
+          if-no-files-found: warn
           retention-days: 14
 
   # Every navigation filter implementation on the same recorded sensor streams,

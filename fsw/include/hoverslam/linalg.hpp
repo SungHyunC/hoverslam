@@ -82,8 +82,29 @@ struct Vec3 {
 [[nodiscard]] constexpr Vec3 cross(const Vec3& a, const Vec3& b) noexcept {
   return {(a.y * b.z) - (a.z * b.y), (a.z * b.x) - (a.x * b.z), (a.x * b.y) - (a.y * b.x)};
 }
+/// Euclidean norm of (x, y): sqrt(x² + y²), instead of std::hypot.
+///
+/// Why: IEEE 754 requires sqrt, + and * to be correctly rounded, so this result is the same
+/// bits on every host (fsw builds with -ffp-contract=off, so no FMA changes it either).
+/// std::hypot is a libm function with no such requirement, and its last bit changed between
+/// glibc 2.39 and 2.43, which made the same flight differ between the development host and CI
+/// (docs/sil.md, Determinism). The simulator has the same helper (sim/src/math.rs).
+///
+/// What is given up: hypot scales its arguments, so it neither overflows when x² does (|x|
+/// above about 1e154) nor loses precision when x² underflows (|x| below about 1e-154). Every
+/// use in fsw is a physical distance, speed, acceleration or command of a vehicle near its
+/// pads: at most about 1e6, and a value near 1e-154 is zero for any purpose here. A
+/// non-finite input still gives a non-finite result (inf or NaN), which the callers' checks
+/// see as before (hypot(inf, NaN) is inf; this is NaN; both fail an is-finite check).
+[[nodiscard]] inline double hypot2(double x, double y) noexcept {
+  return std::sqrt((x * x) + (y * y));
+}
+/// Euclidean norm of (x, y, z): sqrt(x² + y² + z²); see hypot2.
+[[nodiscard]] inline double hypot3(double x, double y, double z) noexcept {
+  return std::sqrt((x * x) + (y * y) + (z * z));
+}
 [[nodiscard]] inline double norm(const Vec3& a) noexcept {
-  return std::sqrt(dot(a, a));
+  return hypot3(a.x, a.y, a.z);
 }
 [[nodiscard]] inline bool is_finite(const Vec3& a) noexcept {
   return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);

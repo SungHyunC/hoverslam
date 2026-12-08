@@ -81,7 +81,7 @@ std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& ve
   const double a_dn = lim.g0_mps2 - (lim.thrust_min_n * std::cos(lim.max_tilt_rad) / mass_kg);
   const Vec3 d = in.target_position_m - position_m;
   const double t_h =
-      min_time(std::hypot(d.x, d.y), std::hypot(velocity_mps.x, velocity_mps.y), a_h);
+      min_time(hypot2(d.x, d.y), hypot2(velocity_mps.x, velocity_mps.y), a_h);
   const double t_v =
       d.z > 0.0 ? min_time(d.z, velocity_mps.z, a_up) : min_time(-d.z, -velocity_mps.z, a_dn);
   const double t_min = std::max(t_h, t_v);
@@ -207,7 +207,7 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
         arrived_s_ = now_s;
       }
       const Vec3 gate = ref.position_m;
-      const double miss = std::hypot(position_m.x - gate.x, position_m.y - gate.y);
+      const double miss = hypot2(position_m.x - gate.x, position_m.y - gate.y);
       cmd.at_gate = miss < config_.gate_radius_m && norm(velocity_mps) < config_.gate_speed_mps;
       if (!cmd.at_gate && now_s - arrived_s_ > config_.gate_timeout_s) {
         cmd.abandon = AbandonReason::kGateTimeout;

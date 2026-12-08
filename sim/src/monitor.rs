@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::config::VehicleConfig;
 use crate::dynamics::Loads;
-use crate::math::Vec3;
+use crate::math::{hypot2, Vec3};
 use crate::scenario::Scenario;
 
 /// Consecutive ticks without leg contact that count as liftoff.
@@ -414,8 +414,10 @@ impl Monitor {
             lateral_speed_mps: lateral,
             tilt_rad: tilt,
             position_m: o.base_xy,
-            position_error_m: (o.base_xy[0] - self.target_pad[0])
-                .hypot(o.base_xy[1] - self.target_pad[1]),
+            position_error_m: hypot2(
+                o.base_xy[0] - self.target_pad[0],
+                o.base_xy[1] - self.target_pad[1],
+            ),
             vertical_ok: vertical <= self.max_vertical,
             lateral_ok: lateral <= self.max_lateral,
             tilt_ok: tilt <= self.max_tilt,

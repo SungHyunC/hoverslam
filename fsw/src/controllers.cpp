@@ -97,7 +97,7 @@ Vec3 AttitudeController::limit_tilt(const Vec3& direction, double max_tilt_rad) 
   if (d.z >= std::cos(max_tilt_rad)) {
     return d;
   }
-  const double horizontal = std::hypot(d.x, d.y);
+  const double horizontal = hypot2(d.x, d.y);
   if (horizontal < 1e-12) {
     return Vec3{0.0, 0.0, 1.0};  // Pointing straight down: no preferred tilt direction.
   }

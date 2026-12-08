@@ -77,7 +77,12 @@ pub struct Pad {
 impl Pad {
     /// Horizontal distance from the pad center to the world point `p` [m].
     pub fn horizontal_distance_m(&self, p: [f64; 3]) -> f64 {
-        (p[0] - self.position_m[0]).hypot(p[1] - self.position_m[1])
+        // sqrt(dx² + dy²), not f64::hypot, whose last bit depends on the libm version: the
+        // same as the simulator's math::hypot2 and fsw's hypot2 (linalg.hpp), which check the
+        // same pad spacing (docs/sil.md, Determinism).
+        let dx = p[0] - self.position_m[0];
+        let dy = p[1] - self.position_m[1];
+        (dx * dx + dy * dy).sqrt()
     }
 }
 

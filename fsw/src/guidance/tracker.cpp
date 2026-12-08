@@ -45,7 +45,7 @@ TrackerOutput PlanTracker::update(const PdgSample& ref, const Vec3& position, co
   a.z = std::max(a.z, kMinUpwardFraction * g0_);
 
   // Tilt limit with vertical priority: shrink the horizontal part.
-  const double horizontal = std::hypot(a.x, a.y);
+  const double horizontal = hypot2(a.x, a.y);
   const double max_horizontal = a.z * std::tan(c.max_tilt_rad);
   if (horizontal > max_horizontal) {
     const double s = max_horizontal / horizontal;

@@ -197,7 +197,7 @@ bool FlightComputer::on_a_pad(double& distance_m) const noexcept {
   bool on_pad = false;
   distance_m = std::numeric_limits<double>::infinity();
   for (const Pad& pad : site_.pads) {
-    const double d = std::hypot(p.x - pad.position_m.x, p.y - pad.position_m.y);
+    const double d = hypot2(p.x - pad.position_m.x, p.y - pad.position_m.y);
     distance_m = std::min(distance_m, d);
     on_pad = on_pad || d <= pad.landing_zone_radius_m + config_.divert.launch_pad_margin_m;
   }
@@ -467,7 +467,7 @@ void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, 
   // alone (later on one leg, so the conservative side). On a cycle whose estimate source
   // changed, the height and the vertical speed step: no contact is latched on it.
   impact_.update(descending, height, imu_degraded_ ? 0.0 : tilt_rad, nav.velocity_mps.z,
-                 std::hypot(nav.velocity_mps.x, nav.velocity_mps.y), !source_changed);
+                 hypot2(nav.velocity_mps.x, nav.velocity_mps.y), !source_changed);
   // Tip-over from the raw GNSS antenna height, independent of the IMU and the estimator.
   if (new_fix && frame.gnss_valid) {
     const double upright_m = vehicle_.com_height_above_base_m + vehicle_.gnss_antenna_body_m.z;

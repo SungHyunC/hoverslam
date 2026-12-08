@@ -55,7 +55,7 @@ With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 |---|---|
 | `hs-ground live` | Telemetry + truth receive, command uplink, dashboard. Records to `runs/hs-ground-<unix>.hsrec` and logs every command state change to `runs/hs-ground-<unix>-commands.jsonl` (`--record-dir`, `--no-record`). |
 | `hs-ground record --out f.hsrec [--duration s]` | Headless recording, no uplink, no dashboard (CI). |
-| `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. |
+| `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end] [--start-delay S]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. `--start-delay` serves the dashboard S seconds before the first record plays (screen captures from T+0). |
 | `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`, `plans.csv`, `nav_error.csv`. Warns if the recording's schema hash differs from this build's, with the command that finds the matching build. |
 | `hs-ground cmd <noop\|arm\|disarm\|launch\|abort\|land_at> [--target-altitude m] [--hover-duration s] [--pad id]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
 | `hs-ground fake-vehicle [--script] [--stage2] [--nav-invalid-at s] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |

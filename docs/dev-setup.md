@@ -64,6 +64,7 @@ From the repository root inside WSL (or from Windows by prefixing
 | fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` |
 | fsw clang-tidy | `scripts/clang-tidy.sh` | needs `clang-tidy` (CI installs it) |
 | SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` | release hs-fsw + hs-sim in lockstep, report in `out/sil/` |
+| SIL precision landing | `scripts/sil.sh --scenario sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml --seeds 1-10` | the `sil-precision` campaign; wind variants, results table, wind sweep, track plot and demo GIF in [sil.md](sil.md) |
 | Live demo | `scripts/demo.sh` | hs-sim real time + hs-fsw + hs-ground, dashboard on :47280 ([demo.md](demo.md)) |
 
 Plain commands, if you prefer them:

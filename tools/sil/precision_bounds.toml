@@ -1,0 +1,93 @@
+# Regression bounds of the sil-precision CI job (docs/sil.md, "Precision-landing
+# bounds"). One table per scenario, keyed by the scenario's [scenario] name;
+# tools/sil/hs_sil.py --bounds applies the table of the scenario it flies and
+# fails a run whose scenario has no table. Every table sets every key; a key
+# left ungated on purpose goes in an `ungated = [...]` list with a comment saying
+# why (none is today). A missing key, an unknown key or an unknown mode or fault
+# name is an error, so a typo or a deleted line cannot stop a check.
+#
+# On top of the simulator's verdict (vehicle intact, touchdown within the
+# vehicle.toml limits, landing_position_ok within TP-1's 3 m zone, and the
+# [pass.landing] score precision_landing_ok with its 1.0 m miss limit), every run
+# must:
+#   * be scored against TP-1 (target_pad_id);
+#   * end with fsw in LANDED (fsw_final_mode): HARD_IMPACT leaves fsw in ABORT;
+#   * never enter ABORT (forbidden_modes), neither in truth.csv's commanded mode
+#     nor as a MODE_CHANGE event. Any other ABORT (commanded, fault-triggered)
+#     descends and still ends in LANDED, so the final mode alone misses it;
+#   * fly exactly HOVER > DIVERT > TERMINAL_DESCENT > LANDED from LAND_AT on
+#     (land_at_modes, truth.csv): no DESCENT after LAND_AT, so a DIVERT_ABANDONED
+#     landing where the vehicle is fails;
+#   * raise no fault (forbid_faults, fsw's TelemetryEvent stream, which the runner
+#     receives complete or fails the run) except LOOP_OVERRUN (allowed_faults).
+#     LOOP_OVERRUN is a wall-clock fault: in afap SIL it measures the host's
+#     load. Seeds with 8-18 overruns at --jobs 8 fly bit-identical truth.csv at
+#     --jobs 1 with none (docs/sil.md), and on an idle host the longest cycle,
+#     the first full divert plan, takes about 3.3 ms of the 10 ms budget. The
+#     reports count overruns and the longest cycle per run;
+#   * stay within the four numeric bounds below.
+#
+# How each bound was set: from a local campaign of at least 50 seeds of the same
+# scenario, sequence and code (precision_landing seeds 1-100, each wind variant
+# seeds 1-50; commit 3aefc69 + this change, 2026-12-08), with a stated margin
+# over the worst run:
+#   * guidance-relative miss and touchdown speeds: worst x 1.2, rounded up to
+#     the next 0.05;
+#   * truth miss: worst + 0.10 m, rounded up to the next 0.05 m and capped at the
+#     scenario's 1.0 m limit. A relative margin would pass the limit: the truth
+#     miss is dominated by the seed's GNSS bias draw (sigma 0.3 m per axis), which
+#     navigation does not estimate yet. precision_crosswind's truth-miss bound
+#     sits at that cap, so it adds nothing beyond precision_landing_ok.
+# On one host the simulator is deterministic per seed (bit-identical summaries
+# across reruns and host loads). Across hosts it is not: CI (ubuntu-26.04, pinned
+# in ci.yml) and the development host agree frame by frame until the vehicle
+# crosses the Dryden model's 10 ft clamp, where the IMU specific force differs
+# by 1 ULP, and a discrete re-plan (41 plans against 40) amplifies that to 22 mm
+# of truth miss (calm seed 6, before the gimbal trim: 0.816 m on CI, 0.838 m
+# locally). The toolchain, the glibc version, glibc's libm ifunc dispatch and
+# libm itself are ruled out (CI's libm fingerprint of wind.rs's powf/exp inputs
+# equals the development host's bit for bit); where the ULP comes from on CI's
+# CPU is open (docs/sil.md, "Determinism"). A perturbed seed redraws its guidance error, not its GNSS
+# bias, and 450 perturbed CI runs (up to 100 ULP) stayed inside these margins:
+# the bounds catch regressions, not noise. Re-derive them after a change that
+# moves the numbers on purpose (the nav-bias work will), with the commands in
+# docs/sil.md.
+
+[precision_landing]
+derivation = "seeds 1-100: worst truth miss 0.841 m (seed 20), guidance-relative 0.231 m (seed 78), touchdown 0.539 m/s down (seed 58), 0.178 m/s lateral (seed 30)"
+target_pad_id = 2                    # TP-1
+fsw_final_mode = "LANDED"
+forbidden_modes = ["ABORT"]
+land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
+forbid_faults = true
+allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
+max_truth_miss_m = 0.95              # 0.841 + 0.10 = 0.941
+max_guidance_miss_m = 0.30           # 0.231 x 1.2 = 0.277
+max_touchdown_vertical_mps = 0.65    # 0.539 x 1.2 = 0.646
+max_touchdown_lateral_mps = 0.25     # 0.178 x 1.2 = 0.214
+
+[precision_headwind]
+derivation = "seeds 1-50: worst truth miss 0.839 m (seed 20), guidance-relative 0.213 m (seed 7), touchdown 0.531 m/s down (seed 48), 0.169 m/s lateral (seed 9)"
+target_pad_id = 2
+fsw_final_mode = "LANDED"
+forbidden_modes = ["ABORT"]
+land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
+forbid_faults = true
+allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
+max_truth_miss_m = 0.95              # 0.839 + 0.10 = 0.939
+max_guidance_miss_m = 0.30           # 0.213 x 1.2 = 0.256
+max_touchdown_vertical_mps = 0.65    # 0.531 x 1.2 = 0.637
+max_touchdown_lateral_mps = 0.25     # 0.169 x 1.2 = 0.203
+
+[precision_crosswind]
+derivation = "seeds 1-50: worst truth miss 0.851 m (seed 20), guidance-relative 0.264 m (seed 9), touchdown 0.532 m/s down (seed 21), 0.178 m/s lateral (seed 30)"
+target_pad_id = 2
+fsw_final_mode = "LANDED"
+forbidden_modes = ["ABORT"]
+land_at_modes = ["HOVER", "DIVERT", "TERMINAL_DESCENT", "LANDED"]
+forbid_faults = true
+allowed_faults = ["LOOP_OVERRUN"]    # wall-clock, see the header
+max_truth_miss_m = 1.0               # 0.851 + 0.10 = 0.951, capped at the 1.0 m limit
+max_guidance_miss_m = 0.35           # 0.264 x 1.2 = 0.317
+max_touchdown_vertical_mps = 0.65    # 0.532 x 1.2 = 0.638
+max_touchdown_lateral_mps = 0.25     # 0.178 x 1.2 = 0.214

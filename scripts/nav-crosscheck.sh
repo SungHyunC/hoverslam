@@ -3,7 +3,9 @@
 # hs-nav-compare (release), then run every filter implementation over the given
 # sensor logs and compare them pairwise (tools/nav/crosscheck.py).
 #
-#   scripts/nav-crosscheck.sh [--no-build] [crosscheck.py options...] INPUT...   (--no-build may appear anywhere)
+#   scripts/nav-crosscheck.sh [--no-build] [--expect-logs N] [crosscheck.py options...] INPUT...
+#   (--no-build and --expect-logs may appear anywhere; --expect-logs N fails with exit 2 unless the
+#   INPUTs hold exactly N .hssens logs, so a SIL job that stops recording cannot shrink the check)
 #   scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
 #   scripts/nav-crosscheck.sh --vector --conformance --jobs 4 out/sil
 #
@@ -15,10 +17,42 @@ set -euo pipefail
 cd "$REPO_ROOT"
 
 build=1
+expect=""
 args=()
-for a in "$@"; do
-  if [ "$a" = "--no-build" ]; then build=0; else args+=("$a"); fi
+inputs=()
+takes_value=" --out --rust --compare --impl --vehicle --site --nav --tolerance --jobs "
+skip=0
+while [ $# -gt 0 ]; do
+  a="$1"
+  shift
+  if [ "$a" = "--no-build" ]; then
+    build=0
+  elif [ "$a" = "--expect-logs" ]; then
+    expect="${1:?--expect-logs needs a count}"
+    shift
+  else
+    args+=("$a")
+    if [ "$skip" = 1 ]; then
+      skip=0
+    elif [[ "$takes_value" == *" $a "* ]]; then
+      skip=1
+    elif [[ "$a" != -* ]]; then
+      inputs+=("$a")
+    fi
+  fi
 done
+
+if [ -n "$expect" ]; then
+  found=0
+  if [ ${#inputs[@]} -gt 0 ]; then
+    found="$(find "${inputs[@]}" -name '*.hssens' -type f 2>/dev/null | wc -l)"
+  fi
+  if [ "$found" -ne "$expect" ]; then
+    echo "nav-crosscheck: expected $expect sensor logs under ${inputs[*]:-(no inputs)}, found $found" >&2
+    exit 2
+  fi
+  echo "nav-crosscheck: $found sensor logs, as expected"
+fi
 
 if [ "$build" = 1 ]; then
   cargo build --release --locked -p hs-nav-replay

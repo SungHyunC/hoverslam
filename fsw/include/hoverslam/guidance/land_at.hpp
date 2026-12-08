@@ -60,6 +60,7 @@ struct LandAtCommand {
   double max_tilt_rad = 0.0;  ///< Tilt limit for the attitude controller.
   bool at_gate = false;       ///< DIVERT: the gate is captured (-> TERMINAL_DESCENT).
   AbandonReason abandon = AbandonReason::kNone;
+  int units = 0;  ///< Planner work units done this cycle.
 };
 
 /// Up to 20 base-centre points of the trajectory being flown (GuidancePlan, icd.md 7).
@@ -82,9 +83,10 @@ class LandAtGuidance {
                                           double mass_kg,
                                           const Vec3& pad_position_m) const noexcept;
 
-  /// Starts a divert to the pad: hold `position_m` and plan from it.
+  /// Starts a divert to the pad: hold `position_m` and plan from it. `hover_thrust_accel_mps2`
+  /// is the hover's thrust acceleration (world frame), whose horizontal part starts the plan.
   void begin(std::uint8_t pad_id, const Vec3& pad_position_m, const Vec3& position_m,
-             double mass_kg, double now_s) noexcept;
+             double mass_kg, double now_s, const Vec3& hover_thrust_accel_mps2 = Vec3{}) noexcept;
   /// Ends the divert (another mode took over).
   void cancel() noexcept;
   [[nodiscard]] bool active() const noexcept { return active_; }
@@ -110,6 +112,9 @@ class LandAtGuidance {
 
   [[nodiscard]] const DivertGuidance& divert() const noexcept { return divert_; }
   [[nodiscard]] const LandAtConfig& config() const noexcept { return config_; }
+  /// Propellant the active plan still burns from `now_s` to its end (its mass profile), kg;
+  /// false without an active plan.
+  [[nodiscard]] bool plan_propellant_left_kg(double now_s, double& kg) const noexcept;
   /// Duration of the terminal descent from the gate (profile only), s.
   [[nodiscard]] double terminal_duration_s() const noexcept { return terminal_duration_s_; }
 

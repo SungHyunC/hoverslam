@@ -10,7 +10,8 @@
 //   * a glide-slope cone over the target  (r_z - t_z) >= tan(gamma) ||r_xy - t_xy||,
 //   * a rate limit on the horizontal thrust acceleration ||u_xy,k+1 - u_xy,k|| <= j dt, so
 //     the thrust vector swings no faster than the attitude loop can follow,
-//   * a final mass of at least m_min (dry mass plus reserve).
+//   * an altitude ceiling  r_z <= z_max  (the highest point LAUNCH may reach),
+//   * a final mass of at least m_min (dry mass plus reserve and the terminal descent).
 //
 // Lossless convexification (Acikmese and Ploen 2007; Blackmore, Acikmese and Scharf 2010):
 // with u = T/m, the slack sigma >= ||u|| and z = ln m, the dynamics become linear
@@ -23,9 +24,10 @@
 //
 // Discretization: N intervals of dt = tf / N with u and sigma held constant on each interval
 // (zero-order hold), propagated exactly. The states are eliminated (condensed), so the
-// decision variables are only u_k, sigma_k and four elastic slack groups:
+// decision variables are only u_k, sigma_k and five elastic slack groups:
 //   e_r, e_v  terminal position and velocity miss (L1-penalized),
 //   s_g       glide-slope violation,
+//   s_c       ceiling violation,
 //   s_m       final-mass shortfall.
 // With the slacks the problem is always strictly feasible, which the onboard solver relies
 // on; a solution with non-zero slack is reported as infeasible, with the reason. The upper
@@ -50,8 +52,8 @@ inline constexpr std::size_t kPdgIntervals = 20;
 /// Problem dimensions for N intervals.
 struct PdgDims {
   std::size_t intervals;
-  [[nodiscard]] constexpr std::size_t vars() const noexcept { return (4 * intervals) + 5; }
-  [[nodiscard]] constexpr std::size_t linear_rows() const noexcept { return (2 * intervals) + 14; }
+  [[nodiscard]] constexpr std::size_t vars() const noexcept { return (4 * intervals) + 6; }
+  [[nodiscard]] constexpr std::size_t linear_rows() const noexcept { return (3 * intervals) + 15; }
   [[nodiscard]] constexpr std::size_t cones() const noexcept { return (4 * intervals) - 2; }
   [[nodiscard]] constexpr std::size_t rows() const noexcept {
     return linear_rows() + (4 * (intervals - 1)) + (3 * intervals) + (3 * (intervals - 1)) +
@@ -74,6 +76,9 @@ struct PdgLimits {
   /// Rate limit of the horizontal thrust acceleration, m/s^3: how fast the thrust vector
   /// may swing, which the attitude loop has to follow (12 deg/s of tilt is about 2 m/s^3).
   double max_lateral_jerk_mps3 = 2.0;
+  /// Ceiling on the CoM height (world z): the highest point LAUNCH may take the vehicle to.
+  /// A start or target above it raises the ceiling to that height.
+  double max_position_z_m = 1.0e4;
 };
 
 /// Penalty weights of the elastic slacks, in units of the objective (integral of thrust
@@ -83,6 +88,7 @@ struct PdgWeights {
   double terminal_position_per_m = 50.0;
   double terminal_velocity_per_mps = 50.0;
   double glide_slope_per_m = 50.0;
+  double ceiling_per_m = 50.0;
   double final_mass_per_log = 1.0e4;
 };
 
@@ -94,8 +100,12 @@ struct PdgInput {
   Vec3 target_position_m;
   Vec3 target_velocity_mps;
   /// Thrust acceleration at the start (only x and y are used): the first interval's
-  /// horizontal thrust acceleration is rate-limited from it. Zero in a hover.
+  /// horizontal thrust acceleration is rate-limited from it. Its tilt in a hover in wind.
   Vec3 thrust_accel_mps2;
+  /// The glide-slope cone applies to the nodes at or after this time (s from the start).
+  /// 0 for a first plan, which must start inside the cone; a re-plan gets a short recovery
+  /// interval, so the small dips below the cone that tracking errors cause are not fatal.
+  double glide_slope_from_s = 0.0;
 };
 
 /// Why a plan is not usable: bits of a std::uint8_t mask (0 = usable).
@@ -112,6 +122,8 @@ inline constexpr std::uint8_t kPdgPropellant = 1U << 3U;
 inline constexpr std::uint8_t kPdgSolverFailure = 1U << 4U;
 /// The extracted trajectory failed the constraint check.
 inline constexpr std::uint8_t kPdgConstraintCheck = 1U << 5U;
+/// The altitude ceiling cannot be respected.
+inline constexpr std::uint8_t kPdgCeiling = 1U << 6U;
 
 /// Thrust acceleration, position and velocity of a trajectory at one time.
 struct PdgSample {
@@ -136,6 +148,7 @@ struct PdgTrajectory {
   double terminal_position_slack_m = 0.0;    ///< Sum of |e_r|.
   double terminal_velocity_slack_mps = 0.0;  ///< Sum of |e_v|.
   double glide_slope_slack_m = 0.0;
+  double ceiling_slack_m = 0.0;
   double final_mass_slack = 0.0;  ///< In log-mass units.
 
   /// Sample at `t` seconds after the start (clamped to [0, tf]; after tf the terminal state
@@ -149,6 +162,7 @@ struct PdgViolations {
   double thrust_high_n = 0.0;
   double tilt_rad = 0.0;
   double glide_slope_m = 0.0;
+  double ceiling_m = 0.0;
   double terminal_position_m = 0.0;
   double terminal_velocity_mps = 0.0;
   double final_mass_kg = 0.0;
@@ -170,6 +184,13 @@ void extract_pdg_trajectory(const PdgLimits& limits, const PdgInput& input, doub
 /// Checks a trajectory against the true (non-convexified) constraints.
 [[nodiscard]] PdgViolations check_pdg_trajectory(const PdgLimits& limits, const PdgInput& input,
                                                  const PdgTrajectory& traj) noexcept;
+
+/// How far `position_m` lies below the glide-slope cone over `target_m`, m (<= 0: inside).
+[[nodiscard]] double glide_slope_deficit_m(const PdgLimits& limits, const Vec3& position_m,
+                                           const Vec3& target_m) noexcept;
+
+/// The effective ceiling of a problem: the limit, raised to the start or the target.
+[[nodiscard]] double pdg_ceiling_m(const PdgLimits& limits, const PdgInput& input) noexcept;
 
 /// True if `input` is finite and physically meaningful.
 [[nodiscard]] bool valid_pdg_input(const PdgLimits& limits, const PdgInput& input) noexcept;

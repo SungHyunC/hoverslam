@@ -65,6 +65,13 @@ std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& ve
   if (mass_kg <= lim.min_final_mass_kg) {
     return kPdgPropellant;
   }
+  std::uint8_t reasons = 0;
+  // A first plan must start inside the glide-slope cone over the gate: the planner refuses
+  // a start below it with the same test (a policy refusal, not a feasibility bound).
+  if (glide_slope_deficit_m(lim, position_m, in.target_position_m) >
+      config_.divert.search.glide_slope_tol_m) {
+    reasons |= kPdgGlideSlope;
+  }
   // Time bound. With thrust T <= T_max and mass m >= m_min, the horizontal acceleration is
   // at most T_max sin(theta) / m_min; the vertical one at most T_max / m_min - g upward and,
   // since T_z >= T_min cos(theta) and m <= m0, at most g - T_min cos(theta) / m0 downward.
@@ -77,9 +84,18 @@ std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& ve
   const double t_v =
       d.z > 0.0 ? min_time(d.z, velocity_mps.z, a_up) : min_time(-d.z, -velocity_mps.z, a_dn);
   const double t_min = std::max(t_h, t_v);
-  std::uint8_t reasons = 0;
   if (t_min > config_.divert.search.tf_max_s) {
     reasons |= kPdgUnreachable;  // beyond the planner's longest time of flight
+  }
+  // Thrust floor near the weight. When T_min cos(theta) >= m0 g, no thrust the plan may use
+  // accelerates the vehicle downward (the mass only falls), so it can descend only as far as
+  // its present sink rate carries it while it is braked at a_dn: no descending plan exists.
+  if (d.z < 0.0 && !(a_dn > 0.0)) {
+    const double sink = std::max(-velocity_mps.z, 0.0);
+    const double brake = std::max(-a_dn, kMinBoundAccel);
+    if (-d.z > (sink * sink) / (2.0 * brake)) {
+      reasons |= kPdgUnreachable;
+    }
   }
   // Propellant bound. Over a flight of tf >= t_min, the thrust acceleration integrates to at
   // least  integral u_z = (v_f,z - v_0,z) + g tf  and to at least T_min tf / m0, and the mass
@@ -95,7 +111,8 @@ std::uint8_t LandAtGuidance::check_target(const Vec3& position_m, const Vec3& ve
 }
 
 void LandAtGuidance::begin(std::uint8_t pad_id, const Vec3& pad_position_m, const Vec3& position_m,
-                           double mass_kg, double now_s) noexcept {
+                           double mass_kg, double now_s,
+                           const Vec3& hover_thrust_accel_mps2) noexcept {
   active_ = true;
   terminal_started_ = false;
   pad_id_ = pad_id;
@@ -104,7 +121,7 @@ void LandAtGuidance::begin(std::uint8_t pad_id, const Vec3& pad_position_m, cons
   arrived_s_ = -1.0;
   tracker_.reset();
   const Vec3 gate = pad_ + Vec3{0.0, 0.0, config_.gate_height_m + config_.com_height_m};
-  divert_.begin(position_m, mass_kg, gate, Vec3{}, now_s);
+  divert_.begin(position_m, mass_kg, gate, Vec3{}, now_s, hover_thrust_accel_mps2);
   time_to_go_s_ = divert_.initial_latency_s() + terminal_duration_s_;
 }
 
@@ -150,6 +167,7 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
   PdgSample ref;
   if (!terminal) {
     const DivertStatus st = divert_.update(now_s, position_m, velocity_mps, mass_kg);
+    cmd.units = st.units;
     if (st.plan_started) {
       plan_id_ = next_plan_id_++;
     }
@@ -159,10 +177,15 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
       cmd.abandon = solver ? AbandonReason::kSolverFailure : AbandonReason::kInfeasible;
     }
     ref = st.reference;
-    time_to_go_s_ = (divert_.has_plan() ? st.time_to_go_s
-                                        : std::max(divert_.active_plan().t0_s - now_s, 0.0) +
-                                              divert_.initial_latency_s()) +
-                    terminal_duration_s_;
+    // Before the first plan flies: until it starts, plus its time of flight once solved.
+    double to_gate = st.time_to_go_s;
+    if (!divert_.has_plan()) {
+      const PdgPlan* pending = divert_.pending_plan();
+      to_gate = pending != nullptr
+                    ? std::max(pending->t0_s - now_s, 0.0) + pending->trajectory.tf_s
+                    : std::max(divert_.first_plan_start_s() - now_s, 0.0);
+    }
+    time_to_go_s_ = to_gate + terminal_duration_s_;
     if (st.phase == DivertPhase::kArrived) {
       if (arrived_s_ < 0.0) {
         arrived_s_ = now_s;
@@ -215,6 +238,17 @@ msgs::GuidanceStatus LandAtGuidance::status() const noexcept {
 
 double LandAtGuidance::plan_t0_s() const noexcept {
   return divert_.has_plan() ? divert_.active_plan().t0_s : 0.0;
+}
+
+bool LandAtGuidance::plan_propellant_left_kg(double now_s, double& kg) const noexcept {
+  if (!active_ || !divert_.has_plan()) {
+    return false;
+  }
+  const PdgPlan& p = divert_.active_plan();
+  const PdgTrajectory& t = p.trajectory;
+  const double m_now = t.sample(now_s - p.t0_s, g0_).mass_kg;
+  kg = std::max(m_now - element(t.mass_kg, PdgTrajectory::kN), 0.0);
+  return true;
 }
 
 bool LandAtGuidance::predicted_touchdown(Vec3& base_position_m) const noexcept {

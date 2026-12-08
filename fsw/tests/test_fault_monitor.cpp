@@ -25,7 +25,7 @@ class FaultMonitorTest : public ::testing::Test {
   static FaultInputs nominal() {
     FaultInputs in;
     in.airborne = true;
-    in.climbing_or_hovering = true;
+    in.propellant_check = true;
     in.new_gnss_fix = true;
     in.height_m = 20.0;
     in.engine_on_cmd = true;
@@ -169,7 +169,7 @@ TEST_F(FaultMonitorTest, PropellantLowLatches) {
   run(in, 1);
   EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
   EXPECT_FALSE(monitor.abort_required());
-  in.climbing_or_hovering = false;
+  in.propellant_check = false;
   run(in, 10000);
   EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
 }

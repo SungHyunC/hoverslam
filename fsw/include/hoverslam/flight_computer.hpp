@@ -86,6 +86,8 @@ class FlightComputer {
   [[nodiscard]] const NavState& nav() const noexcept { return estimator_->state(); }
   [[nodiscard]] double height_m() const noexcept;
   [[nodiscard]] double mass_kg() const noexcept { return mass_kg_; }
+  /// Planner work units done in the last cycle (0 outside DIVERT).
+  [[nodiscard]] int planner_units() const noexcept { return land_cmd_.units; }
   [[nodiscard]] std::uint32_t cycles() const noexcept { return cycles_; }
   [[nodiscard]] const GuidanceOutput& guidance_output() const noexcept { return guidance_out_; }
   [[nodiscard]] const FaultMonitor& faults() const noexcept { return faults_; }
@@ -103,6 +105,9 @@ class FlightComputer {
   [[nodiscard]] CommandOutcome execute_command(const msgs::Command& cmd, double met_s) noexcept;
   /// Horizontal distance from the position estimate to the nearest pad centre, and whether
   /// it is within that pad's landing zone plus the launch margin.
+  /// Propellant PROPELLANT_LOW requires in `mode` (reserve included), kg.
+  [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s,
+                                            double height_m) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
   /// Speed, tilt and tip-over checks of the touchdown; returns false for an out-of-limits
   /// impact (the vehicle is then not reported LANDED).

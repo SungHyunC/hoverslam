@@ -14,12 +14,13 @@ namespace {
 
 constexpr std::size_t kN = kPdgIntervals;
 // Variable layout: [u_0 (3), sigma_0, ..., u_{N-2} (3), sigma_{N-2}, sigma_{N-1}, e_r (3),
-// e_v (3), s_g, s_m]. The last interval has only sigma: its thrust is vertical.
+// e_v (3), s_g, s_c, s_m]. The last interval has only sigma: its thrust is vertical.
 constexpr std::size_t kSlackBase = (4 * (kN - 1)) + 1;
 constexpr std::size_t kEr = kSlackBase;
 constexpr std::size_t kEv = kSlackBase + 3;
 constexpr std::size_t kSg = kSlackBase + 6;
-constexpr std::size_t kSm = kSlackBase + 7;
+constexpr std::size_t kSc = kSlackBase + 7;
+constexpr std::size_t kSm = kSlackBase + 8;
 static_assert(kSm + 1 == kPdgDims.vars());
 
 [[nodiscard]] constexpr std::size_t iu(std::size_t k, std::size_t axis) noexcept {
@@ -114,7 +115,22 @@ void equilibrate(PdgSolver& s, std::size_t linear_rows, std::span<const std::siz
   }
 }
 
+/// True if the glide-slope cone applies at node k (k >= 1).
+[[nodiscard]] bool cone_applies(const PdgInput& in, std::size_t k, double dt) noexcept {
+  return static_cast<double>(k) * dt >= in.glide_slope_from_s;
+}
+
 }  // namespace
+
+double glide_slope_deficit_m(const PdgLimits& limits, const Vec3& position_m,
+                             const Vec3& target_m) noexcept {
+  const Vec3 d = position_m - target_m;
+  return (std::tan(limits.glide_slope_rad) * std::hypot(d.x, d.y)) - d.z;
+}
+
+double pdg_ceiling_m(const PdgLimits& limits, const PdgInput& input) noexcept {
+  return std::max({limits.max_position_z_m, input.position_m.z, input.target_position_m.z});
+}
 
 bool valid_pdg_input(const PdgLimits& limits, const PdgInput& input) noexcept {
   const bool finite = is_finite(input.position_m) && is_finite(input.velocity_mps) &&
@@ -129,7 +145,9 @@ bool valid_pdg_input(const PdgLimits& limits, const PdgInput& input) noexcept {
   const bool range_ok = finite && input.mass_kg > 0.0 && input.mass_kg < 1e6 &&
                         norm(input.position_m - input.target_position_m) < 1e5 &&
                         norm(input.velocity_mps) < 1e3 && norm(input.target_velocity_mps) < 1e3 &&
-                        norm(input.thrust_accel_mps2) < 1e3;
+                        norm(input.thrust_accel_mps2) < 1e3 &&
+                        std::isfinite(input.glide_slope_from_s) &&
+                        input.glide_slope_from_s >= 0.0 && input.glide_slope_from_s < 1e3;
   return finite && limits_ok && range_ok;
 }
 
@@ -171,6 +189,7 @@ bool build_pdg_problem(const PdgLimits& limits, const PdgWeights& weights, const
   const double z_req = std::log(limits.min_final_mass_kg);
   const double cos_tilt = std::cos(limits.max_tilt_rad);
   const double tan_gs = std::tan(limits.glide_slope_rad);
+  const double ceiling = pdg_ceiling_m(limits, input);
 
   // --- Orthant rows: G x <= h --------------------------------------------------------
   std::size_t row = 0;
@@ -192,7 +211,14 @@ bool build_pdg_problem(const PdgLimits& limits, const PdgWeights& weights, const
     solver.h(row++) = -tv - k0;
   }
   solver.g(row++, kSg) = -1.0;  // s_g >= 0
+  solver.g(row++, kSc) = -1.0;  // s_c >= 0
   solver.g(row++, kSm) = -1.0;  // s_m >= 0
+  for (std::size_t k = 1; k <= kN; ++k) {
+    // r_z,k - s_c <= ceiling
+    const double k0 = w.add_r(row, k, 2, 1.0);
+    solver.g(row, kSc) = -1.0;
+    solver.h(row++) = ceiling - k0;
+  }
   {
     // z_N + s_m >= z_req
     const double k0 = w.add_z(row, kN, -1.0);
@@ -238,6 +264,12 @@ bool build_pdg_problem(const PdgLimits& limits, const PdgWeights& weights, const
     row += 3;
   }
   for (std::size_t k = 1; k < kN; ++k) {
+    if (!cone_applies(input, k, dt)) {
+      // Recovery interval of a re-plan: the constant cone (1, 0, 0) always holds.
+      solver.h(row) = 1.0;
+      row += 3;
+      continue;
+    }
     // (r_z - t_z) + s_g >= tan(gamma) ||r_xy - t_xy||
     double k0 = w.add_r(row, k, 2, -1.0);
     solver.g(row, kSg) = -1.0;
@@ -272,6 +304,7 @@ bool build_pdg_problem(const PdgLimits& limits, const PdgWeights& weights, const
     solver.c(kEv + a) = weights.terminal_velocity_per_mps;
   }
   solver.c(kSg) = weights.glide_slope_per_m;
+  solver.c(kSc) = weights.ceiling_per_m;
   solver.c(kSm) = weights.final_mass_per_log;
 
   equilibrate(solver, kPdgDims.linear_rows(), dims);
@@ -308,6 +341,7 @@ void extract_pdg_trajectory(const PdgLimits& limits, const PdgInput& input, doub
   out.terminal_velocity_slack_mps =
       std::abs(at(x, kEv)) + std::abs(at(x, kEv + 1)) + std::abs(at(x, kEv + 2));
   out.glide_slope_slack_m = std::max(0.0, at(x, kSg));
+  out.ceiling_slack_m = std::max(0.0, at(x, kSc));
   out.final_mass_slack = std::max(0.0, at(x, kSm));
 }
 
@@ -354,9 +388,13 @@ PdgViolations check_pdg_trajectory(const PdgLimits& limits, const PdgInput& inpu
       v.final_tilt_rad = tilt;
     }
   }
+  const double ceiling = pdg_ceiling_m(limits, input);
   for (std::size_t k = 1; k <= kN; ++k) {
     const Vec3 d = element(traj.position_m, k) - input.target_position_m;
-    v.glide_slope_m = std::max(v.glide_slope_m, (tan_gs * std::hypot(d.x, d.y)) - d.z);
+    if (cone_applies(input, k, traj.dt_s)) {
+      v.glide_slope_m = std::max(v.glide_slope_m, (tan_gs * std::hypot(d.x, d.y)) - d.z);
+    }
+    v.ceiling_m = std::max(v.ceiling_m, element(traj.position_m, k).z - ceiling);
   }
   for (std::size_t k = 0; k < kN; ++k) {
     const Vec3 prev = k == 0 ? input.thrust_accel_mps2 : element(traj.thrust_accel_mps2, k - 1);
@@ -371,6 +409,7 @@ PdgViolations check_pdg_trajectory(const PdgLimits& limits, const PdgInput& inpu
   v.thrust_high_n = std::max(v.thrust_high_n, 0.0);
   v.tilt_rad = std::max(v.tilt_rad, 0.0);
   v.glide_slope_m = std::max(v.glide_slope_m, 0.0);
+  v.ceiling_m = std::max(v.ceiling_m, 0.0);
   v.lateral_jerk_mps3 = std::max(v.lateral_jerk_mps3, 0.0);
   return v;
 }

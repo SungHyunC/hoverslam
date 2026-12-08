@@ -15,9 +15,15 @@ std::uint32_t CycleStats::to_us(std::uint64_t ns) noexcept {
       std::min<std::uint64_t>(us, std::numeric_limits<std::uint32_t>::max()));
 }
 
-void CycleStats::record(std::uint64_t ns) noexcept {
+void CycleStats::record(std::uint64_t ns, std::uint64_t met_us, std::uint8_t mode,
+                        int planner_units) noexcept {
   last_ns_ = ns;
-  max_ns_ = std::max(max_ns_, ns);
+  if (count_ == 0 || ns > max_ns_) {
+    max_ns_ = ns;
+    max_met_us_ = met_us;
+    max_mode_ = mode;
+    max_units_ = planner_units;
+  }
   sum_ns_ += ns;
   ++count_;
   if (ns > budget_ns_) {

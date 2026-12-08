@@ -243,8 +243,9 @@ void Executive::on_sensor_frame(std::span<const std::uint8_t> datagram) noexcept
   msgs::encode_into(command, out_meta(seq_command_), cached_command_);
   transport_->send_to_sim(cached_command_);
   const Clock::time_point t1 = clock_->now();
-  stats_.record(static_cast<std::uint64_t>(
-      std::max<std::int64_t>(0, std::chrono::duration_cast<nanoseconds>(t1 - t0).count())));
+  stats_.record(static_cast<std::uint64_t>(std::max<std::int64_t>(
+                    0, std::chrono::duration_cast<nanoseconds>(t1 - t0).count())),
+                meta.met_us, static_cast<std::uint8_t>(command.mode), fc_->planner_units());
 
   if (divider_ != 0 && (meta.tick / divider_) % 2 == 0) {
     send_state();  // 50 Hz: every second fsw cycle (docs/icd.md, section 7).

@@ -12,6 +12,8 @@ namespace {
 
 /// Time margin added to the computed planning latencies (one extra cycle each).
 constexpr int kLatencyMarginCycles = 1;
+/// Shortest time of flight a re-plan searches.
+constexpr double kMinReplanTfS = 0.5;
 
 }  // namespace
 
@@ -36,7 +38,7 @@ DivertGuidance::DivertGuidance(const DivertConfig& config) noexcept
 
 void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
                            const Vec3& target_position_m, const Vec3& target_velocity_mps,
-                           double now_s) noexcept {
+                           double now_s, const Vec3& hover_thrust_accel_mps2) noexcept {
   phase_ = DivertPhase::kPlanning;
   hold_ = hold_position_m;
   has_active_ = false;
@@ -48,12 +50,14 @@ void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
   PdgInput in;
   in.position_m = hold_position_m;
   in.velocity_mps = Vec3{};
-  in.thrust_accel_mps2 = Vec3{0.0, 0.0, 0.0};  // hovering: no horizontal thrust
+  // Hovering in wind holds a tilt: the plan's rate limit starts from that horizontal thrust.
+  in.thrust_accel_mps2 = Vec3{hover_thrust_accel_mps2.x, hover_thrust_accel_mps2.y, 0.0};
   // Propellant burnt while hovering until the plan starts: m g / (Isp g0) per second.
   in.mass_kg = mass_kg * (1.0 - (initial_latency_s_ / config_.limits.isp_s));
   in.target_position_m = target_position_m;
   in.target_velocity_mps = target_velocity_mps;
-  planner_.request(in, now_s + initial_latency_s_);
+  first_start_s_ = now_s + initial_latency_s_;
+  planner_.request(in, first_start_s_);
 }
 
 void DivertGuidance::cancel() noexcept {
@@ -160,9 +164,15 @@ void DivertGuidance::schedule_replan(double now_s, const Vec3& position_m, const
   in.mass_kg = mass_kg - (a.mass_kg - b.mass_kg);
   // The new plan continues the thrust direction of the active one (rate limit).
   in.thrust_accel_mps2 = b.thrust_accel_mps2;
+  const bool below_cone = glide_slope_deficit_m(config_.limits, in.position_m,
+                                                in.target_position_m) >
+                          config_.search.glide_slope_tol_m;
+  in.glide_slope_from_s = below_cone ? config_.replan_glide_recovery_s : 0.0;
   const double tf_left = t.tf_s - tau_start;
-  planner_.request_window(in, now_s + lookahead_s_, tf_left, tf_left + config_.replan_tf_window_s,
-                          config_.replan_evaluations);
+  const double lo = std::max(tf_left - config_.replan_tf_back_s, kMinReplanTfS);
+  planner_.request_window(in, now_s + lookahead_s_, lo, lo + config_.replan_tf_window_s,
+                          config_.replan_evaluations,
+                          config_.replan_solve_at_time_left ? tf_left : 0.0);
   replanning_ = true;
   ++replans_;
 }

@@ -4,6 +4,13 @@
 // golden-section search over fuel-optimal solves (pdg.hpp), and spreads the work over as
 // many control cycles as needed.
 //
+// The search follows the penalised cost of every converged solve, valid or not, but only a
+// valid solve (lossless, slacks and true-constraint check within tolerance) can become the
+// plan. Next to the short end of the valid time-of-flight range the relaxation is lossy over
+// a band of tf; if no searched solve is valid, the planner probes upward from the cheapest
+// one (+0.25, +0.5, +1, +2, +4 s) and takes the first valid probe. A first plan must start
+// inside the glide-slope cone: a start below it is refused (kPdgGlideSlope) without a solve.
+//
 // Work is counted in units: building a problem and computing the solver's initial point is
 // one unit, one interior-point iteration is one unit. step(max_units) never does more than
 // max_units units, so the time a planner adds to a cycle is bounded by max_units times the
@@ -23,6 +30,7 @@ namespace hoverslam::guidance {
 
 struct PdgSearchSettings {
   int golden_evaluations = 10;        ///< Solves per time-of-flight search (>= 2).
+  int upward_probes = 5;              ///< Probes above the search when no solve is valid.
   int max_iterations_per_solve = 40;  ///< Interior-point iteration limit per solve.
   double tf_min_s = 2.0;              ///< Bounds of the time-of-flight search.
   double tf_max_s = 60.0;
@@ -36,7 +44,7 @@ struct PdgSearchSettings {
 
   /// Units a plan can take at most.
   [[nodiscard]] int max_units() const noexcept {
-    return golden_evaluations * (1 + max_iterations_per_solve);
+    return (golden_evaluations + upward_probes) * (1 + max_iterations_per_solve);
   }
 };
 
@@ -69,9 +77,11 @@ class PdgPlanner {
   void request(const PdgInput& input, double t0_s, double fixed_tf_s = 0.0) noexcept;
   /// Starts a plan whose time of flight is searched in [tf_lo_s, tf_hi_s] with
   /// `evaluations` solves (at least 1; 1 solves at tf_lo_s). Used by re-plans, which may
-  /// arrive later than the plan they replace when the vehicle lags it.
+  /// arrive later than the plan they replace when the vehicle lags it. With `anchor_tf_s` > 0
+  /// the first solve is at that time of flight (a re-plan's time left), and the search uses
+  /// the remaining solves. No upward probes: a rejected re-plan keeps the active plan.
   void request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
-                      int evaluations) noexcept;
+                      int evaluations, double anchor_tf_s = 0.0) noexcept;
   /// Units a window request with `evaluations` solves can take at most.
   [[nodiscard]] int max_units_for(int evaluations) const noexcept {
     return evaluations * (1 + settings_.max_iterations_per_solve);
@@ -96,12 +106,18 @@ class PdgPlanner {
 
  private:
   enum class Phase : std::uint8_t { kIdle, kStartSolve, kIterating, kFinish };
+  enum class Stage : std::uint8_t { kAnchor, kGolden, kProbe };
 
   void start_request(const PdgInput& input, double t0_s, bool tf_ok) noexcept;
   void begin_solve(double tf_s) noexcept;
   void finish_solve() noexcept;
+  void after_golden(double cost) noexcept;
   void next_evaluation() noexcept;
+  /// Schedules the next upward probe; false when there is none left.
+  bool next_probe() noexcept;
   void complete() noexcept;
+  /// PdgReason bits of a solved trajectory (0: a valid plan); `v` gets its violations.
+  [[nodiscard]] std::uint8_t classify(const PdgTrajectory& t, PdgViolations& v) const noexcept;
 
   PdgLimits limits_;
   PdgWeights weights_;
@@ -121,8 +137,17 @@ class PdgPlanner {
   double d_ = 0.0;
   double fc_ = 0.0;
   double fd_ = 0.0;
-  int evals_ = 0;
-  int max_evals_ = 0;     ///< Solves of the request in progress.
+  int evals_ = 0;          ///< Solves done for the request in progress.
+  int golden_evals_ = 0;   ///< Of which in the golden-section search.
+  int max_evals_ = 0;      ///< Golden-section solves of the request in progress.
+  Stage stage_ = Stage::kGolden;
+  double anchor_tf_ = 0.0;
+  int probes_ = 0;         ///< Upward probes allowed for this request.
+  int probe_index_ = 0;
+  double hi_cap_ = 0.0;    ///< Longest time of flight the mass allows.
+  bool below_cone_ = false;
+  double search_min_cost_ = 0.0;  ///< Least penalised cost of any converged solve.
+  double search_min_tf_ = 0.0;
   double tf_eval_ = 0.0;  ///< Time of flight being solved.
   bool eval_is_c_ = true;
   // Best solve so far.
@@ -131,9 +156,8 @@ class PdgPlanner {
   PdgTrajectory best_;     ///< Trajectory of the best solve.
   PdgTrajectory scratch_;  ///< Trajectory of the solve just finished.
   bool best_converged_ = false;
-  bool lossy_seen_ = false;  ///< A solve violated the true thrust bounds (not lossless).
-  double lossy_cost_ = 0.0;
-  PdgTrajectory lossy_;  ///< Least-cost lossy solve (only to classify an infeasible target).
+  double fallback_cost_ = 0.0;
+  PdgTrajectory fallback_;  ///< Least-cost invalid solve (only to say why nothing is valid).
   int iterations_ = 0;
   int units_ = 0;
   int last_units_ = 0;

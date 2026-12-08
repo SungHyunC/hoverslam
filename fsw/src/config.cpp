@@ -356,7 +356,42 @@ void read_fsw(Section& root, FswConfig& c) {
   dv.finish();
 }
 
+/// Cross-checks of [divert] against the rest of fsw.toml.
+std::optional<std::string> check_divert(const FswConfig& c) {
+  const DivertSettings& d = c.divert;
+  if (d.plan_throttle_min >= d.plan_throttle_max) {
+    return "divert.plan_throttle_min must be below divert.plan_throttle_max";
+  }
+  if (d.plan_max_tilt_rad >= d.tracker_max_tilt_rad) {
+    return "divert.plan_max_tilt_rad must be below divert.tracker_max_tilt_rad (the tracker "
+           "needs tilt margin above the plan)";
+  }
+  if (d.tracker_max_tilt_rad >= c.faults.max_tilt_rad) {
+    return "divert.tracker_max_tilt_rad must be below faults.max_tilt_rad (ATTITUDE_LIMIT)";
+  }
+  const double half_budget_us = 0.5 * c.executive.cycle_budget_s * 1e6;
+  const int max_units = static_cast<int>(half_budget_us / kPlannerUnitBoundUs);
+  if (d.units_per_cycle > max_units || d.first_plan_units_per_cycle > max_units) {
+    return "divert.units_per_cycle and divert.first_plan_units_per_cycle must be at most " +
+           std::to_string(max_units) + " (half the cycle budget at " +
+           std::to_string(static_cast<int>(kPlannerUnitBoundUs)) + " us per unit)";
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
+                                                     const VehicleConfig& vehicle) {
+  if (fsw.divert.plan_throttle_min < vehicle.throttle_min ||
+      fsw.divert.plan_throttle_max > vehicle.throttle_max) {
+    return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
+           "throttle range [" +
+           std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) +
+           "]";
+  }
+  return std::nullopt;
+}
 
 Vec3 VehicleConfig::inertia_at(double mass_kg) const noexcept {
   const double span = propellant_kg;
@@ -621,8 +656,8 @@ std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& o
   Section root(&table, "", error);
   read_fsw(root, c);
   root.finish();
-  if (!error.has_value() && c.divert.plan_throttle_min >= c.divert.plan_throttle_max) {
-    error = "divert.plan_throttle_min must be below divert.plan_throttle_max";
+  if (!error.has_value()) {
+    error = check_divert(c);
   }
   if (error.has_value()) {
     return prefixed(path, error);

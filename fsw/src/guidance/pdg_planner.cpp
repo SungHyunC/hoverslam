@@ -86,15 +86,35 @@ void PdgPlanner::start_request(const PdgInput& input, double t0_s, bool tf_ok) n
   t0_s_ = t0_s;
   input_ok_ = valid_pdg_input(limits_, input) && std::isfinite(t0_s) && tf_ok;
   evals_ = 0;
+  golden_evals_ = 0;
   iterations_ = 0;
   units_ = 0;
   best_cost_ = kInf;
   best_tf_ = 0.0;
-  lossy_seen_ = false;
-  lossy_cost_ = kInf;
+  fallback_cost_ = kInf;
+  search_min_cost_ = kInf;
+  search_min_tf_ = 0.0;
+  stage_ = Stage::kGolden;
+  anchor_tf_ = 0.0;
+  probes_ = 0;
+  probe_index_ = 0;
+  below_cone_ = false;
+  hi_cap_ = settings_.tf_max_s;
   phase_ = Phase::kStartSolve;
   if (!input_ok_ || input.mass_kg <= limits_.min_final_mass_kg) {
     // Invalid, or already at the reserve: nothing to solve.
+    phase_ = Phase::kFinish;
+    return;
+  }
+  const double alpha = 1.0 / (limits_.isp_s * limits_.g0_mps2);
+  hi_cap_ = std::min(settings_.tf_max_s,
+                     0.98 * (input.mass_kg - 1.0) / (alpha * limits_.thrust_max_n));
+  // A first plan (cone from the first node) must start inside the cone: climbing into it
+  // takes a long, high and expensive trajectory, so it is refused as a matter of policy.
+  if (input.glide_slope_from_s <= 0.0 &&
+      glide_slope_deficit_m(limits_, input.position_m, input.target_position_m) >
+          settings_.glide_slope_tol_m) {
+    below_cone_ = true;
     phase_ = Phase::kFinish;
   }
 }
@@ -109,6 +129,7 @@ void PdgPlanner::request(const PdgInput& input, double t0_s, double fixed_tf_s) 
   a_ = element(br, 0);
   b_ = element(br, 1);
   max_evals_ = settings_.golden_evaluations;
+  probes_ = std::max(settings_.upward_probes, 0);
   fixed_ = false;
   c_ = b_ - (kPhi * (b_ - a_));
   d_ = a_ + (kPhi * (b_ - a_));
@@ -117,11 +138,14 @@ void PdgPlanner::request(const PdgInput& input, double t0_s, double fixed_tf_s) 
 }
 
 void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
-                                int evaluations) noexcept {
+                                int evaluations, double anchor_tf_s) noexcept {
   const bool tf_ok =
-      std::isfinite(tf_lo_s) && std::isfinite(tf_hi_s) && tf_lo_s > 0.0 && tf_hi_s >= tf_lo_s;
+      std::isfinite(tf_lo_s) && std::isfinite(tf_hi_s) && tf_lo_s > 0.0 && tf_hi_s >= tf_lo_s &&
+      std::isfinite(anchor_tf_s) && anchor_tf_s >= 0.0;
   start_request(input, t0_s, tf_ok);
-  max_evals_ = std::clamp(evaluations, 1, settings_.golden_evaluations);
+  const int total = std::clamp(evaluations, 1, settings_.golden_evaluations);
+  const bool anchored = anchor_tf_s > 0.0 && total >= 2;
+  max_evals_ = anchored ? total - 1 : total;
   fixed_ = max_evals_ == 1 || !(tf_hi_s > tf_lo_s);
   a_ = tf_lo_s;
   b_ = tf_hi_s;
@@ -129,6 +153,11 @@ void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo
   d_ = a_ + (kPhi * (b_ - a_));
   tf_eval_ = fixed_ ? tf_lo_s : c_;
   eval_is_c_ = true;
+  if (anchored) {
+    stage_ = Stage::kAnchor;
+    anchor_tf_ = anchor_tf_s;
+    tf_eval_ = anchor_tf_s;
+  }
 }
 
 bool PdgPlanner::step(int max_units) noexcept {
@@ -172,6 +201,53 @@ void PdgPlanner::begin_solve(double tf_s) noexcept {
   phase_ = Phase::kIterating;
 }
 
+std::uint8_t PdgPlanner::classify(const PdgTrajectory& t, PdgViolations& v) const noexcept {
+  bool finite = std::isfinite(t.tf_s) && std::isfinite(t.propellant_kg);
+  for (std::size_t k = 0; k <= kPdgIntervals; ++k) {
+    finite = finite && is_finite(element(t.position_m, k)) &&
+             is_finite(element(t.velocity_mps, k)) && std::isfinite(element(t.mass_kg, k));
+  }
+  for (const Vec3& u : t.thrust_accel_mps2) {
+    finite = finite && is_finite(u);
+  }
+  if (!finite) {
+    v = PdgViolations{};
+    return kPdgSolverFailure;
+  }
+  std::uint8_t reasons = kPdgOk;
+  if (t.terminal_position_slack_m > settings_.terminal_position_tol_m ||
+      t.terminal_velocity_slack_mps > settings_.terminal_velocity_tol_mps) {
+    reasons |= kPdgUnreachable;
+  }
+  if (t.glide_slope_slack_m > settings_.glide_slope_tol_m) {
+    reasons |= kPdgGlideSlope;
+  }
+  if (t.ceiling_slack_m > settings_.glide_slope_tol_m) {
+    reasons |= kPdgCeiling;
+  }
+  if (t.final_mass_slack > std::log1p(settings_.final_mass_tol_kg / limits_.min_final_mass_kg)) {
+    reasons |= kPdgPropellant;
+  }
+  v = check_pdg_trajectory(limits_, input_, t);
+  // Lossless convexification makes ||u|| = sigma at the optimum, which keeps the thrust
+  // inside its true bounds. Near infeasibility (active state constraints, elastic slacks, the
+  // rate limit) the relaxation can leave ||u|| < sigma and the thrust below its minimum: such
+  // a lossy solve is not a valid plan.
+  const double thrust_tol = settings_.thrust_tol_fraction * limits_.thrust_max_n;
+  const bool ok = v.thrust_low_n <= thrust_tol && v.thrust_high_n <= thrust_tol &&
+                  v.tilt_rad <= settings_.tilt_tol_rad &&
+                  v.lateral_jerk_mps3 <= (1e-3 * limits_.max_lateral_jerk_mps3) + 1e-6 &&
+                  v.glide_slope_m <= 2.0 * settings_.glide_slope_tol_m &&
+                  v.ceiling_m <= 2.0 * settings_.glide_slope_tol_m &&
+                  v.terminal_position_m <= 2.0 * settings_.terminal_position_tol_m &&
+                  v.terminal_velocity_mps <= 2.0 * settings_.terminal_velocity_tol_mps &&
+                  v.final_mass_kg <= settings_.final_mass_tol_kg;
+  if (!ok) {
+    reasons |= kPdgConstraintCheck;
+  }
+  return reasons;
+}
+
 void PdgPlanner::finish_solve() noexcept {
   const SocpStatus st = solver_.status();
   double cost = kInf;
@@ -188,49 +264,91 @@ void PdgPlanner::finish_solve() noexcept {
   }
   if (std::isfinite(cost)) {
     extract_pdg_trajectory(limits_, input_, tf_eval_, solver_.x(), cost, scratch_);
-    // Lossless convexification makes ||u|| = sigma at the optimum, which keeps the thrust
-    // inside its true bounds. Near infeasibility (active state constraints, elastic slacks)
-    // the relaxation can leave ||u|| < sigma and the thrust below its minimum: such a solve
-    // is not a valid plan and is not used.
-    const PdgViolations v = check_pdg_trajectory(limits_, input_, scratch_);
-    const double tol = settings_.thrust_tol_fraction * limits_.thrust_max_n;
-    if (v.thrust_low_n > tol || v.thrust_high_n > tol) {
-      // Kept apart, only to say why the problem is infeasible if no solve is lossless.
-      if (cost < lossy_cost_) {
-        lossy_cost_ = cost;
-        lossy_ = scratch_;
-      }
-      lossy_seen_ = true;
+    PdgViolations v;
+    const std::uint8_t reasons = classify(scratch_, v);
+    if (reasons == kPdgSolverFailure) {
       cost = kInf;
+    } else if (reasons == kPdgOk) {
+      if (cost < best_cost_) {
+        best_cost_ = cost;
+        best_tf_ = tf_eval_;
+        best_converged_ = st == SocpStatus::kOptimal;
+        best_ = scratch_;
+      }
+    } else if (cost < fallback_cost_) {
+      // Kept apart, only to say why the problem is infeasible if no solve is valid.
+      fallback_cost_ = cost;
+      fallback_ = scratch_;
     }
-  } else {
-    cost = kInf;
+    if (cost < search_min_cost_) {
+      search_min_cost_ = cost;
+      search_min_tf_ = tf_eval_;
+    }
   }
-  if (cost < best_cost_) {
-    best_cost_ = cost;
-    best_tf_ = tf_eval_;
-    best_converged_ = st == SocpStatus::kOptimal;
-    best_ = scratch_;
-  }
-
   ++evals_;
-  if (fixed_ || evals_ >= max_evals_) {
+
+  switch (stage_) {
+    case Stage::kAnchor:
+      // The anchor is a candidate only; the search starts now.
+      stage_ = Stage::kGolden;
+      tf_eval_ = fixed_ ? a_ : c_;
+      eval_is_c_ = true;
+      phase_ = Phase::kStartSolve;
+      return;
+    case Stage::kGolden:
+      after_golden(cost);
+      return;
+    case Stage::kProbe:
+      if (std::isfinite(best_cost_) || !next_probe()) {
+        phase_ = Phase::kFinish;
+      }
+      return;
+  }
+}
+
+void PdgPlanner::after_golden(double cost) noexcept {
+  // The search follows the penalised cost of every converged solve, valid or not: an
+  // infinite cost for lossy solves would make the search walk away from the valid ones.
+  ++golden_evals_;
+  if (!fixed_ && golden_evals_ < max_evals_) {
+    if (golden_evals_ == 1) {
+      fc_ = cost;
+      tf_eval_ = d_;
+      eval_is_c_ = false;
+      phase_ = Phase::kStartSolve;
+      return;
+    }
+    if (eval_is_c_) {
+      fc_ = cost;
+    } else {
+      fd_ = cost;
+    }
+    next_evaluation();
+    return;
+  }
+  if (std::isfinite(best_cost_) || !next_probe()) {
     phase_ = Phase::kFinish;
-    return;
   }
-  if (evals_ == 1) {
-    fc_ = cost;
-    tf_eval_ = d_;
-    eval_is_c_ = false;
-    phase_ = Phase::kStartSolve;
-    return;
+}
+
+bool PdgPlanner::next_probe() noexcept {
+  // Upward from the cheapest converged solve: the valid plans lie above the lossy band.
+  constexpr std::array<double, 5> kProbeOffsetsS{0.25, 0.5, 1.0, 2.0, 4.0};
+  if (!std::isfinite(search_min_cost_)) {
+    return false;
   }
-  if (eval_is_c_) {
-    fc_ = cost;
-  } else {
-    fd_ = cost;
+  const int count = std::min(probes_, static_cast<int>(kProbeOffsetsS.size()));
+  while (probe_index_ < count) {
+    const double tf = search_min_tf_ +
+                      element(kProbeOffsetsS, static_cast<std::size_t>(probe_index_++));
+    if (tf <= hi_cap_) {
+      stage_ = Stage::kProbe;
+      tf_eval_ = tf;
+      phase_ = Phase::kStartSolve;
+      return true;
+    }
   }
-  next_evaluation();
+  return false;
 }
 
 void PdgPlanner::next_evaluation() noexcept {
@@ -272,57 +390,27 @@ void PdgPlanner::complete() noexcept {
     p.reasons = kPdgPropellant;
     return;
   }
-  if (!std::isfinite(best_cost_) && !lossy_seen_) {
+  if (below_cone_) {
+    p.reasons = kPdgGlideSlope;
+    return;
+  }
+  const bool valid = std::isfinite(best_cost_);
+  if (!valid && !std::isfinite(fallback_cost_)) {
     p.reasons = kPdgSolverFailure;
     return;
   }
-  // Without a lossless solve, the least-cost lossy one still tells, through its slacks, which
-  // constraint the target breaks; the plan is never usable.
-  const bool lossless = std::isfinite(best_cost_);
-  p.trajectory = lossless ? best_ : lossy_;
-  const PdgTrajectory& t = p.trajectory;
-  std::uint8_t reasons = lossless ? kPdgOk : kPdgConstraintCheck;
-  if (t.terminal_position_slack_m > settings_.terminal_position_tol_m ||
-      t.terminal_velocity_slack_mps > settings_.terminal_velocity_tol_mps) {
-    reasons |= kPdgUnreachable;
+  // Without a valid solve, the least-cost invalid one still tells, through its slacks and
+  // violations, which constraint the target breaks; the plan is never usable.
+  p.trajectory = valid ? best_ : fallback_;
+  p.reasons = classify(p.trajectory, p.violations);
+  if (!valid && p.reasons == kPdgOk) {
+    p.reasons = kPdgConstraintCheck;  // cannot happen; keeps an invalid plan unusable
   }
-  if (t.glide_slope_slack_m > settings_.glide_slope_tol_m) {
-    reasons |= kPdgGlideSlope;
-  }
-  if (t.final_mass_slack > std::log1p(settings_.final_mass_tol_kg / limits_.min_final_mass_kg)) {
-    reasons |= kPdgPropellant;
-  }
-  bool finite = std::isfinite(t.tf_s) && std::isfinite(t.propellant_kg);
-  for (std::size_t k = 0; k <= kPdgIntervals; ++k) {
-    finite = finite && is_finite(element(t.position_m, k)) &&
-             is_finite(element(t.velocity_mps, k)) && std::isfinite(element(t.mass_kg, k));
-  }
-  for (const Vec3& u : t.thrust_accel_mps2) {
-    finite = finite && is_finite(u);
-  }
-  if (!finite) {
+  if (p.reasons == kPdgSolverFailure) {
     p.trajectory = PdgTrajectory{};
-    p.reasons = kPdgSolverFailure;
-    return;
   }
-  p.violations = check_pdg_trajectory(limits_, input_, t);
-  const PdgViolations& v = p.violations;
-  if (reasons == 0) {
-    const double thrust_tol = settings_.thrust_tol_fraction * limits_.thrust_max_n;
-    const bool ok = v.thrust_low_n <= thrust_tol && v.thrust_high_n <= thrust_tol &&
-                    v.tilt_rad <= settings_.tilt_tol_rad &&
-                    v.lateral_jerk_mps3 <= (1e-3 * limits_.max_lateral_jerk_mps3) + 1e-6 &&
-                    v.glide_slope_m <= 2.0 * settings_.glide_slope_tol_m &&
-                    v.terminal_position_m <= 2.0 * settings_.terminal_position_tol_m &&
-                    v.terminal_velocity_mps <= 2.0 * settings_.terminal_velocity_tol_mps &&
-                    v.final_mass_kg <= settings_.final_mass_tol_kg;
-    if (!ok) {
-      reasons |= kPdgConstraintCheck;
-    }
-  }
-  p.reasons = reasons;
-  p.feasible = reasons == 0;
-  p.converged = lossless && best_converged_;
+  p.feasible = p.reasons == kPdgOk;
+  p.converged = p.feasible && best_converged_;
 }
 
 }  // namespace hoverslam::guidance

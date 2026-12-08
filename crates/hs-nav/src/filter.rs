@@ -567,7 +567,10 @@ pub struct NavFilter {
     // Divergence detection and recovery (section 7.4).
     invalid: bool,
     confirm: Option<u32>,
+    /// Consecutive GNSS position rejections.
     reject_run: u32,
+    /// Consecutive altimeter rejections while valid.
+    alt_reject_run: u32,
     /// The record of the newest frame (section 10.2).
     record: NavRecord,
 }
@@ -614,6 +617,7 @@ impl NavFilter {
             invalid: false,
             confirm: None,
             reject_run: 0,
+            alt_reject_run: 0,
             record: NavRecord::default(),
         })
     }
@@ -689,8 +693,7 @@ impl NavFilter {
             }
             // 7. IMU hold.
             if self.imu_hold >= self.params.max_imu_hold_frames {
-                self.invalid = true;
-                self.confirm = None;
+                self.invalidate();
             }
             // 8. Status, in integer microseconds (section 7.3).
             let outage_us = frame.met_us.saturating_sub(self.last_pos_time_us);
@@ -866,17 +869,29 @@ impl NavFilter {
         }
     }
 
+    /// The filter becomes invalid and waits for a GNSS reset (section 7.4).
+    fn invalidate(&mut self) {
+        self.invalid = true;
+        self.confirm = None;
+        self.alt_reject_run = 0;
+    }
+
+    /// A GNSS reset from `e` needs a usable IMU sample at `e` and at every
+    /// newer epoch, the ones left in the buffer (section 7.4).
+    fn can_reset(&self, e: &Epoch) -> bool {
+        !e.held && !self.buffer.any_held()
+    }
+
     /// GNSS fusion with recovery (section 7.4).
     fn fuse_gnss(&mut self, e: &Epoch, fix: &Gnss) {
-        let p = &self.params;
         if self.invalid && self.confirm.is_none() {
-            // Waiting for a reset: it needs a usable IMU sample at `e` and at
-            // every newer epoch; otherwise the fix is used up, not counted.
-            if !e.held && !self.buffer.any_held() {
+            // Waiting for a reset; otherwise the fix is used up, not counted.
+            if self.can_reset(e) {
                 self.gnss_reset(e, fix);
             }
             return;
         }
+        let p = &self.params;
         let (h, hm) = h_gnss_position(p, &self.x);
         let s = p.gnss_position_sigma_m;
         let r = [s[0] * s[0], s[1] * s[1], s[2] * s[2]];
@@ -907,7 +922,11 @@ impl NavFilter {
                 return;
             }
             if self.reject_run >= reject_limit {
-                self.gnss_reset(e, fix);
+                if self.can_reset(e) {
+                    self.gnss_reset(e, fix);
+                } else {
+                    self.invalidate(); // a held IMU: the next usable fix resets
+                }
                 return;
             }
         }
@@ -959,21 +978,36 @@ impl NavFilter {
         self.invalid = true;
         self.confirm = Some(0);
         self.reject_run = 0;
+        self.alt_reject_run = 0;
     }
 
-    /// The altimeter update (section 5.3), or its skip.
+    /// The altimeter update (section 5.3) with recovery (section 7.4), or
+    /// its skip. A predicted range `h <= 0` is not a skip: the gate decides.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN tilt cosine is skipped too
     fn fuse_altimeter(&mut self, range: f64) {
         let p = &self.params;
         let (h, hm, c) = h_altimeter(p, &self.x);
-        if !(c >= self.cos_max_tilt && h > 0.0) {
-            return; // too tilted, or the predicted range is not positive: skipped
+        if !(c >= self.cos_max_tilt) {
+            return; // too tilted: skipped
         }
         let r = [p.altimeter_sigma_m * p.altimeter_sigma_m];
         let gate = p.altimeter_chi2;
+        let limit = p.altimeter_reject_limit;
         if update(&mut self.x, &mut self.cov, &[range], &[h], &hm, &r, gate) {
             self.bump(count::ALTIMETER_ACCEPTED);
+            self.alt_reject_run = 0;
         } else {
             self.bump(count::ALTIMETER_REJECTED);
+            if self.confirm.is_some() {
+                // The altimeter refuses the reset: invalid stays true, the
+                // next usable fix resets.
+                self.confirm = None;
+            } else if !self.invalid {
+                self.alt_reject_run = self.alt_reject_run.saturating_add(1);
+                if self.alt_reject_run >= limit {
+                    self.invalidate(); // no reset: the next fix decides
+                }
+            }
         }
     }
 

@@ -768,11 +768,12 @@ and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
 
 Before initialization the state and covariance are all zero (section 10.2) and
 compare exactly. Equal values always agree (infinities included); a NaN never
-agrees with anything, another NaN included. A different `nav_status`, `fused_met_us` or count is a
-failure regardless of the numbers: it means a decision differed. Test data
-MUST NOT sit on a decision boundary: every gate `d²`, tilt, range, height,
-speed and stationarity test of the reference vector is at least 1e−6
-(relative) from its limit, which `make_reference_vector.py` checks.
+agrees with anything, another NaN included. A different `nav_status`,
+`fused_met_us` or count is a failure regardless of the numbers: it means a
+decision differed. Test data MUST NOT sit on a decision boundary: every gate
+`d²`, tilt, range, height, speed and stationarity test of the reference vector
+is at least 1e−6 (relative) from its limit, which `make_reference_vector.py`
+checks.
 
 ## 9. Configuration
 

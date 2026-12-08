@@ -89,10 +89,10 @@ mod tests {
         let b = exp(&[0.2, -0.1, 0.4]);
         let ra = rot(&a);
         let rrt = matmul(&ra, &transpose(&ra));
-        for i in 0..3 {
-            for j in 0..3 {
+        for (i, row) in rrt.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
                 let e = if i == j { 1.0 } else { 0.0 };
-                assert!((rrt[i][j] - e).abs() < 1e-15);
+                assert!((v - e).abs() < 1e-15);
             }
         }
         let rab = rot(&mul(&a, &b));

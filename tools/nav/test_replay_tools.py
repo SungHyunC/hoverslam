@@ -19,20 +19,16 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import crosscheck  # noqa: E402
+import hs_nav_ref as ref  # noqa: E402
 import navfiles  # noqa: E402
 import replay_ref  # noqa: E402
 import vector_log  # noqa: E402
 
 ROOT = HERE.parent.parent
-CONFIG = ROOT / "config"
 
 
 def load_vector() -> dict:
     return json.loads(vector_log.VECTOR.read_text(encoding="utf-8"))
-
-
-def load_config() -> replay_ref.Config:
-    return replay_ref.load_config(CONFIG / "vehicle.toml", CONFIG / "site.toml", CONFIG / "nav.toml")
 
 
 def with_crc(pkt: bytearray) -> bytearray:
@@ -138,7 +134,12 @@ class ReplayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.vector = load_vector()
         cls.log = vector_log.vector_sensor_log(cls.vector)
-        cls.config = load_config()
+        # The vector's params, not the repository's files (docs/nav.md section 11.1).
+        hashes = cls.vector["config_hashes"]
+        cls.config = replay_ref.Config(
+            ref.Params.from_dict(cls.vector["params"]),
+            *(int(hashes[k], 16) for k in ("vehicle", "site", "nav")),
+        )
 
     def test_the_vector_log_holds_the_vector_frames(self):
         header, frames = navfiles.read_sensor_log(self.log)

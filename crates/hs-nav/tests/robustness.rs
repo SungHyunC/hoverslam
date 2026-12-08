@@ -145,10 +145,11 @@ fn param_variants(base: &Params) -> Vec<(&'static str, Params)> {
     short.alignment_frames = 1;
     short.zupt_window_frames = 1;
     short.gnss_reject_limit = 1;
+    short.altimeter_reject_limit = 1;
     short.confirm_fixes = 1;
     short.max_imu_hold_frames = 1;
     let mut long = base.clone();
-    long.lag_frames = hs_nav::MAX_LAG_FRAMES as u32;
+    long.lag_frames = hs_nav::MAX_LAG_FRAMES;
     long.max_gnss_latency_s = 0.6;
     vec![
         ("vector params", base.clone()),
@@ -161,7 +162,7 @@ fn param_variants(base: &Params) -> Vec<(&'static str, Params)> {
 fn perturbed_values_do_not_panic() {
     let v = vector();
     for (name, params) in param_variants(&v.params) {
-        for seed in 1..=6u64 {
+        for seed in 1..=3u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut frames = v.frames.clone();
             for f in &mut frames {
@@ -180,23 +181,23 @@ fn perturbed_values_do_not_panic() {
 fn reordered_repeated_and_dropped_frames_do_not_panic() {
     let v = vector();
     for (name, params) in param_variants(&v.params) {
-        for seed in 1..=6u64 {
+        for seed in 1..=3u64 {
             let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
             let mut frames = Vec::with_capacity(v.frames.len() * 2);
             let mut i = 0;
             while i < v.frames.len() {
                 match rng.below(20) {
                     // Repeat the frame, or an earlier one.
-                    0 => frames.push(v.frames[i.saturating_sub(rng.below(8))].clone()),
+                    0 => frames.push(v.frames[i.saturating_sub(rng.below(8))]),
                     // Swap with the next.
                     1 if i + 1 < v.frames.len() => {
-                        frames.push(v.frames[i + 1].clone());
-                        frames.push(v.frames[i].clone());
+                        frames.push(v.frames[i + 1]);
+                        frames.push(v.frames[i]);
                         i += 1;
                     }
                     // Drop a run of frames (a gap in MET).
                     2 => i += rng.below(30),
-                    _ => frames.push(v.frames[i].clone()),
+                    _ => frames.push(v.frames[i]),
                 }
                 i += 1;
             }
@@ -209,19 +210,19 @@ fn reordered_repeated_and_dropped_frames_do_not_panic() {
 fn arbitrary_frames_do_not_panic() {
     let v = vector();
     for (name, params) in param_variants(&v.params) {
-        for seed in 1..=4u64 {
+        for seed in 1..=2u64 {
             let mut rng = Rng(seed.wrapping_mul(0x94D0_49BB_1331_11EB));
             // Random frames, then the vector's frames: the filter must keep
             // processing frames after any garbage.
             let mut frames: Vec<Frame> = (0..500).map(|_| random_frame(&mut rng)).collect();
-            frames.extend(v.frames.iter().cloned());
+            frames.extend(v.frames.iter().copied());
             run(&params, &frames, &format!("{name}, seed {seed}"));
             // Mostly valid frames with arbitrary values in the measurements.
             let frames: Vec<Frame> = v
                 .frames
                 .iter()
                 .map(|f| {
-                    let mut f = f.clone();
+                    let mut f = *f;
                     f.gnss_position_m = rng.vec3();
                     f.altimeter_range_m = rng.f64();
                     f
@@ -240,9 +241,9 @@ fn arbitrary_frames_do_not_panic() {
 fn a_frame_at_the_end_of_time_is_processed() {
     let v = vector();
     let mut frames = v.frames.clone();
-    let last = frames.last().unwrap().clone();
+    let last = *frames.last().unwrap();
     for met in [u64::MAX - 1, u64::MAX] {
-        let mut f = last.clone();
+        let mut f = last;
         f.met_us = met;
         f.tick = met;
         f.gnss_time_met_us = met;

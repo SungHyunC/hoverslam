@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use hs_msgs::NavStatus;
 use hs_nav::compare::{Comparison, Tolerance, STATE_NAMES};
 use hs_nav::{count, Frame, NavFilter, Params};
 use hs_sensorlog::{NavRecord, COVARIANCE_ENTRIES, NAV_COUNTS};
@@ -96,7 +97,7 @@ fn rust_filter_agrees_with_the_reference_vector_at_every_frame() {
             cmp.differing_frames, cmp.frames
         );
     }
-    assert_eq!(cmp.frames, 679);
+    assert_eq!(cmp.frames, v.expected.len());
 }
 
 #[test]
@@ -106,15 +107,34 @@ fn the_vector_exercises_what_section_11_1_lists() {
     let v = vector();
     let mut nav = NavFilter::new(v.params).unwrap();
     let mut statuses = [false; 5];
+    // Section 7.4: entering INVALID without a reset (IMU hold, a reset
+    // deferred by a held IMU, the altimeter rule), and resets that are not
+    // confirmed (INVALID from one reset to the next).
+    let invalid = NavStatus::Invalid as u8;
+    let mut invalid_without_reset = 0;
+    let mut unconfirmed_resets = 0;
+    let mut since_reset = false;
+    let mut prev = NavRecord::default();
     for frame in &v.frames {
         let r = nav.step(frame);
         statuses[usize::from(r.nav_status)] = true;
+        let reset = r.counts[count::NAV_RESETS] > prev.counts[count::NAV_RESETS];
+        if r.nav_status == invalid && prev.nav_status != invalid && !reset {
+            invalid_without_reset += 1;
+        }
+        if reset {
+            unconfirmed_resets += u32::from(since_reset);
+            since_reset = true;
+        } else if r.nav_status != invalid {
+            since_reset = false;
+        }
+        prev = r.clone();
     }
     assert_eq!(statuses, [true; 5], "every NavStatus occurs");
+    assert!(invalid_without_reset >= 3, "{invalid_without_reset}");
+    assert!(unconfirmed_resets > 0);
     let counts = nav.counts();
     assert_eq!(counts, &v.expected.last().unwrap().counts);
-    assert_eq!(counts[count::NAV_RESETS], 2);
-    assert!(counts[count::ZUPT_REJECTED] > 0);
-    assert_eq!(counts[count::GNSS_LATE], 4);
-    assert_eq!(counts[count::ALTIMETER_LATE], 2);
+    // The final counts of section 11.1.
+    assert_eq!(counts, &[45, 16, 56, 2, 602, 134, 4, 2, 19, 51, 16]);
 }

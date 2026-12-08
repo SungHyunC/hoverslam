@@ -19,6 +19,9 @@ cargo run --release -p hs-sim -- --scenario sim/scenarios/hover.toml --seed 1 --
 hs-fsw --sequence config/sequences/hover_demo.toml &
 cargo run --release -p hs-sim -- --scenario sim/scenarios/hover.toml --realtime
 
+# Stage-2 precision landing (divert from the launch pad to TP-1), built-in controller:
+cargo run --release -p hs-sim -- --scenario sim/scenarios/precision_landing.toml --seed 1 --standalone
+
 # CI / Monte Carlo style: lockstep as fast as possible, own port base per run:
 cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
 ```
@@ -60,20 +63,29 @@ still exits 0; `summary.json` carries the verdict.
   summary reports the latest one and the count), time in HOVER, propellant
   used and left, clamped-command counts, lockstep link
   statistics and fsw's shutdown report (lockstep runs), the dispersion draw
-  (`dispersions`, `null` when off), and pass/fail flags.
+  (`dispersions`, `null` when off), the precision-landing score against the
+  target pad (`landing`: miss distance from the pad center, touchdown speeds
+  and tilt, propellant left, the limits and per-limit flags;
+  [docs/sim/models.md](../docs/sim/models.md#precision-landing-score)), and
+  pass/fail flags.
   Hover statistics use the mode fsw reports in `ActuatorCommand.mode`. When
   the mission has a hover, `hover_ok` requires HOVER to cover the commanded
   hover duration (after the settling transient, within one fsw cycle) as well
-  as the error limit, so a flight software that skips or cuts the hover fails.
+  as the error limit, so a flight software that skips or cuts the hover fails
+  (with a `LAND_AT` in the mission, which ends the hover, only the error
+  counts). `precision_landing_ok` is the `landing` score's verdict when the
+  scenario has `[pass.landing]`, and true otherwise.
 
 ### Scenarios
 
 A scenario holds everything about a run that is not the vehicle: mission
 profile (`[mission]`: ARM and LAUNCH times, target altitude, hover duration,
-matching `config/sequences/hover_demo.toml`), initial state, wind, sensor
+matching `config/sequences/hover_demo.toml`; for stage 2 the target pad and
+the `LAND_AT` time, matching the sequence file fsw flies), initial state, wind, sensor
 parameters beyond the vehicle file (bias random walk, GNSS latency, resolver
 noise, global noise scale), contact model, limits, output rates, pass criteria,
-standalone controller, lockstep transport delay, continuous turbulence
+precision-landing limits (`[pass.landing]`), standalone controller, lockstep
+transport delay, continuous turbulence
 (`[wind.turbulence]`) and per-seed dispersions (`[dispersions]`). Only
 `[scenario]` is required; every other key has a default, and unknown keys are
 errors.
@@ -82,6 +94,18 @@ errors.
 |---|---|
 | [`scenarios/hover.toml`](scenarios/hover.toml) | Stage-1 hover demo; states every stage-1 key with its unit. Turbulence and dispersions off, so its numbers (and the `sil-hover` CI job) stay as they were. |
 | [`scenarios/hover_dispersed.toml`](scenarios/hover_dispersed.toml) | The same mission in light Dryden turbulence with every dispersion on; states the turbulence and dispersion keys. |
+| [`scenarios/precision_landing.toml`](scenarios/precision_landing.toml) | Stage 2: launch from LP-1, climb to 20 m, `LAND_AT 2` at T+14 s, divert to TP-1 (`config/site.toml`, 50 m away) and land on it, with the wind, turbulence and dispersions of `hover_dispersed.toml`; scored with `[pass.landing]` (miss distance ≤ 1.0 m, the `vehicle.toml` touchdown limits, ≥ 20 kg propellant left). fsw flies it with [`config/sequences/precision_landing.toml`](../config/sequences/precision_landing.toml). |
+
+Pads come from the site file (`--site`, default `config/site.toml`):
+`[mission] target_pad_id` names one (0 is the launch pad) and the scenario is
+rejected if the pad does not exist. Touchdown position, `landing_position_ok`
+and the `landing` score are measured from that pad's center; the flight
+volume limits stay centered on the launch pad.
+
+Until fsw implements the divert it nacks `LAND_AT` with `NOT_IMPLEMENTED`,
+hovers for the full `hover_duration_s` and lands back on LP-1, so a
+`precision_landing` run with fsw ends with a 50 m miss and fails; the
+standalone built-in controller flies the divert.
 
 Turbulence (Dryden, MIL-F-8785C / MIL-HDBK-1797 low-altitude form) and the
 dispersions (distributions, bounds, where each acts, seeding) are specified in
@@ -145,7 +169,7 @@ dispersions (distributions, bounds, where each acts, seeding) are specified in
 
 ## Tests
 
-`cargo test -p hs-sim` (part of `scripts/rust.sh` and CI): 98 tests, about 5 s
+`cargo test -p hs-sim` (part of `scripts/rust.sh` and CI): 111 tests, about 6 s
 in a debug build.
 
 | Suite | What it checks |
@@ -155,9 +179,10 @@ in a debug build.
 | `tests/sensors.rs` | IMU white noise equals `N/√T` (2 %); turn-on bias spread equals the bias instability; bias random walk grows as `√t`; GNSS noise per axis, 10 Hz rate and 50 ms latency; altimeter noise, slant geometry, max range and invalid geometry; 1 g on the pad; noise scale 0 gives perfect sensors; chamber-pressure noise; seeding. |
 | `tests/runs.rs` | Standalone hover scenario passes; same seed gives a byte-identical truth log and a different seed does not; scripted open-loop profile; eight further seeds land safely; a soft first contact followed by a hop that lands at 3.4 m/s fails the run; a flight computer that skips HOVER or reports it for only 5 of 10 s fails `hover_ok`, the full hover passes. |
 | `tests/lockstep.rs` | Against a mock fsw on loopback UDP: one command per frame with per-APID sequence counts; lockstep run bit-identical to the same commands standalone; real-time pacing (1 s sim takes at least 1 s wall) gives the same trajectory as afap; a lost frame is retransmitted byte-identically; wrong-tick and garbage datagrams are dropped and counted; a silent fsw times out after 5 retransmissions (`FSW_TIMEOUT`, exit 4); `SimHello` repeats until acked; a refused handshake is a mismatch; no fsw is a handshake timeout; a stop flag (Ctrl-C) ends the handshake within one hello interval; a port base whose ICD ports overflow is an error. |
-| `tests/cli.rs` | The binary: outputs, and exit codes 0, 2, 3 and 6; `--port-base` above 65355 (or 0) is a usage error; SIGINT during the handshake exits 0 within 3 s. |
+| `tests/cli.rs` | The binary: outputs, and exit codes 0, 2, 3 and 6; every bundled scenario passes its checks against the site and nav files and flies standalone, the precision landing scored against TP-1; `--port-base` above 65355 (or 0) is a usage error; SIGINT during the handshake exits 0 within 3 s. |
 | `tests/golden.rs` | Seed 1 of the hover scenario against pinned values: final tick, touchdown speed and position, propellant used, hover RMS (1e-9 relative), and the FNV-1a hash of `truth.csv` on x86_64 Linux. Update the pins deliberately, in the commit that changes the model. |
 | `tests/dispersions.rs` | Mass draws set the initial mass; thrust bias scales thrust and mass flow exactly; +x misalignment rolls about −x and +x lateral CoM offset pitches about +y (the resolver still reads 0); GNSS, altimeter, chamber-pressure and resolver biases appear in the frame and nowhere else; the hover scenario keeps turbulence and dispersions off; the dispersed hover passes seeds 1 to 4, records its draw and is reproducible; turbulence changes the wind but not the draw. |
+| `tests/landing.rs` | The target pad comes from the site file (and moves with it); unknown pads, a `LAND_AT` without a pad or before launch, and bad `[pass.landing]` limits are rejected; the built-in divert lands seeds 1 to 3 on TP-1 within 0.3 m through DIVERT (at `land_at_met_s`) and TERMINAL_DESCENT, scored against the TP-1 center with the vehicle's limits as defaults; a tight miss limit fails only `precision_landing_ok`; without `[pass.landing]` the hover is scored against LP-1 but the verdict is unchanged. |
 | unit tests | quaternion algebra, RNG reference vector and moments, wind gust statistics, Dryden scale lengths and intensities, Dryden variance and autocorrelation per axis, dispersion distributions, bounds, stream independence and the vehicle copy, engine ignition, lag, clamping, rate limit and flameout, config and scenario validation. |
 
 `cargo run --release -p hs-sim --example mock_fsw -- <port_base>` starts a
@@ -217,6 +242,21 @@ The larger landing distance comes from the CoM offset and thrust
 misalignment, which the built-in controller (no lateral integrator) does not
 trim out.
 
+**Precision-landing scenario** (`precision_landing.toml`: divert from LP-1
+to TP-1, 50 m, in the same turbulence and dispersions; built-in controller;
+100 seeds):
+
+| Metric | min / median / max over seeds 1 to 100 |
+|---|---|
+| Pass (`[pass.landing]` included) | 100 of 100 |
+| Miss distance from the TP-1 center | 0.009 / 0.047 / 0.106 m |
+| Touchdown vertical speed | 0.587 / 0.592 / 0.601 m/s |
+| Touchdown lateral speed | 0.004 / 0.017 / 0.038 m/s |
+| Touchdown tilt | 0.05 / 0.26 / 0.71 deg |
+| Largest airborne tilt (divert) | 6.5 / 7.1 / 7.9 deg |
+| Propellant left | 195.4 / 211.0 / 220.9 kg |
+| Touchdown time | 44.5 / 45.3 / 48.8 s |
+
 These numbers describe the built-in truth-feedback controller, which exists
 to exercise the simulator; flight performance with the real GNC is reported by
 the integration runs with `hs-fsw`.
@@ -257,6 +297,6 @@ for lockstep runs, link statistics and fsw's report.)
 * The legs are point contacts on a flat pad; no terrain.
 * No wind shear (the steady wind is the same at every height) and no
   turbulence-induced moments (the wind acts at the CoM).
-* Stage 2 adds the target pad and its scoring; stage 3 Monte Carlo uses the
-  per-seed dispersions, and fault injection goes into the sensor and engine
+* Every pad is on the ground plane z = 0 (the altimeter ranges to that
+  plane). Stage 3 Monte Carlo uses the per-seed dispersions, and fault injection goes into the sensor and engine
   models.

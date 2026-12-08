@@ -320,7 +320,7 @@ impl Simulation {
             omega: s.omega,
             tilt: s.q.tilt(),
             altitude: base.z,
-            base_offset: base.horizontal_norm(),
+            base_xy: [base.x, base.y],
             nose_z: nose.z,
             loads: self.loads,
             throttle: self.engine.throttle,

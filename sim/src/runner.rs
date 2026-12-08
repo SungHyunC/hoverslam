@@ -289,6 +289,118 @@ pub fn run(
     }
 }
 
+/// Limits of the precision-landing score, `[pass.landing]` with the
+/// `vehicle.toml` `[landing]` defaults filled in.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ScoreLimits {
+    /// Largest miss distance from the target pad center [m].
+    pub max_miss_distance_m: f64,
+    /// Largest touchdown vertical speed [m/s].
+    pub max_vertical_speed_mps: f64,
+    /// Largest touchdown lateral speed [m/s].
+    pub max_lateral_speed_mps: f64,
+    /// Largest touchdown tilt [rad].
+    pub max_tilt_rad: f64,
+    /// Least propellant left [kg].
+    pub min_propellant_remaining_kg: f64,
+}
+
+/// Precision-landing score of the run against the mission's target pad
+/// (the launch pad unless the mission lands elsewhere). Computed for every
+/// run; it enters the verdict only when the scenario has `[pass.landing]`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LandingScore {
+    /// Target pad id (site file).
+    pub target_pad_id: u8,
+    /// Target pad name.
+    pub target_pad_name: String,
+    /// Target pad center, world [m].
+    pub target_pad_position_m: [f64; 3],
+    /// Landing-zone radius of the target pad [m].
+    pub landing_zone_radius_m: f64,
+    /// Base-center horizontal position at the latest touchdown, world [m].
+    pub touchdown_position_m: Option<[f64; 2]>,
+    /// Horizontal distance of the base center from the target pad center at
+    /// the latest touchdown [m].
+    pub miss_distance_m: Option<f64>,
+    /// Touchdown inside the target pad's landing zone.
+    pub in_landing_zone: bool,
+    /// Touchdown vertical speed [m/s].
+    pub vertical_speed_mps: Option<f64>,
+    /// Touchdown lateral speed [m/s].
+    pub lateral_speed_mps: Option<f64>,
+    /// Touchdown tilt [rad].
+    pub tilt_rad: Option<f64>,
+    /// Propellant left at the end of the run [kg] (the engine is off after
+    /// touchdown, so this is the propellant left at touchdown).
+    pub propellant_remaining_kg: f64,
+    /// Limits the score is checked against.
+    pub limits: ScoreLimits,
+    /// The limits come from `[pass.landing]` and the score enters the verdict.
+    pub scored: bool,
+    /// Miss distance within the limit.
+    pub miss_ok: bool,
+    /// Vertical speed within the limit.
+    pub vertical_ok: bool,
+    /// Lateral speed within the limit.
+    pub lateral_ok: bool,
+    /// Tilt within the limit.
+    pub tilt_ok: bool,
+    /// Propellant left at or above the limit.
+    pub propellant_ok: bool,
+    /// A touchdown happened and every check above passed.
+    pub ok: bool,
+}
+
+/// Scores the latest touchdown against the target pad.
+pub fn landing_score(scenario: &Scenario, sim: &Simulation) -> LandingScore {
+    let mon = sim.monitor();
+    let pad = scenario.target_pad();
+    let given = scenario.pass.landing;
+    let l = given.unwrap_or_default();
+    let (v_max, lat_max, tilt_max) = mon.touchdown_limits();
+    let limits = ScoreLimits {
+        max_miss_distance_m: l.max_miss_distance_m,
+        max_vertical_speed_mps: l.max_vertical_speed_mps.unwrap_or(v_max),
+        max_lateral_speed_mps: l.max_lateral_speed_mps.unwrap_or(lat_max),
+        max_tilt_rad: l.max_tilt_rad.unwrap_or(tilt_max),
+        min_propellant_remaining_kg: l.min_propellant_remaining_kg,
+    };
+    let td = mon.touchdown;
+    let propellant = sim.propellant_kg();
+    let within = |v: Option<f64>, max: f64| v.is_some_and(|v| v <= max);
+    let miss = td.map(|t| t.position_error_m);
+    let vertical = td.map(|t| t.vertical_speed_mps);
+    let lateral = td.map(|t| t.lateral_speed_mps);
+    let tilt = td.map(|t| t.tilt_rad);
+    let miss_ok = within(miss, limits.max_miss_distance_m);
+    let vertical_ok = within(vertical, limits.max_vertical_speed_mps);
+    let lateral_ok = within(lateral, limits.max_lateral_speed_mps);
+    let tilt_ok = within(tilt, limits.max_tilt_rad);
+    let propellant_ok = propellant >= limits.min_propellant_remaining_kg;
+    LandingScore {
+        target_pad_id: pad.id,
+        target_pad_name: pad.name.clone(),
+        target_pad_position_m: pad.position_m,
+        landing_zone_radius_m: pad.landing_zone_radius_m,
+        touchdown_position_m: td.map(|t| t.position_m),
+        miss_distance_m: miss,
+        in_landing_zone: within(miss, pad.landing_zone_radius_m),
+        vertical_speed_mps: vertical,
+        lateral_speed_mps: lateral,
+        tilt_rad: tilt,
+        propellant_remaining_kg: propellant,
+        limits,
+        scored: given.is_some(),
+        miss_ok,
+        vertical_ok,
+        lateral_ok,
+        tilt_ok,
+        propellant_ok,
+        ok: miss_ok && vertical_ok && lateral_ok && tilt_ok && propellant_ok,
+    }
+}
+
 /// Pass/fail flags.
 #[derive(Debug, Clone, Serialize)]
 pub struct PassFlags {
@@ -305,6 +417,9 @@ pub struct PassFlags {
     /// hover error stayed within `[pass] max_hover_altitude_error_m`.
     /// Always true for missions without a hover.
     pub hover_ok: bool,
+    /// The precision-landing score passed (`landing.ok`); always true when
+    /// the scenario has no `[pass.landing]`.
+    pub precision_landing_ok: bool,
     /// Every flag above (with `require_landing`).
     pub pass: bool,
 }
@@ -354,6 +469,8 @@ pub struct Summary {
     pub link: Option<LinkStats>,
     /// fsw's shutdown report (lockstep runs only, if it acked).
     pub fsw: Option<FswReport>,
+    /// Precision-landing score against the target pad.
+    pub landing: LandingScore,
     /// Dispersion draw of this run (`null` when `[dispersions]` is off).
     pub dispersions: Option<Draw>,
     /// Pass/fail.
@@ -371,6 +488,10 @@ fn hover_ok(
     let m = &scenario.mission;
     if m.hover_duration_s <= 0.0 {
         return true;
+    }
+    if m.has_land_at() {
+        // LAND_AT ends the hover when it comes, so only the error counts.
+        return all_samples > 0 && max_abs_error_m <= scenario.pass.max_hover_altitude_error_m;
     }
     // Settled window the mission asks for, minus one fsw cycle of slack for
     // the frame on which the mode switches.
@@ -413,8 +534,14 @@ pub fn summarize(
         hover.samples,
         hover.max_abs_m,
     );
+    let landing = landing_score(scenario, sim);
+    let precision_landing_ok = !landing.scored || landing.ok;
     let landed_ok = !p.require_landing || (touchdown_ok && landing_position_ok);
-    let pass = intact && hover_ok && landed_ok && !matches!(out.end, EndReason::FswTimeout { .. });
+    let pass = intact
+        && hover_ok
+        && landed_ok
+        && precision_landing_ok
+        && !matches!(out.end, EndReason::FswTimeout { .. });
     Summary {
         scenario: scenario.scenario.name.clone(),
         seed,
@@ -441,12 +568,14 @@ pub fn summarize(
         clamped_gimbal_commands: sim.engine().clamps.gimbal,
         link,
         fsw,
+        landing,
         dispersions: sim.dispersion().copied(),
         pass: PassFlags {
             vehicle_intact: intact,
             touchdown_ok,
             landing_position_ok,
             hover_ok,
+            precision_landing_ok,
             pass,
         },
     }

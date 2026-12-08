@@ -194,12 +194,12 @@ does not bounce at t = 0 (tested: velocity stays below 1e-9 m/s for 5 s).
 | Event | Rule |
 |---|---|
 | Liftoff | 50 consecutive ticks with no leg in contact. |
-| Touchdown | Every leg contact after a flight: the first one after liftoff, and every later one after the vehicle has been off the ground for 10 ticks (bounce, hop, touch-and-go). Each is assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, horizontal distance of the base center from the pad center. The summary reports the latest assessment and the count. |
+| Touchdown | Every leg contact after a flight: the first one after liftoff, and every later one after the vehicle has been off the ground for 10 ticks (bounce, hop, touch-and-go). Each is assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, base-center horizontal position and its distance from the target pad center (the launch pad unless `[mission] target_pad_id` names another pad). The summary reports the latest assessment and the count. |
 | Hard touchdown | Any touchdown with vertical speed > `max_touchdown_speed_mps` (2 m/s), lateral > `max_touchdown_lateral_mps` (0.5 m/s), tilt > `max_touchdown_tilt_rad` (10°). Ends the run: `VEHICLE_LOST`. |
 | Tip-over | Any leg in contact and tilt > `tip_over_tilt_rad` (25°): `VEHICLE_LOST`. |
 | Gear failure | Leg compression > `max_compression_m` (0.15 m): `VEHICLE_LOST`. |
 | Body strike | Nose tip below z = 0: `VEHICLE_LOST`. |
-| Out of bounds | Horizontal distance > `max_horizontal_distance_m` or altitude > `max_altitude_m`: `VEHICLE_LOST`. |
+| Out of bounds | Horizontal CoM distance from the launch pad > `max_horizontal_distance_m` or altitude > `max_altitude_m`: `VEHICLE_LOST`. |
 | Landed and settled | After touchdown: in contact, speed < 0.05 m/s, body rate < 0.02 rad/s, throttle < 1 % for `settle_time_s` (2 s): `COMPLETE`. |
 
 "Altitude" everywhere (truth log, summary, hover target) is the height of the
@@ -217,7 +217,7 @@ term (0 gives perfect sensors).
 |---|---|---|
 | IMU (at the CoM) | Truth specific force `Rᵀ (F_non-grav / m)` and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N/√T` (`T` = 10 ms), a turn-on bias drawn once from `N(0, bias_instability)` per axis, and a bias random walk `b += N(0, q √T)` per frame. On the pad it reads `(0, 0, +9.81)`. | `[sensors.imu]` in vehicle.toml (N, bias instability); random walk `q` in the scenario |
 | GNSS | Antenna position `r + R r_ant` and velocity `v + R (ω × r_ant)` measured at `rate_hz` (10 Hz) on ticks that are multiples of 100, plus white noise; delivered `latency_s` later (default 50 ms). `gnss_fix_count` increments per delivered fix; `gnss_valid` is false until the first one. | `[sensors.gnss]`; `latency_s`, `first_fix_s` in the scenario |
-| Altimeter | Slant range along body −z from the mount to the plane z = 0: `h_mount / cos(tilt)` plus white noise, clamped at 0. Invalid (`altimeter_valid = false`, range = max) beyond `max_range_m` or when the beam does not hit the ground. | `[sensors.altimeter]` |
+| Altimeter | Sampled at `rate_hz` (100 Hz: every frame, `altimeter_time_met_us` = the frame's MET) on ticks that are multiples of `1000 / rate_hz`; `altimeter_count` increments per sample. Slant range along body −z from the mount to the plane z = 0 (every pad is on it): `h_mount / cos(tilt)` plus white noise and the dispersed bias, clamped at 0. Invalid (`altimeter_valid = false`, range = `max_range_m`) beyond `max_range_m`, when the beam is more than `max_incidence_rad` (30°) from vertical or points up, or on a dropout (probability `dropout_probability` per sample in range, own seeded stream). | `[sensors.altimeter]` |
 | Chamber pressure | `p_max · T / T_max` plus white noise (not clamped: reads noise around 0 with the engine off). | `chamber_pressure_max_pa`, `[sensors.chamber_pressure]` |
 | Gimbal resolver | Actual gimbal angles plus white noise. | `[sensors.gimbal_resolver] sigma_rad` (scenario, default 1e-4 rad) |
 
@@ -230,13 +230,52 @@ exercised without fsw. It is a test harness, not the flight software's GNC:
 * modes IDLE → ARMED (at `arm_met_s`) → ASCENT (at `launch_met_s`) → HOVER
   (within 0.3 m of the target) → DESCENT (after `hover_duration_s`) → LANDED
   (first leg contact; engine off);
+* with `land_at_met_s ≥ 0` (the MET of the sequence file's `LAND_AT`): at
+  that time ASCENT or HOVER → DIVERT (the hover timer is cancelled, as in
+  ICD section 9) → TERMINAL_DESCENT once within `terminal_gate_radius_m`
+  of the target pad center and slower than 0.2 m/s horizontally → LANDED;
 * vertical: altitude error → velocity command (rate-limited to the climb and
   descent rates, with a slower final descent below `final_descent_height_m`)
-  → acceleration via a P loop, plus an integrator active only in HOVER;
+  → acceleration via a P loop, plus an integrator active only in HOVER and
+  DIVERT; DIVERT holds the target altitude, TERMINAL_DESCENT descends like
+  DESCENT;
   thrust `m a·ẑ_body` from the true mass;
-* horizontal: PD to the pad center, tilt limited to 0.12 rad;
+* horizontal: PD to the launch pad center; in DIVERT a velocity command
+  toward the target pad, `min(0.5 d, √(a_max d), divert_speed_mps)` along the
+  line to it (`a_max` the tilt-limited acceleration, so it can always brake),
+  tracked with gain 1.2 /s; in TERMINAL_DESCENT the same PD as above about
+  the target pad. In both a slow position integrator (0.05 /s³, running
+  only within 3 m of the pad, at most 0.5 m/s²) trims out the steady wind.
+  Tilt limited to 0.12 rad;
 * attitude: PD on the thrust-axis error (ωn 4 rad/s, ζ 0.9), torque mapped to
   gimbal angles with `δ = −τ / (L T)`.
 
 `controller = "script"` instead plays `[[standalone.script]]` steps
 (piecewise-constant `engine_on`, `throttle`, `gimbal_rad`) open loop.
+
+## Precision-landing score
+
+Every run's `summary.json` has a `landing` block that scores the latest
+touchdown against the mission's target pad (`[mission] target_pad_id`, a pad
+of `config/site.toml`; 0 or absent is the launch pad). The pad is resolved
+from the site file the run uses (`hs-sim --site`), so the sim, fsw and ground
+agree on where it is.
+
+| Field | Meaning |
+|---|---|
+| `target_pad_id`, `target_pad_name`, `target_pad_position_m`, `landing_zone_radius_m` | The target pad from the site file |
+| `touchdown_position_m` | Base-center horizontal position at the touchdown, world [m] |
+| `miss_distance_m` | Horizontal distance of the base center from the pad center [m] |
+| `in_landing_zone` | Miss distance within the pad's `landing_zone_radius_m` |
+| `vertical_speed_mps`, `lateral_speed_mps`, `tilt_rad` | Touchdown state (last tick before contact), as in the touchdown assessment |
+| `propellant_remaining_kg` | Propellant left at the end of the run (the engine is off after touchdown) |
+| `limits` | `[pass.landing]` with the defaults filled in: `max_miss_distance_m` 1.0 m; vertical speed, lateral speed and tilt from `vehicle.toml` `[landing]`; `min_propellant_remaining_kg` 0 |
+| `miss_ok`, `vertical_ok`, `lateral_ok`, `tilt_ok`, `propellant_ok`, `ok` | Each check, and all of them with a touchdown |
+| `scored` | The scenario has `[pass.landing]` |
+
+Only a scenario with `[pass.landing]` puts the score in the verdict
+(`pass.precision_landing_ok`, part of `pass.pass`); without it the block is
+informational and `precision_landing_ok` is true. The stage-1 flags still
+apply: `landing_position_ok` uses `[pass] max_landing_position_error_m`
+against the same target pad, and `hover_ok` checks only the hover altitude
+error when the mission has a `LAND_AT` (it ends the hover early by design).

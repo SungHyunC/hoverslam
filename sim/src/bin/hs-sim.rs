@@ -112,12 +112,13 @@ fn setup(cli: &Cli) -> Result<Setup> {
     let vehicle = VehicleConfig::load(&cli.vehicle)?;
     let vehicle_bytes = std::fs::read(&cli.vehicle)
         .with_context(|| format!("reading vehicle file {}", cli.vehicle.display()))?;
-    // Loaded and checked so a bad site file fails here as in fsw and ground;
-    // the pads themselves are used by the stage-2 scoring.
-    let _site = hs_site::SiteConfig::load(&cli.site)?;
+    // Checked as in fsw and ground; the mission lands on one of its pads.
+    let site = hs_site::SiteConfig::load(&cli.site)?;
     let site_bytes = std::fs::read(&cli.site)
         .with_context(|| format!("reading site file {}", cli.site.display()))?;
-    let mut scenario = Scenario::load(&cli.scenario)?;
+    let mut scenario = Scenario::load(&cli.scenario)?
+        .with_site(site)
+        .with_context(|| format!("in scenario {}", cli.scenario.display()))?;
     let scenario_bytes = std::fs::read(&cli.scenario)
         .with_context(|| format!("reading scenario file {}", cli.scenario.display()))?;
     let nav = hs_navcfg::NavConfig::load(&cli.nav)?;
@@ -190,11 +191,12 @@ fn print_summary(s: &Summary) {
         || "no touchdown".to_owned(),
         |t| {
             format!(
-                "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad",
+                "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad {}",
                 t.vertical_speed_mps,
                 t.lateral_speed_mps,
                 t.tilt_rad.to_degrees(),
-                t.position_error_m
+                t.position_error_m,
+                s.landing.target_pad_name
             )
         },
     );

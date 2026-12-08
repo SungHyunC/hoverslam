@@ -401,7 +401,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     }
     if (mode == FlightMode::kAscent) {
       vertical_.reset();
-      attitude_.reset();
+      attitude_.reset_trim();  // each flight learns its own trim
     }
     touchdown_.reset();
   }
@@ -459,17 +459,21 @@ void FlightComputer::control(double dt) noexcept {
     output_.throttle = 0.0;
     output_.gimbal_angle_cmd_rad = {0.0, 0.0};
     vertical_.reset();
-    attitude_.reset();
+    attitude_.reset_trim();
     return;
   }
   const NavState& nav = estimator_->state();
+  // The gimbal trim learns only in flight: off the pad (no ground reaction torque), with the
+  // engine thrusting and the attitude observable. Otherwise it is held (and still applied).
+  // guidance_out_.integrate is guidance's off-pad test (base above 0.2 m) in every mode.
+  attitude_.set_trim_integration(guidance_out_.integrate && guidance_out_.engine_on &&
+                                 !imu_degraded_ && thrust_est_n_ >= config_.attitude.min_thrust_n);
   if (is_land_at_mode(output_.mode)) {
     // LAND_AT guidance: the tracker gives throttle and thrust direction together.
     output_.engine_on = guidance_out_.engine_on;
     output_.throttle = land_cmd_.throttle;
     if (nav.imu_outage_cycles > 0) {
-      output_.gimbal_angle_cmd_rad = {0.0, 0.0};  // short dropout: as below
-      attitude_.reset();
+      output_.gimbal_angle_cmd_rad = attitude_.hold_trim(dt);  // short dropout: as below
       return;
     }
     const AttitudeOutput a =
@@ -488,12 +492,12 @@ void FlightComputer::control(double dt) noexcept {
   output_.throttle = v.throttle;
 
   if (!imu_degraded_ && nav.imu_outage_cycles > 0) {
-    // Short dropout (below the IMU_INVALID persistence): centre the gimbal. The thrust then
-    // passes through the CoM and makes no torque, so the vehicle keeps its attitude and rate.
-    // Holding the last command instead would keep applying the torque the loop asked for
-    // (0.1 s of a 0.2 deg command already leaves 0.003 rad/s of rate).
-    output_.gimbal_angle_cmd_rad = {0.0, 0.0};
-    attitude_.reset();
+    // Short dropout (below the IMU_INVALID persistence): command the held trim, the gimbal
+    // angle at which the thrust passes through the (estimated) CoM and makes no torque, so
+    // the vehicle keeps its attitude and rate. With no offset learned that is the centred
+    // gimbal. Holding the last command instead would keep applying the torque the loop asked
+    // for (0.1 s of a 0.2 deg command already leaves 0.003 rad/s of rate).
+    output_.gimbal_angle_cmd_rad = attitude_.hold_trim(dt);
     return;
   }
   const Vec3 lateral =

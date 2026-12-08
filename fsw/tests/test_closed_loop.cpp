@@ -283,6 +283,143 @@ CycleHook lose_imu_in_hover(double after_s) {
   };
 }
 
+// A lateral CoM offset puts a constant torque on the vehicle. Without the gimbal trim the
+// attitude loop holds it with a steady attitude error, the thrust leans by about 2.3 times
+// the trim angle and the position hold settles off the pad; with the trim the hold and the
+// touchdown are as without the torque (docs/fsw/README.md, "Gimbal trim").
+TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
+  // 23 mm and 10 mm of lateral CoM offset at hover thrust (about 11 kN), the worst SIL seed.
+  const Vec3 torque{253.0, -110.0, 0.0};
+  const auto run = [&](double observer_radps, const char* name) {
+    FswConfig c = config;
+    c.attitude.trim_observer_radps = observer_radps;
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 7;
+    options.disturbance_torque_nm = torque;
+    Plant plant(vehicle, options);
+    CascadedEstimator est(vehicle, c.estimator);
+    FlightComputer fc(vehicle, c, est, sequence, testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0);
+    print(name, r);
+    EXPECT_TRUE(r.landed) << name;
+    return r;
+  };
+  const FlightResult off = run(0.0, "offset torque, no trim");
+  const FlightResult on = run(config.attitude.trim_observer_radps, "offset torque, trim");
+  EXPECT_GT(off.touchdown_offset_m, 1.0);
+  EXPECT_LT(on.touchdown_offset_m, 0.3);
+  EXPECT_LT(on.hover_lateral_max_m, 0.5 * off.hover_lateral_max_m);
+  // The body leans by the trim angle (0.6 deg here) so that the thrust is vertical, plus the
+  // lift-off transient before the observer has converged.
+  EXPECT_LT(on.max_tilt_rad, 2.0 * M_PI / 180.0);
+}
+
+// Review S4: the gimbal trim's gating at the flight-computer level, with a lateral CoM offset
+// (its torque scales with the thrust, also on the pad during the spool-up).
+// - IDLE, ARMED and LANDED: no trim; ASCENT starts from none.
+// - The observer learns only while guidance's off-pad test holds and the engine is on: on
+//   the pad (spool-up) and below 0.2 m on the way down the trim does not move.
+// - Airborne it learns the offset's gimbal angle.
+// - A short IMU dropout commands the held trim and leaves it unchanged.
+// - After IMU_INVALID the trim is held to the ground.
+TEST_F(ClosedLoop, TrimLearnsOnlyAirborneAndThrusting) {
+  PlantOptions options;
+  options.noise = true;
+  options.seed = 3;
+  const double rz = vehicle.gimbal_point_body_m.z;
+  const double step = vehicle.gimbal_rate_limit_radps * 0.01;
+
+  for (const bool imu_loss : {false, true}) {
+    SCOPED_TRACE(imu_loss ? "IMU lost in HOVER" : "short IMU dropout in HOVER");
+    // A permanent IMU loss with 7-10 mm of offset or more does not land (docs/fsw/README.md,
+    // "IMU loss"), so that flight carries 5 mm.
+    options.com_offset_m = imu_loss ? Vec3{0.004, -0.003, 0.0} : Vec3{0.01, -0.006, 0.0};
+    // Thrust lever (0, 0, rz) - c: the trim about body x is c_y / rz, about y -c_x / rz.
+    const std::array<double, 2> needed{options.com_offset_m.y / rz, -options.com_offset_m.x / rz};
+    Plant plant(vehicle, options);
+    CascadedEstimator est(vehicle, config.estimator);
+    FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
+    msgs::SensorFrame frame = plant.sense();
+    FlightMode last_mode = FlightMode::kIdle;
+    std::array<double, 2> last_trim{};
+    std::array<double, 2> hover_trim{};
+    int held_on_pad = 0;
+    int held_low = 0;
+    int dropout_cycles = 0;
+    int degraded_cycles = 0;
+    bool landed = false;
+    bool lost = false;
+    while (plant.time_s() < 120.0) {
+      const double hover_s =
+          fc.mode() == FlightMode::kHover ? plant.time_s() - fc.modes().mode_entry_met_s() : -1.0;
+      lost = lost || (imu_loss && hover_s >= 6.0);
+      plant.set_imu_valid(imu_loss ? !lost : !(hover_s >= 6.0 && hover_s < 6.05));
+      const msgs::ActuatorCommand cmd = fc.step(frame, plant.meta());
+      while (fc.events().pop().has_value()) {
+      }
+      const FlightMode mode = fc.mode();
+      const std::array<double, 2> trim = fc.attitude().trim_rad();
+      const GuidanceOutput& g = fc.guidance_output();
+      if (mode == FlightMode::kIdle || mode == FlightMode::kArmed || mode == FlightMode::kLanded ||
+          (mode == FlightMode::kAscent && last_mode != mode)) {
+        EXPECT_EQ(trim, (std::array<double, 2>{0.0, 0.0})) << msgs::to_string(mode);
+      } else if (!g.integrate || !g.engine_on) {
+        EXPECT_EQ(trim, last_trim) << msgs::to_string(mode) << " at " << plant.time_s();
+        if (g.engine_on && mode == FlightMode::kAscent) {
+          ++held_on_pad;
+        } else if (g.engine_on) {
+          ++held_low;
+        }
+      }
+      if (mode == FlightMode::kHover && hover_s >= 5.9 && hover_s < 6.0) {
+        hover_trim = trim;
+      }
+      if (fc.nav().imu_outage_cycles > 0 && !fc.faults().active(msgs::FaultCode::kImuInvalid) &&
+          mode == FlightMode::kHover) {
+        // Short dropout: the held trim, slewed within the rate limit, and no learning.
+        ++dropout_cycles;
+        EXPECT_EQ(trim, last_trim);
+        for (std::size_t i = 0; i < 2; ++i) {
+          EXPECT_LE(std::abs(element(cmd.gimbal_angle_cmd_rad, i) - element(trim, i)),
+                    dropout_cycles == 1 ? step : 1e-12);
+        }
+      }
+      if (fc.faults().active(msgs::FaultCode::kImuInvalid) && mode != FlightMode::kLanded &&
+          mode != FlightMode::kIdle) {
+        if (degraded_cycles > 0) {
+          EXPECT_EQ(trim, last_trim) << "IMU_INVALID at " << plant.time_s();
+        }
+        ++degraded_cycles;
+      }
+      landed = landed || mode == FlightMode::kLanded;
+      last_mode = mode;
+      last_trim = trim;
+      if (landed && mode == FlightMode::kIdle) {
+        break;
+      }
+      plant.advance(cmd);
+      frame = plant.sense();
+    }
+    std::printf(
+        "[trim gating%s] hover trim (%.2f, %.2f) mrad, needed (%.2f, %.2f); held %d "
+        "cycles on the pad, %d below 0.2 m; %d dropout cycles, %d IMU_INVALID cycles\n",
+        imu_loss ? ", IMU loss" : "", hover_trim[0] * 1e3, hover_trim[1] * 1e3, needed[0] * 1e3,
+        needed[1] * 1e3, held_on_pad, held_low, dropout_cycles, degraded_cycles);
+    EXPECT_TRUE(landed);
+    EXPECT_GT(held_on_pad, 50);  // the 0.8 s spool-up, at least
+    for (std::size_t i = 0; i < 2; ++i) {
+      EXPECT_NEAR(element(hover_trim, i), element(needed, i), 0.6e-3);
+    }
+    if (imu_loss) {
+      EXPECT_GT(degraded_cycles, 500);
+    } else {
+      EXPECT_EQ(dropout_cycles, 5);
+      EXPECT_GT(held_low, 0);  // the last 0.2 m before the touchdown
+    }
+  }
+}
+
 // Review finding: with the IMU gone the attitude loop used to steer on a frozen attitude and
 // rate and tumbled the vehicle (153 deg, 17 m/s impact, reported LANDED). Now the estimator
 // dead-reckons on the actuator model (measured gimbal angle and chamber pressure) with GNSS

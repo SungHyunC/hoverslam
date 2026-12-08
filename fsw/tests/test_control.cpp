@@ -1,7 +1,9 @@
 // Controllers and guidance against small internal plant models.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -167,6 +169,8 @@ struct AttitudePlant {
   std::array<double, 2> gimbal{};
   double thrust = 11000.0;
   double mass = 1150.0;
+  Vec3 offset_torque_nm;  ///< Constant body torque (a lateral CoM offset of offset / thrust).
+  Vec3 com_offset_m;      ///< Lateral CoM offset: a torque that scales with the thrust.
 
   void step(const std::array<double, 2>& cmd, double dt) {
     for (std::size_t i = 0; i < 2; ++i) {
@@ -177,10 +181,16 @@ struct AttitudePlant {
     }
     const Vec3 d{std::sin(gimbal[1]) * std::cos(gimbal[0]), -std::sin(gimbal[0]),
                  std::cos(gimbal[1]) * std::cos(gimbal[0])};
-    const Vec3 tau = cross(v.gimbal_point_body_m, d * thrust);
+    const Vec3 tau = cross(v.gimbal_point_body_m - com_offset_m, d * thrust) + offset_torque_nm;
     const Vec3 inertia = v.inertia_at(mass);
     w += Vec3{tau.x / inertia.x, tau.y / inertia.y, 0.0} * dt;
     q = normalized(q * from_rotation_vector(w * dt));
+  }
+  /// Thrust direction in the world frame (the body axis turned by the gimbal).
+  [[nodiscard]] Vec3 thrust_world() const {
+    const Vec3 d{std::sin(gimbal[1]) * std::cos(gimbal[0]), -std::sin(gimbal[0]),
+                 std::cos(gimbal[1]) * std::cos(gimbal[0])};
+    return rotate(q, d);
   }
 };
 
@@ -383,6 +393,215 @@ TEST(Touchdown, NeedsConsecutiveConfirmations) {
   for (int i = 0; i < 20; ++i) {
     EXPECT_FALSE(hovering.update(false, 0.05, 0.0));  // only while descending
     EXPECT_FALSE(d.update(true, 1.0, 0.0));           // not near the ground
+  }
+}
+
+// --- Attitude trim -------------------------------------------------------------------------
+
+/// Flies the attitude loop against a constant offset torque for `seconds` and returns the
+/// angle between the thrust and the desired direction at the end, rad.
+double thrust_error_after(AttitudeController& ctl, AttitudePlant& p, const Vec3& desired,
+                          double seconds, bool trim) {
+  ctl.set_trim_integration(trim);
+  const int steps = static_cast<int>(seconds / kDt);
+  for (int i = 0; i < steps; ++i) {
+    const AttitudeOutput out = ctl.update(desired, p.q, p.w, p.thrust, p.v.inertia_at(p.mass), kDt);
+    p.step(out.gimbal_rad, kDt);
+  }
+  return std::acos(std::min(1.0, dot(normalized(p.thrust_world(), Vec3{0, 0, 1}), desired)));
+}
+
+TEST_F(AttitudeTest, TrimPointsTheThrustDespiteAnOffsetTorque) {
+  // A lateral CoM offset of 23 mm (the worst SIL seed) at 11 kN: 253 N m about body x and
+  // 115 N m about y (10 mm). Without the trim the PD holds the gimbal angle with a steady
+  // attitude error and the thrust is off by about 2.3 times the trim angle; with it the
+  // thrust points along the desired direction.
+  const Vec3 desired = normalized(Vec3{0.03, -0.02, 1.0}, Vec3{0, 0, 1});
+  const Vec3 torque{11000.0 * 0.023, 11000.0 * 0.010, 0.0};
+  AttitudePlant pd{v};
+  pd.offset_torque_nm = torque;
+  AttitudeController plain{c, v};
+  const double without = thrust_error_after(plain, pd, desired, 20.0, false);
+  AttitudePlant tr{v};
+  tr.offset_torque_nm = torque;
+  const double with = thrust_error_after(ctl, tr, desired, 20.0, true);
+  std::printf("[trim] thrust error without %.4f rad, with %.6f rad; trim (%.4f, %.4f) rad\n",
+              without, with, ctl.trim_rad()[0], ctl.trim_rad()[1]);
+  EXPECT_GT(without, 0.015);
+  EXPECT_LT(with, 1e-4);
+  // The trim is the gimbal angle that cancels the torque: tau = rz T delta.
+  EXPECT_NEAR(ctl.trim_rad()[0], -torque.x / (v.gimbal_point_body_m.z * tr.thrust), 2e-4);
+  EXPECT_NEAR(ctl.trim_rad()[1], -torque.y / (v.gimbal_point_body_m.z * tr.thrust), 2e-4);
+}
+
+TEST_F(AttitudeTest, TrimSettlesWithoutOvershootingTheTilt) {
+  // The observer's poles (critically damped at 1 rad/s) are below the PD loop's (about
+  // 2.5 rad/s): the loop stays damped.
+  AttitudePlant p{v};
+  p.offset_torque_nm = Vec3{150.0, 0.0, 0.0};
+  ctl.set_trim_integration(true);
+  double max_tilt = 0.0;
+  for (int i = 0; i < 3000; ++i) {
+    const AttitudeOutput out =
+        ctl.update(Vec3{0, 0, 1}, p.q, p.w, p.thrust, v.inertia_at(p.mass), kDt);
+    p.step(out.gimbal_rad, kDt);
+    max_tilt = std::max(max_tilt, tilt_angle(p.q));
+  }
+  const double trim_angle = std::abs(ctl.trim_rad()[0]);
+  // The body ends tilted by the trim angle (the thrust is vertical) and never beyond 1.5 times
+  // it on the way.
+  EXPECT_NEAR(tilt_angle(p.q), trim_angle, 1e-4);
+  EXPECT_LT(max_tilt, 1.5 * trim_angle + 0.002);
+  EXPECT_LT(norm(p.w), 1e-4);
+}
+
+TEST_F(AttitudeTest, TrimDoesNotWindUpAtTheGimbalLimit) {
+  // A torque the gimbal cannot cancel (it needs 0.145 rad, beyond the 7 deg limit): the
+  // command sits at the limit, the torque estimate stops at what the clamped trim can cancel
+  // and the trim at trim_limit_rad. Once the torque is gone the trim unwinds within seconds.
+  AttitudePlant p{v};
+  p.offset_torque_nm = Vec3{-4000.0, 0.0, 0.0};
+  ctl.set_trim_integration(true);
+  bool saw_limit = false;
+  const double torque_bound = std::abs(v.gimbal_point_body_m.z) * p.thrust * c.trim_limit_rad;
+  for (int i = 0; i < 200; ++i) {
+    const AttitudeOutput out =
+        ctl.update(Vec3{0, 0, 1}, p.q, p.w, p.thrust, v.inertia_at(p.mass), kDt);
+    p.step(out.gimbal_rad, kDt);
+    saw_limit = saw_limit || std::abs(out.gimbal_rad[0]) >= v.gimbal_limit_rad - 1e-12;
+    EXPECT_LE(std::abs(ctl.trim_rad()[0]), c.trim_limit_rad + 1e-15);
+    EXPECT_LE(std::abs(ctl.offset_torque_nm()[0]), torque_bound + 1e-9);
+  }
+  EXPECT_TRUE(saw_limit);
+  EXPECT_DOUBLE_EQ(std::abs(ctl.trim_rad()[0]), c.trim_limit_rad);
+  EXPECT_NEAR(std::abs(ctl.offset_torque_nm()[0]), torque_bound, 1e-9);
+  // Torque removed, vehicle levelled: the estimate returns to zero.
+  AttitudePlant calm{v};
+  ctl.reset();
+  (void)thrust_error_after(ctl, calm, Vec3{0, 0, 1}, 10.0, true);
+  EXPECT_LT(std::abs(ctl.trim_rad()[0]), 2e-4);
+  EXPECT_LT(tilt_angle(calm.q), 2e-4);
+}
+
+TEST_F(AttitudeTest, TrimIsFrozenWhenIntegrationIsOffAndClearedByResetTrim) {
+  AttitudePlant p{v};
+  p.offset_torque_nm = Vec3{200.0, -100.0, 0.0};
+  (void)thrust_error_after(ctl, p, Vec3{0, 0, 1}, 15.0, true);
+  const std::array<double, 2> learned = ctl.trim_rad();
+  EXPECT_GT(std::abs(learned[0]), 0.005);
+  // On the ground (observer off) a large error and rate leave the trim as it is.
+  ctl.set_trim_integration(false);
+  const Quat tipped = from_axis_angle(Vec3{1, 0, 0}, 0.1);
+  for (int i = 0; i < 500; ++i) {
+    (void)ctl.update(Vec3{0, 0, 1}, tipped, Vec3{0.2, -0.1, 0.0}, 11000.0, v.inertia_at(1150.0),
+                     kDt);
+  }
+  EXPECT_EQ(ctl.trim_rad(), learned);
+  // reset() (gimbal rate limit restarted) keeps it; reset_trim() (ARM) clears it.
+  ctl.reset();
+  EXPECT_EQ(ctl.trim_rad(), learned);
+  ctl.reset_trim();
+  EXPECT_EQ(ctl.trim_rad()[0], 0.0);
+  EXPECT_EQ(ctl.trim_rad()[1], 0.0);
+}
+
+TEST_F(AttitudeTest, TrimIsAnAngleSteadyAcrossTheThrottleRange) {
+  // Review M1: a 10 mm CoM offset needs 10 mm / 2.5 m = 4.0 mrad of gimbal at any thrust.
+  // The torque it makes scales with the thrust, so the estimate is an angle: learned at
+  // 11 kN, it stays at 4.0 mrad and the thrust stays on the desired axis when the thrust
+  // steps to 16 kN, 8 kN and the 20 kN maximum.
+  AttitudePlant p{v};
+  p.com_offset_m = Vec3{0.01, 0.0, 0.0};
+  const double needed = -p.com_offset_m.x / v.gimbal_point_body_m.z;  // about body y
+  (void)thrust_error_after(ctl, p, Vec3{0, 0, 1}, 20.0, true);
+  std::printf("[trim vs thrust] needed %.2f mrad\n", needed * 1e3);
+  for (const double thrust : {11000.0, 16000.0, 8000.0, 20000.0, 11000.0}) {
+    p.thrust = thrust;
+    double worst_trim = 0.0;
+    double worst_error = 0.0;
+    for (int i = 0; i < 500; ++i) {
+      const AttitudeOutput out =
+          ctl.update(Vec3{0, 0, 1}, p.q, p.w, p.thrust, v.inertia_at(p.mass), kDt);
+      p.step(out.gimbal_rad, kDt);
+      worst_trim = std::max(worst_trim, std::abs(ctl.trim_rad()[1] - needed));
+      worst_error = std::max(
+          worst_error, std::acos(std::min(
+                           1.0, dot(normalized(p.thrust_world(), Vec3{0, 0, 1}), Vec3{0, 0, 1}))));
+    }
+    std::printf(
+        "[trim vs thrust] %5.0f N: trim %.3f mrad (worst off %.3f), thrust error %.3f "
+        "mrad\n",
+        thrust, ctl.trim_rad()[1] * 1e3, worst_trim * 1e3, worst_error * 1e3);
+    EXPECT_LT(worst_trim, 0.1e-3) << thrust;  // within 0.1 mrad of 4.0 mrad
+    EXPECT_LT(worst_error, 0.2e-3) << thrust;
+    EXPECT_LT(std::abs(ctl.trim_rad()[0]), 0.05e-3);
+  }
+}
+
+TEST_F(AttitudeTest, ResetRestartsTheObserverFromTheGyro) {
+  // Review S1: after a dropout the observer's rate estimate is stale. reset() makes the next
+  // update restart it from the gyro, so the first sample after the dropout does not move the
+  // estimate however far the rate has gone.
+  AttitudePlant p{v};
+  p.com_offset_m = Vec3{0.01, -0.005, 0.0};
+  (void)thrust_error_after(ctl, p, Vec3{0, 0, 1}, 15.0, true);
+  const std::array<double, 2> learned = ctl.trim_rad();
+  ctl.reset();
+  (void)ctl.update(Vec3{0, 0, 1}, p.q, Vec3{0.05, -0.03, 0.0}, p.thrust, v.inertia_at(p.mass), kDt);
+  EXPECT_EQ(ctl.trim_rad(), learned);
+  // Without the reset the same sample moves it.
+  AttitudeController stale{c, v};
+  AttitudePlant q{v};
+  q.com_offset_m = p.com_offset_m;
+  (void)thrust_error_after(stale, q, Vec3{0, 0, 1}, 15.0, true);
+  const std::array<double, 2> before = stale.trim_rad();
+  (void)stale.update(Vec3{0, 0, 1}, q.q, Vec3{0.05, -0.03, 0.0}, q.thrust, v.inertia_at(q.mass),
+                     kDt);
+  EXPECT_NE(stale.trim_rad(), before);
+}
+
+TEST_F(AttitudeTest, HoldTrimSlewsToTheTrimWithinTheRateLimit) {
+  // Review S1: in a short IMU dropout the gimbal goes to the held trim (the angle that makes
+  // no torque about the CoM), not the centre, at no more than the gimbal rate limit.
+  AttitudePlant p{v};
+  p.com_offset_m = Vec3{0.02, 0.01, 0.0};
+  (void)thrust_error_after(ctl, p, Vec3{0, 0, 1}, 20.0, true);
+  // From a command off the trim (a manoeuvre), step by step.
+  const Quat tipped = from_axis_angle(Vec3{0, 1, 0}, 0.03);
+  std::array<double, 2> last =
+      ctl.update(Vec3{0, 0, 1}, tipped, Vec3{}, p.thrust, v.inertia_at(p.mass), kDt).gimbal_rad;
+  const std::array<double, 2> trim = ctl.trim_rad();
+  const double step = v.gimbal_rate_limit_radps * kDt;
+  for (int i = 0; i < 24; ++i) {
+    const std::array<double, 2> cmd = ctl.hold_trim(kDt);
+    EXPECT_LE(std::abs(cmd[0] - last[0]), step + 1e-15);
+    EXPECT_LE(std::abs(cmd[1] - last[1]), step + 1e-15);
+    last = cmd;
+  }
+  EXPECT_EQ(last, trim);
+  EXPECT_EQ(ctl.trim_rad(), trim);
+  // Held at the trim, the CoM offset makes no torque: the body rate stays put.
+  AttitudePlant held = p;
+  held.w = Vec3{};
+  for (int i = 0; i < 24; ++i) {
+    held.step(ctl.hold_trim(kDt), kDt);
+  }
+  EXPECT_LT(norm(held.w), 2e-4);
+}
+
+TEST_F(AttitudeTest, ZeroObserverBandwidthIsThePlainPdLoop) {
+  AttitudeConfig off = c;
+  off.trim_observer_radps = 0.0;
+  AttitudeController a{off, v};
+  AttitudeController b{c, v};
+  a.set_trim_integration(true);
+  const Quat q = from_axis_angle(Vec3{1, 1, 0}, 0.05);
+  for (int i = 0; i < 50; ++i) {
+    const AttitudeOutput oa =
+        a.update(Vec3{0, 0, 1}, q, Vec3{}, 11000.0, v.inertia_at(1150.0), kDt);
+    const AttitudeOutput ob =
+        b.update(Vec3{0, 0, 1}, q, Vec3{}, 11000.0, v.inertia_at(1150.0), kDt);
+    EXPECT_EQ(oa.gimbal_rad, ob.gimbal_rad);  // b never integrates: trim stays 0
   }
 }
 

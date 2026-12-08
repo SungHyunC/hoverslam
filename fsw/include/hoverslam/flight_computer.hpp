@@ -97,6 +97,7 @@ class FlightComputer {
   [[nodiscard]] std::uint32_t cycles() const noexcept { return cycles_; }
   [[nodiscard]] const GuidanceOutput& guidance_output() const noexcept { return guidance_out_; }
   [[nodiscard]] const FaultMonitor& faults() const noexcept { return faults_; }
+  [[nodiscard]] const AttitudeController& attitude() const noexcept { return attitude_; }
   [[nodiscard]] const FlightModeMachine& modes() const noexcept { return modes_; }
   [[nodiscard]] const guidance::LandAtGuidance& land_at() const noexcept { return land_at_; }
   [[nodiscard]] const guidance::LandAtCommand& land_at_command() const noexcept {

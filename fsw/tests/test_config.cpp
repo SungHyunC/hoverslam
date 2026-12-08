@@ -335,6 +335,27 @@ TEST(FswConfig, ThePlanThrustBandMustFitTheEngine) {
   EXPECT_TRUE(check_fsw_against_vehicle(c, small).has_value());
 }
 
+TEST(FswConfig, TheTrimStaysWithinTheGimbalAndBelowTheCrossover) {
+  // kp 6, kd 4.5: crossover 4.68 rad/s, so the observer may be at most 1.17 rad/s.
+  FswConfig ok = testing::repo_fsw_config();
+  EXPECT_NEAR(attitude_crossover_radps(ok.attitude), 4.68, 0.01);
+  const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
+  for (const char* to : {"trim_observer_radps = 1.5 ", "trim_observer_radps = 3.0 "}) {
+    FswConfig c;
+    const std::string text = std::regex_replace(base, std::regex("trim_observer_radps = 1.0 "), to);
+    ASSERT_NE(text, base);
+    const auto error = load_fsw_config(write_temp("fsw_trim.toml", text), c);
+    ASSERT_TRUE(error.has_value()) << to;
+    EXPECT_NE(error->find("trim_observer_radps"), std::string::npos) << *error;
+  }
+  // Half the 0.122 rad gimbal limit: 0.061 rad.
+  const VehicleConfig v = testing::repo_vehicle();
+  EXPECT_FALSE(check_fsw_against_vehicle(ok, v).has_value());
+  ok.attitude.trim_limit_rad = 0.07;
+  ASSERT_TRUE(check_fsw_against_vehicle(ok, v).has_value());
+  EXPECT_NE(check_fsw_against_vehicle(ok, v)->find("trim_limit_rad"), std::string::npos);
+}
+
 TEST(FswConfig, RejectsUnknownAndMissingKeys) {
   const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
   FswConfig c;

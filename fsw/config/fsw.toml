@@ -24,6 +24,8 @@ kp_per_s2 = 6.0                 # [1/s^2] angular acceleration per rad of tilt e
 kd_per_s = 4.5                  # [1/s] angular acceleration per rad/s of body rate
 max_tilt_cmd_rad = 0.15         # [rad] ~8.6 deg: largest tilt the position loop may request
 min_thrust_n = 2000.0           # [N] thrust floor for the gimbal-authority division
+trim_observer_radps = 1.0       # [rad/s] angle-bias observer bandwidth (gimbal trim; 0: off); <= 2 and <= attitude crossover / 4
+trim_limit_rad = 0.05           # [rad] trim clamp per gimbal axis; <= half vehicle.toml gimbal_limit_rad
 
 [vertical]
 kp_per_s2 = 1.2                 # [1/s^2] altitude error -> vertical acceleration

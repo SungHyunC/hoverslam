@@ -28,6 +28,9 @@ struct PlantOptions {
   Vec3 initial_rate_radps{};     ///< Initial body rate (disturbance tests).
   Vec3 disturbance_torque_nm{};  ///< Constant body torque fsw does not model (CoM offset).
   Vec3 gnss_bias_m{};            ///< Constant GNSS position bias (unobservable to the filter).
+  /// Lateral CoM offset in body axes, which fsw does not model: the thrust's lever arm is the
+  /// gimbal point minus it, so its torque scales with the thrust.
+  Vec3 com_offset_m{};
 };
 
 class Plant {
@@ -126,6 +129,7 @@ class Plant {
   [[nodiscard]] double touchdown_tilt() const noexcept { return touchdown_tilt_; }
 
   void set_imu_valid(bool valid) noexcept { imu_valid_ = valid; }
+  [[nodiscard]] double thrust_n() const noexcept { return throttle_ * v_.max_thrust_n; }
   void set_gnss_enabled(bool enabled) noexcept { gnss_enabled_ = enabled; }
   void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
 
@@ -167,7 +171,7 @@ class Plant {
     const double dy = gimbal_[1];
     const Vec3 dir{std::sin(dy) * std::cos(dx), -std::sin(dx), std::cos(dy) * std::cos(dx)};
     const Vec3 force_body = dir * thrust;
-    const Vec3 torque = cross(v_.gimbal_point_body_m, force_body);
+    const Vec3 torque = cross(v_.gimbal_point_body_m - options_.com_offset_m, force_body);
     const Vec3 air = velocity_ - options_.wind_mps;
     const double q = 0.5 * v_.air_density_kgpm3 * v_.drag_coefficient * v_.reference_area_m2;
     const Vec3 drag = air * (-q * norm(air));

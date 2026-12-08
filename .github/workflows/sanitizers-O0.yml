@@ -1,0 +1,29 @@
+name: fsw sanitizers at -O0
+
+# CI's fsw (ASan + UBSan) job builds at -O1 for speed (scripts/fsw.sh asan). -O1 can fold away
+# undefined behaviour that -O0 traps, such as an unused overflowing conversion, so the same
+# tests run unoptimized here: weekly, and on demand. The job took about 18 min when it ran on
+# every push.
+on:
+  schedule:
+    - cron: "17 4 * * 1"  # Mondays, 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HS_BUILD_ROOT: ${{ github.workspace }}/.ci-build
+
+jobs:
+  fsw-sanitizers-O0:
+    name: fsw (ASan + UBSan, -O0)
+    # The image of every CI job (ci.yml says why it is pinned).
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure, build and test with sanitizers, unoptimized
+        run: scripts/fsw.sh asan-O0

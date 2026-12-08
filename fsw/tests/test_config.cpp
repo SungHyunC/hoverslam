@@ -1,6 +1,8 @@
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -256,14 +258,50 @@ TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
     EXPECT_EQ(z.process.gnss_bias_random_walk_m_rts, 0.0);
     EXPECT_EQ(z.process.altimeter_bias_random_walk_m_rts, 0.0);
   }
+  // Section 9.2: both durations at most 3600 s, checked before seconds_to_us converts them.
+  rejects("gnss_outage_degraded_s = 1.0 ", "gnss_outage_degraded_s = 3600.000001 ",
+          "'fusion.gnss_outage_degraded_s' out of range");
+  rejects("gnss_outage_degraded_s = 1.0 ", "gnss_outage_degraded_s = 1e300 ",
+          "'fusion.gnss_outage_degraded_s' out of range");
+  rejects("max_gnss_latency_s = 0.06 ", "max_gnss_latency_s = 3600.000001 ",
+          "'fusion.max_gnss_latency_s' out of range");
+  rejects("max_gnss_latency_s = 0.06 ", "max_gnss_latency_s = 1e300 ",
+          "'fusion.max_gnss_latency_s' out of range");
   // Exactly (lag_frames - 1) x 10 ms after rounding to whole microseconds is accepted.
   NavConfig n;
   const std::string ok = std::regex_replace(base, std::regex("max_gnss_latency_s = 0.06 "),
                                             "max_gnss_latency_s = 0.0600004 ");
   const auto error = load_nav_config(write_temp("nav_ok.toml", ok), n);
   EXPECT_FALSE(error.has_value()) << *error;
+  const std::string hour = std::regex_replace(base, std::regex("gnss_outage_degraded_s = 1.0 "),
+                                              "gnss_outage_degraded_s = 3600.0 ");
+  const auto at_bound = load_nav_config(write_temp("nav_hour.toml", hour), n);
+  EXPECT_FALSE(at_bound.has_value()) << *at_bound;
+  EXPECT_EQ(n.fusion.gnss_outage_degraded_s, 3600.0);
+  // An integer literal in a float key is the nearest double, beyond 2^53 too, as Python and Rust
+  // read it.
+  const std::string big = std::regex_replace(
+      base, std::regex("max_specific_force_error_mps2 = 0.05 "),
+      "max_specific_force_error_mps2 = 9223372036854775807 ");
+  ASSERT_NE(big, base);
+  const auto integer = load_nav_config(write_temp("nav_int.toml", big), n);
+  EXPECT_FALSE(integer.has_value()) << *integer;
+  EXPECT_EQ(n.zupt.max_specific_force_error_mps2, 9223372036854775808.0);
+}
+
+TEST(NavConfig, SecondsToUsRoundsAndSaturates) {
   EXPECT_EQ(seconds_to_us(0.0600004), 60000);
   EXPECT_EQ(seconds_to_us(2.5), 2500000);
+  EXPECT_EQ(seconds_to_us(-2.5), -2500000);
+  EXPECT_EQ(seconds_to_us(3600.0), 3600000000);
+  // Out of the std::int64_t range: saturated, never the undefined conversion.
+  constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+  constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+  EXPECT_EQ(seconds_to_us(1e13), kMax);  // 1e19 us
+  EXPECT_EQ(seconds_to_us(1e300), kMax);
+  EXPECT_EQ(seconds_to_us(std::numeric_limits<double>::infinity()), kMax);
+  EXPECT_EQ(seconds_to_us(-1e300), kMin);
+  EXPECT_EQ(seconds_to_us(std::numeric_limits<double>::quiet_NaN()), 0);
 }
 
 TEST(VehicleConfig, ReportsParseErrorsAndMissingFiles) {
@@ -309,6 +347,8 @@ TEST(FswConfig, DefaultsMatchTheShippedFile) {
   EXPECT_EQ(file.divert.first_plan_units_per_cycle, defaults.divert.first_plan_units_per_cycle);
   EXPECT_DOUBLE_EQ(file.divert.replan_period_s, defaults.divert.replan_period_s);
   EXPECT_DOUBLE_EQ(file.divert.launch_pad_margin_m, defaults.divert.launch_pad_margin_m);
+  EXPECT_DOUBLE_EQ(file.estimator.gnss_gate_chi2, defaults.estimator.gnss_gate_chi2);
+  EXPECT_DOUBLE_EQ(file.estimator.altimeter_gate_chi2, defaults.estimator.altimeter_gate_chi2);
 }
 
 TEST(FswConfig, RejectsAnEmptyPlanThrottleBand) {

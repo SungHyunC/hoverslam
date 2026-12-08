@@ -9,7 +9,8 @@
 // descent, command errors, abort, hard impact, shutdown). A third run covers powered-descent
 // guidance: the first plan with its time-of-flight search, re-plans, the tracker, and
 // infeasible and invalid requests. Built as its own executable so the hook does not affect
-// other tests.
+// other tests. Without a heap, the navigation filter's 19 x 19 temporaries live on the stack: a
+// last test measures the stack a LAND_AT flight's cycles and the filter steps use.
 
 #include <algorithm>
 #include <array>
@@ -18,13 +19,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <pthread.h>
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/estimator.hpp"
@@ -34,7 +38,9 @@
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
 #include "hoverslam/guidance/tracker.hpp"
+#include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
 #include "support/repo_config.hpp"
@@ -136,9 +142,8 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -200,9 +205,8 @@ TEST(NoAllocation, LandAtFlightAllocatesNothing) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -288,16 +292,16 @@ void tally_events(const FakeTransport& t, std::size_t from, EventTally& tally) {
 // Review request: the off-nominal paths must be allocation-free too. One counted run drives
 // short IMU dropouts, a permanent IMU loss in hover (IMU_INVALID, degraded descent), uplink
 // errors (duplicate, stale, invalid in mode, QUEUE_FULL), duplicate and stale SensorFrames, an
-// operator ABORT on a second flight, an engine failure and hard impact on a third, and a
-// SimShutdown with its acknowledgement.
+// operator ABORT on a second flight with a receiver jump and an altimeter offset in its
+// descent (NAV_INVALID, the gated backup, NAV_RESET), an engine failure and hard impact on a
+// third, and a SimShutdown with its acknowledgement.
 TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   // --- init (allocation allowed) ---
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
-  CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc =
-      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle),
+                                             sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -359,7 +363,8 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
           uplink(s, msgs::CommandOpcode::kNoop);  // the ninth is QUEUE_FULL
         }
         break;
-      // Flight 2: ARM, LAUNCH, operator ABORT on the way up.
+      // Flight 2: ARM, LAUNCH, operator ABORT on the way up; in the descent the receiver jumps
+      // and the altimeter reads 8 m long (NAV_INVALID, the gated backup, NAV_RESET).
       case 3600:
         uplink(20, msgs::CommandOpcode::kArm);
         break;
@@ -378,6 +383,14 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
         break;
       default:
         break;
+    }
+    if (i == 4400) {
+      plant->set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+      plant->set_altimeter_offset(8.0);
+    }
+    if (i == 5200) {  // on the pad: the filter recovers before flight 3
+      plant->set_gnss_offset(Vec3{});
+      plant->set_altimeter_offset(0.0);
     }
     if (i == 6700) {
       plant->set_engine_failed(true);
@@ -443,6 +456,9 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   EXPECT_EQ(nack(msgs::NackReason::kQueueFull), 1);
   EXPECT_EQ(info(msgs::InfoCode::kImuDegraded), 1);
   EXPECT_EQ(info(msgs::InfoCode::kHardImpact), 1);
+  EXPECT_GE(info(msgs::InfoCode::kNavReset), 2);  // flight 1 (IMU back) and flight 2
+  EXPECT_GT(fc->estimator().backup_gates().gnss_rejected, 0U);
+  EXPECT_GT(fc->estimator().backup_gates().altimeter_rejected, 0U);
   EXPECT_GE(info(msgs::InfoCode::kTouchdown), 2);  // flight 1 (degraded) and flight 2 (abort)
   EXPECT_TRUE(saw_abort);
   EXPECT_TRUE(saw_landed_after_abort);
@@ -518,6 +534,197 @@ TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
   EXPECT_GT(throttle_sum, 0.0);
   EXPECT_FALSE(far_feasible);
   EXPECT_NE(bad_reasons & guidance::kPdgInvalidInput, 0);
+}
+
+// --- Stack use ---------------------------------------------------------------------------------
+
+/// The stack one GNC cycle may use. A LAND_AT flight's cycles, and a fault flight's, use about
+/// 33 kB in Debug and in release, 31 kB of it the navigation filter's step (docs/fsw/README.md);
+/// 64 KiB leaves room for both and catches a large array put on the stack.
+constexpr std::size_t kStackBudgetBytes = std::size_t{64} << 10U;
+
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizer = true;
+#else
+constexpr bool kAddressSanitizer = false;
+#endif
+#else
+constexpr bool kAddressSanitizer = false;
+#endif
+
+/// Runs `body` on a thread whose stack, `size` bytes of our own, is painted first, and returns how
+/// deep the thread used it: the stack grows down, so the lowest byte that changed marks the
+/// deepest use. glibc keeps the thread's descriptor and static TLS at the top of a stack it is
+/// given, so the figure includes them and the thread's start-up frames: it bounds the stack `body`
+/// needs from above. Returns `size` if the thread could not run.
+template <typename F>
+std::size_t peak_stack_bytes(F& body, std::size_t size) {
+  constexpr unsigned char kPaint = 0xA5;
+  constexpr std::size_t kPage = 4096;
+  void* const stack = std::aligned_alloc(kPage, size);
+  if (stack == nullptr) {
+    return size;
+  }
+  std::memset(stack, kPaint, size);
+  pthread_attr_t attr;
+  pthread_t thread;
+  void* (*const start)(void*) = [](void* arg) -> void* {
+    (*static_cast<F*>(arg))();
+    return nullptr;
+  };
+  bool ok = pthread_attr_init(&attr) == 0;
+  ok = ok && pthread_attr_setstack(&attr, stack, size) == 0;
+  ok = ok && pthread_create(&thread, &attr, start, &body) == 0;
+  ok = ok && pthread_join(thread, nullptr) == 0;
+  pthread_attr_destroy(&attr);
+  const auto* bytes = static_cast<const unsigned char*>(stack);
+  std::size_t untouched = 0;
+  while (untouched < size && bytes[untouched] == kPaint) {
+    ++untouched;
+  }
+  std::free(stack);
+  return ok ? size - untouched : size;
+}
+
+// The stack of the GNC cycle, measured on a whole LAND_AT flight (the divert-demo sequence, with
+// the first plan, re-plans, the tracker and TERMINAL_DESCENT) and on a fault flight (an ABORT
+// switched onto the backup by NAV_INVALID, the filter's resets, the fallback descent), and of
+// the navigation filter's steps alone over the LAND_AT flight's frames. ASan's redzones make
+// every frame larger than in flight, so the ASan build only flies the flights.
+TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  const nav::Params nav_params = testing::repo_nav_params(vehicle);
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence,
+                                             testing::repo_site());
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  options.wind_mps = Vec3{2.0, -1.0, 0.0};
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+
+  constexpr int kCycles = 5'000;
+  std::vector<nav::Frame> frames;
+  frames.reserve(kCycles);
+  int lost = 0;
+  bool saw_terminal = false;
+  auto flight = [&] {
+    for (int i = 0; i < kCycles; ++i) {
+      const msgs::SensorFrame frame = plant->sense();
+      const msgs::PacketMeta meta = plant->meta();
+      frames.push_back(nav::make_frame(frame, meta));
+      transport->inject_msg(Link::kLockstep, frame, meta);
+      (void)exec->poll_once();
+      const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+      if (!cmd.has_value()) {
+        ++lost;
+        continue;
+      }
+      saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+      plant->advance(*cmd);
+    }
+  };
+  auto filter = std::make_unique<nav::NavFilter>(nav_params);
+  std::uint32_t gnss_updates = 0;
+  auto filter_steps = [&] {
+    for (const nav::Frame& f : frames) {
+      gnss_updates = filter->step(f).counts.at(static_cast<std::size_t>(nav::Counter::kGnssPosAccepted));
+    }
+  };
+
+  // The fault path: a hover-demo flight the operator aborts 2 s into HOVER, whose receiver then
+  // jumps (15, 0, 8) m for good. NAV_INVALID switches the ABORT onto the backup, the filter
+  // resets to the receiver, and the fallback descent flies the backup to touchdown.
+  const std::vector<SequenceEntry> hover_sequence = testing::hover_demo_sequence();
+  auto fault_fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, hover_sequence,
+                                                   testing::repo_site());
+  auto fault_clock = std::make_unique<FakeClock>();
+  auto fault_transport = std::make_unique<FakeTransport>(*fault_clock);
+  auto fault_exec =
+      std::make_unique<Executive>(*fault_fc, *fault_transport, *fault_clock, config.executive);
+  testing::PlantOptions fault_options;
+  fault_options.noise = true;
+  fault_options.seed = 42;
+  auto fault_plant = std::make_unique<testing::Plant>(vehicle, fault_options);
+  fault_transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(fault_exec->poll_once().has_value());
+  int fault_lost = 0;
+  bool abort_on_filter = false;    // an ABORT cycle flew the filter ...
+  bool switched_in_abort = false;  // ... and a later one the backup
+  auto fault_flight = [&] {
+    double hover_start_s = -1.0;
+    double abort_sent_s = -1.0;
+    for (int i = 0; i < kCycles; ++i) {
+      const double t = fault_plant->time_s();
+      if (hover_start_s < 0.0 && fault_fc->mode() == msgs::FlightMode::kHover) {
+        hover_start_s = t;
+      }
+      if (abort_sent_s < 0.0 && hover_start_s >= 0.0 && t - hover_start_s >= 2.0) {
+        msgs::Command abort{};
+        abort.cmd_seq = 1;
+        abort.opcode = msgs::CommandOpcode::kAbort;
+        fault_transport->inject_msg(Link::kUplink, abort, msgs::PacketMeta{});
+        (void)fault_exec->poll_once();
+        abort_sent_s = t;
+      }
+      if (abort_sent_s >= 0.0 && t - abort_sent_s >= 1.0) {
+        fault_plant->set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+      }
+      fault_transport->inject_msg(Link::kLockstep, fault_plant->sense(), fault_plant->meta());
+      (void)fault_exec->poll_once();
+      const std::optional<msgs::ActuatorCommand> cmd =
+          fault_transport->last<msgs::ActuatorCommand>();
+      if (!cmd.has_value()) {
+        ++fault_lost;
+        continue;
+      }
+      if (fault_fc->mode() == msgs::FlightMode::kAbort) {
+        abort_on_filter = abort_on_filter || !fault_fc->estimator().on_backup();
+        switched_in_abort =
+            switched_in_abort || (abort_on_filter && fault_fc->estimator().on_backup());
+      }
+      fault_plant->advance(*cmd);
+    }
+  };
+
+  constexpr std::size_t kThreadStack = std::size_t{8} << 20U;  // the main thread's default
+  const std::size_t cycle_bytes = peak_stack_bytes(flight, kThreadStack);
+  EXPECT_EQ(lost, 0);
+  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(plant->touched_down());
+  const std::size_t fault_bytes = peak_stack_bytes(fault_flight, kThreadStack);
+  const std::uint32_t resets =
+      fault_fc->estimator().record().counts.at(static_cast<std::size_t>(nav::Counter::kNavResets));
+  EXPECT_EQ(fault_lost, 0);
+  EXPECT_TRUE(switched_in_abort);
+  EXPECT_GT(resets, 0U);
+  EXPECT_TRUE(fault_plant->touched_down());
+  if (kAddressSanitizer) {
+    GTEST_SKIP() << "ASan's redzones enlarge every frame: stack use is measured in Debug and release";
+  }
+  const std::size_t filter_bytes = peak_stack_bytes(filter_steps, kThreadStack);
+  std::printf(
+      "[stack] LAND_AT flight, %d cycles: %zu bytes; the fault flight (ABORT, NAV_INVALID, "
+      "the backup, %u resets): %zu bytes; nav filter steps alone (%zu frames, %u GNSS "
+      "positions accepted): %zu bytes; a 19 x 19 covariance is %zu bytes\n",
+      kCycles, cycle_bytes, resets, fault_bytes, frames.size(), gnss_updates, filter_bytes,
+      sizeof(nav::Covariance));
+  RecordProperty("cycle_stack_bytes", std::to_string(cycle_bytes));
+  RecordProperty("fault_cycle_stack_bytes", std::to_string(fault_bytes));
+  RecordProperty("filter_stack_bytes", std::to_string(filter_bytes));
+  EXPECT_GT(gnss_updates, 100U);
+  EXPECT_LT(cycle_bytes, kStackBudgetBytes);
+  EXPECT_LT(fault_bytes, kStackBudgetBytes);
+  EXPECT_LT(filter_bytes, kStackBudgetBytes);
 }
 
 }  // namespace

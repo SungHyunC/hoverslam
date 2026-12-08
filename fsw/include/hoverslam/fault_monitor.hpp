@@ -1,7 +1,7 @@
 #pragma once
 
-// Fault detection (FDIR, stage-1 scope). Each FaultCode has a persistence filter: it is raised
-// after its condition holds for a raise time and cleared after it is false for a clear time.
+// Fault detection (FDIR). Each FaultCode has a persistence filter: it is raised after its
+// condition holds for a raise time and cleared after it is false for a clear time.
 // Raise and clear emit FAULT_RAISED / FAULT_CLEARED events. The flight computer decides the
 // response: abort-class faults drive the mode machine into ABORT while airborne.
 
@@ -21,17 +21,18 @@ namespace hoverslam {
   return value == 0U || value > 32U ? 0U : 1U << (value - 1U);
 }
 
-/// Faults that abort an airborne vehicle (docs/icd.md section 9).
+/// Faults that abort an airborne vehicle (docs/icd.md section 9), NAV_INVALID among them: the
+/// fallback descent on the backup estimator (section 9.1).
 inline constexpr std::uint32_t kAbortFaultMask =
     fault_bit(msgs::FaultCode::kImuInvalid) | fault_bit(msgs::FaultCode::kGnssLost) |
-    fault_bit(msgs::FaultCode::kEnginePressure) | fault_bit(msgs::FaultCode::kAttitudeLimit);
+    fault_bit(msgs::FaultCode::kEnginePressure) | fault_bit(msgs::FaultCode::kAttitudeLimit) |
+    fault_bit(msgs::FaultCode::kNavInvalid);
 
 /// Faults that refuse LAUNCH and LAND_AT with FAULT_ACTIVE (docs/icd.md section 8.1): the
-/// abort set, NAV_INVALID and PROPELLANT_LOW. Warnings such as LOOP_OVERRUN (one slow cycle)
-/// and ALTIMETER_INVALID do not block a command.
+/// abort set (NAV_INVALID included) and PROPELLANT_LOW. Warnings such as LOOP_OVERRUN (one
+/// slow cycle) and ALTIMETER_INVALID do not block a command.
 inline constexpr std::uint32_t kCommandBlockingFaultMask =
-    kAbortFaultMask | fault_bit(msgs::FaultCode::kNavInvalid) |
-    fault_bit(msgs::FaultCode::kPropellantLow);
+    kAbortFaultMask | fault_bit(msgs::FaultCode::kPropellantLow);
 
 /// Everything the monitors look at in one cycle.
 struct FaultInputs {
@@ -51,6 +52,7 @@ struct FaultInputs {
   double propellant_kg = 0.0;         ///< Estimated remaining propellant.
   double propellant_needed_kg = 0.0;  ///< Propellant to land from here plus the reserve.
   bool overrun = false;               ///< The previous cycle exceeded its time budget.
+  bool nav_invalid = false;           ///< The navigation filter's status is INVALID.
 };
 
 class FaultMonitor {
@@ -78,7 +80,7 @@ class FaultMonitor {
     double true_s = 0.0;
     double false_s = 0.0;
   };
-  static constexpr std::size_t kCount = 9;  // FaultCode values 0..8
+  static constexpr std::size_t kCount = 10;  // FaultCode values 0..9
 
   void evaluate(msgs::FaultCode code, bool condition, double raise_s, double clear_s, double dt,
                 msgs::Severity severity, float value, EventQueue& events) noexcept;
@@ -89,6 +91,7 @@ class FaultMonitor {
   std::uint32_t mask_ = 0;
   double since_fix_s_ = 0.0;
   int imu_bad_cycles_ = 0;  ///< Consecutive cycles with an unusable IMU sample.
+  std::uint32_t nav_invalid_cycles_ = 0;  ///< Consecutive cycles with nav_status INVALID.
 };
 
 }  // namespace hoverslam

@@ -268,6 +268,35 @@ TEST(CommandSequence, LoadsHoverDemo) {
   EXPECT_EQ(s[1].command.opcode, CommandOpcode::kLaunch);
   EXPECT_FLOAT_EQ(s[1].command.target_altitude_m, 20.0F);
   EXPECT_FLOAT_EQ(s[1].command.hover_duration_s, 10.0F);
+  // LAUNCH is nacked unless nav_status is NOMINAL (ICD 8.1): the demo waits for it.
+  EXPECT_FALSE(s[0].wait_nav_nominal);
+  EXPECT_TRUE(s[1].wait_nav_nominal);
+}
+
+TEST(CommandSequence, WaitNavNominalHoldsTheEntryAndTheOnesAfterIt) {
+  std::vector<SequenceEntry> s;
+  const auto error = load_command_sequence(
+      write_temp("wait", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"ARM\"\n"
+                         "[[command]]\nmet_us = 2\ncmd_seq = 2\nopcode = \"LAUNCH\"\n"
+                         "target_altitude_m = 5.0\nhover_duration_s = 1.0\n"
+                         "wait_nav_nominal = true\n"
+                         "[[command]]\nmet_us = 2\ncmd_seq = 3\nopcode = \"NOOP\"\n"
+                         "wait_nav_nominal = false\n"),
+      s);
+  ASSERT_FALSE(error.has_value()) << *error;
+  ASSERT_EQ(s.size(), 3U);
+  SequenceCursor cursor(s);
+  const auto arm = cursor.next_due(5, false);  // not waiting: released by MET alone
+  ASSERT_TRUE(arm.has_value());
+  EXPECT_EQ(arm->opcode, CommandOpcode::kArm);
+  EXPECT_FALSE(cursor.next_due(100, false).has_value());  // LAUNCH waits, NOOP behind it
+  EXPECT_FALSE(cursor.next_due(1, true).has_value());     // NOMINAL, but not yet due
+  const auto launch = cursor.next_due(100, true);
+  ASSERT_TRUE(launch.has_value());
+  EXPECT_EQ(launch->opcode, CommandOpcode::kLaunch);
+  const auto noop = cursor.next_due(100, false);
+  ASSERT_TRUE(noop.has_value());
+  EXPECT_EQ(noop->opcode, CommandOpcode::kNoop);
 }
 
 TEST(CommandSequence, CursorReleasesEntriesByMet) {
@@ -332,6 +361,8 @@ TEST(CommandSequence, RejectsInvalidFiles) {
       {"pad_missing", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"LAND_AT\"\n", "arguments"},
       {"pad_on_arm", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"ARM\"\npad_id = 1\n",
        "arguments"},
+      {"wait_type", "[[command]]\nmet_us = 1\ncmd_seq = 1\nopcode = \"ARM\"\nwait_nav_nominal = 1\n",
+       "wait_nav_nominal"},
       {"top", "[settings]\nx = 1\n", "unknown top-level key"},
       {"met", "[[command]]\nmet_us = -1\ncmd_seq = 1\nopcode = \"ARM\"\n", "met_us"},
       {"syntax", "[[command]\n", "line"},

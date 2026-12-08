@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Stage 2 baseline. Specification, Python reference and the Rust implementation ([`crates/hs-nav`](../crates/hs-nav), cross-checked against the reference in CI, section 10.3); no implementation in fsw yet. |
+| Status | Stage 2 baseline. Specification, Python reference, the Rust implementation ([`crates/hs-nav`](../crates/hs-nav)) and the C++ implementation in fsw ([`fsw/src/nav`](../fsw/src/nav), the flight estimator), both cross-checked against the reference in CI (section 10.3). |
 | Implementations | C++ in fsw (flight), Rust (replay and cross-check), Python reference [`tools/nav/hs_nav_ref.py`](../tools/nav/hs_nav_ref.py) (normative where this text is ambiguous; report the ambiguity) |
 | Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1) |
 | Flight check | [`tools/nav/check_flight.py`](../tools/nav/check_flight.py), run in CI on recorded hs-sim flights (section 11.2) |
@@ -206,8 +206,8 @@ follow an east drift of 0.02 m/s (the bias moving by its 1-sigma of 0.3 m in
 `hover_dispersed.toml`, its 30 s pad hold and `precision_landing.toml` pass
 the flight check, and with `σ_bp = 0` 1, 30 and 22 of them fail (section
 11.2, whose drift test pins this in CI). The same walk also takes a slow
-receiver fault into `b_p` instead of detecting it: a ramp of 0.25 m/s first
-makes the filter `INVALID` 0.7–2.0 s before touchdown (section 7.4,
+receiver fault into `b_p` instead of detecting it: a ramp of 0.25 m/s may be
+caught only after touchdown, or not in flight at all (section 7.4,
 trade-offs). `σ_bh = 0.003 m/√s` is chosen the same way for an altimeter
 drift of 1.3 mm/s (its 1-sigma of 0.02 m in 15 s): it is the smallest of 0,
 0.0016, 0.003, 0.005 and 0.01 m/√s with which all 60 flights of
@@ -731,18 +731,19 @@ altimeter rejection in between; a GNSS or altimeter rejection before that
 drops the confirmation, and the next usable fix resets again. A receiver that
 stays offset is therefore never confirmed while the altimeter sees the
 ground if the offset has a vertical component larger than the altimeter
-gate: the filter stays `INVALID` and resets at every fix (and fsw sends
-`NAV_RESET` each time). A horizontal-only offset is confirmed after
+gate: the filter stays `INVALID` and resets at every fix (and `nav_resets`
+counts each one). A horizontal-only offset is confirmed after
 `confirm_fixes` fixes, and nothing in stage 2 detects it (single receiver).
 The attitude floor of step 5 keeps the gate from rejecting the confirming fixes when the attitude was the cause of the divergence. fsw sends
-INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
+INFO `NAV_RESET` when `nav_resets` increments, at most once per second within
+an `INVALID` episode (icd.md section 7.1).
 
 **Trade-offs.**
 
 * The altimeter rule cannot tell which sensor is wrong. An altimeter fault
   with a healthy receiver also ends in `INVALID`, after
   `altimeter_reject_limit` samples, and stays there until the altimeter
-  agrees again (every reset is refused by it), so fsw flies the IMU-loss
+  agrees again (every reset is refused by it), so fsw flies the fallback
   descent (icd.md section 9.1). Telling a bad altimeter from a bad receiver
   is fault-isolation work for stage 3.
 * `altimeter_reject_limit` = 20 (200 ms): over the 10 `sil-hover` seeds every
@@ -768,9 +769,11 @@ INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
   follows faster ones too: a fix that ramps to an offset of (15, 0, 8) m over
   60 s (0.25 m/s horizontally, 0.13 m/s vertically) is taken into `b_p`. The
   filter stays `NOMINAL` with a position error of at most 1.08 m
-  horizontally and 0.02 m vertically, and first becomes `INVALID` 19.8–21.1 s
-  after the onset, 0.7–2.0 s before touchdown; at touchdown `b_p` is
-  2.2–2.6 m east and 1.2–1.4 m up, 7 to 9 times its prior sigma east.
+  horizontally and 0.02 m vertically. It may become `INVALID` only after
+  touchdown, or not in flight at all: on seeds 1–3 it first did 19.8–21.1 s
+  after the onset, 0.7–2.0 s before touchdown (observations, not a bound), but
+  on seed 7 only 0.16 s after `LANDED`. At touchdown `b_p` is 2.2–2.6 m east and
+  1.2–1.4 m up, 7 to 9 times its prior sigma east.
   Without the bias states the filter detected that ramp after 10.8–12.7 s,
   but its reset was confirmed and it flew on, `NOMINAL`, with the offset in
   its position: about 3 m at the reset, up to 4.2–5.9 m by touchdown. So the
@@ -910,9 +913,10 @@ and `σ_i = √P_ii` of `b` (mapped from the error state: `p` and `v` use 0–5,
 | covariance | `|a_ij − b_ij| ≤ 1e−9 · √(b_ii b_jj)` |
 
 Before initialization the state and covariance are all zero (section 10.2) and
-compare exactly. Equal values always agree (infinities included); a NaN never
-agrees with anything, another NaN included. If the scale (`|b_i| + σ_i` or
-`√(b_ii b_jj)`) is not finite, the values agree only if they are equal. A
+compare exactly. Equal values always agree (infinities included). A NaN
+agrees with nothing, another NaN included, and its sign does not matter.
+If the scale (`|b_i| + σ_i` or `√(b_ii b_jj)`) is not finite, the values
+agree only if they are equal. A
 different `nav_status`, `fused_met_us` or count is a failure regardless of the
 numbers: it means a decision differed. Test data MUST NOT sit on a decision
 boundary: every gate `d²`, tilt, range, height, speed and stationarity test of
@@ -999,11 +1003,14 @@ refuses to run (exit code 2) if one fails:
 2. `alignment.frames` is in [1, 10000]; `|alignment.initial_yaw_rad| ≤ π`.
 3. Every sigma (each component of the vector ones), the two IMU bias random
    walks, every gate, `gnss_outage_degraded_s` and the ZUPT thresholds are
-   finite and > 0. The GNSS and altimeter bias random walks are finite and
-   ≥ 0 (0 makes the bias a random constant).
-4. `fusion.lag_frames` is in [1, 64]; `fusion.max_gnss_latency_s` is finite
-   and ≥ 0; and the **latency rule** of section 4.1 holds:
-   `(lag_frames − 1) × 10 000 ≥ us(max_gnss_latency_s)`, in integers.
+   finite and > 0; `gnss_outage_degraded_s` is at most 3600. The GNSS and
+   altimeter bias random walks are finite and ≥ 0 (0 makes the bias a random
+   constant).
+4. `fusion.lag_frames` is in [1, 64]; `fusion.max_gnss_latency_s` is in
+   [0, 3600]; and the **latency rule** of section 4.1 holds:
+   `(lag_frames − 1) × 10 000 ≥ us(max_gnss_latency_s)`, in integers. The
+   3600 s bounds come before any `us()`, so that both conversions fit a
+   64-bit integer.
 5. `altimeter.min_range_m` is finite and ≥ 0; `altimeter.max_tilt_rad` is in
    (0, π/2).
 6. `zupt.window_frames`, `recovery.gnss_reject_limit`,
@@ -1095,14 +1102,15 @@ output files and reports the first frame and quantity that differ.
 |---|---|
 | `python3 tools/nav/replay_ref.py LOG OUTPUT` ([`tools/nav`](../tools/nav/replay_ref.py)) | 3, the reference filter |
 | `hs-nav-replay LOG OUTPUT` ([`tools/nav-replay`](../tools/nav-replay), filter in [`crates/hs-nav`](../crates/hs-nav)) | 2, Rust |
+| `hs-fsw-nav-replay LOG OUTPUT` (built with fsw, [`fsw/src/nav`](../fsw/src/nav), the filter fsw flies) | 1, fsw C++ |
 | `hs-nav-compare REFERENCE CANDIDATE` ([`tools/nav-replay`](../tools/nav-replay)) | (compares) |
 
 The replay tools take `--vehicle`, `--site` and `--nav` (default
 `config/*.toml`) and `--stats PATH` (timing and final state as JSON). Exit
 code 0: written; 1: the log could not be read (a record section 10.1
 refuses) or the output could not be written; 2: usage or configuration error
-(section 9.2); `replay_ref.py` exits with 3 on an unexpected exception (a
-bug, never a refusal). The output and the stats appear together, only when
+(section 9.2); `replay_ref.py` and `hs-fsw-nav-replay` exit with 3 on an
+unexpected exception (a bug, never a refusal). The output and the stats appear together, only when
 the replay is complete. `hs-nav-compare` uses its first file as `b` of
 section 8.3. It refuses (exit 2) two files whose headers name different
 sensor logs or configuration files, or the same implementation (an
@@ -1118,8 +1126,10 @@ every pair, each against the reference and the others against each other:
 
 ```
 scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
-scripts/nav-crosscheck.sh --vector --conformance --jobs 4 out/sil
-scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant \
+scripts/fsw.sh release   # builds hs-fsw-nav-replay in $HS_BUILD_ROOT/fsw-release
+fsw="${HS_BUILD_ROOT:-$HOME/.cache/hoverslam}/fsw-release/hs-fsw-nav-replay"   # scripts/env.sh's default
+scripts/nav-crosscheck.sh --vector --conformance --jobs 4 --impl "cpp=$fsw" out/sil
+scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant --impl "cpp=$fsw" \
   --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml out/sil
 ```
 
@@ -1132,7 +1142,10 @@ vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py))
 every implementation must refuse (`testdata/conformance/refuse`: a bad CRC, a
 bool byte of 2, record lengths 0 and 1025, another APID) or read
 (`testdata/conformance/read`: a truncated last record); `--impl NAME=COMMAND`
-adds another replay tool. Such a tool must use the exit codes above and write
+adds another replay tool. The committed logs of `tools/nav/testdata/synthetic`
+([`tools/nav/synthetic_logs.py`](../tools/nav/synthetic_logs.py)) reach filter
+paths that neither the flights nor the vector reach, such as the IMU-hold term
+of the section 7.4 reset precondition; pass the directory as an input. Such a tool must use the exit codes above and write
 an implementation code of its own: the cross-check requires 3 from the
 reference, 2 from Rust and a different code from every other tool. It writes
 `out/nav-crosscheck/summary.md`, `summary.json` and one comparison report per
@@ -1156,14 +1169,27 @@ with [`tools/nav/testdata/variant`](../tools/nav/testdata/variant)'s
 every value the filter reads a value of its own and different from the
 repository's (`test_replay_tools.py` checks both), start with a non-zero yaw,
 and tighten the gates so that each one rejects updates in a nominal hover.
-Both replay tools warn that the logs were recorded with another
+The replay tools warn that the logs were recorded with another
 `vehicle.toml`; that is expected.
+
+**What each tool accepts.** All three read `nav.toml` with the checks of
+section 9.2, but they read `vehicle.toml` and `site.toml` differently:
+`replay_ref.py` takes the keys of section 9.1 and checks nothing else,
+`hs-nav-replay` uses hs-sim's and hs-site's readers, and `hs-fsw-nav-replay`
+uses fsw's own loaders, so that it refuses (exit 2) exactly the files hs-fsw
+would refuse to fly with. Those check keys the filter does not read: for
+example `engine.gimbal_limit_rad = 65` or `aero.air_density_kgpm3 = inf`
+stops the C++ tool and not the other two. A refusal is loud, never a silent
+difference, and every configuration the cross-check uses is accepted by all
+three.
 
 CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
 (artifacts named `sensor-logs-<scenario>`) as a matrix of the two passes and
-three log groups, each checked for its expected number of logs: `hover` (10),
+four log groups, each checked for its expected number of logs: `hover` (10),
 `dispersed` (13: 10 of `hover_dispersed.toml` and 3 with a 30 s pad hold,
-whose receiver and altimeter carry biases) and `precision` (18). The hover
+whose receiver and altimeter carry biases), `precision` (18) and `faults` (22:
+the 21 flights of fsw's sensor-fault campaign, as fsw received them, and the
+synthetic log of `tools/nav/testdata/synthetic`). The hover
 cells also replay the reference vector, the first pass with `--vector
 --conformance` and the second with `--vector`, and the first pass's hover
 cell runs the cross-check's end-to-end tests (`CrosscheckEndToEndTest` in
@@ -1426,9 +1452,9 @@ artifacts.
 * fsw's response to `nav_status` (refusing `LAUNCH` and `LAND_AT`, the
   `NAV_INVALID` fault and its descent) is part of the interface, icd.md
   sections 8.1 and 9.1, not of the filter.
-* The stage-1 cascaded estimator stays in fsw until the stage-2 filter replaces
-  it; until then the navigation fields of `TelemetryState` carry their "not
-  provided" values (icd.md section 7).
+* The stage-1 cascaded estimator stays in fsw as the filter's backup, for the
+  fallback descent of icd.md section 9.1; the navigation fields of
+  `TelemetryState` are always the filter's (icd.md section 7).
 * `b_p`, `b_h` and their sigmas are not in `TelemetryState` and not shown by
   the ground station; adding them is a protocol change. The nav output file
   (section 10.2) has them.

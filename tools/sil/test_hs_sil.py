@@ -241,7 +241,8 @@ class PrecisionBounds(unittest.TestCase):
                 b = bounds[name]
                 self.assertEqual((b.target_pad_id, b.fsw_final_mode), (2, "LANDED"))
                 self.assertLessEqual(b.max_truth_miss_m, 1.0, "at most the scenario's precision limit")
-                self.assertLess(b.max_guidance_miss_m, b.max_truth_miss_m)
+                # Ungated since the 19-state filter estimates the GNSS bias (precision_bounds.toml).
+                self.assertIsNone(b.max_guidance_miss_m)
 
     def test_unknown_bounds_key_is_refused(self) -> None:
         with self.assertRaises(ValueError):
@@ -443,9 +444,11 @@ class BoundsData(unittest.TestCase):
 
     def test_every_key_set_or_listed_as_ungated(self) -> None:
         table = tomllib.loads((REPO / "tools/sil/precision_bounds.toml").read_text(encoding="utf-8"))
-        full = table["precision_landing"]
-        self.assertEqual(hs_sil.Bounds.from_table("p", full), hs_sil.load_bounds(
+        shipped = table["precision_landing"]
+        self.assertEqual(hs_sil.Bounds.from_table("p", shipped), hs_sil.load_bounds(
             REPO / "tools/sil/precision_bounds.toml")["precision_landing"])
+        # The shipped table lists max_guidance_miss_m as ungated: set it to have every key set.
+        full = {k: v for k, v in shipped.items() if k != "ungated"} | {"max_guidance_miss_m": 0.3}
         dropped = {k: v for k, v in full.items() if k != "max_guidance_miss_m"}
         with self.assertRaisesRegex(ValueError, r"missing keys \['max_guidance_miss_m'\]"):
             hs_sil.Bounds.from_table("p", dropped)

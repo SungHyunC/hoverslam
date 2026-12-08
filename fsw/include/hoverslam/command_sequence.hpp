@@ -17,6 +17,8 @@ namespace hoverslam {
 
 struct SequenceEntry {
   std::uint64_t met_us = 0;
+  /// Also wait until nav_status is NOMINAL (key `wait_nav_nominal`); later entries wait too.
+  bool wait_nav_nominal = false;
   msgs::Command command;
 };
 
@@ -31,13 +33,15 @@ class SequenceCursor {
   SequenceCursor() = default;
   explicit SequenceCursor(std::span<const SequenceEntry> entries) noexcept : entries_(entries) {}
 
-  /// Next entry due at `met_us` (met_us >= entry.met_us), advancing past it; nullopt if none.
-  [[nodiscard]] std::optional<msgs::Command> next_due(std::uint64_t met_us) noexcept {
+  /// Next entry due at `met_us` (met_us >= entry.met_us and, for an entry that waits for it,
+  /// `nav_nominal`), advancing past it; nullopt if none.
+  [[nodiscard]] std::optional<msgs::Command> next_due(std::uint64_t met_us,
+                                                      bool nav_nominal = true) noexcept {
     if (index_ >= entries_.size()) {
       return std::nullopt;
     }
     const SequenceEntry& entry = entries_.subspan(index_).front();
-    if (entry.met_us > met_us) {
+    if (entry.met_us > met_us || (entry.wait_nav_nominal && !nav_nominal)) {
       return std::nullopt;
     }
     ++index_;

@@ -41,7 +41,7 @@ all build outputs under `~/.cache/hoverslam/` on the Linux filesystem:
 
 | Output | Location |
 |---|---|
-| CMake build trees | `$HS_BUILD_ROOT/fsw-<debug\|release\|asan\|tidy>` |
+| CMake build trees | `$HS_BUILD_ROOT/fsw-<debug\|release\|asan\|asan-O0\|tidy>` |
 | Cargo target dir | `$CARGO_TARGET_DIR` = `$HS_BUILD_ROOT/target` |
 
 `HS_BUILD_ROOT` defaults to `~/.cache/hoverslam`; override it to move
@@ -61,7 +61,8 @@ From the repository root inside WSL (or from Windows by prefixing
 | Rust workspace | `scripts/rust.sh` | `cargo fmt --check`, `clippy -D warnings`, `cargo test` |
 | fsw debug | `scripts/fsw.sh debug` | configure, build, ctest |
 | fsw release | `scripts/fsw.sh release` | RelWithDebInfo |
-| fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` |
+| fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` (UBSan with `float-cast-overflow`), Debug at `-O1`, without `-Werror` (the script says why) |
+| fsw ASan + UBSan at `-O0` | `scripts/fsw.sh asan-O0` | the same unoptimized, with `-Werror`; CI runs it weekly and on demand (`sanitizers-O0.yml`) |
 | fsw clang-tidy | `scripts/clang-tidy.sh` | needs `clang-tidy` (CI installs it) |
 | SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` | release hs-fsw + hs-sim in lockstep, report in `out/sil/` |
 | SIL precision landing | `scripts/sil.sh --scenario sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml --seeds 1-10` | the `sil-precision` campaign; wind variants, results table, wind sweep, track plot and demo GIF in [sil.md](sil.md) |
@@ -83,7 +84,7 @@ $HS_BUILD_ROOT/fsw-debug/hs-fsw --help
 
 `fsw/CMakePresets.json` provides `debug`, `release` and `asan` presets for IDEs
 (`cmake --preset asan`); they build into `fsw/build/<preset>`, which is
-gitignored.
+gitignored. The `asan` preset stays at `-O0` for the debugger.
 
 ## Web dashboard with Windows Node
 

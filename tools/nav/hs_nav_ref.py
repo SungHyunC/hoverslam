@@ -403,6 +403,7 @@ NAV_KEYS = {
 }
 NAV_SCHEMA_VERSION = 2
 MAX_LAG_FRAMES = 64
+MAX_DURATION_S = 3600.0  # section 9.2: max_gnss_latency_s and gnss_outage_degraded_s, at most
 
 
 def seconds_to_us(s: float) -> int:
@@ -469,11 +470,13 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
     f = nav["fusion"]
     if not 1 <= f["lag_frames"] <= MAX_LAG_FRAMES:
         fail(f"fusion.lag_frames must be in [1, {MAX_LAG_FRAMES}]")
-    if not (math.isfinite(f["max_gnss_latency_s"]) and f["max_gnss_latency_s"] >= 0):
-        fail("fusion.max_gnss_latency_s must be finite and >= 0")
+    if not (math.isfinite(f["max_gnss_latency_s"]) and 0 <= f["max_gnss_latency_s"] <= MAX_DURATION_S):
+        fail(f"fusion.max_gnss_latency_s must be in [0, {MAX_DURATION_S:g}]")
     if (f["lag_frames"] - 1) * frame_period_us < seconds_to_us(f["max_gnss_latency_s"]):
         fail("fusion.lag_frames does not cover fusion.max_gnss_latency_s")
     pos("fusion", "gnss_outage_degraded_s")
+    if f["gnss_outage_degraded_s"] > MAX_DURATION_S:
+        fail(f"fusion.gnss_outage_degraded_s must be at most {MAX_DURATION_S:g}")
     for k in NAV_KEYS["gating"]:
         pos("gating", k)
     al = nav["altimeter"]

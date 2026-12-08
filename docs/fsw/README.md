@@ -1,120 +1,303 @@
-# hs-fsw: stage-1 flight software
+# hs-fsw: flight software
 
 The flight software of the hoverslam hopper: a C++20 100 Hz GNC loop that flies the
 vehicle in lockstep with the simulator (interface: [docs/icd.md](../icd.md)). Stage 1
 covers a hover demo: arm, climb to a commanded altitude, hover, descend, land, safe.
+Stage 2 adds the navigation filter of [docs/nav.md](../nav.md), which is now the flight
+estimator, with the stage-1 estimator kept as its backup (see Estimation); the divert
+guidance (`LAND_AT`) follows.
 
 ## Measured results
 
-All numbers come from a local run on WSL2 (Ubuntu 24.04, g++ 13.3, RelWithDebInfo). The
-tests that produce them are listed so you can reproduce them.
+All numbers come from a local run on WSL2 (Ubuntu 24.04, g++ 13.3, RelWithDebInfo) on the
+development PC (AMD Ryzen 7 7800X3D). The tests that produce them are listed so you can
+reproduce them.
 
-**Against the real simulator** (`hs-fsw --sequence config/sequences/hover_demo.toml` with
-`hs-sim --scenario sim/scenarios/hover.toml --pacing afap`, scored by `hs-sim`'s
-`summary.json`; the hover statistics come from the sim's truth model):
+**Against the real simulator** (`scripts/sil.sh --seeds 1-10 --jobs 1`: `hs-fsw --sequence
+config/sequences/hover_demo.toml` with `hs-sim --scenario sim/scenarios/hover.toml --pacing
+afap`, scored by `hs-sim`'s `summary.json`; the hover statistics come from the sim's truth
+model):
 
-| Seed | Hover altitude error, settled (max / RMS) | Touchdown vertical / lateral | Off pad | Touchdown tilt | fsw exec max | Verdict |
-|---|---|---|---|---|---|---|
-| 1 | 0.048 m / 0.015 m | 0.51 m/s / 0.03 m/s | 0.09 m | 0.06° | 75 µs | PASS |
-| 7 | 0.046 m / 0.014 m | 0.51 m/s / 0.04 m/s | 0.08 m | 0.09° | 76 µs | PASS |
-| 42 | 0.055 m / 0.016 m | 0.51 m/s / 0.07 m/s | 0.05 m | 0.13° | 139 µs | PASS |
+| Seed | Hover altitude error, settled (max / RMS) | Whole HOVER (max) | Touchdown vertical / lateral | Off pad | Touchdown tilt | Cycle mean / p99 / max | Filter step mean / p99 / max | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.044 / 0.015 m | 0.050 m | 0.512 / 0.024 m/s | 0.06 m | 0.02° | 58.2 / 105 / 200 µs | 29.4 / 67 / 165 µs | PASS |
+| 2 | 0.048 / 0.016 m | 0.052 m | 0.511 / 0.005 m/s | 0.15 m | 0.13° | 56.8 / 94 / 179 µs | 28.7 / 60 / 127 µs | PASS |
+| 3 | 0.037 / 0.012 m | 0.043 m | 0.510 / 0.032 m/s | 0.06 m | 0.07° | 55.2 / 98 / 215 µs | 28.1 / 58 / 182 µs | PASS |
+| 4 | 0.039 / 0.013 m | 0.046 m | 0.511 / 0.010 m/s | 0.03 m | 0.09° | 55.3 / 93 / 210 µs | 27.9 / 56 / 161 µs | PASS |
+| 5 | 0.045 / 0.015 m | 0.050 m | 0.514 / 0.011 m/s | 0.17 m | 0.11° | 54.7 / 84 / 181 µs | 27.9 / 54 / 153 µs | PASS |
+| 6 | 0.037 / 0.012 m | 0.043 m | 0.510 / 0.011 m/s | 0.14 m | 0.05° | 57.7 / 91 / 167 µs | 29.3 / 59 / 136 µs | PASS |
+| 7 | 0.040 / 0.013 m | 0.046 m | 0.508 / 0.016 m/s | 0.07 m | 0.06° | 57.7 / 95 / 186 µs | 29.3 / 59 / 158 µs | PASS |
+| 8 | 0.041 / 0.014 m | 0.046 m | 0.510 / 0.023 m/s | 0.08 m | 0.03° | 58.3 / 96 / 170 µs | 29.4 / 60 / 125 µs | PASS |
+| 9 | 0.043 / 0.014 m | 0.050 m | 0.515 / 0.010 m/s | 0.16 m | 0.12° | 59.0 / 107 / 191 µs | 29.7 / 70 / 133 µs | PASS |
+| 10 | 0.036 / 0.012 m | 0.042 m | 0.510 / 0.006 m/s | 0.15 m | 0.07° | 58.2 / 96 / 195 µs | 29.4 / 59 / 165 µs | PASS |
 
-"Settled" excludes the sim's `hover_settle_s` transient. Over the whole HOVER segment
-(seed 1) the error is 0.057 m max and 0.023 m RMS, and the horizontal drift is 0.08 m.
-Each run reaches a 20.01 m apex, hovers for exactly 10.0 s, uses 155 kg of propellant,
-lands about 39 s after start, and has 0 clamped commands, 0 retransmissions and 0
-overruns. Both processes exit 0.
+"Settled" excludes the sim's `hover_settle_s` transient. Each run reaches a 20.01 to
+20.02 m apex, hovers for exactly 10.0 s, uses 155 kg of propellant, touches down 36.74 to
+36.78 s after start, and has 0 clamped commands, 0 retransmissions and 0 overruns; each 39 s
+flight takes 0.40 to 0.45 s of wall time. Both processes exit 0. The cycle is timed from
+SensorFrame receipt to ActuatorCommand sent; percentiles are upper edges of 1 µs bins.
+
+The table is the 19-state filter (this branch since its rebase onto #16), flown one run at a
+time on an idle host (load average below 1). Its filter step costs twice the 15-state
+filter's: a mean of 27.9 to 29.7 µs against 14.4 to 15.4 µs (p99 54 to 70 µs against 30 to
+38 µs), as the covariance products grow with 19³ / 15³ = 2.03. The cycle costs about 14 µs
+more (mean 54.7 to 59.0 µs against 42.4 to 44.2 µs, p99 84 to 107 µs against 64 to 77 µs).
+On the 15-state filter the same seeds hovered within 0.035 to 0.045 m after settling (0.042
+to 0.050 m over the whole HOVER) and landed 0.05 to 0.29 m off the pad.
+
+The same seeds on the stage-1 estimator (main before the filter flew, same machine, one run
+at a time): settled hover error 0.042 to 0.051 m max, whole HOVER 0.051 to 0.061 m, touchdown
+0.507 to 0.517 m/s, 0.08 to 0.38 m off the pad; cycle mean 28.4 to 31.8 µs, p99 40 to 52 µs,
+max 97 to 1737 µs (one WSL scheduling stall), 0 overruns. Guidance, control and the simulated
+sensors are the same, so the smaller errors come from the filter's estimate; each cycle
+costs about 27 µs more, almost all of it the filter step (the stage-1 estimator still runs as
+the backup). With four runs in parallel (`--jobs 4`, on the 15-state filter) the cycle mean
+was 44 to 53 µs and one run had a 5.1 ms maximum from WSL scheduling, still inside the 10 ms
+budget.
+
+A filter step that fuses a GNSS fix (one cycle in ten: 382 of about 3,920 per flight) costs
+about twice an average step: in the table's runs 52.3 to 57.2 µs on average, p99 73 to
+155 µs, at most 165 µs (on the 15-state filter, at a load average of 8 to 9: 28 to 39 µs,
+p99 52 to 71 µs, at most 203 µs).
+
+Without host preemption the costs are lower. `NavFilter::step` was run over the 10 flights
+20 times, keeping the minimum time of each frame. A GNSS update then takes 49.8 µs on
+average and 54.5 µs at most; the other steps take 24.4 µs and 29.0 µs (on the 15-state
+filter 25.8 and 26.8 µs, and 12.3 and 13.8 µs).
+
+**Cycle budget with the planner** (the 18 runs of the `sil-precision` CI job, one at a time
+on the same idle host: LAND_AT to TP-1 at 14 s, so the planner's units run inside the
+cycles of DIVERT; guidance.md): cycle mean 78.7 to 86.6 µs, p99 759 to 832 µs, p99.9 2.19
+to 2.41 ms and max 2.25 to 3.84 ms against the 10 ms budget, 0 overruns. In every run the
+slowest cycle is the first-plan cycle right after LAND_AT (DIVERT, 12 planner units). The
+filter step there: mean 27.8 to 30.7 µs, p99 55 to 78 µs, at most 210 µs; with a GNSS update
+52.4 to 58.3 µs on average.
+
+**Navigation filter against the reference** (docs/nav.md section 8.3):
+
+* The reference vector (`interface/nav/reference_vector.json`, 1049 frames):
+  `NavReference.EveryFrameAgreesWithTheReference` checks every frame in the Debug,
+  RelWithDebInfo and ASan + UBSan builds. Largest normalized difference: 0 for the state,
+  the quaternion and the covariance (tolerance 1e-9); the records are bit-identical.
+* Recorded flights (`scripts/nav-crosscheck.sh`, the eight cells of the CI job: two
+  configurations times four sets of logs): the C++ (`hs-fsw-nav-replay`), Rust and Python
+  implementations replayed the 10 SIL flights above (3919 to 3923 frames), the 13 SIL flights
+  of the `sil-dispersed` job (10 hovers with dispersed sensor biases, 3911 to 3931 frames, and
+  3 of them with a 30 s hold on the pad, 6714 to 6722), the 18 SIL precision landings of the
+  `sil-precision` job (3705 to 3826), the 21 SIL fault flights below (the frames fsw
+  received, 2926 to 3922), the synthetic held-epoch log (450) and the vector's sensor stream
+  (1049). With the repository's configuration all 192 comparisons agree, every record
+  bit-identical: the largest normalized difference is 0. The replays of the fault flights
+  end with the reset counts fsw logged at exit (27, 114 to 115, 140 to 142, 17 to 27, 1 to
+  2, and 0 after a GNSS outage; one altimeter flight reset once more after its last
+  telemetry packet, so the table below shows 141 for it). Each implementation refuses the 5
+  conformance logs that section 10.1 refuses and reads the truncated one alike (3 more
+  comparisons, bit-identical).
+* The same 64 logs with the committed variant configuration
+  (`tools/nav/testdata/variant/`: both lever arms off the body axis, other gates and recovery
+  limits): all 192 comparisons bit-identical.
+* The variant pass catches what the repository's configuration cannot: with the sign of the
+  mount-x term in the C++ altimeter H flipped, the repository pass still agrees on every log,
+  and the variant pass fails on every log (every comparison with C++), first in `p_x` at
+  frames 373 to 377 on the flights and at frame 282 on the vector. This was measured before
+  #15, on 20 logs: the 10 hover flights, 9 of the fault flights and the vector.
+
+**Sensor faults in hover** (`scripts/sil-faults.sh`, the CI job `sil-faults`: seven cases
+on seeds 1 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames
+fsw receives from 2 s into HOVER, `fsw/tests/sil_faults.py`). A jump, the altimeter offset
+and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
+the gated backup to touchdown (docs/icd.md section 9.1). The 60 s ramp is not caught while
+it matters: the filter takes the drift into its receiver bias estimate `b_p` and stays
+`NOMINAL`, so the vehicle lands where the filter put it, 0.79 to 1.02 m from the launch
+point. The ramp may be caught only after touchdown, or not in flight at all (docs/nav.md
+§7.4). On seeds 1 to 3 the filter became `INVALID` 19.8 to 21.1 s after the onset, 0.7 to
+1.9 s before touchdown; those times are observations, not a bound. On seed 7 `NAV_INVALID`
+came 0.16 s after `LANDED` (0.83 m from the launch point) and cleared 0.3 s later; while it
+is active it refuses a `LAUNCH` with `FAULT_ACTIVE`.
+A GNSS outage aborts on `GNSS_LOST` with the filter DEGRADED, so that ABORT flies the
+filter. The largest `NAV_RESET` value is the largest position change a reset reported; the
+reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md section 7.1):
+
+| Case | Touchdown vertical / lateral | From the abort start to touchdown | From the launch point to touchdown | HARD_IMPACT | Abort fault | NAV_INVALID episodes | NAV_RESET events / resets | Largest NAV_RESET |
+|---|---|---|---|---|---|---|---|---|
+| Receiver off by (15, 0, 8) m for 3 s | 0.52 / 0.01 to 0.03 m/s | 0.02 to 0.12 m | 0.06 to 0.15 m | none | NAV_INVALID | 1 (cleared 2.9 s later) | 3 / 27 | 15.85 to 17.70 m |
+| Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | 0.09 to 0.19 m | none | NAV_INVALID | 1 (cleared on the ground) | 12 / 114 to 115 | 15.85 to 17.70 m |
+| Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.02 to 0.16 m | 0.05 to 0.20 m | none | NAV_INVALID | 1 (never cleared) | 14 to 15 / 140 to 141 | 2.43 to 4.12 m |
+| Receiver offset ramped to (15, 0, 8) m over 20 s | 0.52 to 0.53 / 0.01 to 0.04 m/s | 0.42 to 0.70 m | 0.41 to 0.57 m | none | NAV_INVALID | 3 | 4 to 6 / 17 to 27 | 4.47 to 5.56 m |
+| The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, possibly only after touchdown or not in flight at all (seed 7: 0.16 s after `LANDED`); on seeds 1 to 3 0.7 to 1.9 s before touchdown, observed, not a bound | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
+| No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.04 to 0.17 m | 0.10 to 0.19 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+| No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.06 m/s | 0.03 to 0.11 m | 0.10 to 0.22 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+
+On the 15-state filter (before #16) the jumps, the altimeter offset and the outages gave
+the same rows to within 0.02 m and 0.01 m/s (140 to 142 altimeter resets). The ramps
+differed: the 20 s ramp had 3 to 4 `INVALID` episodes, 7 `NAV_RESET` events and 43 to 44
+resets, and landed 0.55 to 0.70 m from the abort start. The 60 s ramp was caught 10.8 to
+12.7 s after its onset, early in the descent; the vehicle then followed the backup 0.92 to
+1.15 m from the abort start, at 0.20 to 0.25 m/s laterally.
+
+All 21 flights end LANDED within the touchdown limits, and no fallback descent switches
+back to the filter: after the 3 s jump the filter is valid again 2.9 s after it became
+`INVALID` and is reported so, but the descent stays on the backup. Before the fallback was
+held to touchdown (on the 15-state filter), the descent went back to the filter whenever it
+recovered: the 3 s jump then landed 0.23 to 0.33 m from the abort start, and the 20 s ramp,
+whose filter was confirmed onto the drifting receiver 3 to 4 times, switched the source 6
+to 8 times in one descent (0.23 to 0.59 m). The hold costs the 20 s ramp distance: the
+backup follows a slow drift until its gate catches it, and the vehicle now follows the
+backup to the ground (on the 15-state filter the 60 s ramp landed 0.41 to 0.90 m from the
+abort start without the hold; see Limits of the fallback). The closed-loop
+harness flies the first three cases (`ClosedLoop.SensorFaultsInHoverAbortOnTheGatedBackup`,
+seed 42): touchdown 0.53 to 0.54 m/s, the vehicle ends 0.01 to 0.10 m from where the abort
+began, and no ABORT cycle flies the filter.
 
 The rest of this section comes from the C++ test harness:
 
 **Hover demo** (`config/sequences/hover_demo.toml`: ARM at T+1 s, LAUNCH 20 m with a
-10 s hover at T+2 s). Truth taken from the test plant at 1 kHz.
+10 s hover at T+2 s once the filter is NOMINAL). Truth taken from the test plant at 1 kHz.
 
 | Run | Altitude error in HOVER (max / RMS) | Lateral drift in HOVER | Touchdown vertical / lateral | Off pad | Propellant |
 |---|---|---|---|---|---|
-| Noise-free | 0.048 m / 0.020 m | 0.00 m | 0.51 m/s / 0.00 m/s | 0.00 m | 155 kg |
-| Sensor noise per `vehicle.toml` | 0.049 m / 0.020 m | 0.25 m | 0.51 m/s / 0.03 m/s | 0.16 m | 155 kg |
-| Noise + 3.6 m/s wind | 0.048 m / 0.019 m | 0.15 m | 0.51 m/s / 0.03 m/s | 0.14 m | 155 kg |
-| Real `hs-fsw` process over UDP (`hs_fsw.sil_smoke`, noise) | 0.047 m / 0.022 m | n/a | 0.51 m/s / 0.01 m/s | 0.24 m | n/a |
+| Noise-free | 0.047 m / 0.019 m | 0.00 m | 0.51 m/s / 0.00 m/s | 0.00 m | 155 kg |
+| Sensor noise per `vehicle.toml` | 0.051 m / 0.021 m | 0.12 m | 0.51 m/s / 0.01 m/s | 0.06 m | 155 kg |
+| Noise + 3.6 m/s wind | 0.052 m / 0.021 m | 0.08 m | 0.51 m/s / 0.02 m/s | 0.13 m | 155 kg |
+| Real `hs-fsw` process over UDP (`hs_fsw.sil_smoke`, noise) | 0.042 m / 0.018 m | n/a | 0.51 m/s / 0.01 m/s | 0.23 m | n/a |
 
 Touchdown limits from `vehicle.toml` are 2.0 m/s vertical and 0.5 m/s lateral. The
 maximum altitude error happens at hover capture (ASCENT ends within 0.3 m and 0.3 m/s
-of the target); after that the vehicle holds within a few centimetres. Ascent to landing
-takes 36.8 s. Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
+of the target); after that the vehicle holds within a few centimetres. The vehicle lands
+36.8 s after the start (34.8 s after LAUNCH). Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
 one-line summary) and `hs_fsw.sil_smoke`.
 
-**Per-cycle execution time** against the real sim (seed 1, 3,919 cycles): mean 25 µs,
-p50 ≤ 25 µs, p99 ≤ 40 µs, p99.9 ≤ 60 µs, max 75 µs, 0 overruns. From the stand-in sim
-(`hs_fsw.sil_smoke`, 3,883 cycles,
+Four test bounds were loosened when the 15-state filter became the flight estimator. On the
+19-state filter two are back at the bounds the stage-1 estimator flew with, and two stay
+loosened:
+
+* **Height-estimate error** (noisy run, the largest |estimate − truth| of the base height while
+  airborne), back at < 0.03 m (`est_height_err_max_m`; < 0.05 m for the 15-state filter):
+  0.021 m, against 0.023 m on the 15-state filter and 0.011 m with the stage-1 estimator. The
+  largest error comes 0.2 m above the pad, just before the filter fuses its first altimeter
+  sample: below `altimeter.min_range_m` (0.2 m) it has no altimeter, and its height rests on
+  the pad alignment and GNSS. Once the altimeter is in range it stays under 0.01 m, and over
+  the whole flight its RMS error is lower than the backup's. The bound checks this seed, not
+  the filter's spread: over seeds 1 to 10 of the wind run (the noisy run on those seeds gives
+  the same) the largest error is 0.008 to 0.034 m, above 0.03 m on seeds 3 and 6, against
+  0.010 to 0.040 m on the 15-state filter and 0.010 to 0.016 m with stage 1.
+* **Lateral drift in the wind run** (seed 7), back at < 0.3 m (`hover_lateral_max_m`; < 0.4 m
+  for the 15-state filter): 0.079 m, against 0.200 m on the 15-state filter and 0.145 m with
+  stage 1. Over seeds 1 to 10 the 19-state filter drifts 0.06 to 0.19 m (mean 0.10 m), the
+  15-state filter 0.06 to 0.23 m (mean 0.15 m) and stage 1 0.09 to 0.35 m (mean 0.23 m):
+  seed 7 was an unlucky seed for the 15-state filter rather than a trend. At that filter's
+  largest drift most of it was the horizontal estimate error, which GNSS noise sets for both
+  estimators (0.11 of the 0.20 m on seed 7).
+* **Gimbal trim** (`ClosedLoop.OffsetTorqueIsTrimmedOut`), stays at > 0.8 m off the pad without
+  the trim, against > 1.0 m with stage 1: the 19-state filter lands 0.9996 m off, 0.4 mm short
+  of the stage-1 bound (0.97 m on the 15-state filter, 1.06 m with stage 1), and 0.11 m off
+  with the trim (**Gimbal trim** under Control).
+* **Diagonal divert** (`GuidanceTracking.DiagonalDivertWithThrustAndIspDispersion`), stays at
+  0.6 m/s and +20 % propellant, against 0.5 m/s and +15 % with stage 1. The 19-state filter's
+  flight is inside the stage-1 bound (0.24 m/s, +13 %), but the re-plan's arrival-time search
+  is as sensitive to its start state as before: on the 15-state filter it reached the gate at
+  0.56 m/s with +19 % ([guidance.md](guidance.md), "The diagonal case and re-plan
+  sensitivity"). A guidance follow-up makes the search less sensitive and restores 0.5 m/s
+  and +15 %.
+
+**Per-cycle execution time** from the stand-in sim (`hs_fsw.sil_smoke`, 3,883 cycles,
 measured from SensorFrame decode to ActuatorCommand sent, including the `sendto` call):
 
 | mean | p50 | p99 | p99.9 | max | overruns (10 ms budget) |
 |---|---|---|---|---|---|
-| 26 µs | ≤ 25 µs | ≤ 41 µs | ≤ 67 µs | 154 µs | 0 |
+| 59 µs | ≤ 56 µs | ≤ 101 µs | ≤ 155 µs | 227 µs | 0 |
 
-Lockstep round trip seen by the stand-in sim: p50 68 µs, p99 102 µs, so a 38 s flight
-completes in 0.29 s of wall time (135× real time) in as-fast-as-possible pacing.
+Of that, the filter step: mean 29.7 µs, p99 ≤ 61 µs, max 177 µs; over the 378 steps that
+fused a GNSS fix, mean 56.0 µs, p99 ≤ 82 µs, max 177 µs. Lockstep round trip seen by the
+stand-in sim: p50 101.5 µs, p99 175 µs. This is the 19-state filter on an idle host. On the
+15-state filter, before the rebase onto the gimbal trim, the same test measured a mean of
+44 µs (p99 ≤ 70 µs, max 179 µs) and a filter step mean of 15.0 µs (29.3 µs with a GNSS
+fix).
 
 **No heap allocation in the cycle**: `NoAllocation.TenThousandLockstepCyclesAllocateNothing`
 replaces the global `operator new` with a counting hook and flies 10,000 lockstep cycles
-through the complete executive path: decode, sequence and uplink commands with acks, GNC,
-encode, and TelemetryState and TelemetryEvent downlink. The run covers a full flight
-plus 60 s on the pad. Result: **0 allocations** (3,481 engine-on cycles, 5,000
-TelemetryState and 113 events sent). `NoAllocation.OffNominalPathsAllocateNothing` counts
-another 10,000 cycles through the off-nominal paths, with **0 allocations**:
-- short IMU dropouts, then a permanent IMU loss in hover (IMU_INVALID, degraded descent and
-  landing)
+through the complete executive path: decode, sequence and uplink commands with acks, GNC
+(the filter and the backup included), encode, and TelemetryState and TelemetryEvent
+downlink. The run covers a full flight plus 60 s on the pad. Result: **0 allocations**
+(3,481 engine-on cycles, 5,000 TelemetryState and 113 events sent).
+`NoAllocation.OffNominalPathsAllocateNothing` counts another 10,000 cycles through the
+off-nominal paths, with **0 allocations**:
+- short IMU dropouts, then a permanent IMU loss in hover (IMU_INVALID and NAV_INVALID,
+  degraded descent and landing)
 - uplink errors: a duplicate re-ack, INVALID_IN_MODE, STALE_SEQUENCE and QUEUE_FULL
 - a duplicate and a stale SensorFrame
-- a second flight with an operator ABORT
+- a second flight with an operator ABORT, and a receiver jump and an altimeter offset in its
+  descent (NAV_INVALID, the gated backup, NAV_RESET)
 - a third flight with an engine failure, ENGINE_PRESSURE and a hard impact
 - SimShutdown and its acknowledgement
 
+**Stack**: without a heap, the filter's 19 × 19 temporaries (2,888 bytes each) live on the
+stack. `StackUse.LandAtFlightCyclesAndFilterSteps` flies a LAND_AT flight (the divert demo,
+5,000 cycles) and a fault flight (the hover demo, aborted by the operator, then a receiver
+jump for good: NAV_INVALID switches the ABORT onto the backup, and the filter resets 100
+times) on a thread whose stack it paints first, then steps the filter alone over the LAND_AT
+flight's frames, and reports the deepest use: 33.2 to 33.3 kB per cycle on both flights, in
+release and in Debug, 31.3 kB of it the filter's step. The test's budget is 64 KiB; the main
+thread's default stack is 8 MiB.
+
 **IMU loss in hover** (`ClosedLoop.ImuLossInHoverLandsUprightInLimits`, test plant, the IMU
-lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
+lost 2 s into HOVER for good). `IMU_INVALID` and `NAV_INVALID` are raised in the same cycle,
+with one abort and one `IMU_DEGRADED` event. The vehicle lands in LANDED in every case:
 
 | Case | Max tilt | Touchdown vertical / lateral | Off pad |
 |---|---|---|---|
-| Seeds 3, 11, 42 | 0.5 to 0.8° | 0.50 to 0.54 m/s / 0.07 to 0.10 m/s | 0.1 to 0.4 m |
-| Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.7° | 0.50 to 0.53 m/s / 0.02 to 0.13 m/s | 0.1 to 0.4 m |
-| 3.6 m/s wind | 0.4° | 0.53 m/s / 0.06 m/s | 0.1 m |
-| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.8° | 0.53 m/s / 0.32 m/s | 3.2 m |
+| Seeds 3, 11, 42 | 0.6 to 0.9° | 0.51 to 0.55 m/s / 0.08 to 0.11 m/s | 0.1 to 0.2 m |
+| Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.8° | 0.51 to 0.53 m/s / 0.03 to 0.12 m/s | 0.2 m |
+| 3.6 m/s wind | 0.5° | 0.54 m/s / 0.06 m/s | 0.1 m |
+| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.8° | 0.54 m/s / 0.22 m/s | 3.3 m |
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED. The
-torque row is with the held gimbal trim; on `main` (centred gimbal) it was 3.5°, 0.36 m/s and
-3.6 m.
+table is with the held gimbal trim, on the 19-state filter (on the 15-state filter every row
+was within 0.1 m and 0.01 m/s of it). Without a CoM offset the trim is near zero and the first
+three rows are as with a centred gimbal; the torque row with a centred gimbal (this branch
+before the trim) was 3.5°, 0.29 m/s and 3.7 m, and on the stage-1 estimator (`main`) 3.8°,
+0.32 m/s and 3.2 m with the trim and 3.5°, 0.36 m/s and 3.6 m without it.
 
 **IMU loss with a lateral CoM offset is a known limit.** The table covers a 5 mm offset
-only. The review's sweep on the test plant (seeds 1–10, `main` against the held trim
-against a centred gimbal) found:
-- 5 mm, loss 2 s into HOVER: 9/10 land on `main`, with the held trim and with a centred
-  gimbal; the held trim drifts 2.9 m against 3.1–3.3 m. Loss 3 s into DESCENT: 0/10 in
-  every build.
-- 7 mm: 4/10 on `main` and centred, 8/10 with the held trim (loss at H+2 s); 7/10 against
-  9/10 at H+5 s.
-- 10 mm and more (the sim's 1σ is 10 mm per axis): 0/10 in every build, about 3–4 m/s
-  lateral at touchdown, 14–22 m off the pad; at the 30 mm bound the vehicle tumbles.
-- LAND_AT, loss in TERMINAL_DESCENT with 5 or 10 mm: 0/10 in every build.
+only. A sweep on the test plant (on the 15-state filter, seeds 1–10, the offset along body x; landed means LANDED
+without HARD_IMPACT), with the held trim against a centred gimbal (the trim observer off):
+- 5 mm, IMU lost 2 s into HOVER: 7/10 land either way, 2.8–3.5 m off the pad with the held
+  trim against 3.2–3.9 m centred; lost 5 s into HOVER, 7/10 against 6/10; lost 3 s into
+  DESCENT, 0/10 either way.
+- 7 mm: 7/10 against 6/10 (H+2 s), 9/10 against 8/10 (H+5 s), 0/10 (D+3 s).
+- 10 mm (the sim's 1σ is 10 mm per axis): 0/10 either way at every loss time; lost in
+  HOVER, 2.7–4.0 m/s lateral at touchdown and 16–22 m off the pad with the held trim
+  (3.6–4.6 m/s and 20–25 m centred).
+- LAND_AT to TP-1 (wind (2, 1) m/s), IMU lost 3 s into TERMINAL_DESCENT with 5 or 10 mm:
+  0/10 either way, up to 1.08 and 1.70 m/s lateral with the held trim (0.95 and 1.81 m/s
+  centred).
+
+The review's sweep on the stage-1 estimator (`main`) found the same picture: at 5 mm 9/10
+in every build; at 7 mm 4/10 centred against 8/10 with the held trim (H+2 s) and 7/10
+against 9/10 (H+5 s); at 10 mm and more 0/10 (at the 30 mm bound the vehicle tumbles); 0/10
+for a loss in DESCENT or in LAND_AT's TERMINAL_DESCENT.
 
 So the held trim is never worse than a centred gimbal, and often better, but neither
-fixes it. The cause is the estimator's IMU-free model: it restarts its angular-acceleration
+fixes it. The cause is the backup estimator's IMU-free model: it restarts its angular-acceleration
 bias at zero at the outage, so it treats the trimmed gimbal torque as unbalanced and has to
 re-learn the offset over its 3 s observer. Seeding that bias with the learned trim
-(r_z T β̂ / I) turned 0/10 into 9–10/10 landings at 10 mm in the review's scratch build. That
-change is in the estimator, which PR #13 replaces, so it is a follow-up after #13 merges
-(Limits).
+(r_z T β̂ / I) turned 0/10 into 9–10/10 landings at 10 mm in the review's scratch build. The
+IMU-free model is the backup estimator's, which flies every descent without the IMU (Source
+selection), so the change is still needed with the navigation filter; it is a follow-up after
+PR #13 merges (Limits).
 
 **Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
 within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
-constraint they break, and closed-loop diverts on the test plant arriving within 0.8 m and
-0.21 m/s. Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
+constraint they break, and closed-loop diverts on the test plant arriving within 0.32 m and
+0.24 m/s (guidance.md). Planning adds at most 12 solver units to a cycle while it computes the
+first plan, and 4 (0.69 ms measured) during a re-plan. See
 [guidance.md](guidance.md).
 
-**Tests**: 260 CTest cases (GoogleTest, the allocation test binary, `--help` and
-`--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
-and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy reports nothing
-with `fsw/.clang-tidy`: CI runs Ubuntu's clang-tidy 21.1.8, and the sources are also clean
-under clang-tidy 23.
+**Tests**: 290 CTest cases (GoogleTest, the allocation test binary, `--help` and
+`--dry-run` smoke tests, and the UDP SIL smoke test); the two `GuidanceSearchSurvey` grids
+are disabled, and the other 288 pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
+g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI version) reports nothing with the
+repository's `.clang-tidy`.
 
 ## Architecture
 
@@ -125,7 +308,8 @@ under clang-tidy 23.
  hs-ground ──Command────▶ │ shutdown · timeouts · cycle timing         │ ──TelemetryState──▶ hs-ground
             UDP :base+101 │            FlightComputer::step()          │   TelemetryEvent   UDP :base+100
                           │  1 commands   CommandHandler ◀ SequenceCursor
-                          │  2 estimate   StateEstimator (CascadedEstimator)
+                          │  2 estimate   NavEstimator: NavFilter (EKF, docs/nav.md)
+                          │                             + CascadedEstimator (backup)
                           │  3 FDIR       FaultMonitor
                           │  4 modes      FlightModeMachine + TouchdownDetector
                           │  5 guidance   Guidance (reference trajectories)
@@ -137,16 +321,19 @@ under clang-tidy 23.
 |---|---|---|
 | Executive | `executive.hpp` | Lockstep client of ICD §6: handshake checks, one cycle per new SensorFrame, cached re-send for duplicates, stale and gap handling, 50 Hz TelemetryState, ≤ 8 events per cycle, shutdown ack with run statistics, handshake (exit 3) and lockstep (exit 4, engine-off command and fault event) timeouts. Talks to the world only through `Transport` and `Clock`. |
 | Transport | `transport.hpp`, `udp_transport.hpp` | `poll()`-based UDP on 127.0.0.1 with the ICD port offsets. Tests use an in-memory fake. |
-| FlightComputer | `flight_computer.hpp` | One GNC cycle with no I/O. It owns every module below and builds the telemetry snapshot. |
-| Commands | `command_handler.hpp`, `command_sequence.hpp` | Bounded queue (8, `QUEUE_FULL`). Per-source sequence numbers: a duplicate gets its original ack or nack again, a lower number gets `STALE_SEQUENCE`. Arguments are validated, and every command gets exactly one ack or nack event. The sequence file (ICD §8.3) is validated at init and fed into the same handler, keyed to simulated MET. |
+| FlightComputer | `flight_computer.hpp` | One GNC cycle with no I/O. It owns every module below, picks the estimate the cycle flies on, and builds the telemetry snapshot. |
+| Commands | `command_handler.hpp`, `command_sequence.hpp` | Bounded queue (8, `QUEUE_FULL`). Per-source sequence numbers: a duplicate gets its original ack or nack again, a lower number gets `STALE_SEQUENCE`. Arguments are validated, and every command gets exactly one ack or nack event. The sequence file (ICD §8.3) is validated at init and fed into the same handler, keyed to simulated MET; an entry with `wait_nav_nominal` also waits for the filter to be NOMINAL. |
 | Events | `event_queue.hpp` | 32-entry ring that drops the oldest entry and counts the drop. `event_id` is monotonic, so the ground can see gaps. |
 | Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
-| Estimation | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`. |
+| Flight estimator | `nav_estimator.hpp` | `NavEstimator`: the navigation filter and the backup on every frame, the source selection, the filter's step timing. |
+| Navigation filter | `nav/nav_filter.hpp`, `nav/matrix.hpp` | The 19-state error-state EKF of docs/nav.md (`nav::NavFilter`) and the fixed-size matrix code it is written in. |
+| Backup estimator | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`, with innovation gates. |
+| Replay | `nav/replay_files.hpp`, `nav/replay_tool.hpp` | Sensor replay log and nav output file formats (docs/nav.md §10) and `hs-fsw-nav-replay`. Not used in flight. |
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
 | Powered-descent guidance | `guidance/*.hpp` | Fuel-optimal divert planning (SOCP), re-planning and plan tracking; not yet wired into the flight modes. See [guidance.md](guidance.md). |
 | Control | `controllers.hpp` | Horizontal PD, vertical PID with feedforward, attitude PD to gimbal. |
 | FDIR | `fault_monitor.hpp` | Persistence-filtered faults and the abort decision. |
-| Config | `config.hpp` | Strict loaders for `config/vehicle.toml`, `config/site.toml` and `fsw/config/fsw.toml`. |
+| Config | `config.hpp` | Strict loaders for `config/vehicle.toml`, `config/site.toml`, `config/nav.toml` and `fsw/config/fsw.toml`. |
 
 ### Real-time rules
 
@@ -158,7 +345,8 @@ under clang-tidy 23.
 * Each cycle is timed from SensorFrame receipt to ActuatorCommand sent. Last, max and
   overrun count go out in every TelemetryState, and a cycle over budget raises
   `LOOP_OVERRUN`. The mean, percentiles and max are printed at exit and reported to the
-  sim in `FswShutdownAck`.
+  sim in `FswShutdownAck`. The filter step is timed on its own, over every step and over
+  the steps that fused a GNSS fix (the most expensive ones), and printed at exit.
 * Simulated time drives all behaviour (`met_us` from the frame header). Wall time is
   used only for link timeouts and the timing statistics, so a SIL run is deterministic.
 
@@ -194,7 +382,7 @@ IDLE is the safe state ("SAFE"): engine off, disarmed.
 | ASCENT → HOVER | \|h − target\| < 0.3 m and \|v_z\| < 0.3 m/s |
 | HOVER → DESCENT | hover duration elapsed |
 | ASCENT/HOVER → DESCENT | `PROPELLANT_LOW`: remaining propellant < reserve + hover flow × (h / descent speed + 6 s) |
-| ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT) |
+| ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT, NAV_INVALID) |
 | DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
 | DESCENT → ABORT | out-of-limits impact (INFO `HARD_IMPACT`); the engine is cut and the vehicle stays in ABORT |
 | LANDED → IDLE | 5 s after touchdown with the engine off |
@@ -207,12 +395,16 @@ are covered by `ModeMachineTest.CommandMatrix`.
 ABORT is a controlled descent: it starts bumplessly from the measured height and vertical
 speed, holds the horizontal position where the abort began, and descends at up to 3 m/s
 (DESCENT: 2 m/s). It slows to 0.5 m/s for the last metre and lands like a normal descent.
+When the fallback descent of ICD §9.1 starts in an ABORT already flying the filter, the
+profile restarts the same way from the backup's estimate. The fallback lasts until
+touchdown, so this happens at most once per ABORT.
 
 INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum, defined in
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
 1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
 not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
-(critical), 10 DIVERT_ABANDONED (value: reason code, ICD §7.1).
+(critical), 10 DIVERT_ABANDONED (value: reason code, ICD §7.1), 11 NAV_RESET (rate-limited, see
+FDIR).
 
 ### Stage 2: LAND_AT
 
@@ -221,8 +413,8 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
 [guidance.md](guidance.md) (design, verification and the measured numbers):
 
 * **Commands** (ICD §7.1 order): after the mode check, `LAUNCH` and `LAND_AT` are refused
-  `FAULT_ACTIVE` while a flight-blocking fault is active: the abort set plus NAV_INVALID
-  and PROPELLANT_LOW (`kCommandBlockingFaultMask`; value: the whole fault mask). Warnings
+  `FAULT_ACTIVE` while a flight-blocking fault is active: the abort set (NAV_INVALID among
+  them) and PROPELLANT_LOW (`kCommandBlockingFaultMask`; value: the whole fault mask). Warnings
   such as LOOP_OVERRUN after one slow cycle do not block. `LAUNCH` then needs
   `nav_status` NOMINAL and the position estimate within a pad's landing zone plus
   `[divert] launch_pad_margin_m` (1 m) of its centre (`NAV_NOT_READY`, value: distance to the
@@ -246,15 +438,15 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
 * **Telemetry**: `target_pad_id` (kept after landing until the next `LAUNCH`),
   `guidance_status` (NONE while the first plan is computed), `guidance_plan_id`,
   `time_to_go_s`, the predicted touchdown, and `GuidancePlan` at 2 Hz while a plan exists.
-* **`nav_status`**: until the stage-2 filter reports one, fsw derives it (UNINITIALIZED in
-  BOOT, DEGRADED in the IMU-loss mode, else NOMINAL); `FlightComputer::inject_nav_status`
-  lets the tests drive the nav-status rules.
+* **`nav_status`** is the navigation filter's (Estimation). `FlightComputer::inject_nav_status`
+  lets the tests drive the command checks and the DIVERT and TERMINAL_DESCENT rules with any
+  status; FDIR (NAV_INVALID) and the choice of estimate keep the filter's own.
 * `config/sequences/divert_demo.toml`: ARM at T+1 s, LAUNCH 20 m at T+2 s, LAND_AT TP-1
   (pad 2) at T+16 s, about 3 s into the hover.
 
 | Tests | File |
 |---|---|
-| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
+| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules (with the filter's own INVALID in TERMINAL_DESCENT: the fallback descent to touchdown), IMU loss by phase, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
 | `GuidanceTracking.*`: the divert alone, and why each tracker workaround is needed | `fsw/tests/test_guidance_tracking.cpp` |
 | `ModeMachineTest.*`: the command matrix with DIVERT and TERMINAL_DESCENT, the DIVERT transitions | `fsw/tests/test_flight_mode_machine.cpp` |
 | `ExecutiveTest.UnknownOpcode...`: the UNKNOWN_OPCODE nack | `fsw/tests/test_executive.cpp` |
@@ -270,16 +462,24 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   GNSS-driven observer (Estimation). That is enough to keep a descent from a hover upright
   (`ClosedLoop.ImuLoss*`), not to fly the tilt that would cancel a divert's horizontal
   velocity, so the ABORT descent reaches the ground still moving sideways (the review
-  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s). `LandAt.ImuLossMidDivertOutcomes` pins the outcomes for an IMU lost at
-  LAND_AT + 3, 6, 9 and 12 s (seed 3, wind (2, 1) m/s): HARD_IMPACT 44.7, 22.2 and 5.4 m
-  from TP-1 for the first three, while the vehicle is still fast, and LANDED 0.1 m from it
-  for the last, lost in TERMINAL_DESCENT over the pad. A redundant IMU (or an attitude
-  source independent of it) is stage-3 work; until then an IMU loss mid-divert is a hard
-  landing.
-* **IMU loss with a lateral CoM offset of 7–10 mm or more does not land** (stage 1 and
-  LAND_AT alike, on `main` too; see "IMU loss with a lateral CoM offset" above). The
-  follow-up, after PR #13 replaces the estimator: seed the IMU-free model's
-  angular-acceleration bias with the learned trim (r_z T β̂ / I) when the outage starts.
+  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s).
+  `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
+  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 13.6 s after LAND_AT). Lost 9, 6 and 3 s
+  before it, in DIVERT, the vehicle lands hard 34.17, 12.21 and 2.04 m from TP-1. Lost 3 and
+  5 s after it, settled over the pad, it lands 0.44 and 0.22 m from the centre (on the
+  15-state filter, whose TERMINAL_DESCENT began 12.8 s after LAND_AT: 47.55, 17.29, 1.77,
+  0.29 and 0.08 m). From the
+  last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
+  divert: touchdowns there measured up to 0.66 m/s lateral on the 15-state filter, and either
+  outcome occurs. A
+  redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
+  IMU loss mid-divert is a hard landing.
+* **IMU loss with a lateral CoM offset of 10 mm or more does not land.** At 5–7 mm a loss
+  in HOVER lands in 4 to 9 of 10 flights, and a loss in DESCENT or in LAND_AT's
+  TERMINAL_DESCENT in none (on the filter and on `main`'s stage-1 estimator, with and
+  without the trim; see "IMU loss with a lateral CoM offset" above). The follow-up, after
+  PR #13 merges: seed the backup estimator's IMU-free angular-acceleration bias with the
+  learned trim (r_z T β̂ / I) when the outage starts.
 * **The trim is not in telemetry.** The ground cannot yet see the learned β̂; a
   `TelemetryState` field or an info event at HOVER start needs a msggen change (follow-up).
 * The guidance limits (latency, below-cone starts, timing measured on a development host)
@@ -301,13 +501,75 @@ ABORT with the engine off is the closest truthful state. Any of these checks tri
   more than 2.5 m below its upright height on the pad for 3 consecutive fixes. That is 4 σ of
   the averaged GNSS vertical noise, and it means the vehicle lies over by more than about 60°.
 
+The estimates are those of the source the cycle flies on (Estimation).
+
 ## Estimation
 
-`StateEstimator` is the seam: `reset()`, `update(SensorFrame, dt)`, `state() → NavState`
-(CoM position and velocity, attitude, body rate, 1-σ uncertainties). Stage 2 can drop in a
-full error-state EKF without touching guidance or control.
+`NavEstimator` (`nav_estimator.hpp`) is what guidance, control, FDIR and telemetry see. It
+steps two estimators on every SensorFrame and gives the cycle one of them as its source:
 
-`CascadedEstimator` (stage 1):
+* the **navigation filter** (`nav::NavFilter`), the 19-state error-state EKF of
+  [docs/nav.md](../nav.md): the primary;
+* the **backup**, the stage-1 `CascadedEstimator`, independent of the filter and taking
+  nothing from it.
+
+### Navigation filter
+
+What it does is specified in docs/nav.md; in short:
+
+* **Alignment** on the pad: the specific force of 100 consecutive frames with a usable IMU
+  sample (`alignment.frames`, 1 s) is averaged and the attitude levelled from it, with the
+  yaw from `nav.toml` and the position from the launch pad of `site.toml`. `nav_status` is
+  UNINITIALIZED until the first usable IMU sample, ALIGNING during the average, then
+  NOMINAL.
+* **Prediction** on every IMU sample: position, velocity, attitude, both IMU bias triads,
+  the receiver's position bias (east, north, up) and the altimeter's range bias, with the
+  19 × 19 error covariance.
+* **Fixed-lag fusion**: the last 7 epochs are buffered (`fusion.lag_frames`), so a GNSS fix
+  measured up to 60 ms earlier, and each altimeter sample, is fused at the epoch it was
+  measured and the state is propagated forward again. Each update passes a chi-square gate:
+  GNSS position (the antenna, through its lever arm, plus the receiver's bias) and velocity,
+  the altimeter's slant range plus its bias, and zero-velocity updates of the base centre on
+  the ground.
+* **Status and recovery** (nav.md §7): DEGRADED after 1 s without an accepted GNSS position.
+  INVALID after 5 rejected GNSS positions in a row (the filter resets its position, less the
+  estimated receiver bias, and its velocity to that fix), after 20 rejected altimeter samples in a row (the next fix resets),
+  or after 10 frames without a usable IMU sample. A reset is confirmed by 3 accepted fixes
+  and refused by a rejected fix or altimeter sample, after which the next fix resets again.
+* **Sensor biases are states.** The receiver's position bias `b_p` and the altimeter's
+  range bias `b_h` are estimated (nav.md §3.4). On the sim's `hover_dispersed` scenario,
+  whose dispersion draw includes both biases, and on its 30 s pad hold (the CI job
+  `sil-dispersed`, 13 flights), `tools/nav/check_flight.py` passes every flight, with a pooled
+  mean NEES of 5.39 (bound [3.5, 9.0]); the drift test, an east drift of 0.02 m/s added to
+  every fix, passes too. The 15-state filter, without those states, failed all 10 dispersed
+  flights (pooled mean NEES 258): it was confidently wrong by the bias. Two limits remain.
+  `b_p` is observed against the launch pad, and only there (nav.md §7.5): the filter cannot
+  tell a receiver bias from an error in the pad's surveyed position, and in flight the bias
+  estimate only grows uncertain. And a receiver drift that `b_p` can follow is taken into it
+  instead of being detected (nav.md §7.4): the 60 s ramp of the fault campaign above.
+
+How it is written (`fsw/src/nav/nav_filter.cpp`): it agrees with the Python reference and
+the Rust filter to the bit on every log tried, so it follows nav.md §8 to the letter. All
+arithmetic is binary64 with no FMA contraction (`-ffp-contract=off`). The matrix code is its
+own (`nav/matrix.hpp`), fixed-size, with every sum starting at 0.0 and running in ascending
+index order, divisions as written, and `sym()` building a new matrix. The products with `F`
+skip its structural zeros only when the other factor is finite throughout (nav.md §8.1):
+next to an infinity or a NaN the skipped term would be NaN, so the product is the full sum
+either way (`NavFilter.AStructuralZeroOfFNextToAnInfinityOrANaNIsAdded`). Against the Python
+reference those extreme-input runs agree bit for bit except for the sign of NaN elements,
+which follows the compiled operand order of a NaN + NaN and is outside nav.md §8.3 (a NaN
+never agrees there). The state dimension
+and the first index of each block (position, velocity, attitude, accelerometer bias, gyro
+bias, GNSS bias, and the altimeter bias, the one block of 1) are constants in one place,
+`nav/nav_filter.hpp`. There is no heap after construction (the filter is 15 kB of
+fixed-size state) and nothing throws. Each step returns a `nav::Record` (status, fused MET, state, covariance, the 11
+counters): the telemetry's navigation fields come from it, and the replay tool writes it to
+the nav output file. The step costs 27.9 to 29.7 µs on average in SIL (p99 ≤ 54 to 70 µs),
+and about twice that when it fuses a GNSS fix (Measured results).
+
+### Backup estimator
+
+`CascadedEstimator` (stage 1, `estimator.hpp`):
 
 * **Attitude**: gyro integration with the quaternion exponential map, plus a complementary
   correction (τ = 5 s) that rotates the measured specific force toward the expected one.
@@ -333,9 +595,88 @@ full error-state EKF without touching guidance or control.
   applied on each new fix, corrected for the antenna lever arm (including ω × r). The
   altimeter is tilt-compensated (`range · cos θ` minus the mount lever arm) and ignored
   beyond 37° of tilt or when flagged invalid.
-* Known limits, left for stage 2: no gyro or accelerometer bias states (the configured
-  instabilities are 1e-5 rad/s and 1e-4 m/s²), yaw is unobservable and uncontrolled (a
-  single gimbal has no roll authority), and the ground is flat.
+* **Innovation gates** (stage 2): unless `IMU_INVALID` is active, each GNSS position fix is
+  tested against the backup's own variances, `d² = Σ ν² / (P + R)` over the three axes, and
+  not used above `estimator.gnss_gate_chi2` = 50; each altimeter sample is not used above
+  `estimator.altimeter_gate_chi2` = 100 (1 degree of freedom). GNSS velocity is not gated.
+  The gates stay on through an IMU dropout shorter than the `IMU_INVALID` persistence, which
+  the backup coasts through on the actuator model
+  (`ClosedLoop.ABadFixInAShortImuDropoutIsGatedByTheBackup`). Once `IMU_INVALID` is active
+  they are off: there is nothing to coast on, and the fallback descent without the IMU takes
+  GNSS and the altimeter as stage 1 did. The thresholds are loose for nominal flight:
+  over the 10 SIL seeds the gates reject nothing (GNSS d² at most 21.3 over 392 fixes per
+  flight, altimeter d² at most 16.2 over about 3,920 samples), and in the fault flights the
+  (15, 0, 8) m receiver jump reaches d² ≈ 1,100 and the 8 m altimeter offset d² ≈ 155,000.
+  In 12 LAND_AT flights to TP-1 on the test plant (on the 15-state filter, seeds 1 to 10 with a (2, 1) m/s wind,
+  and two other seeds and winds) they reject nothing either: GNSS d² at most 22.5 and
+  altimeter d² at most 19.9 over the whole flight, and the backup's horizontal error during
+  DIVERT and TERMINAL_DESCENT is at most 0.43 m (the filter's 0.17 m).
+* Known limits: no gyro or accelerometer bias states (the configured instabilities are
+  1e-5 rad/s and 1e-4 m/s²; the filter has them). Both estimators take the ground as the
+  plane z = 0, and yaw is unobservable to both and uncontrolled (a single gimbal has no
+  roll authority).
+
+### Source selection
+
+Each cycle (`FlightComputer::step`, `NavEstimator::select`):
+
+* the filter, when its status is NOMINAL or DEGRADED;
+* the backup, when it is not: on the pad before alignment, and while `INVALID` (the
+  fallback descent of ICD §9.1, after the `NAV_INVALID` abort);
+* the backup for the rest of an ABORT that has flown on it: the fallback descent lasts until
+  touchdown even if the filter recovers. A filter that keeps recovering onto a drifting
+  receiver would otherwise switch the source back and forth (Measured results);
+* the backup when the IMU is lost in flight (`IMU_INVALID`): the fallback descent without
+  the IMU, whatever the filter says;
+* the backup in the touchdown zone of a descent that is flying on it: below 1 m base height
+  fsw does not switch back to the filter. Below the altimeter's 0.2 m minimum range only
+  GNSS can refuse a reset of the filter (nav.md §7.4), so a receiver that stays offset gets
+  its reset confirmed there; switching to it would put the vehicle on the ground while the
+  estimate is metres above it, with the engine running.
+
+When the fallback starts in an ABORT already flying the filter, the ABORT profile restarts
+from the backup's estimate (Flight modes); with the hold, at most once per ABORT.
+`TelemetryState` carries the source's position, velocity, attitude and rate, and the filter's
+status, sigmas, biases and counters (ICD §7, §9.1).
+
+### Limits of the fallback
+
+* A receiver that stays offset: the backup rejects its positions for the rest of the
+  flight and holds the horizontal position by dead reckoning on the IMU and GNSS velocity
+  (a position offset does not affect velocity). In SIL the vehicle lands 0.03 to 0.15 m from
+  where the abort began. The filter keeps resetting to the offset receiver (114 resets in
+  that flight) until a reset is confirmed on the ground.
+* An altimeter that reads wrong: the backup rejects it and holds height on GNSS (1 m
+  vertical σ) and the IMU; touchdown at 0.52 to 0.54 m/s in SIL. The filter stays INVALID
+  to the ground, because the altimeter refuses every GNSS reset (nav.md §7.4).
+* An offset small enough to pass the backup's gate pulls the backup: about 3.6 m
+  horizontally or 7 m vertically with the variances of a hover.
+* A receiver that drifts slowly is not caught either: the backup follows the drift while
+  each fix stays inside its gate. Ramped to (15, 0, 8) m over 20 s, the offset pulls the
+  backup about 1 m before the gate rejects the rest; ramped over 60 s, it is followed to the
+  ground (2.8 m of backup error by touchdown in the test plant). As the fallback lasts until
+  touchdown, the vehicle follows the backup: after the 20 s ramp it lands 0.42 to 0.70 m
+  from where the abort began in SIL. The filter follows such a drift too, into its bias
+  estimate `b_p`, until its gate trips (3 INVALID episodes with the 20 s ramp). The 60 s
+  ramp may trip it only after touchdown, or not in flight at all, so that flight lands on
+  the filter's estimate, 0.79 to 1.02 m from the launch point (docs/nav.md §7.4). On seeds
+  1 to 3 it tripped 0.7 to 1.9 s before touchdown, on seed 7 0.16 s after `LANDED`.
+* GNSS velocity is not gated, so a velocity fault pulls the backup.
+* A finite but absurd IMU sample (a rate of 1e300 rad/s) passes the IMU checks of fsw, the
+  filter and the backup alike. The filter's estimate turns NaN and fsw leaves it in that
+  cycle (`NAV_INVALID`, docs/icd.md section 9.1), but the backup takes the sample too. Its
+  attitude resets to level at yaw 0 (the rotation vector overflows, and `normalized()`
+  falls back to the identity), and it passes the rate on as its body rate for that cycle.
+  The attitude controller's trim observer integrates that rate, and the gimbal trim sits at
+  its clamp (0.05 rad) until touchdown. In the test plant
+  (`ClosedLoop.ANonFiniteFilterEstimateIsFlownAsNavInvalid`, seed 42) the vehicle then lands
+  5.0 m off the pad with GNSS, and without GNSS touches down at 1.2 m/s lateral, a
+  `HARD_IMPACT`. If the frame also brings a GNSS fix, the rate enters the backup's lever-arm
+  correction: its velocity and position become absurd, and the vehicle hits the ground at
+  19.7 m/s (the same flight, the sample moved onto such a frame). A plausibility check of
+  the IMU sample, a range limit in front of all three, is planned for stage 3.
+* An IMU loss together with a GNSS or altimeter fault is not covered: once `IMU_INVALID` is
+  active the gates are off.
 
 ## Control
 
@@ -389,8 +730,8 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
   swung with the throttle until the observer re-converged: 4.6 mrad in ASCENT and 6.5 mrad
   in DIVERT (review M1). Estimating the angle keeps the same poles and removes the
   throttle dependence. `LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` flies that
-  case: 4.00 mrad at LAND_AT, 3.52–4.14 mrad through DIVERT at 8.0–18.2 kN, and
-  3.98–4.13 mrad in TERMINAL_DESCENT at 9.3–11.5 kN. `AttitudeTest.TrimIsAnAngleSteadyAcrossTheThrottleRange`
+  case: 4.00 mrad at LAND_AT, 3.52–4.15 mrad through DIVERT at 8.0–18.1 kN, and
+  3.98–4.17 mrad in TERMINAL_DESCENT at 9.3–11.5 kN. `AttitudeTest.TrimIsAnAngleSteadyAcrossTheThrottleRange`
   steps the thrust from 11 to 16, 8 and 20 kN after learning: the trim stays at 4.000 mrad
   and the thrust error at 0.000 mrad. A pure constant torque, which no hopper effect
   produces, now gives a trim that scales with 1/T until the observer re-converges.
@@ -468,11 +809,18 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
   - the trim of a 10 mm offset is 4.0 mrad at 8–20 kN and through a divert;
   - with ω_o = 0 the loop is the plain PD.
 
-  On the test plant, a hover with that torque lands 1.06 m off the pad without the trim and
-  0.12 m off with it. Against hs-sim, `hover_dispersed` seeds 1–20 land 0.05 / 0.14 / 0.45 m from
-  LP-1 (min / median / max), against 0.11 / 0.57 / 1.12 m without the trim; the largest
-  airborne tilt rises from 1.61° to 2.13° because the body now leans by the trim angle
-  (README "Results" has the full before/after tables and commands).
+  On the test plant, a hover with that torque lands 1.00 m off the pad without the trim and
+  0.11 m off with it (0.97 and 0.12 m on the 15-state filter, 1.06 and 0.12 m on the
+  stage-1 estimator). Against hs-sim, on the
+  stage-1 estimator, `hover_dispersed` seeds 1–20 landed 0.05 / 0.14 / 0.45 m from LP-1
+  (min / median / max) with the trim, against 0.11 / 0.57 / 1.12 m without it, and the
+  largest airborne tilt rose from 1.61° to 2.13° because the body now leans by the trim
+  angle. On the filter with the trim they land 0.01 / 0.21 / 0.80 m from LP-1 (largest
+  airborne tilt 1.95°). That distance includes the seed's GNSS bias, which the stage-1
+  estimator's hold point cancels and the filter's does not (README "Results"). Corrected
+  for the bias, |touchdown + bias|, the filter lands 0.06 / 0.20 / 0.46 m from the pad
+  with the trim (seeds 1–10: 0.11 / 0.24 / 0.46 m), against 0.25 / 0.62 / 1.33 m without it
+  (seeds 1–10, this branch before the trim).
 * **Guidance**: ASCENT holds the reference on the pad for a 0.8 s spool-up while ignition
   completes, then climbs on a trapezoid (2.5 m/s, 1 m/s²). The discrete braking law never
   overshoots the target. DESCENT commands v_z = −clamp(0.5·h, 0.5, 2.0) m/s, rate-limited
@@ -491,17 +839,17 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
   instead would keep applying the torque the loop asked for: 0.1 s of a 0.2° command
   leaves 0.003 rad/s of rate. After the dropout the observer restarts its rate estimate
   from the gyro. Once IMU_INVALID is raised (10 consecutive samples), the mission aborts.
-  The attitude loop then steers on the IMU-free estimate (see Estimation) with the normal
-  gains and limits, plus the held trim, and the vehicle flies the ABORT descent and lands.
-  Centring the gimbal for the whole descent is not enough: the 0.2 to 0.3° tilt at the
-  moment of loss alone gives about 0.5 m/s of drift in a 12 s descent, and the test plant
-  measured up to 2.25 m/s, outside the 0.5 m/s limit.
+  The attitude loop then steers on the backup's IMU-free estimate (see Estimation) with
+  the normal gains and limits, plus the held trim, and the vehicle flies the ABORT descent
+  and lands. Centring the gimbal for the whole descent is not enough: the 0.2 to 0.3° tilt
+  at the moment of loss alone gives about 0.5 m/s of drift in a 12 s descent, and the test
+  plant measured up to 2.25 m/s, outside the 0.5 m/s limit.
 
 ## FDIR
 
 | Fault | Condition | Response |
 |---|---|---|
-| IMU_INVALID | `imu_valid` false or non-finite for 10 consecutive samples (`imu_persist_cycles`; see below) | abort if airborne; INFO IMU_DEGRADED; IMU-free estimate, see Control |
+| IMU_INVALID | `imu_valid` false or non-finite for 10 consecutive samples (`imu_persist_cycles`; see below) | abort if airborne; INFO IMU_DEGRADED; the backup's IMU-free estimate, see Control |
 | GNSS_LOST | no new fix for > 1 s | abort if airborne (altimeter keeps the vertical channel) |
 | ALTIMETER_INVALID | invalid below 80 m while airborne for 0.5 s | warning |
 | ENGINE_PRESSURE | \|p/p_max − modelled throttle\| > 0.25 for 0.5 s, after ignition delay + 5τ | abort |
@@ -509,6 +857,15 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
 | LOOP_OVERRUN | previous cycle over 10 ms | warning, clears after 1 s |
 | LOCKSTEP_LOST | sim silent for 2 s | engine-off command, fault event, exit 4 |
 | PROPELLANT_LOW | see the mode table | early DESCENT (latched) |
+| NAV_INVALID | `nav_status` INVALID, raised and cleared in the cycle the status changes (the filter's own detection is the persistence, nav.md §7.4) | abort if airborne; the fallback descent on the backup (ICD §9.1); when it clears, the descent goes on from the filter's estimate, except in the touchdown zone |
+
+**NAV_RESET** (INFO, ICD §7.1): sent for the first GNSS reset of an `INVALID` episode, then
+for a later reset of the same episode only if the last one was sent at least 1 s earlier.
+`nav_resets` in TelemetryState counts every reset. A receiver that stays offset is reset to
+on almost every fix (114 resets in the SIL case above); the rate limit keeps that to 12
+events. The event's value is how far the reset moved the position estimate. The reset puts
+the position at the fix minus the bias estimate `b_p` (nav.md §7.4), so the value includes
+`b_p`: 15.85 to 17.70 m for the (15, 0, 8) m jump in SIL.
 
 **IMU persistence: 10 samples (100 ms).** A single bad sample used to abort the mission.
 Below the threshold, the estimator coasts and the gimbal is centred, so a short dropout costs
@@ -519,7 +876,8 @@ attitude limit and the controller's margin. A longer window would leave a genuin
 IMU unflagged for longer. `FaultMonitorTest.ImuDropoutsShorterThanThePersistence...` and
 `...RaisesAtThePersistenceThreshold...` cover both sides of the threshold.
 `ClosedLoop.ShortImuDropoutsDoNotAbortTheMission` flies the whole mission with 1 to 9
-sample dropouts every second.
+sample dropouts every second. The filter's `recovery.max_imu_hold_frames` is also 10, so
+`IMU_INVALID` and `NAV_INVALID` are raised in the same cycle (ICD §9.1).
 
 ## Configuration
 
@@ -527,16 +885,18 @@ sample dropouts every second.
   unknown keys, wrong types and out-of-range values are rejected with the dotted key name.
 * `config/site.toml` (shared with the sim and ground): the landing pads, read strictly with
   the checks of ICD §11.2. Its pads are the targets of `LAND_AT` and the positions `LAUNCH`
-  accepts.
+  accepts; the filter takes its alignment position from the launch pad.
+* `config/nav.toml`: the filter's tuning, read strictly with the checks of docs/nav.md §9.2.
 * `fsw/config/fsw.toml`: gains, guidance profile, `LAND_AT` guidance (`[divert]`), touchdown
-  and fault thresholds, and executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
-  this file, and a test keeps the two in sync.
+  and fault thresholds, the backup's gates (`[estimator]`) and executive timeouts. It is
+  strict in the same way. The defaults in `config.hpp` mirror this file, and a test keeps the
+  two in sync.
 
 ## Build, test, run
 
 ```sh
 scripts/fsw.sh debug | release | asan     # configure, build, ctest
-scripts/clang-tidy.sh                     # CI runs it; locally: pip install "clang-tidy==23.*"
+scripts/clang-tidy.sh                     # CI runs it (clang-tidy 21); locally: pip install "clang-tidy==21.*"
 
 # Fly against the real simulator (from the repo root)
 hs-fsw --sequence config/sequences/hover_demo.toml &
@@ -544,13 +904,48 @@ cargo run --release -p hs-sim -- --pacing afap
 
 # Or without Rust: the stand-in simulator built with the tests
 fsw/tests/sil_smoke.sh $B/hs-fsw $B/tests/hs-fsw-fake-sim . 47100 --noise
+
+# Replay a recorded flight through the flight filter (docs/nav.md section 10)
+hs-fsw --sequence config/sequences/hover_demo.toml &
+cargo run --release -p hs-sim -- --pacing afap --record-sensors out/sensors.hssens
+$B/hs-fsw-nav-replay [--vehicle V] [--site S] [--nav N] [--stats stats.json] \
+    out/sensors.hssens out/nav.hsnav
+
+# Sensor faults in hover against the real simulator (a relay between sim and fsw)
+python3 fsw/tests/sil_faults.py --fsw $B/hs-fsw --sim target/release/hs-sim \
+    --relay $B/tests/hs-fsw-fault-relay --seeds 1-3 --out out/sil-faults
 ```
 
 `hs-fsw --help` lists the options: `--vehicle`, `--site` (default: `site.toml` next to the
-vehicle file), `--nav` (default: `nav.toml` next to the vehicle file; checked at startup,
-docs/nav.md section 9.2, though the stage-2 filter does not fly yet), `--config`, `--sequence`, `--port-base`,
-`--handshake-timeout`, `--dry-run`, `--version`. Exit codes follow ICD §6.6. On exit,
-hs-fsw prints a summary with the final mode, the timing percentiles and the link counters.
+vehicle file), `--nav` (default: `nav.toml` next to the vehicle file), `--config`,
+`--sequence`, `--port-base`, `--handshake-timeout`, `--dry-run`, `--version`. Exit codes
+follow ICD §6.6. On exit, hs-fsw prints a summary with the final mode, the cycle timing
+percentiles and the link counters, then the filter and the backup:
+
+```
+  nav filter step mean 15.0 us, p99 <= 35 us, max 143 us, final status NOMINAL, resets 0
+  nav filter step with a GNSS update (378 of 3883): mean 29.3 us, p99 <= 49 us, max 58 us
+  backup gates rejected GNSS 0 of 388 (max d2 13.9), altimeter 0 of 3630 (max d2 10.8)
+```
+
+`hs-fsw-nav-replay` is built from the same filter code as hs-fsw and follows docs/nav.md
+§10.3 like the other replay tools. It reads a `.hssens` sensor log and the three
+configuration files (`--vehicle`, `--site`, `--nav`, each `config/<name>.toml` by default)
+and writes a `.hsnav` nav output file (implementation 1, §10.2). `--stats PATH` also writes
+its timing and final state as JSON. The output and the stats appear together, only when the
+replay is complete (the output goes through `<output>.partial`). It refuses a log with a
+record §10.1 refuses, and warns if the log was recorded with another `vehicle.toml` or
+`site.toml`, has another schema hash, or ends in a truncated record. Exit code 0: written;
+1: the log could not be read or the output not written; 2: usage or configuration error.
+CI's nav cross-check job runs it next to the Rust and Python tools in both passes.
+
+`hs-fsw-fault-relay` (built with the tests) sits between hs-sim and hs-fsw on two port bases
+and forwards every packet, changing the GNSS position and the altimeter range of the
+SensorFrames from `--after-hover-s` seconds into HOVER for `--duration-s` seconds
+(`--gnss-offset X,Y,Z`, `--altimeter-offset M`). It writes the events and the final
+telemetry it saw as JSON (`--out`) and can record the frames fsw received (`--record`).
+`sil_faults.py` runs the three cases of Measured results with it and writes
+`<case>-seed-<n>.hssens` logs of what fsw received, for the replay tools.
 
 ### Test map
 
@@ -558,11 +953,12 @@ hs-fsw prints a summary with the final mode, the timing percentiles and the link
 |---|---|
 | Math | `Linalg.*` |
 | Config | `VehicleConfig.*`, `FswConfig.*`: shared files load; unknown, missing, mistyped and out-of-range keys are rejected |
-| Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` |
+| Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` (including `wait_nav_nominal`) |
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
-| Estimation | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating |
+| Navigation filter | `NavReference.*` (every frame of the reference vector per nav.md §8.3; two runs bit-identical), `NavAgreement.*` (the §8.3 rules), `NavFilter.*` (configuration, alignment and status, frames that are not newer, IMU hold, late and replaced measurements), `ReplayFiles.*`, `ReplayTool.*`, `hs_fsw_nav_replay.help` |
+| Backup estimator | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating, innovation gates with and without the IMU |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
-| FDIR | `FaultMonitorTest.*`, `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
+| FDIR | `FaultMonitorTest.*` (including NAV_INVALID), `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
 | Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceSearch.*` and `GuidanceDivert.*` (search against a scan, below-cone rules, ceiling), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
 | End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal, off-nominal and guidance) |
@@ -571,9 +967,11 @@ The `ClosedLoop.*` flights cover:
 - nominal, sensor noise and wind
 - operator abort and GNSS loss
 - low propellant
-- IMU loss in hover (6 cases, including model mismatch and an unmodelled torque)
+- IMU loss in hover (7 cases, including model mismatch and an unmodelled torque)
 - a constant offset torque, with and without the gimbal trim
 - short IMU dropouts
+- sensor faults in hover: a receiver jump for 3 s and for good, an altimeter offset
+  (NAV_INVALID, the fallback descent, the NAV_RESET rate limit)
 - an engine failure that must not be reported LANDED
 - 10 minutes on the pad, and mass tracking through the burn
 
@@ -583,5 +981,5 @@ a regression fails them.
 The closed-loop harness (`fsw/tests/support/plant.hpp`) is a 6-DOF rigid body at 1 kHz.
 It models the actuators from `vehicle.toml` (ignition delay, throttle lag and clamp,
 gimbal servo lag with angle and rate limits), mass depletion, drag with wind, flat-ground
-contact, and ICD-conformant sensors with optional seeded noise. It is a test fixture, not
-the truth model; `hs-sim` is.
+contact, and ICD-conformant sensors with optional seeded noise, a receiver offset and an
+altimeter offset. It is a test fixture, not the truth model; `hs-sim` is.

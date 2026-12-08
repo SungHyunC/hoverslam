@@ -3,7 +3,7 @@
 // The GNC cycle, independent of any I/O: one call to step() per SensorFrame.
 //
 //   1. commands      sequence entries due at this MET, then queued uplink commands
-//   2. estimation    StateEstimator::update
+//   2. estimation    NavEstimator::update (navigation filter, stage-1 backup), source selection
 //   3. FDIR          FaultMonitor::update
 //   4. modes         FlightModeMachine::update (touchdown, faults, timers)
 //   5. guidance      references for the current mode; in DIVERT and TERMINAL_DESCENT the
@@ -28,6 +28,8 @@
 #include "hoverslam/guidance.hpp"
 #include "hoverslam/guidance/land_at.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/nav_estimator.hpp"
 
 namespace hoverslam {
 
@@ -46,10 +48,10 @@ struct CycleTiming {
 
 class FlightComputer {
  public:
-  /// `estimator` is owned by the caller and must outlive the flight computer.
-  /// `sequence` entries must outlive it too (they are read, never copied). `site` is copied
-  /// (its pads are the targets of LAND_AT and the launch positions LAUNCH accepts).
-  FlightComputer(const VehicleConfig& vehicle, const FswConfig& config, StateEstimator& estimator,
+  /// `nav` configures the navigation filter (nav::make_params). `sequence` entries must
+  /// outlive the flight computer (they are read, never copied). `site` is copied (its pads
+  /// are the targets of LAND_AT and the launch positions LAUNCH accepts).
+  FlightComputer(const VehicleConfig& vehicle, const FswConfig& config, const nav::Params& nav,
                  std::span<const SequenceEntry> sequence, SiteConfig site);
 
   /// Runs one GNC cycle on `frame` (header `meta`) and returns the actuator command.
@@ -75,11 +77,12 @@ class FlightComputer {
   /// The plan being flown, for GuidancePlan (docs/icd.md section 7); false without one.
   [[nodiscard]] bool guidance_plan(msgs::GuidancePlan& out) const noexcept;
 
-  /// Navigation status (docs/icd.md section 7): UNINITIALIZED in BOOT, DEGRADED while the
-  /// IMU-loss mode is active, NOMINAL otherwise, unless a test has injected one.
+  /// Navigation status (docs/icd.md section 7): the navigation filter's, INVALID while its
+  /// estimate is not finite (NavEstimator::status()), unless a test has injected one.
   [[nodiscard]] msgs::NavStatus nav_status() const noexcept;
-  /// Test hook until the stage-2 filter reports its status: overrides nav_status() (nullopt
-  /// restores the derived one). The command checks and the DIVERT rules use the override.
+  /// Test hook: overrides nav_status() (nullopt restores the filter's). The command checks,
+  /// the DIVERT and TERMINAL_DESCENT rules and telemetry use the override; FDIR (NAV_INVALID)
+  /// and the choice of estimate use the estimator's (NavEstimator::status()).
   void inject_nav_status(std::optional<msgs::NavStatus> status) noexcept {
     nav_status_override_ = status;
   }
@@ -89,7 +92,10 @@ class FlightComputer {
   [[nodiscard]] EventQueue& events() noexcept { return events_; }
   [[nodiscard]] const EventQueue& events() const noexcept { return events_; }
   [[nodiscard]] msgs::FlightMode mode() const noexcept { return modes_.mode(); }
-  [[nodiscard]] const NavState& nav() const noexcept { return estimator_->state(); }
+  /// The estimate guidance and control fly on (the filter's, or the backup's in the IMU-loss
+  /// descent).
+  [[nodiscard]] const NavState& nav() const noexcept { return estimator_.state(); }
+  [[nodiscard]] const NavEstimator& estimator() const noexcept { return estimator_; }
   [[nodiscard]] double height_m() const noexcept;
   [[nodiscard]] double mass_kg() const noexcept { return mass_kg_; }
   /// Planner work units done in the last cycle (0 outside DIVERT).
@@ -123,10 +129,18 @@ class FlightComputer {
                     double height) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
+  /// Whether guidance and control must fly the backup estimator even if the filter is usable:
+  /// the IMU lost in flight, an ABORT that has flown the backup (it stays on it until
+  /// touchdown), or a descent on the backup that has reached the touchdown zone (docs/icd.md
+  /// section 9.1).
+  [[nodiscard]] bool backup_required() const noexcept;
+  /// INFO NAV_RESET when the filter reset this cycle: the first reset of an INVALID episode,
+  /// then at most one event per second (docs/icd.md section 7.1).
+  void report_nav_resets(double met_s) noexcept;
 
   VehicleConfig vehicle_;
   FswConfig config_;
-  StateEstimator* estimator_;
+  NavEstimator estimator_;
   SequenceCursor sequence_;
   EventQueue events_;
   CommandHandler commands_;
@@ -154,7 +168,11 @@ class FlightComputer {
   double expected_throttle_ = 0.0;  ///< First-order model of the commanded throttle.
   double engine_on_time_s_ = 0.0;
   double thrust_est_n_ = 0.0;
-  bool imu_degraded_ = false;          ///< IMU_INVALID: gimbal centred, vertical channel only.
+  bool imu_degraded_ = false;          ///< IMU_INVALID in flight: fly without the IMU.
+  bool fallback_latched_ = false;      ///< This ABORT has flown the backup: stay on it.
+  std::uint32_t nav_resets_ = 0;       ///< The filter's nav_resets count seen so far.
+  bool reset_reported_ = false;        ///< NAV_RESET sent in the current INVALID episode.
+  double reset_event_met_s_ = 0.0;     ///< MET of the last NAV_RESET event.
   bool crashed_ = false;               ///< Out-of-limits impact: engine off, never LANDED.
   double approach_vz_max_ = 0.0;       ///< Peak estimated sink rate in the touchdown zone.
   double approach_lateral_max_ = 0.0;  ///< Peak estimated horizontal speed there.

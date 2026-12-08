@@ -331,7 +331,7 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
-| 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
+| 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
 
 ### InfoCode
 
@@ -348,9 +348,9 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 6 | `HOVER_START` | `HoverStart` | Hover timer started. value: hover duration [s]. |
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
 | 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
-| 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
+| 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m]. |
 | 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1). |
-| 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]. |
+| 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m]. |
 
 ### NavStatus
 

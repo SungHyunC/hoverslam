@@ -2,9 +2,10 @@
 #
 # Loaded by fsw with `hs-fsw --sequence config/sequences/hover_demo.toml`.
 # Each command is injected into the normal command handler at the start of the
-# first fsw cycle whose mission elapsed time is >= met_us, with source SEQUENCE.
-# Entries must be sorted by met_us; cmd_seq must be strictly increasing.
-# Arguments a command does not use must be omitted.
+# first fsw cycle whose mission elapsed time is >= met_us, with source SEQUENCE;
+# with wait_nav_nominal = true, also not before nav_status is NOMINAL (the
+# entries after it wait too). Entries must be sorted by met_us; cmd_seq must be
+# strictly increasing. Arguments a command does not use must be omitted.
 
 [[command]]
 met_us = 1_000_000          # [us] T+1 s
@@ -17,3 +18,4 @@ cmd_seq = 2
 opcode = "LAUNCH"
 target_altitude_m = 20.0    # [m] above the pad
 hover_duration_s = 10.0     # [s]
+wait_nav_nominal = true     # LAUNCH needs NOMINAL (docs/icd.md 8.1); normally from T+1 s

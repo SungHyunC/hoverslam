@@ -18,6 +18,13 @@ accel_process_sigma_mps2 = 0.15 # [m/s^2] Kalman process noise on world-frame ac
 initial_position_sigma_m = 2.0  # [m]
 initial_velocity_sigma_mps = 0.5 # [m/s]
 altimeter_min_cos_tilt = 0.8    # [-] ignore the altimeter beyond ~37 deg of tilt
+# Innovation gates of this (stage-1) estimator, the backup the vehicle flies on after
+# IMU_INVALID or NAV_INVALID. In cycles with a usable IMU sample, a GNSS position fix or an
+# altimeter sample beyond its gate (chi-square on the estimator's own variances) is not used;
+# without one (IMU loss) every measurement is. Loose enough to reject nothing in nominal
+# flight (docs/fsw/README.md, "Backup estimator").
+gnss_gate_chi2 = 50.0           # [-] 3 degrees of freedom: east, north, up position
+altimeter_gate_chi2 = 100.0     # [-] 1 degree of freedom
 
 [attitude]
 kp_per_s2 = 6.0                 # [1/s^2] angular acceleration per rad of tilt error

@@ -361,6 +361,94 @@ TEST_F(EstimatorTest, ResetReinitializes) {
   EXPECT_NEAR(est.state().position_m.x, 5.0, 1e-6);
 }
 
+TEST_F(EstimatorTest, GatesRejectAJumpedFixAndAnOffsetAltimeterWhileTheImuIsValid) {
+  // Hovering at 20 m: the faults that make the navigation filter INVALID (docs/icd.md 9.1)
+  // stay out of the backup while the IMU is valid; nominal samples all pass.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  t.p = Vec3{0.0, 0.0, 23.0};
+  for (int i = 0; i < 300; ++i) {
+    est.update(synth.frame(t), kDt);
+  }
+  const GateStats nominal = est.gate_stats();
+  EXPECT_EQ(nominal.gnss_tested, 29U);  // the first of 30 fixes initializes the estimator
+  EXPECT_EQ(nominal.gnss_rejected, 0U);
+  EXPECT_EQ(nominal.altimeter_tested, 299U);
+  EXPECT_EQ(nominal.altimeter_rejected, 0U);
+
+  for (int i = 0; i < 100; ++i) {  // 10 fixes off by (15, 0, 8) m
+    msgs::SensorFrame f = synth.frame(t);
+    f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 8.0}).to_array();
+    est.update(f, kDt);
+  }
+  EXPECT_EQ(est.gate_stats().gnss_rejected, 10U);
+  EXPECT_LT(norm(est.state().position_m - t.p), 0.01);
+
+  for (int i = 0; i < 100; ++i) {  // the altimeter reads 8 m long
+    msgs::SensorFrame f = synth.frame(t);
+    f.altimeter_range_m += 8.0;
+    est.update(f, kDt);
+  }
+  EXPECT_EQ(est.gate_stats().altimeter_rejected, 100U);
+  EXPECT_EQ(est.gate_stats().gnss_rejected, 10U);
+  EXPECT_LT(norm(est.state().position_m - t.p), 0.01);
+
+  est.reset();
+  EXPECT_EQ(est.gate_stats().gnss_tested, 0U);
+  EXPECT_EQ(est.gate_stats().altimeter_rejected, 0U);
+}
+
+TEST_F(EstimatorTest, GatesStayOnThroughADropoutShorterThanThePersistence) {
+  // A jumped fix that arrives while the IMU is out for a few frames, before FDIR declares it
+  // lost, is still judged by the gate and rejected.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  t.p = Vec3{0.0, 0.0, 23.0};
+  for (int i = 0; i < 300; ++i) {
+    est.update(synth.frame(t), kDt);
+  }
+  const GateStats before = est.gate_stats();
+  const double mass = vehicle.wet_mass_kg();
+  est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
+  for (int i = 0; i < 9; ++i) {  // frames 300 to 308; frame 300 brings a new fix
+    msgs::SensorFrame f = synth.frame(t);
+    f.imu_valid = false;
+    f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 8.0}).to_array();
+    est.update(f, kDt);
+  }
+  EXPECT_EQ(est.gate_stats().gnss_tested, before.gnss_tested + 1);
+  EXPECT_EQ(est.gate_stats().gnss_rejected, before.gnss_rejected + 1);
+  EXPECT_EQ(est.gate_stats().altimeter_tested, before.altimeter_tested + 9);
+  EXPECT_LT(norm(est.state().position_m - t.p), 0.05);
+}
+
+TEST_F(EstimatorTest, GatesAreOffOnceTheImuIsLost) {
+  // With IMU_INVALID active there is nothing to coast on: the backup takes GNSS and the
+  // altimeter as they come, as in stage 1.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  t.p = Vec3{0.0, 0.0, 23.0};
+  for (int i = 0; i < 300; ++i) {
+    est.update(synth.frame(t), kDt);
+  }
+  const GateStats before = est.gate_stats();
+  const double mass = vehicle.wet_mass_kg();
+  est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
+  est.set_imu_lost(true);
+  for (int i = 0; i < 100; ++i) {
+    msgs::SensorFrame f = synth.frame(t);
+    f.imu_valid = false;
+    f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 0.0}).to_array();
+    est.update(f, kDt);
+  }
+  EXPECT_EQ(est.gate_stats().gnss_tested, before.gnss_tested);
+  EXPECT_EQ(est.gate_stats().altimeter_tested, before.altimeter_tested);
+  EXPECT_GT(est.state().position_m.x, 2.0);  // the jumped fixes were used (4 m)
+}
+
 TEST_F(EstimatorTest, AltimeterIgnoredWhenInvalidOrTilted) {
   CascadedEstimator est(vehicle, config);
   Synth synth(vehicle);

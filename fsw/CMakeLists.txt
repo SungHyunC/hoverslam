@@ -15,7 +15,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(HS_BUILD_TESTS "Build the GoogleTest suite" ON)
-option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (with float-cast-overflow)" OFF)
 option(HS_WERROR "Treat compiler warnings as errors" ON)
 
 include(cmake/Warnings.cmake)
@@ -26,9 +26,12 @@ include(cmake/Dependencies.cmake)
 # and sum rounded separately.
 add_compile_options(-ffp-contract=off)
 
+# float-cast-overflow: a float-to-integer conversion out of range is undefined, and GCC's
+# `undefined` group does not include the check (Clang's does).
 if(HS_SANITIZE)
-  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-  add_link_options(-fsanitize=address,undefined)
+  add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all
+                      -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
 # Repository root, used to locate config/ and interface/ at build and test time.
@@ -60,6 +63,10 @@ add_library(hs_fsw_core STATIC
   src/guidance/pdg.cpp
   src/guidance/pdg_planner.cpp
   src/guidance/tracker.cpp
+  src/nav_estimator.cpp
+  src/nav/nav_filter.cpp
+  src/nav/replay_files.cpp
+  src/nav/replay_tool.cpp
   src/udp_transport.cpp)
 add_library(hoverslam::fsw_core ALIAS hs_fsw_core)
 target_include_directories(hs_fsw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -73,6 +80,12 @@ add_executable(hs_fsw src/main.cpp)
 set_target_properties(hs_fsw PROPERTIES OUTPUT_NAME hs-fsw)
 target_link_libraries(hs_fsw PRIVATE hs_fsw_core)
 hs_set_warnings(hs_fsw)
+
+# Navigation replay tool (docs/nav.md section 10.3): the flight filter on a sensor log.
+add_executable(hs_fsw_nav_replay src/nav/replay_main.cpp)
+set_target_properties(hs_fsw_nav_replay PROPERTIES OUTPUT_NAME hs-fsw-nav-replay)
+target_link_libraries(hs_fsw_nav_replay PRIVATE hs_fsw_core)
+hs_set_warnings(hs_fsw_nav_replay)
 
 # --- Tests ---------------------------------------------------------------------
 if(HS_BUILD_TESTS)

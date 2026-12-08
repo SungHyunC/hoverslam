@@ -1,13 +1,15 @@
 """Tests of the Python side of the navigation cross-check (docs/nav.md section 10.3):
-navfiles.py, replay_ref.py, vector_log.py, conformance_logs.py, crosscheck.py
-and the variant configuration.
+navfiles.py, replay_ref.py, vector_log.py, conformance_logs.py, synthetic_logs.py,
+crosscheck.py and the variant configuration.
 
     python3 -m unittest discover -s tools/nav -v
 
 CrosscheckEndToEndTest runs crosscheck.py on the release builds of
 hs-nav-replay and hs-nav-compare, and is skipped where they are not built:
 it looks in $HS_NAV_BIN, then $CARGO_TARGET_DIR/release, then
-$HS_BUILD_ROOT/target/release (scripts/env.sh), then target/release.
+$HS_BUILD_ROOT/target/release (scripts/env.sh), then target/release. One of
+its tests adds fsw's hs-fsw-nav-replay: $HS_FSW_NAV_REPLAY, else
+$HS_BUILD_ROOT/fsw-release/hs-fsw-nav-replay, and is skipped without it.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ import crosscheck  # noqa: E402
 import hs_nav_ref as ref  # noqa: E402
 import navfiles  # noqa: E402
 import replay_ref  # noqa: E402
+import synthetic_logs  # noqa: E402
 import vector_log  # noqa: E402
 
 ROOT = HERE.parent.parent
@@ -63,6 +66,21 @@ def rust_tools() -> tuple[Path, Path] | None:
 
 
 RUST_TOOLS = rust_tools()
+
+
+def cpp_tool() -> Path | None:
+    """fsw's hs-fsw-nav-replay: $HS_FSW_NAV_REPLAY if set (then the test runs, and fails if it is not
+    there), else $HS_BUILD_ROOT/fsw-release/hs-fsw-nav-replay if it is built, else None."""
+    if os.environ.get("HS_FSW_NAV_REPLAY"):
+        return Path(os.environ["HS_FSW_NAV_REPLAY"])
+    if os.environ.get("HS_BUILD_ROOT"):
+        tool = Path(os.environ["HS_BUILD_ROOT"]) / "fsw-release" / "hs-fsw-nav-replay"
+        if tool.is_file():
+            return tool
+    return None
+
+
+CPP_TOOL = cpp_tool()
 
 
 def with_crc(pkt: bytearray) -> bytearray:
@@ -335,6 +353,47 @@ class ConformanceLogTest(unittest.TestCase):
                 self.assertEqual(len(frames), conformance_logs.FRAMES - 1, name)
 
 
+class SyntheticLogTest(unittest.TestCase):
+    """The committed logs of testdata/synthetic, and the paths they take under both cross-check
+    configurations."""
+
+    def test_the_committed_logs_are_the_generated_ones(self):
+        generated = synthetic_logs.synthetic_logs()
+        committed = synthetic_logs.committed()
+        self.assertEqual(sorted(committed), sorted(generated))
+        for name, data in generated.items():
+            self.assertEqual(committed[name].read_bytes(), data,
+                             f"{name}: regenerate with python3 tools/nav/synthetic_logs.py --write")
+
+    def test_a_fix_on_a_held_epoch_never_resets(self):
+        """held-epoch-reset: section 7.4's reset precondition with the fused epoch the last held
+        one of an IMU dropout and every newer epoch usable."""
+        _, frames = navfiles.read_sensor_log(synthetic_logs.committed()["held-epoch-reset"].read_bytes())
+        site = ROOT / "config" / "site.toml"
+        last_held = synthetic_logs.HELD_DROPOUT[-1]
+        for vehicle, nav in ((ROOT / "config" / "vehicle.toml", ROOT / "config" / "nav.toml"),
+                             (VARIANT / "vehicle.toml", VARIANT / "nav.toml")):
+            p = replay_ref.load_config(vehicle, site, nav).params
+            with self.subTest(nav=str(nav.relative_to(ROOT))):
+                lag = p.lag_frames
+                # The dropout makes the filter INVALID; the jumped fix that reaches the reject
+                # limit has a held epoch.
+                self.assertGreaterEqual(len(synthetic_logs.HELD_DROPOUT), p.max_imu_hold_frames)
+                limit_fix = synthetic_logs.HELD_JUMPED_FIXES[p.gnss_reject_limit - 1]
+                self.assertIn(limit_fix, synthetic_logs.HELD_SINGLE_DROPOUTS)
+                records = ref.run(p, frames)
+                resets = [k for k in range(1, len(records))
+                          if records[k].counts[ref.NAV_RESETS] != records[k - 1].counts[ref.NAV_RESETS]]
+                # Epoch k is fused in frame k + lag. No fix on a held epoch resets: the filter is
+                # INVALID once such a fix is fused, and the next fix with a usable epoch resets
+                # (after the jump: the fix 10 frames after the last jumped one).
+                after_jump = synthetic_logs.HELD_JUMPED_FIXES[-1] + 10
+                self.assertEqual(resets, [last_held + 10 + lag, after_jump + lag])
+                for held in (last_held, limit_fix):
+                    self.assertEqual(records[held + lag].nav_status, ref.INVALID, held)
+                self.assertEqual(records[-1].nav_status, ref.NOMINAL)
+
+
 class VariantConfigTest(unittest.TestCase):
     """tools/nav/testdata/variant: what lets the second cross-check pass see what the first cannot."""
 
@@ -490,6 +549,33 @@ class CrosscheckEndToEndTest(unittest.TestCase):
                 self.assertTrue(text.startswith("fake read a log that section 10.1 requires to be refused"), text)
             else:
                 self.assertEqual(c["differences"], [])
+
+    @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
+    def test_the_cpp_tool_agrees_refuses_and_writes_its_own_code(self):
+        # The C++ tool as the CI job runs it: its output, its exit codes on the section 10.1
+        # logs and its implementation code (1) pass the same checks as the fake's above.
+        if not CPP_TOOL.is_file():
+            raise FileNotFoundError(f"{CPP_TOOL} does not exist")
+        code, summary = self.crosscheck(None, "--impl", f"cpp={shlex.quote(str(CPP_TOOL))}", "--conformance",
+                                        str(self.log))
+        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
+        pairs = self.pairs(summary, "vector-head")
+        self.assertEqual(set(pairs), {("rust", "python"), ("cpp", "python"), ("cpp", "rust")})
+        self.assertTrue(all(p["verdict"] == "AGREE" and p["bit_identical"] for p in pairs.values()))
+        (head,) = [c for c in summary["cases"] if c["name"] == "vector-head"]
+        self.assertEqual(head["replays"]["cpp"]["implementation"], navfiles.FSW_CPP)
+        refused = [c for c in summary["cases"] if c["expect"] == "refuse"]
+        self.assertEqual(len(refused), 5)
+        for c in refused:
+            self.assertEqual(c["replays"]["cpp"]["outcome"], "refused", c["name"])
+        # The cross-check runs an --impl tool without --stats, so the C++ tool's frame count shows
+        # in its records: the same bytes as Rust's and Python's, which read FRAMES - 1 frames.
+        (tail,) = [c for c in summary["cases"] if c["name"] == "conformance/read/truncated-tail"]
+        self.assertEqual(tail["replays"]["cpp"]["outcome"], "read")
+        self.assertEqual(tail["replays"]["rust"]["stats"]["frames"], conformance_logs.FRAMES - 1)
+        tail_pairs = {(p["candidate"], p["reference"]): p for p in tail["pairs"]}
+        for ref in ("python", "rust"):
+            self.assertTrue(tail_pairs[("cpp", ref)]["bit_identical"], ref)
 
 
 if __name__ == "__main__":

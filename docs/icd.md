@@ -313,16 +313,16 @@ both modes.
   changes the schema hash.
 * **Navigation and guidance fields** of `TelemetryState` (protocol 3):
 
-  | Fields | Meaning | Before the stage-2 filter and guidance exist |
-  |---|---|---|
-  | `nav_status` | `NavStatus` (nav.md section 7.3): `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`; the estimate drifts but is usable), `INVALID` (divergence detected; the estimate MUST NOT be used, section 9.1) | `UNINITIALIZED` in BOOT, then `NOMINAL`, or `DEGRADED` once fsw's IMU-loss mode is active; never `INVALID` |
-  | `position_sigma_m`, `velocity_sigma_mps`, `attitude_sigma_rad` | 1-sigma of the filter's position (E N U), velocity (E N U) and attitude error (body x y z), the square roots of the covariance diagonal (nav.md section 2) | 0: the stage-1 estimator has no covariance. 0 means "not provided" |
-  | `accel_bias_est_mps2`, `gyro_bias_est_radps` | estimated accelerometer and gyro biases, body axes | 0 |
-  | `gnss_pos_accepted` … `nav_resets` | 11 counters since boot (nav.md section 6.4): updates accepted and rejected by the gate per sensor and for the zero-velocity update, measurements dropped as late (`gnss_late`, `altimeter_late`: no buffered epoch at their measurement time, or replaced), and GNSS resets | 0 |
-  | `target_pad_id` | pad of the last accepted `LAND_AT`, kept after landing until the next `LAUNCH` (section 9); 0 when none | 0 |
-  | `guidance_status` | `GuidanceStatus` of the latest divert solve; `NONE` outside `DIVERT` and `TERMINAL_DESCENT`, and in `DIVERT` while the first plan is being computed | `NONE` |
-  | `guidance_plan_id`, `time_to_go_s` | plan being flown (matches `GuidancePlan.plan_id`), time to touchdown; 0 while `guidance_status` is `NONE` | 0 |
-  | `predicted_touchdown_valid`, `predicted_touchdown_m` | predicted touchdown of the base center, E N | false, 0 |
+  | Fields | Meaning |
+  |---|---|
+  | `nav_status` | `NavStatus` of the navigation filter (nav.md section 7.3): `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`; the estimate drifts but is usable), `INVALID` (divergence detected, or an estimate that is not finite; the estimate MUST NOT be used, section 9.1) |
+  | `position_sigma_m`, `velocity_sigma_mps`, `attitude_sigma_rad` | 1-sigma of the filter's position (E N U), velocity (E N U) and attitude error (body x y z), the square roots of the covariance diagonal (nav.md section 2); 0 until the filter has aligned (nav.md section 10.2) |
+  | `accel_bias_est_mps2`, `gyro_bias_est_radps` | the filter's estimated accelerometer and gyro biases, body axes; 0 until it has aligned |
+  | `gnss_pos_accepted` … `nav_resets` | the filter's 11 counters since boot (nav.md section 6.4): updates accepted and rejected by the gate per sensor and for the zero-velocity update, measurements dropped as late (`gnss_late`, `altimeter_late`: no buffered epoch at their measurement time, or replaced), and GNSS resets |
+  | `target_pad_id` | pad of the last accepted `LAND_AT`, kept after landing until the next `LAUNCH` (section 9); 0 when none |
+  | `guidance_status` | `GuidanceStatus` of the latest divert solve; `NONE` outside `DIVERT` and `TERMINAL_DESCENT`, and in `DIVERT` while the first plan is being computed |
+  | `guidance_plan_id`, `time_to_go_s` | plan being flown (matches `GuidancePlan.plan_id`), time to touchdown; 0 while `guidance_status` is `NONE` |
+  | `predicted_touchdown_valid`, `predicted_touchdown_m` | predicted touchdown of the base center, E N: the end of the plan being flown; false and 0 without one |
 
 * In as-fast-as-possible mode telemetry still carries simulated-time stamps;
   the ground records everything and can replay it at real speed.
@@ -346,9 +346,9 @@ both modes.
 | 6 | `HOVER_START` | INFO | the hover timer starts (ASCENT → HOVER) | hover duration [s] |
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
 | 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: sink rate or lateral speed in the last metre, or tilt at touchdown, over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Engine off, the mode stays ABORT and never becomes LANDED | peak sink rate in the last metre [m/s] |
-| 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model | base height when IMU_INVALID was raised [m] |
+| 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight (`IMU_INVALID` while airborne): fsw aborts and flies the fallback descent of section 9.1 without the IMU | base height when IMU_INVALID was raised [m] |
 | 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible or failed, the gate above the pad was not reached, or `nav_status` became `DEGRADED` | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended |
-| 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4; `nav_resets` increments) | magnitude of the position change [m] |
+| 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4). Rate-limited: sent for the first reset of an `INVALID` episode (a reset makes the filter `INVALID`; the episode ends when `nav_status` leaves `INVALID`), then for a later reset of the same episode only if the last `NAV_RESET` is at least 1 s of MET old. `nav_resets` counts every reset | magnitude of the position change of the reset that sent it [m]; the reset takes the estimated receiver bias off the fix (nav.md section 7.4), so the change includes it |
 
 **NACK reasons** (`NackReason`, field `nack_reason` of `CMD_NACK`):
 
@@ -391,7 +391,7 @@ fault cleared:
 | 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget | |
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
-| 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
+| 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4, or an estimate that is not finite: section 9.1); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
 
 Codes are never reused (section 10); a new code is a new enum value and changes
 the schema hash.
@@ -415,9 +415,10 @@ Arguments an opcode does not use MUST be zero; `pad_id` is used only by
 `TERMINAL_DESCENT` is `INVALID_IN_MODE`: a divert cannot be retargeted.
 
 `LAUNCH` and `LAND_AT` are refused with `FAULT_ACTIVE` while a
-**flight-blocking fault** is active: the abort set (`IMU_INVALID`,
-`GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`) plus `NAV_INVALID` and
-`PROPELLANT_LOW` (`kCommandBlockingFaultMask` in fsw's `fault_monitor.hpp`).
+**flight-blocking fault** is active: the abort set of section 9
+(`IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`,
+`NAV_INVALID`) plus `PROPELLANT_LOW` (`kCommandBlockingFaultMask` in fsw's
+`fault_monitor.hpp`).
 Other faults are warnings and do not block: `LOOP_OVERRUN` after one slow
 cycle, `ALTIMETER_INVALID` (GNSS still gives height) and `LOCKSTEP_LOST`. The
 nack's `value` carries the whole `active_faults` mask, warnings included.
@@ -478,11 +479,6 @@ the filter aligned on the pad, which the filter cannot detect (docs/nav.md
 section 7.4). Any pad qualifies, so the vehicle can launch again from the pad
 it diverted to.
 
-**Stage-2 status:** until the stage-2 filter flies, fsw reports `NOMINAL` from
-IDLE on (section 7), so the `nav_status` checks cannot fail in flight; fsw
-implements them (they are tested with an injected status), and the
-`NAV_INVALID` fault of section 9.1 comes with the filter.
-
 ### 8.2 Sequence numbers, acks and retries
 
 * Each `Command` carries `cmd_seq` (u32). The ground station starts a session
@@ -539,6 +535,11 @@ hover_duration_s = 10.0
   `hover_duration_s` (`LAUNCH`) and `pad_id` (`LAND_AT`, an integer). Absent
   arguments are 0. For example a divert to the target pad:
   `opcode = "LAND_AT"`, `pad_id = 2`.
+* `wait_nav_nominal` (optional boolean, default false): the entry also waits
+  until `nav_status` was `NOMINAL` in the previous cycle, and the entries after
+  it wait with it, keeping their order. A `LAUNCH` entry sets it so that it
+  never runs while the filter is still aligning (section 8.1); with the
+  default alignment it changes nothing for a `LAUNCH` at T+2 s.
 * fsw loads and validates the file at init (sorted by `met_us`, `cmd_seq`
   strictly increasing, opcodes and arguments valid); any error is exit code 2.
   Whether a `LAND_AT` pad exists is checked when the command runs
@@ -613,7 +614,7 @@ Events that cause **no** transition, so that every case is decided:
   Only `DIVERT`, which has the furthest to fly on it, gives up the target.
   If GNSS stops altogether, `GNSS_LOST` aborts in every airborne mode.
 * IMU loss (`IMU_INVALID`) in `DIVERT` or `TERMINAL_DESCENT` is no different
-  from `HOVER`: abort, plan dropped, the IMU-loss descent of section 9.1.
+  from `HOVER`: abort, plan dropped, the fallback descent of section 9.1.
 
 ### 9.1 Response to the navigation status
 
@@ -621,29 +622,82 @@ Events that cause **no** transition, so that every case is decided:
 |---|---|---|
 | `UNINITIALIZED`, `ALIGNING` | `LAUNCH` nacked (`NAV_NOT_READY`) | cannot happen: the filter initializes once, on the pad |
 | `NOMINAL` | normal | normal |
-| `DEGRADED` | `LAUNCH` nacked | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
-| `INVALID` | `LAUNCH` nacked; `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the IMU-loss descent while it lasts |
+| `DEGRADED` | `LAUNCH` nacked (`NAV_NOT_READY`) | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
+| `INVALID` | `LAUNCH` nacked (`FAULT_ACTIVE`: `NAV_INVALID` is flight-blocking, section 8.1); `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the fallback descent until touchdown |
 
-**The IMU-loss descent** is fsw's existing response to `IMU_INVALID`
-(docs/fsw/README.md): gimbal centred, vertical-only descent on the actuator
-model, using no navigation estimate. It is the only descent that does not
-need one, so it is also the response to `INVALID`:
+**An estimate that is not finite** is `INVALID`, whatever status the filter
+reports: while any number of the estimate guidance and control fly on
+(position, velocity, attitude, body rate, acceleration) or any bias estimate is
+NaN or infinite, `nav_status` is `INVALID`, `NAV_INVALID` is raised, and fsw
+responds as in the table. A finite but absurd IMU sample does this: a rate of
+1e300 rad/s passes the IMU checks and turns the filter's attitude, then its
+covariance, into NaN. The filter's own status stays `NOMINAL` until it has
+rejected enough GNSS fixes to reset (about 0.5 s), and in a GNSS outage for
+good: with a NaN tilt the altimeter is skipped, so nothing is rejected.
+Telemetry shows the case as `nav_status` `INVALID` from the cycle the
+estimate stops being finite, with `NAV_INVALID` raised in that cycle; the
+filter's sigmas and bias estimates show what it computes, NaN included. The
+backup takes the same sample (docs/fsw/README.md, "Limits of the
+fallback").
 
-* `NAV_INVALID` alone (GNSS divergence, IMU fine): the vehicle aborts and
-  flies the IMU-loss descent while `nav_status` stays `INVALID`. No
+**The fallback descent** is the ABORT descent flown on fsw's backup
+estimator, the stage-1 cascaded estimator (docs/fsw/README.md), instead of
+the filter. The backup steps on every frame next to the filter and takes
+nothing from it. Attitude control and the horizontal hold stay active: the
+vehicle holds the horizontal position where the fallback began, as estimated
+by the backup. Once begun, the fallback descent lasts until touchdown.
+
+* The backup integrates the IMU and tests each GNSS position and altimeter
+  sample against its own variances with chi-square gates (fsw's
+  `estimator.gnss_gate_chi2` and `estimator.altimeter_gate_chi2`). The gates
+  run unless `IMU_INVALID` is active: in nominal flight too, and through an
+  IMU dropout shorter than the `IMU_INVALID` persistence, which the backup
+  coasts through on the actuator model. They are set so that they reject
+  nothing in nominal flight, and they keep a GNSS jump or an altimeter
+  offset, the faults that make the filter `INVALID`, out of the fallback. A
+  receiver that drifts slowly is not caught: the backup follows the drift
+  while each fix stays inside its gate (docs/fsw/README.md, "Limits of the
+  fallback").
+* With `IMU_INVALID` active, the backup dead-reckons on the actuator model
+  (chamber pressure and gimbal resolver) and corrects the attitude from the
+  GNSS-derived acceleration. Its gates are off: it has no IMU to coast on.
+
+The cases:
+
+* `NAV_INVALID` alone (GNSS divergence, an altimeter fault, IMU fine): the
+  vehicle aborts and flies the fallback descent to touchdown. No
   `IMU_DEGRADED` event is sent: that event means the IMU was lost.
 * IMU loss: with the default `recovery.max_imu_hold_frames` = 10, equal to
   fsw's `imu_persist_cycles`, `IMU_INVALID` and `NAV_INVALID` are raised in
-  the same cycle. There is one abort and one IMU-loss descent, with one
+  the same cycle. There is one abort and one fallback descent, with one
   `IMU_DEGRADED` event; the two faults are reported separately.
-* Recovery: when `NAV_INVALID` clears (a GNSS reset confirmed, nav.md section
-  7.4) and `IMU_INVALID` is not active, the mode stays `ABORT` and the normal
-  ABORT descent resumes from the filter's estimate, bumplessly, holding the
-  horizontal position where it resumed. If `nav_status` becomes `INVALID`
-  again, the IMU-loss descent takes over again. `ABORT` is never left before
-  touchdown.
-* Touchdown in the IMU-loss descent is assessed as for IMU loss today (tilt
-  only while the IMU is valid; `HARD_IMPACT` otherwise as in section 7.1).
+* Recovery: the filter keeps running in the fallback descent.
+  `NAV_INVALID` clears when it is valid again (a GNSS reset confirmed, nav.md
+  section 7.4), and `NAV_RESET` and `nav_resets` report its resets (section
+  7.1), but the vehicle stays on the backup and in `ABORT` until touchdown.
+  A filter that recovers onto a slowly drifting receiver is confirmed again
+  and again; going back to it each time would switch the source back and
+  forth in one descent.
+* `NAV_INVALID` in an `ABORT` already flying on the filter (an `ABORT`
+  command, `GNSS_LOST`): the fallback descent starts there, and the ABORT
+  profile restarts from the backup's estimate as on entry, bumplessly,
+  holding the horizontal position where the fallback began. So the source
+  changes at most once in an `ABORT`.
+* Touchdown zone: a descent that is on the backup when its base height is
+  below 1 m stays on the backup until touchdown, even if `NAV_INVALID` clears.
+  Below the altimeter's `min_range_m` (nav.md section 7.4) only GNSS can
+  refuse a reset of the filter, so a receiver that stays offset gets its
+  reset confirmed there; switching to it would put the vehicle on the ground
+  while the estimate is metres above it.
+* Touchdown in the fallback descent is assessed as in any descent, on the
+  backup's estimate (tilt only while the IMU is valid; `HARD_IMPACT` as in
+  section 7.1).
+* Telemetry: `position_est_m`, `velocity_est_mps`, `attitude_est_q` and
+  `body_rate_est_radps` carry the estimate fsw flies on: the backup's while
+  the filter is not usable (before it has aligned, while `INVALID`) and in
+  the fallback descent, the filter's otherwise. The navigation fields of
+  section 7 are always the filter's, except `nav_status`, which is `INVALID`
+  while the filter's estimate is not finite (above).
 
 Guidance and FDIR MUST NOT use the yaw estimate's sigma
 (`attitude_sigma_rad[2]`) in any of these decisions: yaw is not observable

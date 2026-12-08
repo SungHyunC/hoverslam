@@ -299,6 +299,11 @@ class Pieces(unittest.TestCase):
         bad("process", "gnss_bias_random_walk_m_rts", -1e-3)
         bad("process", "altimeter_bias_random_walk_m_rts", float("nan"))
         bad("process", "accel_bias_random_walk_mps2_rts", 0.0)
+        # At most 3600 s, checked before seconds_to_us converts them.
+        bad("fusion", "gnss_outage_degraded_s", 3600.000001)
+        bad("fusion", "gnss_outage_degraded_s", 1e300)
+        bad("fusion", "max_gnss_latency_s", 3600.000001)
+        bad("fusion", "max_gnss_latency_s", 1e300)
         ok = {k: dict(v) for k, v in base.items()}
         ok["fusion"]["max_gnss_latency_s"] = 0.0600004  # rounds to 60000 us
         ref.validate_nav(ok)
@@ -306,6 +311,15 @@ class Pieces(unittest.TestCase):
         ok["process"]["gnss_bias_random_walk_m_rts"] = 0.0
         ok["process"]["altimeter_bias_random_walk_m_rts"] = 0.0
         ref.validate_nav(ok)
+        ok["fusion"]["gnss_outage_degraded_s"] = 3600.0
+        ref.validate_nav(ok)
+        ok["fusion"]["gnss_outage_degraded_s"] = 3600.000001
+        with self.assertRaisesRegex(ValueError, "gnss_outage_degraded_s must be at most 3600"):
+            ref.validate_nav(ok)
+        ok["fusion"]["gnss_outage_degraded_s"] = 1.0
+        ok["fusion"]["max_gnss_latency_s"] = 3600.000001
+        with self.assertRaisesRegex(ValueError, r"max_gnss_latency_s must be in \[0, 3600\]"):
+            ref.validate_nav(ok)
 
     def test_interval_is_integer_subtraction_then_scale(self):
         big = 2**53 + 10_000
@@ -438,7 +452,11 @@ class StructuralZeros(unittest.TestCase):
             ref.matmul(fm, fm, a_rows=ref.F_ROWS, b_cols=ref.F_ROWS)
 
     def test_runs_are_bit_identical_with_and_without_the_skip(self):
-        """The vector's frames, and extreme inputs that put an infinity or a NaN into the covariance."""
+        """The vector's frames, and extreme inputs that put an infinity or a NaN into the covariance.
+
+        Bit for bit, NaN signs and payloads included: both runs are this implementation, with one
+        operand order. Section 8.3 does not compare NaNs (a NaN never agrees).
+        """
         doc = json.loads(VECTOR.read_text(encoding="utf-8"))
         p = ref.Params.from_dict(doc["params"])
         start, n = p.alignment_frames + 2, p.alignment_frames + 4 * p.lag_frames

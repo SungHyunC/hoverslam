@@ -10,6 +10,7 @@
 
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
 
 namespace hoverslam::testing {
 
@@ -36,6 +37,22 @@ inline SiteConfig repo_site() {
   const std::optional<std::string> error = load_site_config(repo_path("config/site.toml"), site);
   EXPECT_FALSE(error.has_value()) << *error;
   return site;
+}
+
+inline NavConfig repo_nav_config() {
+  NavConfig n;
+  const std::optional<std::string> error = load_nav_config(repo_path("config/nav.toml"), n);
+  EXPECT_FALSE(error.has_value()) << *error;
+  return n;
+}
+
+/// Navigation filter parameters for `vehicle` with the repository's site and nav files.
+inline nav::Params repo_nav_params(const VehicleConfig& vehicle) {
+  nav::Params p;
+  const std::optional<std::string> error =
+      nav::make_params(vehicle, repo_site(), repo_nav_config(), p);
+  EXPECT_FALSE(error.has_value()) << *error;
+  return p;
 }
 
 inline std::vector<SequenceEntry> sequence(const std::string& file) {

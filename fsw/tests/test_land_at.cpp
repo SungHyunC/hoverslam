@@ -1,8 +1,9 @@
-// LAND_AT end to end: the complete flight computer (estimator, modes, LAND_AT guidance,
-// control, FDIR) against the test plant. The command checks of docs/icd.md section 8.1 in
-// their order, the DIVERT and TERMINAL_DESCENT rules of section 9 (nav status injected until
-// the stage-2 filter reports one), the abandon path, the telemetry and GuidancePlan contents,
-// and the landing accuracy quoted in docs/fsw/guidance.md.
+// LAND_AT end to end: the complete flight computer (navigation filter, modes, LAND_AT
+// guidance, control, FDIR) against the test plant. The command checks of docs/icd.md section
+// 8.1 in their order, the DIVERT and TERMINAL_DESCENT rules of section 9 (with an injected
+// nav status, and with the filter's own INVALID in TERMINAL_DESCENT), the abandon path, the
+// telemetry and GuidancePlan contents, and the landing accuracy quoted in
+// docs/fsw/guidance.md.
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -63,7 +65,6 @@ struct Rig {
   FswConfig config = testing::repo_fsw_config();
   SiteConfig site = testing::repo_site();
   std::unique_ptr<Plant> plant;
-  std::unique_ptr<CascadedEstimator> est;
   std::unique_ptr<FlightComputer> fc;
   msgs::SensorFrame frame{};
   std::vector<msgs::TelemetryEvent> events;
@@ -79,9 +80,11 @@ struct Rig {
       vehicle = *fc_vehicle;
     }
     plant = std::make_unique<Plant>(plant_vehicle.value_or(vehicle), options);
-    est = std::make_unique<CascadedEstimator>(vehicle, config.estimator);
     const std::vector<SequenceEntry> none;
-    fc = std::make_unique<FlightComputer>(vehicle, config, *est, none, site);
+    // The filter aligns on the repository's launch pad, where the plant starts, whatever
+    // `site` the flight computer is given.
+    fc = std::make_unique<FlightComputer>(vehicle, config, testing::repo_nav_params(vehicle), none,
+                                          site);
     frame = plant->sense();
   }
 
@@ -388,12 +391,13 @@ TEST(LandAt, WindNoiseAndDispersionsLandOnThePad) {
   EXPECT_LT(percentile(misses, 1.0), 1.0);
 }
 
-/// A constant GNSS position bias is invisible to the filter (docs/nav.md 7.4): guidance puts
-/// the estimate on the pad, so the vehicle lands off the pad by the bias. Two bounds, as in
-/// docs/fsw/guidance.md: the guidance-relative miss (truth plus bias, minus the pad) is
-/// guidance's own error and is bounded tightly; the truth miss is bounded with margin over
-/// the SIL seeds (largest 0.87 m with the sim's 0.3 m per axis bias dispersion).
-TEST(LandAt, GnssBiasMovesTheTouchdownAndNothingElse) {
+/// A constant GNSS position bias is estimated on the launch pad (docs/nav.md 7.5): before
+/// launch the pad prior and the ZUPTs hold the position, so the fixes estimate b_p. Guidance
+/// puts the estimate on the pad, and the estimate is the truth plus the bias minus b_p, so the
+/// vehicle lands off the pad by b_p's error only. Four bounds, as in docs/fsw/guidance.md:
+/// b_p's horizontal error; the miss of the estimate (truth plus bias minus b_p, minus the pad),
+/// guidance's own error, bounded tightly per flight and in the median; and the truth miss.
+TEST(LandAt, GnssBiasIsEstimatedOnTheLaunchPad) {
   const std::array<Vec3, 4> biases{
       {{0.31, -0.53, 0.52}, {-0.6, 0.4, -0.3}, {0.15, 0.7, 0.0}, {-0.45, -0.45, 1.0}}};
   std::vector<double> guidance_misses;
@@ -404,16 +408,28 @@ TEST(LandAt, GnssBiasMovesTheTouchdownAndNothingElse) {
     o.wind_mps = Vec3{2.0, 1.0, 0.0};
     o.gnss_bias_m = biases[i];
     Rig rig(o);
-    const LandRun r = fly_land_at(rig, kTargetPad);
+    std::array<double, 3> bp{};  // the filter's b_p when fsw enters LANDED
+    bool landed = false;
+    const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+      if (!landed && g.fc->mode() == FlightMode::kLanded) {
+        bp = g.fc->estimator().record().state.bp;
+        landed = true;
+      }
+    });
     ASSERT_TRUE(r.landed);
+    ASSERT_TRUE(landed);
     const Vec3 p = rig.plant->position();
-    const double guidance_miss = std::hypot(p.x + biases[i].x - 40.0, p.y + biases[i].y - 30.0);
-    const double bias_h = std::hypot(biases[i].x, biases[i].y);
-    std::printf("[gnss bias %.2f m] truth miss %.2f m, guidance-relative miss %.2f m\n", bias_h,
-                r.miss_m, guidance_miss);
+    const Vec3& b = biases[i];
+    const double bp_error = std::hypot(bp[0] - b.x, bp[1] - b.y);
+    const double guidance_miss = std::hypot(p.x + b.x - bp[0] - 40.0, p.y + b.y - bp[1] - 30.0);
+    std::printf(
+        "[gnss bias %.2f m] b_p error %.2f m, truth miss %.2f m, guidance-relative miss %.2f m "
+        "(%.2f m without b_p)\n",
+        std::hypot(b.x, b.y), bp_error, r.miss_m, guidance_miss,
+        std::hypot(p.x + b.x - 40.0, p.y + b.y - 30.0));
+    EXPECT_LT(bp_error, 0.3);
     EXPECT_LT(guidance_miss, 0.3);
-    EXPECT_LT(r.miss_m, 1.2);
-    EXPECT_NEAR(r.miss_m, bias_h, 0.3);  // the truth miss is the bias
+    EXPECT_LT(r.miss_m, 0.4);
     guidance_misses.push_back(guidance_miss);
   }
   EXPECT_LT(percentile(guidance_misses, 0.5), 0.2);
@@ -613,17 +629,20 @@ TEST(Launch, OneSlowCycleDoesNotBlockIt) {
 }
 
 TEST(Launch, RefusedWhileAFlightFaultIsActive) {
-  // The blocking set: the abort faults, NAV_INVALID and PROPELLANT_LOW (icd.md 8.1).
-  EXPECT_EQ(kCommandBlockingFaultMask, kAbortFaultMask | fault_bit(msgs::FaultCode::kNavInvalid) |
-                                           fault_bit(msgs::FaultCode::kPropellantLow));
+  // The blocking set: the abort faults, NAV_INVALID among them, and PROPELLANT_LOW (icd.md
+  // 8.1 and 9).
+  EXPECT_NE(kAbortFaultMask & fault_bit(msgs::FaultCode::kNavInvalid), 0U);
+  EXPECT_EQ(kCommandBlockingFaultMask,
+            kAbortFaultMask | fault_bit(msgs::FaultCode::kPropellantLow));
   for (const msgs::FaultCode code :
-       {msgs::FaultCode::kLoopOverrun, msgs::FaultCode::kAltimeterInvalid}) {
+       {msgs::FaultCode::kLoopOverrun, msgs::FaultCode::kAltimeterInvalid,
+        msgs::FaultCode::kLockstepLost}) {
     EXPECT_EQ(kCommandBlockingFaultMask & fault_bit(code), 0U) << msgs::to_string(code);
   }
-  // NAV_INVALID cannot be raised yet (the filter PR adds it); the others can.
   for (const msgs::FaultCode code :
        {msgs::FaultCode::kImuInvalid, msgs::FaultCode::kGnssLost, msgs::FaultCode::kEnginePressure,
-        msgs::FaultCode::kAttitudeLimit, msgs::FaultCode::kPropellantLow}) {
+        msgs::FaultCode::kAttitudeLimit, msgs::FaultCode::kNavInvalid,
+        msgs::FaultCode::kPropellantLow}) {
     Rig rig;
     rig.run_for(1.0);
     ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
@@ -915,6 +934,77 @@ TEST(LandAt, NavDegradedInTerminalDescentKeepsLandingOnThePad) {
   EXPECT_LT(r.miss_m, 1.0);
 }
 
+TEST(LandAt, NavInvalidInTerminalDescentFliesTheFallbackToTouchdown) {
+  // The filter's own INVALID, not an injected status: a (15, 0, 8) m receiver jump 1 s into
+  // TERMINAL_DESCENT. The filter rejects the jumped fixes, resets to them after
+  // gnss_reject_limit, and the altimeter refuses to confirm the reset (docs/nav.md 7.4), so
+  // the filter stays INVALID. NAV_INVALID is in the abort set: TERMINAL_DESCENT -> ABORT, the
+  // plan dropped, and the fallback descent on the gated backup to touchdown (icd.md 9.1).
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 3;
+  o.wind_mps = Vec3{2.0, 1.0, 0.0};
+  Rig rig(o);
+  double terminal_since = -1.0;
+  int abort_cycles = 0;
+  int abort_cycles_on_filter = 0;
+  Vec3 abort_start{};
+  double abort_height_m = 0.0;
+  msgs::TelemetryState at_abort{};
+  const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+    const FlightMode m = g.fc->mode();
+    if (m == FlightMode::kTerminalDescent && terminal_since < 0.0) {
+      terminal_since = g.t();
+    }
+    if (terminal_since >= 0.0 && g.t() - terminal_since >= 1.0) {
+      g.plant->set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+    }
+    if (m == FlightMode::kAbort) {
+      if (abort_cycles == 0) {
+        abort_start = g.plant->position();
+        abort_height_m = g.plant->base_height();
+        at_abort = g.fc->telemetry();
+      }
+      ++abort_cycles;
+      abort_cycles_on_filter += g.fc->estimator().on_backup() ? 0 : 1;
+    }
+  });
+  print("nav invalid in terminal descent", r);
+  std::printf("[nav invalid in terminal descent] abort at %.2f m base height, %d ABORT cycles, "
+              "%.2f m from the abort start at touchdown\n",
+              abort_height_m, abort_cycles,
+              std::hypot(rig.plant->position().x - abort_start.x,
+                         rig.plant->position().y - abort_start.y));
+  ASSERT_GE(r.modes.size(), 3U);
+  const auto td = std::find(r.modes.begin(), r.modes.end(), FlightMode::kTerminalDescent);
+  ASSERT_NE(td, r.modes.end());
+  ASSERT_NE(td + 1, r.modes.end());
+  EXPECT_EQ(*(td + 1), FlightMode::kAbort);  // straight from TERMINAL_DESCENT
+  EXPECT_FALSE(visited(r, FlightMode::kDescent));
+  ASSERT_TRUE(r.landed);
+  EXPECT_FALSE(r.hard_impact);
+  // The abort is the filter's: INVALID after a reset, NAV_INVALID raised, no IMU loss.
+  EXPECT_EQ(at_abort.nav_status, msgs::NavStatus::kInvalid);
+  EXPECT_GE(at_abort.nav_resets, 1U);
+  EXPECT_NE(at_abort.active_faults & fault_bit(msgs::FaultCode::kNavInvalid), 0U);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kImuDegraded).empty());
+  // The plan is dropped; the target pad is kept until the next LAUNCH.
+  EXPECT_EQ(at_abort.guidance_status, msgs::GuidanceStatus::kNone);
+  EXPECT_EQ(at_abort.guidance_plan_id, 0U);
+  EXPECT_EQ(rig.fc->telemetry().target_pad_id, kTargetPad);
+  // The fallback descent: on the backup from the first ABORT cycle to touchdown, holding the
+  // horizontal position where it began, over the pad (0.70 m from it at touchdown).
+  EXPECT_GT(abort_cycles, 0);
+  EXPECT_EQ(abort_cycles_on_filter, 0);
+  EXPECT_LT(std::hypot(rig.plant->position().x - abort_start.x,
+                       rig.plant->position().y - abort_start.y),
+            1.0);
+  EXPECT_LT(r.miss_m, 1.0);
+  const VehicleConfig& v = rig.vehicle;
+  EXPECT_LT(r.touchdown_vz_mps, v.max_touchdown_speed_mps);
+  EXPECT_LT(r.touchdown_lat_mps, v.max_touchdown_lateral_mps);
+}
+
 TEST(LandAt, ImuLossInDivertOrTerminalDescentAborts) {
   for (const FlightMode when : {FlightMode::kDivert, FlightMode::kTerminalDescent}) {
     Rig rig;
@@ -938,24 +1028,47 @@ TEST(LandAt, ImuLossInDivertOrTerminalDescentAborts) {
 }
 
 TEST(LandAt, ImuLossMidDivertOutcomes) {
-  // The response follows icd.md section 9 (ABORT, gimbal centred, IMU-loss descent). Without
-  // the IMU there is no attitude knowledge, so a centred gimbal cannot cancel the divert's
-  // horizontal velocity: early in the divert the vehicle lands hard (docs/fsw/README.md,
-  // Limits). Pinned as measured on the test plant, wind (2, 1) m/s (seed 3 in the review).
-  struct Expect {
-    double after_s;
-    bool hard_impact;
-  };
-  for (const Expect& x :
-       {Expect{3.0, true}, Expect{6.0, true}, Expect{9.0, true}, Expect{12.0, false}}) {
-    PlantOptions o;
-    o.noise = true;
-    o.seed = 3;
-    o.wind_mps = Vec3{2.0, 1.0, 0.0};
+  // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
+  // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).
+  // Without the IMU there is no measured attitude, so the descent cannot fly the tilt that
+  // cancels a horizontal velocity: a loss in DIVERT ends in a hard landing off the pad, the
+  // known limit (docs/fsw/README.md, Limits), and a loss in TERMINAL_DESCENT once the vehicle
+  // has settled over the pad lands. Between the two, from the last second of DIVERT to about
+  // 2 s into TERMINAL_DESCENT, the vehicle is still braking the divert: touchdowns there
+  // measured up to 0.66 m/s lateral on the 15-state filter, around the 0.5 m/s limit, and
+  // either outcome occurs, so no case is pinned there.
+  // The losses are timed from the TERMINAL_DESCENT entry of the same flight without a loss
+  // (test plant, seed 3, wind (2, 1) m/s), so each case stays in its phase when the divert's
+  // duration changes.
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 3;
+  o.wind_mps = Vec3{2.0, 1.0, 0.0};
+  double terminal_after_s = -1.0;  // LAND_AT to TERMINAL_DESCENT without a loss
+  {
     Rig rig(o);
     rig.climb_and_hover();
     ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
-    rig.run_for(x.after_s);
+    const double t0 = rig.t();
+    ASSERT_TRUE(
+        run_until(rig, [&] { return rig.fc->mode() == FlightMode::kTerminalDescent; }, 60.0));
+    terminal_after_s = rig.t() - t0;
+  }
+  struct Expect {
+    double from_terminal_s;  ///< the loss, from the TERMINAL_DESCENT entry
+    FlightMode phase;        ///< the mode the loss falls in
+    bool hard_impact;
+  };
+  for (const Expect& x : {Expect{-9.0, FlightMode::kDivert, true},
+                          Expect{-6.0, FlightMode::kDivert, true},
+                          Expect{-3.0, FlightMode::kDivert, true},
+                          Expect{3.0, FlightMode::kTerminalDescent, false},
+                          Expect{5.0, FlightMode::kTerminalDescent, false}}) {
+    Rig rig(o);
+    rig.climb_and_hover();
+    ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
+    rig.run_for(terminal_after_s + x.from_terminal_s);
+    ASSERT_EQ(rig.fc->mode(), x.phase) << x.from_terminal_s;
     const bool outcome_known = run_until(
         rig,
         [&] {
@@ -964,12 +1077,20 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
                  !rig.infos(msgs::InfoCode::kHardImpact).empty();
         },
         120.0);
-    ASSERT_TRUE(outcome_known) << x.after_s;
+    ASSERT_TRUE(outcome_known) << x.from_terminal_s;
     const bool hard = !rig.infos(msgs::InfoCode::kHardImpact).empty();
-    std::printf("[imu loss] at LAND_AT + %.0f s: %s, %.1f m from TP-1\n", x.after_s,
-                hard ? "HARD_IMPACT" : "LANDED",
-                std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0));
-    EXPECT_EQ(hard, x.hard_impact) << x.after_s;
+    const double miss_m =
+        std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
+    const std::string_view phase = msgs::to_string(x.phase);
+    std::printf("[imu loss] TERMINAL_DESCENT %+.0f s (LAND_AT + %.1f s, in %.*s): %s, %.2f m "
+                "from TP-1\n",
+                x.from_terminal_s, terminal_after_s + x.from_terminal_s,
+                static_cast<int>(phase.size()), phase.data(), hard ? "HARD_IMPACT" : "LANDED",
+                miss_m);
+    EXPECT_EQ(hard, x.hard_impact) << x.from_terminal_s;
+    if (!x.hard_impact) {
+      EXPECT_LT(miss_m, 1.0) << x.from_terminal_s;
+    }
   }
 }
 

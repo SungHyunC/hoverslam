@@ -4,8 +4,9 @@
 // flight software without the Rust simulator. 1 kHz semi-implicit Euler integration with the
 // actuator models from config/vehicle.toml (ignition delay, throttle lag and limits, gimbal
 // servo lag with angle and rate limits), mass depletion, drag, a flat ground with contact,
-// and sensors per docs/icd.md (IMU averaged over the fsw period, 10 Hz GNSS with lever arm,
-// slant-range altimeter, chamber pressure), with optional seeded noise.
+// and sensors per docs/icd.md section 6.2 (IMU averaged over the fsw period; 10 Hz GNSS with
+// lever arm, measured at multiples of 100 ms and delivered 50 ms later; 100 Hz slant-range
+// altimeter; chamber pressure), with optional seeded noise.
 //
 // No heap allocation after construction, so it can run inside the allocation-counting test.
 
@@ -13,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <random>
 
 #include "hoverslam/config.hpp"
@@ -31,6 +33,9 @@ struct PlantOptions {
   /// Lateral CoM offset in body axes, which fsw does not model: the thrust's lever arm is the
   /// gimbal point minus it, so its torque scales with the thrust.
   Vec3 com_offset_m{};
+  /// GNSS latency: a fix measured at tick n first appears in the frame of tick n + this
+  /// (physics ticks of 1 ms; the simulator's default is 50 ms). Less than the fix period.
+  std::uint64_t gnss_latency_ticks = 50;
 };
 
 class Plant {
@@ -70,32 +75,52 @@ class Plant {
     Vec3 rate = imu_rate_;
     force += noise3(v_.accel_noise_density_mps2_rthz / std::sqrt(avg_s));
     rate += noise3(v_.gyro_noise_density_radps_rthz / std::sqrt(avg_s));
+    if (next_imu_rate_.has_value()) {  // after the noise draws, so the rest is unchanged
+      rate = *next_imu_rate_;
+      next_imu_rate_.reset();
+    }
     f.imu_specific_force_mps2 = force.to_array();
     f.imu_angular_rate_radps = rate.to_array();
     f.imu_valid = imu_valid_;
 
-    // GNSS at its own rate: a new fix every 1/rate_hz.
+    // GNSS at its own rate: a fix measured every 1/rate_hz, at multiples of the period, that
+    // first appears gnss_latency_ticks later with its measurement time (ICD 6.2).
     const auto fix_period_ticks =
         static_cast<std::uint64_t>(std::lround(kPhysicsRateHz / v_.gnss_rate_hz));
-    if (tick_ % fix_period_ticks == 0 && gnss_enabled_) {
+    if (!gnss_enabled_) {
+      fix_pending_ = false;
+    } else if (tick_ % fix_period_ticks == 0 && tick_ != pending_tick_) {
       const Vec3 lever = v_.gnss_antenna_body_m;
       const Vec3& s = v_.gnss_position_sigma_m;
-      gnss_pos_ = position_ + rotate(attitude_, lever) + options_.gnss_bias_m +
-                  Vec3{noise(s.x), noise(s.y), noise(s.z)};
-      gnss_vel_ =
+      pending_pos_ = position_ + rotate(attitude_, lever) + options_.gnss_bias_m + gnss_offset_ +
+                     Vec3{noise(s.x), noise(s.y), noise(s.z)};
+      pending_vel_ =
           velocity_ + rotate(attitude_, cross(omega_, lever)) + noise3(v_.gnss_velocity_sigma_mps);
+      pending_tick_ = tick_;
+      fix_pending_ = true;
+    }
+    if (fix_pending_ && tick_ >= pending_tick_ + options_.gnss_latency_ticks) {
+      gnss_pos_ = pending_pos_;
+      gnss_vel_ = pending_vel_;
+      gnss_time_us_ = pending_tick_ * 1000U;
+      fix_pending_ = false;
       ++fix_count_;
     }
     f.gnss_position_m = gnss_pos_.to_array();
     f.gnss_velocity_mps = gnss_vel_.to_array();
     f.gnss_valid = gnss_enabled_ && fix_count_ > 0;
     f.gnss_fix_count = fix_count_;
+    f.gnss_time_met_us = gnss_time_us_;
 
     const double cos_tilt = body_z_in_world(attitude_).z;
     const double mount_z = position_.z + rotate(attitude_, v_.altimeter_mount_body_m).z;
     const double range = cos_tilt > 0.1 ? std::max(mount_z, 0.0) / cos_tilt : 1e9;
     f.altimeter_valid = range <= v_.altimeter_max_range_m && cos_tilt > 0.5;
-    f.altimeter_range_m = f.altimeter_valid ? range + noise(v_.altimeter_sigma_m) : 0.0;
+    f.altimeter_range_m =
+        f.altimeter_valid ? range + altimeter_offset_ + noise(v_.altimeter_sigma_m) : 0.0;
+    // A new altimeter sample in every frame (100 Hz), taken at the frame time.
+    f.altimeter_count = static_cast<std::uint32_t>(tick_ / kDivider) + 1U;
+    f.altimeter_time_met_us = tick_ * 1000U;
 
     f.engine_chamber_pressure_pa =
         (throttle_ * v_.chamber_pressure_max_pa) + noise(v_.chamber_pressure_sigma_pa);
@@ -129,8 +154,14 @@ class Plant {
   [[nodiscard]] double touchdown_tilt() const noexcept { return touchdown_tilt_; }
 
   void set_imu_valid(bool valid) noexcept { imu_valid_ = valid; }
+  /// The next sense() reports this rotation rate as a valid IMU sample, once (a corrupt sample).
+  void set_next_imu_rate(const Vec3& rate) noexcept { next_imu_rate_ = rate; }
   [[nodiscard]] double thrust_n() const noexcept { return throttle_ * v_.max_thrust_n; }
   void set_gnss_enabled(bool enabled) noexcept { gnss_enabled_ = enabled; }
+  /// Receiver position error added to every fix measured from now on (e.g. a jump).
+  void set_gnss_offset(const Vec3& offset) noexcept { gnss_offset_ = offset; }
+  /// Range error added to every valid altimeter sample from now on (e.g. a fault).
+  void set_altimeter_offset(double offset_m) noexcept { altimeter_offset_ = offset_m; }
   void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
 
  private:
@@ -225,8 +256,16 @@ class Plant {
   Vec3 imu_rate_;
   Vec3 gnss_pos_;
   Vec3 gnss_vel_;
+  std::uint64_t gnss_time_us_ = 0;
+  Vec3 gnss_offset_;
+  double altimeter_offset_ = 0.0;
+  Vec3 pending_pos_;  ///< Measured fix waiting for its latency.
+  Vec3 pending_vel_;
+  std::uint64_t pending_tick_ = UINT64_MAX;
+  bool fix_pending_ = false;
   std::uint32_t fix_count_ = 0;
   bool imu_valid_ = true;
+  std::optional<Vec3> next_imu_rate_;
   bool gnss_enabled_ = true;
   bool engine_failed_ = false;
   bool airborne_ = false;

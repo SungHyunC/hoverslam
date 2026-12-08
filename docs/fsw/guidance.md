@@ -569,36 +569,30 @@ bounds the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the 
 at 1.2 m. A pad-survey correction of the GNSS fixes belongs to navigation and is not part
 of guidance.
 
-**SIL against hs-sim with turbulence and dispersions.** `hs-fsw --sequence
-config/sequences/divert_demo.toml` against `hs-sim` with the stage-2 sim
-(`SungHyunC/sim-stage2`, merged locally, not on main yet: light Dryden turbulence,
-W20 = 7.7 m/s, steady wind (2, 1) m/s with 1 m/s gusts, and every per-seed dispersion:
-mass, CoM, thrust bias and misalignment, throttle lag, sensor biases, **GNSS position bias
-0.3 m per axis 1σ**), seeds 1–10, afap pacing, one run at a time. The scenario is the sim's
-`hover_dispersed.toml` with the hover not scored and the landing scored against TP-1 from
-the sim's truth. All 10 runs land on TP-1 through DIVERT and TERMINAL_DESCENT:
+**SIL against hs-sim with turbulence and dispersions.** `hs-fsw` against main's `hs-sim`
+(stage-2 sim: Dryden turbulence, steady wind and every per-seed dispersion: mass, CoM, thrust
+bias and misalignment, throttle lag, sensor biases, **GNSS position bias 0.3 m per axis
+1σ**), afap pacing, 3 runs in parallel on the development host. Truth miss is the base
+centre at touchdown to the TP-1 centre (from the sim's truth, matching `summary.json`
+`landing.miss_distance_m` within 0.03 m); guidance-relative miss is |touchdown + GNSS bias −
+pad|, the part guidance controls.
 
-| Seed | Truth miss (GNSS bias limited) | Guidance-relative miss | GNSS horizontal bias | Touchdown down / lateral | Tilt | Propellant LAND_AT to touchdown / whole flight | Cycle p99 / max |
-|---|---|---|---|---|---|---|---|
-| 1 | 0.58 m | 0.04 m | 0.61 m | 0.51 / 0.14 m/s | 0.09° | 94.0 / 158.7 kg | 1.10 / 9.22 ms |
-| 2 | 0.17 m | 0.09 m | 0.19 m | 0.52 / 0.13 m/s | 0.06° | 88.9 / 152.7 kg | 0.87 / 3.00 ms |
-| 3 | 0.08 m | 0.12 m | 0.15 m | 0.52 / 0.22 m/s | 0.58° | 94.9 / 160.0 kg | 1.00 / 3.17 ms |
-| 4 | 0.13 m | 0.05 m | 0.16 m | 0.52 / 0.10 m/s | 0.79° | 90.1 / 155.1 kg | 0.83 / 3.76 ms |
-| 5 | 0.34 m | 0.07 m | 0.41 m | 0.51 / 0.14 m/s | 0.33° | 97.1 / 161.7 kg | 1.00 / 3.29 ms |
-| 6 | 0.87 m | 0.20 m | 0.72 m | 0.51 / 0.13 m/s | 0.70° | 98.7 / 163.9 kg | 0.93 / 3.11 ms |
-| 7 | 0.38 m | 0.16 m | 0.51 m | 0.51 / 0.12 m/s | 0.51° | 98.9 / 163.8 kg | 0.98 / 3.12 ms |
-| 8 | 0.54 m | 0.13 m | 0.64 m | 0.52 / 0.17 m/s | 0.13° | 98.4 / 163.4 kg | 1.01 / 3.27 ms |
-| 9 | 0.57 m | 0.18 m | 0.74 m | 0.52 / 0.09 m/s | 0.66° | 89.5 / 154.1 kg | 0.95 / 3.03 ms |
-| 10 | 0.25 m | 0.23 m | 0.07 m | 0.52 / 0.03 m/s | 0.78° | 90.9 / 156.0 kg | 1.05 / 3.23 ms |
-| **Median / max** | **0.36 / 0.87 m** | **0.12 / 0.23 m** | 0.46 / 0.74 m | 0.52 / 0.22 m/s (max) | | 94.4 / 163.9 kg (max) | |
+| Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
+|---|---|---|---|---|---|
+| `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.32 / 0.87 m | 0.12 / 0.26 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
+| The same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.35 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–94.5 kg |
+| The same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.33 / 0.85 m | 0.13 / 0.26 m | 0.54 / 0.17 m/s | 90.5–94.5 kg |
+| `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
 
-The truth miss follows the GNSS bias seed by seed; what guidance controls, the
-guidance-relative miss, is 0.12 m median and 0.23 m worst. Touchdown is at 0.51–0.52 m/s
-(limit 2.0) and at most 0.22 m/s lateral (limit 0.5). The first plan starts 0.36 s after
-LAND_AT; LAND_AT to touchdown takes 20.5–22.6 s. The divert climbs to a 27.3–27.8 m apex:
-the fuel-optimal path with the 0.45 minimum throttle lofts before it descends to the gate.
-The same 10 seeds with `sim/scenarios/hover.toml` and `hover_demo.toml` (the CI `sil-hover`
-job) give numbers identical to main's.
+Every run flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and lands on TP-1 within the
+`vehicle.toml` touchdown limits (2.0 / 0.5 m/s); the divert's apex is 29.6–30.7 m (the
+53 m ceiling is not reached). The truth miss follows the GNSS bias seed by seed.
+(`hover_dispersed.toml` scores a landing on the launch pad, so the sim marks the
+`divert_demo` runs FAIL; they are scored here from truth.) No run had an overrun. The
+slowest cycle of every divert run is the first-plan cycle right after LAND_AT (DIVERT,
+12 planner units): 2.1–3.7 ms, measured on the development host. The stage-1 `sil-hover`
+campaign (`hover.toml` + `hover_demo`, seeds 1–10) passes 10/10 with the flight metrics of
+docs/fsw/README.md.
 
 ## Limits
 

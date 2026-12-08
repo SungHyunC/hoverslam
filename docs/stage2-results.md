@@ -1,37 +1,50 @@
 # Stage-2 results
 
-Commit `d5005f2`, AMD Ryzen 7 7800X3D 8-Core Processor, Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39; rustc 1.100.1 (20ddd0171 2026-11-25); c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; Python 3.12.3. Command: `scripts/stage2-results.sh`.
+Commit `3c1bb7ab88c7`, AMD Ryzen 7 7800X3D 8-Core Processor, Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39; rustc 1.100.1 (20ddd0171 2026-11-25); c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; Python 3.12.3. Commands, in order: `scripts/stage2-results.sh --jobs 4 --out out/stage2 --port-base 20000 --write-bounds --publish`; then `scripts/stage2-results.sh --jobs 4 --out out/stage2 --port-base 20000 --publish --only timing,summary`.
 
 ## Precision landing on TP-1 (under the bounds)
 
 | Scenario | Seeds | Passed | Truth miss median / max | fsw-estimated miss median / max | Touchdown down median / max | Touchdown lateral median / max | Propellant LAND_AT → touchdown median (min-max) | Faults raised |
 |---|---|---|---|---|---|---|---|---|
-| Calm | 1-100 | 100/100 | 0.11 / 0.28 m | 0.05 / 0.13 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.1-93.2) kg | none |
+| Nominal (2.2 m/s) | 1-100 | 100/100 | 0.11 / 0.28 m | 0.05 / 0.13 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.1-93.2) kg | none |
 | Headwind 6 m/s | 1-50 | 50/50 | 0.09 / 0.30 m | 0.05 / 0.11 m | 0.51 / 0.53 m/s | 0.03 / 0.07 m/s | 91.4 (90.4-93.0) kg | none |
 | Crosswind 6 m/s | 1-50 | 50/50 | 0.10 / 0.29 m | 0.06 / 0.14 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.4 (90.6-92.8) kg | none |
 
+Faults raised: LOOP_OVERRUN is a wall-clock fault, so whether a run raises it depends on the host's load during the campaign; the bounds allow it. Any other fault fails the run.
+
 ## Regression bounds
 
-| Scenario (seeds) | Quantity | Worst in the campaign | Bound | Before |
-|---|---|---|---|---|
-| `precision_landing` (1-100) | truth miss | 0.283 m (seed 36) | 0.4 m | 0.95 m |
-|  | fsw-estimated miss | 0.134 m (seed 12) | 0.2 m | ungated |
-|  | touchdown down | 0.528 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.082 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
-| `precision_headwind` (1-50) | truth miss | 0.300 m (seed 36) | 0.45 m | 0.95 m |
-|  | fsw-estimated miss | 0.107 m (seed 28) | 0.15 m | ungated |
-|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.074 m/s (seed 36) | 0.1 m/s | 0.25 m/s |
-| `precision_crosswind` (1-50) | truth miss | 0.285 m (seed 36) | 0.4 m | 1 m |
-|  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m | ungated |
-|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
-|  | touchdown lateral | 0.077 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
+| Scenario (seeds) | Quantity | Worst in the campaign | Bound |
+|---|---|---|---|
+| `precision_landing` (1-100) | truth miss | 0.283 m (seed 36) | 0.4 m |
+|  | fsw-estimated miss | 0.134 m (seed 12) | 0.2 m |
+|  | touchdown down | 0.528 m/s (seed 48) | 0.65 m/s |
+|  | touchdown lateral | 0.082 m/s (seed 3) | 0.1 m/s |
+| `precision_headwind` (1-50) | truth miss | 0.300 m (seed 36) | 0.45 m |
+|  | fsw-estimated miss | 0.107 m (seed 28) | 0.15 m |
+|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s |
+|  | touchdown lateral | 0.074 m/s (seed 36) | 0.1 m/s |
+| `precision_crosswind` (1-50) | truth miss | 0.285 m (seed 36) | 0.4 m |
+|  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m |
+|  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s |
+|  | touchdown lateral | 0.077 m/s (seed 3) | 0.1 m/s |
 
 Margin rule (#15): fsw-estimated miss and touchdown speeds worst x 1.2, truth miss worst + 0.10 m, each rounded up to the next 0.05 (the truth miss capped at the scenario's 1.0 m limit). Campaigns:
 
 * `precision_landing`, 100 runs: `scripts/sil.sh --no-build --scenario sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml --seeds 1-100 --jobs 4 --port-base 20000 --out out/stage2/precision/precision_landing --record-sensors`
 * `precision_headwind`, 50 runs: `scripts/sil.sh --no-build --scenario sim/scenarios/precision_headwind.toml --sequence config/sequences/precision_landing.toml --seeds 1-50 --jobs 4 --port-base 22000 --out out/stage2/precision/precision_headwind --record-sensors`
 * `precision_crosswind`, 50 runs: `scripts/sil.sh --no-build --scenario sim/scenarios/precision_crosswind.toml --sequence config/sequences/precision_landing.toml --seeds 1-50 --jobs 4 --port-base 24000 --out out/stage2/precision/precision_crosswind --record-sensors`
+
+| Scenario (seeds) | Median of | Campaign medians over the salts | Bound |
+|---|---|---|---|
+| `precision_landing` (1-10) | truth miss | 0.087-0.139 m (largest: salt 15) | 0.17 m |
+|  | fsw-estimated miss | 0.039-0.060 m (largest: salt 15) | 0.08 m |
+| `precision_headwind` (1,2,3,6) | truth miss | 0.076-0.204 m (largest: salt 15) | 0.25 m |
+|  | fsw-estimated miss | 0.032-0.067 m (largest: salt 9) | 0.09 m |
+| `precision_crosswind` (1,2,3,6) | truth miss | 0.062-0.206 m (largest: salt 15) | 0.25 m |
+|  | fsw-estimated miss | 0.019-0.069 m (largest: salt 9) | 0.09 m |
+
+Median rule: each scenario's CI seeds flown once per sensor-noise salt (0-15; salt 0 is the unchanged noise), the largest campaign median x 1.2, rounded up to the next 0.01 m. hs_sil checks it over a campaign of at least 4 runs.
 
 
 ## Navigation
@@ -43,7 +56,7 @@ Reference filter against truth on the 200 precision flights (200 pass the flight
 
 ## Real time
 
-18 sil-precision runs one at a time: cycle p99 759 to 885 µs, mean 93 µs (median); worst cycle (the first divert plan) 3.37 ms (precision_landing seed 2) against the 10 ms budget; 0 overruns. Host load average (1 min) 0.53 before, 0.72 after: the cycle times are valid only on an idle host (below 1).
+18 sil-precision runs one at a time: cycle p99 780 to 830 µs, mean 89 µs (median); worst cycle (the first divert plan) 3.40 ms (precision_headwind seed 3) against the 10 ms budget; 0 overruns. Host load average (1 min) 0.36 before, 0.69 after: the cycle times are valid only on an idle host (below 1).
 Stack: 33336 bytes per cycle on the LAND_AT flight, 33352 on the fault flight, 31288 for the filter step, against a 65536-byte budget.
 Allocations, no-alloc: 0 in 10000 cycles.
 Allocations, no-alloc LAND_AT: 0 in 5000 cycles.

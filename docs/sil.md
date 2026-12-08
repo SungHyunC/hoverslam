@@ -195,6 +195,9 @@ Every `sil-precision` run must, on top of the simulator's verdict:
 * stay within the four numeric bounds below: the truth miss, the **fsw-estimated miss** and
   the two touchdown speeds.
 
+and every campaign of at least 4 runs must keep the **median** truth miss and the median
+fsw-estimated miss of its runs within the table's two median bounds (Median bounds, below).
+
 The fsw-estimated miss is the miss as fsw believes it: the distance from fsw's own estimate
 of the base centre in its first LANDED telemetry packet (`TelemetryState`, APID 0x100: the
 CoM estimate minus the body axis times `geometry.com_height_above_base_m`) to the target
@@ -224,8 +227,9 @@ margins do not have to cover host noise, only real changes: a change that moves 
 case by more than its margin is a finding. The same 200 runs are then flown again under
 the bounds file and must all pass (`scripts/stage2-results.sh`, step `precision`).
 
-The bounds, derived by `scripts/stage2-results.sh --write-bounds --jobs 4` on commit d5005f2
-(main at 13bbe59, #21, with this PR's tools). "Before" is the file on 13bbe59, whose
+The bounds, derived by `scripts/stage2-results.sh --write-bounds --jobs 4` on commit 3c1bb7a
+(main at 13bbe59, #21, with this PR's tools; the flights are bit-identical to those of its
+first run on d5005f2, so the numbers did not change). "Before" is the file on 13bbe59, whose
 fsw-estimated miss did not exist and whose guidance-relative miss was ungated. The same 200
 runs flown again under them: 200 of 200 pass, and none raises any fault, LOOP_OVERRUN
 included.
@@ -245,19 +249,100 @@ included.
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
 |  | touchdown lateral | 0.077 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
 
+### Median bounds
+
+The per-run bounds come from the worst run of 50 or 100 seeds, but CI flies 10 and 4 of
+them, whose worst runs are about half as far out. A systematic error moves every run
+without making any one of them an outlier: with fsw aiming 0.10 m east of TP-1, all 18 CI
+runs passed the per-run bounds while their median fsw-estimated miss went from 0.047 m to
+0.129 m (#23's review). The median moves with such an error and barely depends on which
+seeds fly, so each scenario's table also bounds two medians over a campaign:
+`max_median_truth_miss_m` and `max_median_fsw_miss_m`. `hs_sil.py` checks them after the
+last run of a campaign of at least 4 runs (`MEDIAN_MIN_RUNS`; CI's smallest campaign has
+4, and the median of fewer is one or two worst cases, which the per-run bounds cover). A
+median over its bound fails the campaign (exit 1) and the report says why; runs without the
+value fail on their own and are left out of the median.
+
+**How they are set.** `derive_bounds.py --medians`, over CI's own seeds of each scenario
+(`precision_landing` 1-10, the wind variants 1-3 and 6) flown 16 times by
+`scripts/stage2-results.sh` with the sensor noise re-seeded (`hs-sim --sensor-noise-salt`
+0-15, docs/sim/models.md; salt 0 is the noise CI flies, and the dispersions and wind are the
+seed's own). The bound is the largest of the 16 campaign medians × 1.2, rounded up to the
+next 0.01 m. The re-seeds stand in for what a benign change does to these seeds: CI's
+numbers are repeatable, but any change to the flight redraws the noise each run sees.
+
+The median bounds, derived by `scripts/stage2-results.sh --write-bounds --jobs 4` on commit
+3c1bb7a (the medians are new; the per-run bounds above did not change):
+
+| Scenario (CI seeds) | Median of | Campaign medians over salts 0-15 | Salt 0 (CI) | Bound |
+|---|---|---|---|---|
+| `precision_landing` (1-10) | truth miss | 0.087-0.139 m | 0.097 m | 0.17 m |
+|  | fsw-estimated miss | 0.039-0.060 m | 0.047 m | 0.08 m |
+| `precision_headwind` (1-3, 6) | truth miss | 0.076-0.204 m | 0.126 m | 0.25 m |
+|  | fsw-estimated miss | 0.032-0.067 m | 0.042 m | 0.09 m |
+| `precision_crosswind` (1-3, 6) | truth miss | 0.062-0.206 m | 0.115 m | 0.25 m |
+|  | fsw-estimated miss | 0.019-0.069 m | 0.056 m | 0.09 m |
+
+The truth-miss medians are wide (the navigation error at touchdown dominates them), so
+they guard against a large error such as a navigation regression; the fsw-estimated medians
+are the tight ones.
+
+Per scenario rather than pooled over the 18 runs: the 10-seed nominal campaign separates
+best (benign medians 0.039-0.062 m over 20 noise re-seeds; with a 0.05 m aim error
+0.074-0.095 m over six), while the 4-seed wind campaigns spread more (0.019-0.069 m), and
+pooling mixes that spread into the nominal campaign's median.
+
+**What they catch.** fsw built with LAND_AT aiming east of TP-1 by the given offset
+(`pad->position_m + Vec3{d, 0, 0}` in `FlightComputer`, never committed), and benign
+changes, each flying CI's 18 runs under the committed bounds (benign ones also the 200 bounds
+runs):
+
+| Change | Flights | Campaigns passing | Median fsw-estimated miss: nominal / headwind / crosswind | Gate |
+|---|---|---|---|---|
+| None (this commit, the noise CI flies) | 18 | 3 of 3 | 0.047 / 0.042 / 0.056 m | pass |
+| Sensor noise re-seeded, salts 16-19 (not used for the bounds) | 4 × 18 | 12 of 12 | 0.043-0.062 / 0.040-0.054 / 0.034-0.053 m | pass |
+| The same, salts 16-18, on the 200 bounds runs | 3 × 200 | 9 of 9 | 0.051-0.056 / 0.049-0.050 / 0.052-0.056 m | pass |
+| fsw built at `-O3` (Release) instead of `-O2` | 18 + 200 | 6 of 6 | bit-identical to the first row | pass |
+| Turbulence scale length `L_uv` + 1 ULP in the simulator (#15's perturbation) | 18 + 200 | 6 of 6 | 0.047 / 0.042 / 0.056 m | pass |
+| Aim 0.03 m east | 18 | 3 of 3 | 0.069 / 0.063 / 0.079 m | pass |
+| Aim 0.04 m east | 18 | 3 of 3 | 0.078 / 0.073 / 0.087 m | pass |
+| Aim 0.05 m east | 18 | 1 of 3 | **0.086** / 0.082 / **0.096** m | **fail** (nominal, crosswind) |
+| Aim 0.07 m east | 18 | 0 of 3 | **0.104 / 0.102 / 0.113** m | **fail** |
+| Aim 0.10 m east (all 18 runs pass the per-run bounds) | 18 | 0 of 3 | **0.129 / 0.131 / 0.141** m | **fail** |
+| Aim 0.20 m east (15 runs also fail the per-run bounds) | 18 | 0 of 3 | **0.226 / 0.230 / 0.239** m | **fail** |
+| Aim 0.05 m east, noise re-seeded, salts 1-5 | 5 × 18 | | | **fails under 4 of 5** (salt 1 passes: 0.074 / 0.033 / 0.057 m) |
+| Aim 0.10 m east, noise re-seeded, salts 1-5 | 5 × 18 | | | **fails under 5 of 5** |
+
+Bold: over the median bound (0.08 / 0.09 / 0.09 m). Every benign change passes: 1,126
+flights in 36 campaigns, the per-run bounds included.
+
+On the noise CI flies, the smallest aim error caught is **0.05 m** (the nominal and
+crosswind medians fire; 0.04 m passes everything). 0.10 m is caught under every noise
+tried, 0.05 m under five of six. Smaller systematic errors stay inside the medians'
+noise; the per-run bounds still catch a large error in any one run. Only an eastward offset
+was tried: TP-1 lies north-east of LP-1 and each seed has its own miss, so an offset in
+another direction adds to the median differently and may be caught a little earlier or
+later.
+
 **Re-deriving.** After a change that moves the numbers on purpose, run
 `scripts/stage2-results.sh --write-bounds --only precision`: it flies the campaigns without
-bounds, rewrites the numbers and `derivation` strings of `precision_bounds.toml`, flies
-them again under the new file, and writes the table above to `out/stage2/bounds.md` with
-the previous bounds as a column. A run that fails the mode or fault gate is a finding, not
-a bound to widen. By hand:
+bounds and CI's seeds under the 16 noise salts, rewrites the numbers and the `derivation`
+and `median_derivation` strings of `precision_bounds.toml`, flies the 200 runs again under
+the new file, and writes both tables above to `out/stage2/bounds.md` with the previous
+bounds as a column. A run that fails the mode or fault gate is a finding, not a bound to
+widen. By hand:
 
 ```sh
 seq=config/sequences/precision_landing.toml
 for s in precision_landing:1-100 precision_headwind:1-50 precision_crosswind:1-50; do
-  scripts/sil.sh --scenario sim/scenarios/${s%%:*}.toml --sequence $seq --seeds ${s#*:} --jobs 8 --out out/bounds/${s%%:*}
+  scripts/sil.sh --scenario sim/scenarios/${s%%:*}.toml --sequence $seq --seeds ${s#*:} --jobs 4 --out out/bounds/${s%%:*}
 done
-tools/sil/derive_bounds.py out/bounds/precision_* --write tools/sil/precision_bounds.toml
+for salt in $(seq 0 15); do
+  for s in precision_landing:1-10 precision_headwind:1-3,6 precision_crosswind:1-3,6; do
+    scripts/sil.sh --no-build --scenario sim/scenarios/${s%%:*}.toml --sequence $seq --seeds ${s#*:} --jobs 4       --out out/medians/salt-$salt/${s%%:*} --sim-arg=--sensor-noise-salt=$salt
+  done
+done
+tools/sil/derive_bounds.py out/bounds/precision_* --medians out/medians/salt-*/precision_*   --write tools/sil/precision_bounds.toml
 ```
 
 ## Wind scenarios
@@ -321,7 +406,7 @@ the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 touchdown at contact with a 5-cycle look-back and the gate failing any HARD_IMPACT or
 IMPACT_* event and accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is
 the CI gate's criteria above, without its regression bounds (the stage-2 results run on
-d5005f2, main at 13bbe59; `scripts/stage2-results.sh` regenerates it in `out/stage2/wind/`):
+3c1bb7a, main at 13bbe59; `scripts/stage2-results.sh` regenerates it in `out/stage2/wind/`):
 
 | Mean wind (= W20) | Headwind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max | Crosswind: landed | truth / fsw-estimated miss, median (max) | touchdown lateral max |
 |---|---|---|---|---|---|---|
@@ -446,14 +531,18 @@ sensors it recorded (bit-identical to the estimate fsw flew on, docs/nav.md 8.3)
 
 ```sh
 tools/sil/derive_bounds.py out/stage2/precision/precision_landing out/stage2/precision/precision_headwind \
-  out/stage2/precision/precision_crosswind [--write tools/sil/precision_bounds.toml] [--before OLD.toml] [--out bounds.md]
+  out/stage2/precision/precision_crosswind [--medians out/stage2/medians/salt-*/precision_*] \
+  [--write tools/sil/precision_bounds.toml] [--before OLD.toml] [--out bounds.md]
 ```
 
 Reads campaigns flown without bounds, refuses any run that did not land on target within
 the precision score, applies the margin rule to the worst run of each quantity (see
 "Precision-landing bounds") and prints the table; `--write` rewrites the four numbers and
 the `derivation` string of each scenario's table in place, and `--before` adds the previous
-bounds as a column.
+bounds as a column. `--medians` takes CI's seed set of each scenario flown once per
+sensor-noise salt (it reads the salt from each run's `summary.json` and refuses two
+campaigns of one salt or with different seeds) and derives the two median bounds ("Median
+bounds"), with their `median_derivation` strings. Either kind can be derived alone.
 
 ### Stage-2 results (`scripts/stage2-results.sh`, `stage2_results.py`)
 
@@ -462,11 +551,14 @@ scripts/stage2-results.sh --write-bounds          # all steps; --only precision,
 ```
 
 Every number and figure of the README's stage-2 section comes from this one command, run
-on one host and one commit. It builds the release binaries and then:
+on one host and one commit, except two the README labels with their source: the 15- vs
+19-state sensor-bias comparison (from #16, whose campaigns the old filter flew) and the
+Windows CPU load during the timing runs (an observation, sampled by hand from Windows'
+processor load counter; the command records only the WSL load average). It builds the release binaries and then:
 
 | Step | Flies or runs | Writes under `out/stage2/` |
 |---|---|---|
-| `precision` | the bounds campaigns (`precision_landing` seeds 1-100, `precision_headwind` and `precision_crosswind` seeds 1-50) without bounds; derives the bounds (`--write-bounds` writes them into `precision_bounds.toml`); flies the same 200 runs again under the bounds file, which must all pass | `precision/`, `bounds.md`, `precision-gated/`, `table.md` |
+| `precision` | the bounds campaigns (`precision_landing` seeds 1-100, `precision_headwind` and `precision_crosswind` seeds 1-50) without bounds, and CI's 18 seeds under sensor-noise salts 0-15 (288 runs); derives the per-run and median bounds (`--write-bounds` writes them into `precision_bounds.toml`); flies the 200 runs again under the bounds file, which must all pass, medians included | `precision/`, `medians/`, `bounds.md`, `precision-gated/`, `table.md` |
 | `nav` | the reference filter against truth on the 200 flights (`tools/nav/check_flight.py --campaign dispersed`) | `nav_check.json` |
 | `ci` | the CI SIL campaigns (hover, dispersed, the 18 precision runs under the bounds, the 21 sensor-fault flights) and the navigation cross-check of their 62 logs, the synthetic log and the reference vector in both configurations, with fsw's C++ filter | `ci/`, `crosscheck-default/`, `crosscheck-variant/` |
 | `timing` | the 18 precision runs one at a time (`--jobs 1`) for the cycle times; fsw's allocation and stack tests (`hs_fsw_alloc_test`, release) | `timing/` |
@@ -474,8 +566,11 @@ on one host and one commit. It builds the release binaries and then:
 | `figures` | the track plot, `plot_flight.py` on `precision_landing` seed 7, the two sweep charts and the demo GIF (seed 7) | `figures/` |
 | `summary` | `tools/sil/stage2_results.py`: every number the README quotes, with the commit, host and toolchains | `results.md`, `results.json` |
 
-Exit 0 means every step ran and every gate passed. It takes about 40 min with `--jobs 8` on
-the development host; most of it is the Python reference filter in `nav` and `ci`.
+Exit 0 means every step ran and every gate passed. It took 21 min with `--jobs 4` on the
+development host; most of it is the Python reference filter in `nav` and `ci`. `results.md`
+records the options it ran with. `--port-base` must be at most 48975 (the fault flights of
+`ci` use up to 16380 ports above it), and `--publish` needs `--out` inside the repository,
+so that the published files quote no local paths.
 
 ### Demo GIF (`tools/demo-gif/`)
 

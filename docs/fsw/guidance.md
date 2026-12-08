@@ -749,7 +749,9 @@ miss** instead: the distance from fsw's own estimate of the base centre in its f
 telemetry packet (CoM estimate minus the body axis times the CoM height, `vehicle.toml`) to
 the pad. That is the miss as fsw believes it, so it is guidance's and the touchdown logic's
 error on fsw's own picture, with no bias formula and no replay. The truth miss, which adds
-the navigation error, is bounded beside it (docs/sil.md, "Precision-landing bounds"). The
+the navigation error, is bounded beside it (docs/sil.md, "Precision-landing bounds"). Both
+are also bounded as a median over each CI campaign, which catches a systematic aiming error
+of 0.05 m on CI's seeds (docs/sil.md, "Median bounds"). The
 rows on the filter were
 flown on this branch; the rows marked *stage-1 estimator* were flown on `main` before the
 filter replaced it.

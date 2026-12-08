@@ -158,12 +158,15 @@ on board ([docs/fsw/guidance.md](docs/fsw/guidance.md)) and judges the touchdown
 
 **Every number and figure in this section comes from one command**,
 `scripts/stage2-results.sh --write-bounds --publish --jobs 4` ([docs/sil.md](docs/sil.md),
-"Stage-2 results"), run on commit d5005f2 (main at 13bbe59 with this PR's tools; the PR's
-later commits change only the bounds file it wrote and the docs) on the development host
-(AMD Ryzen 7 7800X3D, 8 cores and 16 threads, WSL 2 on Windows 11, Ubuntu 24.04, g++ 13.3,
-rustc 1.100). It flies 651 SIL flights and runs the navigation cross-check, the timing runs and fsw's allocation and stack
-tests. Its full output, with the seeds of every campaign and the commands that flew them,
-is [docs/stage2-results.md](docs/stage2-results.md).
+"Stage-2 results"), with two exceptions labelled where they stand: the sensor-bias
+comparison, from #16, and the Windows CPU load in Real time, an observation. It ran on
+commit 3c1bb7a (main at 13bbe59 with this PR's tools; the PR's later commits change only the
+bounds file it wrote and the docs) on the development host (AMD Ryzen 7 7800X3D, 8 cores and
+16 threads, WSL 2 on Windows 11, Ubuntu 24.04, g++ 13.3, rustc 1.100), and its timing step
+ran once more on an idle host (`--only timing,summary`). It flies 939 SIL flights and runs
+the navigation cross-check, the timing runs and fsw's allocation and stack tests. Its full
+output, with every command and the seeds of every campaign, is
+[docs/stage2-results.md](docs/stage2-results.md).
 
 ![A SIL precision landing on the ground-station dashboard: LAND_AT TP-1, the divert and the touchdown, with the navigation panel's estimate and its 1σ](docs/img/stage2/precision_landing.gif)
 
@@ -181,7 +184,7 @@ raised it here), and lands inside the regression bounds.
 
 | Scenario | Seeds | Passed the gate | Truth miss median / max | fsw-estimated miss median / max | Touchdown down median / max | Touchdown lateral median / max | Propellant LAND_AT → touchdown, median (range) |
 |---|---|---|---|---|---|---|---|
-| Calm | 1-100 | 100/100 | 0.11 / 0.28 m | 0.05 / 0.13 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.1-93.2) kg |
+| Nominal (2.2 m/s) | 1-100 | 100/100 | 0.11 / 0.28 m | 0.05 / 0.13 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.5 (90.1-93.2) kg |
 | Headwind 6 m/s | 1-50 | 50/50 | 0.09 / 0.30 m | 0.05 / 0.11 m | 0.51 / 0.53 m/s | 0.03 / 0.07 m/s | 91.4 (90.4-93.0) kg |
 | Crosswind 6 m/s | 1-50 | 50/50 | 0.10 / 0.29 m | 0.06 / 0.14 m | 0.51 / 0.53 m/s | 0.03 / 0.08 m/s | 91.4 (90.6-92.8) kg |
 
@@ -199,7 +202,7 @@ margin rule of the first bounds: worst × 1.2 for the fsw-estimated miss and the
 worst + 0.10 m for the truth miss, each rounded up to the next 0.05 and the truth miss
 capped at the 1.0 m score. CI and the development host fly every seed bit-identically, so
 the margins only have to cover real changes. The same 200 runs, flown again under the
-bounds, pass 200 of 200.
+bounds, pass 200 of 200, and their campaigns pass the median bounds below.
 
 | Scenario (seeds) | Quantity | Worst in the campaign | Bound | Before |
 |---|---|---|---|---|
@@ -215,6 +218,24 @@ bounds, pass 200 of 200.
 |  | fsw-estimated miss | 0.143 m (seed 12) | 0.2 m | ungated |
 |  | touchdown down | 0.527 m/s (seed 48) | 0.65 m/s | 0.65 m/s |
 |  | touchdown lateral | 0.077 m/s (seed 3) | 0.1 m/s | 0.25 m/s |
+
+These bounds come from the worst of 50 or 100 seeds, far above what CI's 10 and 4 seeds
+reach, so a systematic error that moves every run a little passes them: with fsw aiming
+0.10 m east of TP-1, all 18 CI runs passed. Each CI campaign is therefore also held to a
+**median** truth miss and fsw-estimated miss, derived from CI's own seeds flown 16 times
+with the sensor noise re-seeded (`hs-sim --sensor-noise-salt` 0-15): the largest
+campaign median × 1.2, rounded up to the next 0.01 m.
+
+| Scenario (CI seeds) | Median truth miss: CI / bound | Median fsw-estimated miss: CI / bound |
+|---|---|---|
+| `precision_landing` (1-10) | 0.097 / 0.17 m | 0.047 / 0.08 m |
+| `precision_headwind` (1-3, 6) | 0.126 / 0.25 m | 0.042 / 0.09 m |
+| `precision_crosswind` (1-3, 6) | 0.115 / 0.25 m | 0.056 / 0.09 m |
+
+On CI's noise an aim error of 0.05 m fails the median bounds (0.04 m passes), and
+0.10 m fails under every noise re-seed tried; re-seeded noise, fsw built at `-O3` and a
+1-ULP change to the turbulence all pass ([docs/sil.md](docs/sil.md), "Median bounds",
+has the runs).
 
 ![Truth tracks of 20 precision landings from above, and the touchdowns on TP-1 with fsw's own estimate of each](docs/img/stage2/tracks.svg)
 
@@ -244,7 +265,8 @@ attitude and the IMU biases it estimates the receiver's position bias and the
 altimeter's range bias, which the dispersed scenarios draw per seed (1σ 0.3, 0.3,
 0.5 m and 0.02 m), with a random walk sized for a receiver that drifts 0.02 m/s
 (docs/nav.md sections 2 and 3.4). Against the 15-state filter before it, over 30 seeds each
-(#16):
+(#16; these campaigns are #16's, not the command's, since the 15-state filter no longer
+exists):
 
 | | 15 states (before) | 19 states |
 |---|---|---|
@@ -267,7 +289,7 @@ the second (docs/nav.md section 10.3).
 
 ### Real time
 
-The 18 CI precision runs, flown again one at a time (`--jobs 1`) as the last step, on the development host above at a WSL load average of 0.53 before and 0.72 after (1 min; 16 hardware threads), with Windows at about 24 % CPU (mean, 33 % max) from desktop applications: fsw's cycle p99 is 0.76 to 0.89 ms, its mean 85 to 98 µs. The worst cycle of a flight, the first divert-plan cycle after LAND_AT (docs/fsw/README.md), is 2.2 to 3.4 ms against the 10 ms budget, and no cycle overruns. The cycle is timed from SensorFrame receipt to ActuatorCommand sent; the percentiles are upper edges of 1 µs histogram bins. fsw allocates nothing after initialisation: the allocation tests count
+The 18 CI precision runs, flown again one at a time (`--jobs 1`) on an idle WSL host, at a WSL load average of 0.36 before and 0.69 after (1 min; 16 hardware threads; the command records it). Windows itself ran other applications at about 25 to 40 % CPU during such runs (an observation sampled by hand on earlier runs of this step, not recorded by the command). fsw's cycle p99 is 0.78 to 0.83 ms, its mean 88 to 94 µs. The worst cycle of a flight, the first divert-plan cycle after LAND_AT (docs/fsw/README.md), is 2.3 to 3.4 ms against the 10 ms budget, and no cycle overruns. The cycle is timed from SensorFrame receipt to ActuatorCommand sent; the percentiles are upper edges of 1 µs histogram bins. fsw allocates nothing after initialisation: the allocation tests count
 every `operator new` through whole flights, 0 allocations in 10,000 cycles (hover flight), 0 allocations in 5,000 cycles (LAND_AT), 0 allocations in 10,000 cycles (off-nominal), 0 allocations in 1,256 cycles (guidance). The deepest stack, measured by painting the thread stack, is 33,336 bytes on the LAND_AT flight and 33,352 bytes on the fault flight, against a 64 KiB budget. The divert plan is solved
 inside the 100 Hz cycle, spread over cycles in fixed units of work.
 
@@ -355,14 +377,14 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Component | Tests | Command |
 |---|---|---|
 | Flight software (C++) | 315 CTest cases (5 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
-| Simulator | 78 | `cargo test -p hs-sim` |
+| Simulator | 115 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner and stage-2 campaign tools | 69 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner and stage-2 campaign tools | 79 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 67, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
-| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 21 SIL sensor-fault flights (seven cases, seeds 1-3) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
+| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to per-run and median regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 21 SIL sensor-fault flights (seven cases, seeds 1-3) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
 [sim/README.md](sim/README.md), [ground/README.md](ground/README.md).
@@ -435,8 +457,9 @@ through to each run, which is the hook for stage 3 dispersions and fault injecti
 
 **Stage-2 precision landings** (the `sil-precision` CI job), the regression bounds, the
 results table, the wind-envelope sweep, the track and flight plots and the dashboard demo
-GIF: [docs/sil.md](docs/sil.md). Every stage-2 number in this README, from one command
-(about 40 min with 8 jobs):
+GIF: [docs/sil.md](docs/sil.md). Every stage-2 number in this README except the two it
+labels (the #16 sensor-bias table and the Windows CPU load), from one command (about 21 min
+with 4 jobs):
 
 ```sh
 scripts/stage2-results.sh --write-bounds --publish    # out/stage2/results.md; figures to docs/img/stage2/

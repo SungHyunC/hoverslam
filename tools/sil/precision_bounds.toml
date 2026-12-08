@@ -58,7 +58,7 @@
 # the commands in docs/sil.md.
 
 [precision_landing]
-derivation = "commit d5005f2, seeds 1-100, worst truth miss 0.283 m (seed 36), fsw-estimated miss 0.134 m (seed 12), touchdown down 0.528 m/s (seed 48), touchdown lateral 0.082 m/s (seed 3)"
+derivation = "commit 3c1bb7ab88c7, seeds 1-100, worst truth miss 0.283 m (seed 36), fsw-estimated miss 0.134 m (seed 12), touchdown down 0.528 m/s (seed 48), touchdown lateral 0.082 m/s (seed 3)"
 target_pad_id = 2                    # TP-1
 fsw_final_mode = "LANDED"
 forbidden_modes = ["ABORT"]
@@ -69,12 +69,12 @@ max_truth_miss_m = 0.4               # 0.283 + 0.10 = 0.383
 max_fsw_miss_m = 0.2                 # 0.134 x 1.2 = 0.161
 max_touchdown_vertical_mps = 0.65    # 0.528 x 1.2 = 0.633
 max_touchdown_lateral_mps = 0.1      # 0.082 x 1.2 = 0.098
-median_derivation = "commit pending, seeds 1-10 under sensor-noise salts 0-15, largest campaign median truth miss 0.139 m (salt 15), fsw-estimated miss 0.060 m (salt 15)"
+median_derivation = "commit 3c1bb7ab88c7, seeds 1-10 under sensor-noise salts 0-15, largest campaign median truth miss 0.139 m (salt 15), fsw-estimated miss 0.060 m (salt 15)"
 max_median_truth_miss_m = 0.17       # 0.139 x 1.2 = 0.167
 max_median_fsw_miss_m = 0.08         # 0.060 x 1.2 = 0.072
 
 [precision_headwind]
-derivation = "commit d5005f2, seeds 1-50, worst truth miss 0.300 m (seed 36), fsw-estimated miss 0.107 m (seed 28), touchdown down 0.527 m/s (seed 48), touchdown lateral 0.074 m/s (seed 36)"
+derivation = "commit 3c1bb7ab88c7, seeds 1-50, worst truth miss 0.300 m (seed 36), fsw-estimated miss 0.107 m (seed 28), touchdown down 0.527 m/s (seed 48), touchdown lateral 0.074 m/s (seed 36)"
 target_pad_id = 2
 fsw_final_mode = "LANDED"
 forbidden_modes = ["ABORT"]
@@ -85,12 +85,12 @@ max_truth_miss_m = 0.45              # 0.300 + 0.10 = 0.400
 max_fsw_miss_m = 0.15                # 0.107 x 1.2 = 0.129
 max_touchdown_vertical_mps = 0.65    # 0.527 x 1.2 = 0.633
 max_touchdown_lateral_mps = 0.1      # 0.074 x 1.2 = 0.089
-median_derivation = "commit pending, seeds 1,2,3,6 under sensor-noise salts 0-15, largest campaign median truth miss 0.204 m (salt 15), fsw-estimated miss 0.067 m (salt 9)"
+median_derivation = "commit 3c1bb7ab88c7, seeds 1,2,3,6 under sensor-noise salts 0-15, largest campaign median truth miss 0.204 m (salt 15), fsw-estimated miss 0.067 m (salt 9)"
 max_median_truth_miss_m = 0.25       # 0.204 x 1.2 = 0.244
 max_median_fsw_miss_m = 0.09         # 0.067 x 1.2 = 0.080
 
 [precision_crosswind]
-derivation = "commit d5005f2, seeds 1-50, worst truth miss 0.285 m (seed 36), fsw-estimated miss 0.143 m (seed 12), touchdown down 0.527 m/s (seed 48), touchdown lateral 0.077 m/s (seed 3)"
+derivation = "commit 3c1bb7ab88c7, seeds 1-50, worst truth miss 0.285 m (seed 36), fsw-estimated miss 0.143 m (seed 12), touchdown down 0.527 m/s (seed 48), touchdown lateral 0.077 m/s (seed 3)"
 target_pad_id = 2
 fsw_final_mode = "LANDED"
 forbidden_modes = ["ABORT"]
@@ -101,6 +101,6 @@ max_truth_miss_m = 0.4               # 0.285 + 0.10 = 0.385
 max_fsw_miss_m = 0.2                 # 0.143 x 1.2 = 0.172
 max_touchdown_vertical_mps = 0.65    # 0.527 x 1.2 = 0.633
 max_touchdown_lateral_mps = 0.1      # 0.077 x 1.2 = 0.093
-median_derivation = "commit pending, seeds 1,2,3,6 under sensor-noise salts 0-15, largest campaign median truth miss 0.206 m (salt 15), fsw-estimated miss 0.069 m (salt 9)"
+median_derivation = "commit 3c1bb7ab88c7, seeds 1,2,3,6 under sensor-noise salts 0-15, largest campaign median truth miss 0.206 m (salt 15), fsw-estimated miss 0.069 m (salt 9)"
 max_median_truth_miss_m = 0.25       # 0.206 x 1.2 = 0.247
 max_median_fsw_miss_m = 0.09         # 0.069 x 1.2 = 0.083

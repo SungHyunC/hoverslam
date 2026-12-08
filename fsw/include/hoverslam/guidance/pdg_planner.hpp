@@ -48,6 +48,30 @@ struct PdgSearchSettings {
   }
 };
 
+/// A solve that hit the iteration limit or stopped on a numerical error is still used if it is
+/// this close to optimal: primal residual, dual residual and relative gap all strictly below
+/// these. The dual residual only measures optimality (every plan's constraints are checked on
+/// the trajectory itself), and next to the optimum it can stall just above 1e-6 while the
+/// primal residual and the gap are at 1e-11 and below (docs/fsw/guidance.md, Solver).
+inline constexpr double kAcceptResidual = 1e-6;
+inline constexpr double kAcceptDualResidual = 1e-5;
+inline constexpr double kAcceptRelGap = 1e-4;
+
+/// The cost a finished solve gives the time-of-flight search: its primal cost when the solver
+/// converged (kOptimal), or when it stopped at the iteration limit or on a numerical error
+/// with an iterate within the acceptance above (relative gap = gap / max(|primal cost|,
+/// 1e-9)); +infinity (no usable iterate) otherwise.
+[[nodiscard]] double usable_solve_cost(SocpStatus status, double primal_cost,
+                                       double primal_residual, double dual_residual,
+                                       double gap) noexcept;
+
+/// The golden-section bracket decision, given the costs fc and fd at the shorter and the
+/// longer interior point: true keeps the shorter side ([a, d]), false the longer ([c, b]).
+/// The lower cost wins and a tie keeps the shorter side. In a window search (`window`, a
+/// re-plan) a failed solve at the shorter point (fc = +infinity) keeps the shorter side too:
+/// the failure is no evidence that arriving later is cheaper.
+[[nodiscard]] bool keep_shorter_side(double fc, double fd, bool window) noexcept;
+
 /// A completed planning request.
 struct PdgPlan {
   bool feasible = false;

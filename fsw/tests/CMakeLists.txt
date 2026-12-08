@@ -13,6 +13,7 @@ add_executable(hs_fsw_tests
   test_flight_mode_machine.cpp
   test_guidance_socp.cpp
   test_guidance_pdg.cpp
+  test_guidance_planner_rules.cpp
   test_guidance_tracking.cpp
   test_land_at.cpp
   test_pdg_search.cpp

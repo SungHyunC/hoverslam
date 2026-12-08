@@ -82,7 +82,13 @@ lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED.
 
-**Tests**: 174 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
+within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
+constraint they break, and closed-loop diverts on the test plant arriving within 0.8 m and
+0.21 m/s. Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
+[guidance.md](guidance.md).
+
+**Tests**: 191 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
 and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
 version) reports nothing with `fsw/.clang-tidy`.
@@ -114,6 +120,7 @@ version) reports nothing with `fsw/.clang-tidy`.
 | Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
 | Estimation | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`. |
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
+| Powered-descent guidance | `guidance/*.hpp` | Fuel-optimal divert planning (SOCP), re-planning and plan tracking; not yet wired into the flight modes. See [guidance.md](guidance.md). |
 | Control | `controllers.hpp` | Horizontal PD, vertical PID with feedforward, attitude PD to gimbal. |
 | FDIR | `fault_monitor.hpp` | Persistence-filtered faults and the abort decision. |
 | Config | `config.hpp` | Strict loaders for `config/vehicle.toml`, `config/site.toml` and `fsw/config/fsw.toml`. |
@@ -182,24 +189,74 @@ INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
 1 BOOT_COMPLETE, 2 LOCKSTEP_GAP, 3 TOUCHDOWN, 4 ENGINE_CUTOFF, 5 STALE_SENSOR_FRAME (reserved,
 not sent), 6 HOVER_START, 7 PROPELLANT_DESCENT, 8 HARD_IMPACT (critical), 9 IMU_DEGRADED
-(critical), 10 DIVERT_ABANDONED (stage 2, not sent yet).
+(critical), 10 DIVERT_ABANDONED (value: reason code, ICD §7.1).
 
-### Stage-2 interface stubs
+### Stage 2: LAND_AT
 
 Protocol 3 adds `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes and the navigation and
-guidance telemetry (ICD §7–§9). Until the stage-2 filter ([docs/nav.md](../nav.md)) and
-divert guidance land, fsw:
+guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent guidance of
+[guidance.md](guidance.md) (design, verification and the measured numbers):
 
-* validates `LAND_AT` (`pad_id` ≥ 1, other arguments 0, mode ASCENT or HOVER) and then nacks
-  it `NOT_IMPLEMENTED`; the climb or hover and its timer carry on. `pad_id` on any other
-  opcode is `BAD_ARGUMENT`. Sequence files accept `opcode = "LAND_AT"` with `pad_id`.
-* never enters DIVERT or TERMINAL_DESCENT, but handles them everywhere a mode is switched on
-  (airborne, ABORT accepted, abort faults, touchdown from TERMINAL_DESCENT, propellant-low
-  descent from DIVERT), falling back to the vertical-descent guidance.
-* reports `nav_status` (UNINITIALIZED in BOOT, then NOMINAL, DEGRADED in the IMU-loss mode),
-  zero sigmas, biases and counters (not provided by the stage-1 estimator), guidance status
-  NONE, no target pad and no plan; it sends no `GuidancePlan`.
-* is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
+* **Commands** (ICD §7.1 order): after the mode check, `LAUNCH` and `LAND_AT` are refused
+  `FAULT_ACTIVE` while a flight-blocking fault is active: the abort set plus NAV_INVALID
+  and PROPELLANT_LOW (`kCommandBlockingFaultMask`; value: the whole fault mask). Warnings
+  such as LOOP_OVERRUN after one slow cycle do not block. `LAUNCH` then needs
+  `nav_status` NOMINAL and the position estimate within a pad's landing zone plus
+  `[divert] launch_pad_margin_m` (1 m) of its centre (`NAV_NOT_READY`, value: distance to the
+  nearest pad). `LAND_AT` needs a pad of `config/site.toml` (`UNKNOWN_PAD`), NOMINAL nav, and
+  a target that passes guidance's acceptance checks, a start inside the glide-slope cone over
+  the gate included (`TARGET_UNREACHABLE`, value: the reason bits). An accepted `LAND_AT` ends the climb or hover and its timer and enters DIVERT. A
+  `Command` with an undefined opcode is nacked `UNKNOWN_OPCODE` by the executive.
+* **DIVERT** holds the hover where `LAND_AT` was accepted until the first plan is ready
+  (0.53 s), then flies it, re-planning every 2 s, to a gate 8 m above the pad.
+  → TERMINAL_DESCENT when the vehicle is within 1 m of the gate and slower than 0.5 m/s.
+  → DESCENT with `DIVERT_ABANDONED` when the first plan is infeasible (1) or failed (2),
+  `nav_status` is DEGRADED (3), or the gate is not captured within 10 s of the plan's end
+  (4); with `PROPELLANT_DESCENT` on PROPELLANT_LOW, which in DIVERT compares the propellant
+  with reserve + the active plan's propellant left + the terminal descent from the gate. → ABORT on an abort fault or
+  `nav_status` INVALID. DESCENT starts from the measured state, so the vehicle stops and
+  lands where it is.
+* **TERMINAL_DESCENT** descends vertically onto the pad with the stage-1 descent profile
+  (2 m/s, 0.5 m/s for the last metre) while the tracker, its wind integrator carried over,
+  nulls the horizontal error over the pad centre. Touchdown is assessed as in DESCENT
+  (HARD_IMPACT kept). PROPELLANT_LOW and nav DEGRADED change nothing there.
+* **Telemetry**: `target_pad_id` (kept after landing until the next `LAUNCH`),
+  `guidance_status` (NONE while the first plan is computed), `guidance_plan_id`,
+  `time_to_go_s`, the predicted touchdown, and `GuidancePlan` at 2 Hz while a plan exists.
+* **`nav_status`**: until the stage-2 filter reports one, fsw derives it (UNINITIALIZED in
+  BOOT, DEGRADED in the IMU-loss mode, else NOMINAL); `FlightComputer::inject_nav_status`
+  lets the tests drive the nav-status rules.
+* `config/sequences/divert_demo.toml`: ARM at T+1 s, LAUNCH 20 m at T+2 s, LAND_AT TP-1
+  (pad 2) at T+16 s, about 3 s into the hover.
+
+| Tests | File |
+|---|---|
+| `LandAt.*`, `Launch.*`: landings on the target pad (wind, noise, engine dispersions, GNSS bias), each command check and its order, the DIVERT and TERMINAL_DESCENT rules, abandon, telemetry and `GuidancePlan` | `fsw/tests/test_land_at.cpp` |
+| `GuidanceTracking.*`: the divert alone, and why each tracker workaround is needed | `fsw/tests/test_guidance_tracking.cpp` |
+| `ModeMachineTest.*`: the command matrix with DIVERT and TERMINAL_DESCENT, the DIVERT transitions | `fsw/tests/test_flight_mode_machine.cpp` |
+| `ExecutiveTest.UnknownOpcode...`: the UNKNOWN_OPCODE nack | `fsw/tests/test_executive.cpp` |
+| `NoAllocation.LandAtFlightAllocatesNothing`: the divert-demo flight through the executive | `fsw/tests/test_no_alloc.cpp` |
+| `GuidanceSearch.*`: the time-of-flight search against a brute-force scan, the below-cone refusal, the ceiling; `GuidanceDivert.*`: a re-plan from below the cone; `GuidanceSearchSurvey.*` (disabled): the larger grids behind the docs | `fsw/tests/test_pdg_search.cpp` |
+| `FswConfig.DivertCrossChecks`, `FswConfig.ThePlanThrustBandMustFitTheEngine`: the `[divert]` settings against each other and the vehicle | `fsw/tests/test_config.cpp` |
+
+**Limits of stage 2**
+
+* **IMU loss in DIVERT ends off the pad, usually in a hard landing.** Without the IMU there
+  is no measured attitude: the gimbal is centred while samples are missing, and after
+  IMU_INVALID the attitude comes only from the actuator-model dead reckoning and the slow
+  GNSS-driven observer (Estimation). That is enough to keep a descent from a hover upright
+  (`ClosedLoop.ImuLoss*`), not to fly the tilt that would cancel a divert's horizontal
+  velocity, so the ABORT descent reaches the ground still moving sideways (the review
+  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s). `LandAt.ImuLossMidDivertOutcomes` pins the outcomes for an IMU lost at
+  LAND_AT + 3, 6, 9 and 12 s (seed 3, wind (2, 1) m/s): HARD_IMPACT 44.7, 22.2 and 5.4 m
+  from TP-1 for the first three, while the vehicle is still fast, and LANDED 0.1 m from it
+  for the last, lost in TERMINAL_DESCENT over the pad. A redundant IMU (or an attitude
+  source independent of it) is stage-3 work; until then an IMU loss mid-divert is a hard
+  landing.
+* The guidance limits (latency, below-cone starts, timing measured on a development host)
+  are listed in [guidance.md](guidance.md#limits).
+
+fsw is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
 
 ### Touchdown assessment
 
@@ -322,9 +379,10 @@ sample dropouts every second.
 * `config/vehicle.toml` (shared with the sim): read strictly. Every key is required, and
   unknown keys, wrong types and out-of-range values are rejected with the dotted key name.
 * `config/site.toml` (shared with the sim and ground): the landing pads, read strictly with
-  the checks of ICD §11.2. Stage 2 loads and prints it; guidance will use it for `LAND_AT`.
-* `fsw/config/fsw.toml`: gains, guidance profile, touchdown and fault thresholds, and
-  executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
+  the checks of ICD §11.2. Its pads are the targets of `LAND_AT` and the positions `LAUNCH`
+  accepts.
+* `fsw/config/fsw.toml`: gains, guidance profile, `LAND_AT` guidance (`[divert]`), touchdown
+  and fault thresholds, and executive timeouts. It is strict in the same way. The defaults in `config.hpp` mirror
   this file, and a test keeps the two in sync.
 
 ## Build, test, run
@@ -357,9 +415,10 @@ hs-fsw prints a summary with the final mode, the timing percentiles and the link
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
 | Estimation | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
-| FDIR | `FaultMonitorTest.*`, `CycleStats.*` |
+| FDIR | `FaultMonitorTest.*`, `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
+| Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceSearch.*` and `GuidanceDivert.*` (search against a scan, below-cone rules, ceiling), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
-| End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal and off-nominal) |
+| End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal, off-nominal and guidance) |
 
 The `ClosedLoop.*` flights cover:
 - nominal, sensor noise and wind

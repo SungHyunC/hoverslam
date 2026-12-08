@@ -35,12 +35,17 @@ struct ExecutiveCounters {
   std::uint64_t stale_frames = 0;      ///< SensorFrame older than the last one, dropped.
   std::uint64_t lockstep_gaps = 0;     ///< SensorFrames that skipped ticks.
   std::uint64_t commands = 0;          ///< Command packets accepted into the queue.
+  std::uint64_t unknown_opcodes = 0;   ///< Commands nacked UNKNOWN_OPCODE (section 8.2).
+  std::uint64_t plans_sent = 0;        ///< GuidancePlan packets.
   std::uint64_t telemetry_sent = 0;
   std::uint64_t events_sent = 0;
 };
 
 class Executive {
  public:
+  /// GuidancePlan goes out on fsw cycles with (tick / divider) % 50 == 25 (docs/icd.md 7).
+  static constexpr std::uint64_t kPlanPeriodCycles = 50;
+  static constexpr std::uint64_t kPlanPhaseCycles = 25;
   enum class Phase : std::uint8_t { kHandshake, kRunning, kLinger, kDone };
 
   Executive(FlightComputer& fc, Transport& transport, const Clock& clock,
@@ -67,6 +72,7 @@ class Executive {
   void on_sim_shutdown(std::span<const std::uint8_t> datagram) noexcept;
   void on_command(std::span<const std::uint8_t> datagram) noexcept;
   void send_state() noexcept;
+  void send_plan() noexcept;
   void send_events(std::size_t max_events) noexcept;
   void check_deadlines(Clock::time_point now) noexcept;
   void lockstep_lost(Clock::time_point now) noexcept;
@@ -102,6 +108,7 @@ class Executive {
   std::uint16_t seq_shutdown_ack_ = 0;
   std::uint16_t seq_state_ = 0;
   std::uint16_t seq_event_ = 0;
+  std::uint16_t seq_plan_ = 0;
 };
 
 }  // namespace hoverslam

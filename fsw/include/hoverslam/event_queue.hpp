@@ -33,7 +33,7 @@ class EventQueue {
   void mode_change(msgs::FlightMode from, msgs::FlightMode to, msgs::Severity severity) noexcept;
   void fault(msgs::FaultCode code, bool raised, msgs::Severity severity, float value) noexcept;
   void command_result(std::uint32_t cmd_seq, msgs::CommandOpcode opcode, msgs::CommandSource source,
-                      msgs::NackReason reason) noexcept;
+                      msgs::NackReason reason, float value = 0.0F) noexcept;
   void info(msgs::InfoCode code, msgs::Severity severity, float value) noexcept;
 
  private:

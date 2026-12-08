@@ -55,6 +55,11 @@ add_library(hs_fsw_core STATIC
   src/flight_computer.cpp
   src/flight_mode_machine.cpp
   src/guidance.cpp
+  src/guidance/divert.cpp
+  src/guidance/land_at.cpp
+  src/guidance/pdg.cpp
+  src/guidance/pdg_planner.cpp
+  src/guidance/tracker.cpp
   src/udp_transport.cpp)
 add_library(hoverslam::fsw_core ALIAS hs_fsw_core)
 target_include_directories(hs_fsw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

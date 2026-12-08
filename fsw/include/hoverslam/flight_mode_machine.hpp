@@ -4,6 +4,7 @@
 //
 //   BOOT -> IDLE <-> ARMED -> ASCENT -> HOVER -> DESCENT -> LANDED -> IDLE
 //                               \---------\--------\--> ABORT -> LANDED
+//                               ASCENT, HOVER --LAND_AT--> DIVERT -> TERMINAL_DESCENT -> LANDED
 //
 // IDLE is the safe state ("SAFE"): engine off, disarmed. Commands are guarded by mode; the
 // automatic transitions are guarded by conditions computed each cycle. Every transition emits
@@ -24,6 +25,10 @@ struct ModeConditions {
   bool touchdown = false;           ///< Touchdown confirmed by the detector this cycle.
   bool abort_fault = false;         ///< A fault that requires an abort is active.
   bool propellant_low = false;      ///< Remaining propellant only covers the descent.
+  bool nav_invalid = false;         ///< nav_status INVALID (DIVERT aborts).
+  bool nav_degraded = false;        ///< nav_status DEGRADED (DIVERT gives up the target).
+  bool divert_abandon = false;      ///< LAND_AT guidance gave up (DIVERT -> DESCENT).
+  bool at_gate = false;             ///< LAND_AT guidance captured the terminal gate.
 };
 
 struct ModeTimings {
@@ -39,8 +44,11 @@ class FlightModeMachine {
   /// BOOT -> IDLE once initialization is complete.
   void complete_boot(double met_s, EventQueue& events) noexcept;
 
-  /// Applies a fresh, argument-valid command. Returns kNone (accepted, effect applied) or
-  /// kInvalidInMode.
+  /// Whether `opcode` is valid in the current mode (docs/icd.md section 8.1).
+  [[nodiscard]] bool valid_in_mode(msgs::CommandOpcode opcode) const noexcept;
+
+  /// Applies a fresh, argument-valid command that passed the flight computer's checks.
+  /// Returns kNone (accepted, effect applied) or kInvalidInMode.
   [[nodiscard]] msgs::NackReason execute(const msgs::Command& cmd, double met_s,
                                          EventQueue& events) noexcept;
 

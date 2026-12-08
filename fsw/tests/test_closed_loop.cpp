@@ -134,7 +134,7 @@ class ClosedLoop : public ::testing::Test {
 TEST_F(ClosedLoop, HoverDemoNoiseFree) {
   Plant plant(vehicle, PlantOptions{});
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("noise-free", r);
   const std::vector<FlightMode> expected{
@@ -160,7 +160,7 @@ TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
   options.seed = 42;
   Plant plant(vehicle, options);
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("noisy", r);
   ASSERT_TRUE(r.landed);
@@ -185,7 +185,7 @@ TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
   options.wind_mps = Vec3{3.0, -2.0, 0.0};
   Plant plant(vehicle, options);
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("wind 3.6 m/s", r);
   ASSERT_TRUE(r.landed);
@@ -201,7 +201,7 @@ TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
   options.noise = true;
   Plant plant(vehicle, options);
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   msgs::Command abort{};
   abort.cmd_seq = 1;
   abort.opcode = msgs::CommandOpcode::kAbort;
@@ -218,7 +218,7 @@ TEST_F(ClosedLoop, OperatorAbortDuringAscentLandsSafely) {
 TEST_F(ClosedLoop, GnssLossInHoverTriggersAbortAndLanding) {
   Plant plant(vehicle, PlantOptions{});
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   FlightResult r;
   msgs::SensorFrame frame = plant.sense();
   bool aborted = false;
@@ -251,7 +251,7 @@ TEST_F(ClosedLoop, LongHoverRunsLowOnPropellantAndDescendsEarly) {
   light.propellant_kg = 250.0;  // Not enough for a 60 s hover plus the descent.
   Plant plant(light, PlantOptions{});
   CascadedEstimator est(light, config.estimator);
-  FlightComputer fc(light, config, est, long_hover);
+  FlightComputer fc(light, config, est, long_hover, testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 120.0);
   print("propellant", r);
   ASSERT_TRUE(r.landed);
@@ -320,7 +320,7 @@ TEST_F(ClosedLoop, ImuLossInHoverLandsUprightInLimits) {
     options.disturbance_torque_nm = c.disturbance_torque_nm;
     Plant plant(truth, options);
     CascadedEstimator est(vehicle, config.estimator);
-    FlightComputer fc(vehicle, config, est, sequence);
+    FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
     const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu_in_hover(2.0));
     print(c.name, r);
     ASSERT_TRUE(plant.touched_down());
@@ -342,7 +342,7 @@ TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
   options.seed = 5;
   Plant plant(vehicle, options);
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   // Every second, the IMU drops out for 1 to 9 consecutive samples (always below the
   // 10-sample persistence), through ascent, hover and descent.
   const CycleHook dropouts = [](Plant& p, const FlightComputer&) {
@@ -368,7 +368,7 @@ TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {
   // that a landing.
   Plant plant(vehicle, PlantOptions{});
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   const CycleHook engine_failure = [](Plant& p, const FlightComputer& f) {
     if (f.mode() == FlightMode::kHover && p.time_s() - f.modes().mode_entry_met_s() >= 2.0) {
       p.set_engine_failed(true);
@@ -394,7 +394,7 @@ TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {
   options.seed = 9;
   Plant plant(vehicle, options);
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, {});
+  FlightComputer fc(vehicle, config, est, {}, testing::repo_site());
   for (int i = 0; i < 60'000; ++i) {
     plant.advance(fc.step(plant.sense(), plant.meta()));
   }
@@ -406,7 +406,7 @@ TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {
 TEST_F(ClosedLoop, MassEstimateTracksTheBurn) {
   Plant plant(vehicle, PlantOptions{});
   CascadedEstimator est(vehicle, config.estimator);
-  FlightComputer fc(vehicle, config, est, sequence);
+  FlightComputer fc(vehicle, config, est, sequence, testing::repo_site());
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   ASSERT_TRUE(r.landed);
   EXPECT_NEAR(fc.mass_kg(), plant.mass(), 0.5);

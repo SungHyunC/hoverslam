@@ -6,15 +6,19 @@
 // and the uplink, estimator, FDIR, modes, guidance, control, encode ActuatorCommand,
 // TelemetryState and TelemetryEvents) against the test plant, and asserts that not a single
 // allocation happened. A second run drives the off-nominal paths (sensor faults, degraded
-// descent, command errors, abort, hard impact, shutdown). Built as its own executable so the
-// hook does not affect other tests.
+// descent, command errors, abort, hard impact, shutdown). A third run covers powered-descent
+// guidance: the first plan with its time-of-flight search, re-plans, the tracker, and
+// infeasible and invalid requests. Built as its own executable so the hook does not affect
+// other tests.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -26,6 +30,10 @@
 #include "hoverslam/estimator.hpp"
 #include "hoverslam/executive.hpp"
 #include "hoverslam/flight_computer.hpp"
+#include "hoverslam/guidance/divert.hpp"
+#include "hoverslam/guidance/pdg.hpp"
+#include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
@@ -129,7 +137,8 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
   CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -183,6 +192,71 @@ TEST(NoAllocation, TenThousandLockstepCyclesAllocateNothing) {
   EXPECT_GE(exec->counters().events_sent, 100U);  // mode changes, acks, info
 }
 
+// The LAND_AT flight path: the divert-demo sequence (LAND_AT from the hover), the first plan,
+// re-plans, the tracker, TERMINAL_DESCENT, the GuidancePlan downlink, and an UNKNOWN_OPCODE
+// nack on the uplink.
+TEST(NoAllocation, LandAtFlightAllocatesNothing) {
+  // --- init (allocation allowed) ---
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  CascadedEstimator estimator(vehicle, config.estimator);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  options.wind_mps = Vec3{2.0, -1.0, 0.0};
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+  msgs::Command noop{};
+  noop.cmd_seq = 1;
+  noop.opcode = msgs::CommandOpcode::kNoop;
+  msgs::Command::Buffer unknown = msgs::encode(noop, msgs::PacketMeta{});
+  unknown[msgs::kHeaderSize + 4] = 0x7F;
+  msgs::wire::write_crc(unknown);
+
+  constexpr int kCycles = 5'000;
+  bool saw_terminal = false;
+  int lost = 0;
+
+  // --- the real-time part: count every allocation ---
+  g_allocations = 0;
+  g_counting = true;
+  for (int i = 0; i < kCycles; ++i) {
+    if (i == 2'000) {
+      transport->inject(Link::kUplink, unknown);
+      (void)exec->poll_once();
+    }
+    transport->inject_msg(Link::kLockstep, plant->sense(), plant->meta());
+    (void)exec->poll_once();
+    const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+    if (!cmd.has_value()) {
+      ++lost;
+      continue;
+    }
+    saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+    plant->advance(*cmd);
+  }
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+  std::printf("[no-alloc LAND_AT] %d cycles, %zu allocations, plans sent %llu, landed=%d\n",
+              kCycles, allocations, static_cast<unsigned long long>(exec->counters().plans_sent),
+              plant->touched_down() ? 1 : 0);
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(lost, 0);
+  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(plant->touched_down());
+  EXPECT_EQ(fc->target_pad_id(), 2);
+  EXPECT_GE(exec->counters().plans_sent, 10U);
+  EXPECT_EQ(exec->counters().unknown_opcodes, 1U);
+  EXPECT_LT(std::hypot(plant->position().x - 40.0, plant->position().y - 30.0), 1.0);
+}
+
 /// Event and command bookkeeping for the off-nominal run, without allocating.
 struct EventTally {
   std::array<int, 6> by_kind{};      // EventKind 0..5
@@ -222,7 +296,8 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   const FswConfig config = testing::repo_fsw_config();
   const std::vector<SequenceEntry> sequence = testing::hover_demo_sequence();
   CascadedEstimator estimator(vehicle, config.estimator);
-  auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  auto fc =
+      std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, testing::repo_site());
   auto clock = std::make_unique<FakeClock>();
   auto transport = std::make_unique<FakeTransport>(*clock);
   auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
@@ -376,6 +451,73 @@ TEST(NoAllocation, OffNominalPathsAllocateNothing) {
   EXPECT_EQ(fc->mode(), msgs::FlightMode::kAbort);  // after the hard impact: never LANDED
   EXPECT_EQ(exec->phase(), Executive::Phase::kLinger);
   EXPECT_TRUE(transport->last<msgs::FswShutdownAck>().has_value());
+}
+
+TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
+  using guidance::DivertConfig;
+  using guidance::DivertGuidance;
+  using guidance::DivertPhase;
+  const VehicleConfig v = testing::repo_vehicle();
+  DivertConfig cfg;
+  cfg.limits.g0_mps2 = v.g0_mps2;
+  cfg.limits.isp_s = v.isp_s;
+  cfg.limits.thrust_min_n = 0.45 * v.max_thrust_n;
+  cfg.limits.thrust_max_n = 0.85 * v.max_thrust_n;
+  cfg.limits.min_final_mass_kg = v.dry_mass_kg + v.propellant_reserve_kg;
+  auto divert = std::make_unique<DivertGuidance>(cfg);
+  auto planner = std::make_unique<guidance::PdgPlanner>(cfg.limits, cfg.weights, cfg.search);
+  guidance::PlanTracker tracker(guidance::TrackerConfig{}, v.g0_mps2, v.max_thrust_n,
+                                v.throttle_min, v.throttle_max);
+  const Vec3 start{0.0, 0.0, 23.0};
+  const Vec3 gate{40.0, 10.0, 11.0};
+  double mass = v.dry_mass_kg + v.propellant_reserve_kg + 120.0;
+
+  g_allocations = 0;
+  g_counting = true;
+  divert->begin(start, mass, gate, Vec3{}, 0.0);
+  // The vehicle follows the reference exactly (perfect tracking, slightly off in velocity so
+  // that the re-plans have something to correct).
+  Vec3 pos = start;
+  Vec3 vel{};
+  double t = 0.0;
+  int cycles = 0;
+  double throttle_sum = 0.0;
+  for (; cycles < 3000 && divert->phase() != DivertPhase::kArrived; ++cycles) {
+    const guidance::DivertStatus st = divert->update(t, pos, vel, mass);
+    const guidance::TrackerOutput out =
+        tracker.update(st.reference, pos, vel, mass, Vec3{0.0, 0.0, 1.0}, true, 0.01);
+    throttle_sum += out.throttle;
+    pos = st.reference.position_m;
+    vel = st.reference.velocity_mps * 1.01;
+    mass = std::min(mass, st.reference.mass_kg);
+    t += 0.01;
+  }
+  // Infeasible (too far) and invalid requests, run to completion.
+  guidance::PdgInput far;
+  far.position_m = Vec3{0.0, 0.0, 23.0};
+  far.mass_kg = mass;
+  far.target_position_m = Vec3{900.0, 0.0, 11.0};
+  planner->request(far, 0.0);
+  while (!planner->step(4)) {
+  }
+  const bool far_feasible = planner->plan().feasible;
+  guidance::PdgInput bad = far;
+  bad.velocity_mps.x = std::numeric_limits<double>::quiet_NaN();
+  planner->request(bad, 0.0);
+  while (!planner->step(4)) {
+  }
+  const std::uint8_t bad_reasons = planner->plan().reasons;
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+
+  std::printf("[no-alloc guidance] %d cycles, %zu allocations, re-plans %d (%d rejected)\n", cycles,
+              allocations, divert->replans(), divert->replans_rejected());
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(divert->phase(), DivertPhase::kArrived);
+  EXPECT_GE(divert->replans(), 1);
+  EXPECT_GT(throttle_sum, 0.0);
+  EXPECT_FALSE(far_feasible);
+  EXPECT_NE(bad_reasons & guidance::kPdgInvalidInput, 0);
 }
 
 }  // namespace

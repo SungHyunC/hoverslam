@@ -15,13 +15,32 @@
 
 namespace hoverslam {
 
+/// Bit of `code` in TelemetryState.active_faults (value - 1); 0 for NONE.
+[[nodiscard]] constexpr std::uint32_t fault_bit(msgs::FaultCode code) noexcept {
+  const auto value = static_cast<std::uint32_t>(code);
+  return value == 0U || value > 32U ? 0U : 1U << (value - 1U);
+}
+
+/// Faults that abort an airborne vehicle (docs/icd.md section 9).
+inline constexpr std::uint32_t kAbortFaultMask =
+    fault_bit(msgs::FaultCode::kImuInvalid) | fault_bit(msgs::FaultCode::kGnssLost) |
+    fault_bit(msgs::FaultCode::kEnginePressure) | fault_bit(msgs::FaultCode::kAttitudeLimit);
+
+/// Faults that refuse LAUNCH and LAND_AT with FAULT_ACTIVE (docs/icd.md section 8.1): the
+/// abort set, NAV_INVALID and PROPELLANT_LOW. Warnings such as LOOP_OVERRUN (one slow cycle)
+/// and ALTIMETER_INVALID do not block a command.
+inline constexpr std::uint32_t kCommandBlockingFaultMask =
+    kAbortFaultMask | fault_bit(msgs::FaultCode::kNavInvalid) |
+    fault_bit(msgs::FaultCode::kPropellantLow);
+
 /// Everything the monitors look at in one cycle.
 struct FaultInputs {
   double dt_s = 0.01;
-  bool airborne = false;              ///< Flight mode is ASCENT, HOVER, DESCENT or ABORT.
-  bool climbing_or_hovering = false;  ///< ASCENT or HOVER (propellant check applies).
-  bool imu_ok = true;                 ///< IMU valid and finite.
-  bool new_gnss_fix = false;          ///< A new valid fix arrived this cycle.
+  bool airborne = false;          ///< Flight mode is ASCENT, HOVER, DESCENT or ABORT.
+  bool propellant_check = false;  ///< The propellant check applies (ASCENT, HOVER, DIVERT,
+                                  ///< TERMINAL_DESCENT).
+  bool imu_ok = true;             ///< IMU valid and finite.
+  bool new_gnss_fix = false;      ///< A new valid fix arrived this cycle.
   bool altimeter_valid = true;
   double height_m = 0.0;  ///< Estimated base height.
   double tilt_rad = 0.0;  ///< Estimated tilt from vertical.
@@ -47,7 +66,11 @@ class FaultMonitor {
   /// TelemetryState.active_faults: bit (code - 1) per active fault.
   [[nodiscard]] std::uint32_t active_mask() const noexcept { return mask_; }
   /// True if an active fault requires an abort when airborne.
-  [[nodiscard]] bool abort_required() const noexcept;
+  [[nodiscard]] bool abort_required() const noexcept { return (mask_ & kAbortFaultMask) != 0U; }
+  /// True if an active fault refuses LAUNCH and LAND_AT (kCommandBlockingFaultMask).
+  [[nodiscard]] bool blocks_flight_commands() const noexcept {
+    return (mask_ & kCommandBlockingFaultMask) != 0U;
+  }
 
  private:
   struct Filter {

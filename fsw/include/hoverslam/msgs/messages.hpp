@@ -17,7 +17,7 @@ namespace hoverslam::msgs {
 /// meta.protocol_version of interface/messages.toml.
 inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0x68A0C587C266C1A8ULL;
+inline constexpr std::uint64_t kSchemaHash = 0xE7747B9D1F59A20BULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -113,10 +113,11 @@ enum class NackReason : std::uint8_t {
   kStaleSequence = 3,  ///< cmd_seq is lower than the last processed sequence number.
   kQueueFull = 4,  ///< Command queue overflow; retry later.
   kUnknownOpcode = 5,  ///< opcode is not a CommandOpcode this fsw knows (the event echoes the raw value).
-  kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it yet.
+  kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed).
   kUnknownPad = 7,  ///< LAND_AT: pad_id is not a pad of config/site.toml.
-  kTargetUnreachable = 8,  ///< LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
-  kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID).
+  kTargetUnreachable = 8,  ///< LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
+  kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]).
+  kFaultActive = 10,  ///< LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
 };
 
 /// True if `value` is a defined NackReason enumerator.
@@ -132,6 +133,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kUnknownPad:
     case NackReason::kTargetUnreachable:
     case NackReason::kNavNotReady:
+    case NackReason::kFaultActive:
       return true;
   }
   return false;
@@ -150,6 +152,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kUnknownPad: return "UNKNOWN_PAD";
     case NackReason::kTargetUnreachable: return "TARGET_UNREACHABLE";
     case NackReason::kNavNotReady: return "NAV_NOT_READY";
+    case NackReason::kFaultActive: return "FAULT_ACTIVE";
   }
   return "UNKNOWN";
 }
@@ -311,7 +314,7 @@ enum class InfoCode : std::uint32_t {
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
   kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
   kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
-  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
   kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
 };
 
@@ -390,7 +393,7 @@ enum class NavStatus : std::uint8_t {
 
 /// Outcome of the latest powered-divert guidance solve.
 enum class GuidanceStatus : std::uint8_t {
-  kNone = 0,  ///< No divert guidance active (not in DIVERT or TERMINAL_DESCENT); no plan.
+  kNone = 0,  ///< No plan: not in DIVERT or TERMINAL_DESCENT, or DIVERT is holding the hover while the first plan is computed.
   kSolved = 1,  ///< The latest solve converged; its plan is flown.
   kSuboptimal = 2,  ///< The latest solve stopped at its iteration or time limit with a feasible plan, which is flown.
   kInfeasible = 3,  ///< The latest solve found no feasible trajectory; the previous plan, if any, is still flown.

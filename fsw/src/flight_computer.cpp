@@ -4,13 +4,16 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <span>
+#include <utility>
 
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
 #include "hoverslam/estimator.hpp"
 #include "hoverslam/event_queue.hpp"
 #include "hoverslam/flight_mode_machine.hpp"
+#include "hoverslam/guidance/land_at.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
 
@@ -18,12 +21,25 @@ namespace hoverslam {
 namespace {
 
 using msgs::FlightMode;
+using msgs::NackReason;
 
 /// Nominal cycle period, used for the first cycle and to bound dt on gaps.
 constexpr double kNominalDtS = 0.01;
 constexpr double kMaxDtS = 0.1;
 /// Time added to the height-based descent-time estimate for the flare and touchdown.
 constexpr double kDescentMarginS = 6.0;
+/// The terminal descent from the gate takes the profile's own time (descent_profile_time_s:
+/// 7.8 s from 8 m) plus this margin. The plan's final-mass floor pays for it (S3): with the
+/// 7.8 s profile that is 10 s of hover flow, as the stage-1 rule from the gate.
+constexpr double kTerminalMarginS = 2.2;
+/// DIVERT and TERMINAL_DESCENT check this much of kTerminalMarginS: the rest (1.2 s of hover
+/// flow, about 4 kg) is what the flight may burn above the plan before PROPELLANT_LOW is
+/// raised. In TERMINAL_DESCENT the requirement then falls with the profile's time to go, so a
+/// plan that ends at the floor reaches touchdown with the reserve and without the fault.
+constexpr double kLandAtCheckMarginS = 1.0;
+/// DIVERT while the first plan is computed (hover held): the stage-1 rule from the current
+/// height with this margin.
+constexpr double kDivertHoldMarginS = 4.0;
 /// Number of engine time constants after ignition before the pressure check applies.
 constexpr double kSettleTimeConstants = 5.0;
 /// Below this measured throttle the engine is not burning (the minimum running throttle is
@@ -45,11 +61,53 @@ ModeTimings mode_timings(const FswConfig& c) noexcept {
   return t;
 }
 
+bool is_land_at_mode(FlightMode mode) noexcept {
+  return mode == FlightMode::kDivert || mode == FlightMode::kTerminalDescent;
+}
+
 }  // namespace
 
+/// LAND_AT guidance settings from the vehicle and [divert] / [guidance] of fsw.toml.
+guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c) noexcept {
+  guidance::LandAtConfig l;
+  guidance::PdgLimits& lim = l.divert.limits;
+  lim.g0_mps2 = v.g0_mps2;
+  lim.isp_s = v.isp_s;
+  lim.thrust_min_n = c.divert.plan_throttle_min * v.max_thrust_n;
+  lim.thrust_max_n = c.divert.plan_throttle_max * v.max_thrust_n;
+  // The plan stays below the highest point LAUNCH may reach.
+  lim.max_position_z_m = static_cast<double>(kMaxTargetAltitudeM) + v.com_height_above_base_m;
+  lim.max_tilt_rad = c.divert.plan_max_tilt_rad;
+  lim.glide_slope_rad = c.divert.glide_slope_rad;
+  lim.max_lateral_jerk_mps3 = c.divert.max_lateral_jerk_mps3;
+  l.divert.units_per_cycle = c.divert.units_per_cycle;
+  l.divert.first_plan_units_per_cycle = c.divert.first_plan_units_per_cycle;
+  l.divert.cycle_s = kNominalDtS;
+  l.divert.replan_period_s = c.divert.replan_period_s;
+  l.divert.thrust_lead_s = c.divert.thrust_lead_s;
+  l.tracker.max_tilt_rad = c.divert.tracker_max_tilt_rad;
+  l.com_height_m = v.com_height_above_base_m;
+  l.gate_height_m = c.divert.gate_height_m;
+  l.gate_radius_m = c.divert.gate_radius_m;
+  l.gate_speed_mps = c.divert.gate_speed_mps;
+  l.gate_timeout_s = c.divert.gate_timeout_s;
+  l.descent_speed_mps = c.guidance.descent_speed_mps;
+  l.descent_gain_per_s = c.guidance.descent_gain_per_s;
+  l.touchdown_speed_mps = c.guidance.touchdown_speed_mps;
+  l.descent_accel_mps2 = c.guidance.descent_accel_mps2;
+  // The plan ends at the gate, so its final mass must still pay for the terminal descent:
+  // reserve + hover flow x (the profile's time from the gate + margin), with the hover flow
+  // m / Isp at the final mass m.
+  const double terminal_s =
+      guidance::descent_profile_time_s(l, c.divert.gate_height_m, 0.0) + kTerminalMarginS;
+  lim.min_final_mass_kg =
+      (v.dry_mass_kg + v.propellant_reserve_kg) / (1.0 - (terminal_s / v.isp_s));
+  return l;
+}
+
 FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& config,
-                               StateEstimator& estimator,
-                               std::span<const SequenceEntry> sequence) noexcept
+                               StateEstimator& estimator, std::span<const SequenceEntry> sequence,
+                               SiteConfig site)
     : vehicle_(vehicle),
       config_(config),
       estimator_(&estimator),
@@ -63,8 +121,39 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                 vehicle.throttle_max),
       attitude_(config.attitude, vehicle),
+      site_(std::move(site)),
+      land_at_(land_at_config(vehicle, config), vehicle.max_thrust_n, vehicle.throttle_min,
+               vehicle.throttle_max),
       mass_kg_(vehicle.wet_mass_kg()) {
   output_.mode = FlightMode::kBoot;
+}
+
+double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s, double height_m,
+                                            double vz_mps) const noexcept {
+  const double hover_flow_kgps = mass_kg_ / vehicle_.isp_s;  // m g / (Isp g0) with g = g0
+  const guidance::LandAtConfig& lc = land_at_.config();
+  double plan_kg = 0.0;
+  if (mode == FlightMode::kDivert && land_at_.plan_propellant_left_kg(met_s, plan_kg)) {
+    // DIVERT with a plan: the rest of the plan, then the terminal descent from the gate. The
+    // plan's final-mass floor holds kTerminalMarginS of hover flow beyond the profile; this
+    // check counts kLandAtCheckMarginS of it, so burning more than the difference above the
+    // plan (between re-plans, or after rejected ones) raises the fault.
+    return vehicle_.propellant_reserve_kg + plan_kg +
+           (hover_flow_kgps * (land_at_.terminal_duration_s() + kLandAtCheckMarginS));
+  }
+  if (mode == FlightMode::kTerminalDescent) {
+    // The profile's own time to go from here: the requirement falls as the descent burns, so
+    // it agrees with the floor the plan ended at (no fault on a landing that keeps the reserve).
+    return vehicle_.propellant_reserve_kg +
+           (hover_flow_kgps *
+            (guidance::descent_profile_time_s(lc, std::max(height_m, 0.0), vz_mps) +
+             kLandAtCheckMarginS));
+  }
+  // ASCENT, HOVER, and DIVERT while the first plan is computed: the stage-1 requirement,
+  // descending from here (in DIVERT the hover is held meanwhile).
+  const double descent_s = std::max(height_m, 0.0) / config_.guidance.descent_speed_mps;
+  const double margin_s = mode == FlightMode::kDivert ? kDivertHoldMarginS : kDescentMarginS;
+  return vehicle_.propellant_reserve_kg + (hover_flow_kgps * (descent_s + margin_s));
 }
 
 double FlightComputer::height_m() const noexcept {
@@ -77,8 +166,88 @@ void FlightComputer::enqueue_uplink(const msgs::Command& cmd) noexcept {
   commands_.enqueue(cmd, msgs::CommandSource::kUplink, events_);
 }
 
+void FlightComputer::nack_unknown_opcode(std::uint32_t cmd_seq, std::uint8_t raw_opcode) noexcept {
+  events_.command_result(cmd_seq, static_cast<msgs::CommandOpcode>(raw_opcode),
+                         msgs::CommandSource::kUplink, NackReason::kUnknownOpcode);
+}
+
 void FlightComputer::set_fault(msgs::FaultCode code, bool active, float value) noexcept {
   faults_.set(code, active, value, events_);
+}
+
+msgs::NavStatus FlightComputer::nav_status() const noexcept {
+  if (nav_status_override_.has_value()) {
+    return *nav_status_override_;
+  }
+  if (modes_.mode() == FlightMode::kBoot) {
+    return msgs::NavStatus::kUninitialized;
+  }
+  return imu_degraded_ ? msgs::NavStatus::kDegraded : msgs::NavStatus::kNominal;
+}
+
+bool FlightComputer::on_a_pad(double& distance_m) const noexcept {
+  const Vec3& p = estimator_->state().position_m;
+  bool on_pad = false;
+  distance_m = std::numeric_limits<double>::infinity();
+  for (const Pad& pad : site_.pads) {
+    const double d = std::hypot(p.x - pad.position_m.x, p.y - pad.position_m.y);
+    distance_m = std::min(distance_m, d);
+    on_pad = on_pad || d <= pad.landing_zone_radius_m + config_.divert.launch_pad_margin_m;
+  }
+  return on_pad;
+}
+
+CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double met_s) noexcept {
+  const bool launch = cmd.opcode == msgs::CommandOpcode::kLaunch;
+  const bool land_at = cmd.opcode == msgs::CommandOpcode::kLandAt;
+  if (!modes_.valid_in_mode(cmd.opcode)) {
+    return {.reason = NackReason::kInvalidInMode, .value = 0.0F};
+  }
+  const NavState& nav = estimator_->state();
+  const Pad* pad = nullptr;
+  if (launch || land_at) {
+    // docs/icd.md section 7.1: FAULT_ACTIVE, then NAV_NOT_READY for LAUNCH; UNKNOWN_PAD,
+    // NAV_NOT_READY and TARGET_UNREACHABLE for LAND_AT.
+    if (faults_.blocks_flight_commands()) {
+      const auto mask = static_cast<float>(faults_.active_mask());
+      return {.reason = NackReason::kFaultActive, .value = mask};
+    }
+    if (land_at) {
+      pad = site_.pad(cmd.pad_id);
+      if (pad == nullptr) {
+        return {.reason = NackReason::kUnknownPad, .value = 0.0F};
+      }
+    }
+    if (nav_status() != msgs::NavStatus::kNominal) {
+      return {.reason = NackReason::kNavNotReady, .value = 0.0F};
+    }
+    if (launch) {
+      // A GNSS offset already present on the pad is invisible to the filter (docs/nav.md
+      // section 7.4); a position estimate off every pad is the symptom.
+      double distance = 0.0;
+      if (!on_a_pad(distance)) {
+        return {.reason = NackReason::kNavNotReady, .value = static_cast<float>(distance)};
+      }
+    }
+    if (land_at) {
+      const std::uint8_t reasons =
+          land_at_.check_target(nav.position_m, nav.velocity_mps, mass_kg_, pad->position_m);
+      if (reasons != 0) {
+        return {.reason = NackReason::kTargetUnreachable, .value = static_cast<float>(reasons)};
+      }
+    }
+  }
+  const NackReason reason = modes_.execute(cmd, met_s, events_);
+  if (reason == NackReason::kNone && launch) {
+    target_pad_id_ = 0;
+  }
+  if (reason == NackReason::kNone && land_at && pad != nullptr) {
+    target_pad_id_ = cmd.pad_id;
+    land_cmd_ = guidance::LandAtCommand{};
+    const Vec3 hover_accel = body_z_in_world(nav.attitude) * (thrust_est_n_ / mass_kg_);
+    land_at_.begin(cmd.pad_id, pad->position_m, nav.position_m, mass_kg_, met_s, hover_accel);
+  }
+  return {.reason = reason, .value = 0.0F};
 }
 
 void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexcept {
@@ -86,13 +255,11 @@ void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexce
   // one at a time so a long burst can never overflow the queue.
   for (auto due = sequence_.next_due(met_us); due.has_value(); due = sequence_.next_due(met_us)) {
     if (commands_.queued() == CommandHandler::kQueueCapacity) {
-      commands_.process([&](const msgs::Command& c) { return modes_.execute(c, met_s, events_); },
-                        events_);
+      commands_.process([&](const msgs::Command& c) { return execute_command(c, met_s); }, events_);
     }
     commands_.enqueue(*due, msgs::CommandSource::kSequence, events_);
   }
-  commands_.process([&](const msgs::Command& c) { return modes_.execute(c, met_s, events_); },
-                    events_);
+  commands_.process([&](const msgs::Command& c) { return execute_command(c, met_s); }, events_);
 }
 
 msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
@@ -145,8 +312,9 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   FaultInputs fi;
   fi.dt_s = dt;
   fi.airborne = FlightModeMachine::is_airborne(modes_.mode());
-  fi.climbing_or_hovering =
-      modes_.mode() == FlightMode::kAscent || modes_.mode() == FlightMode::kHover;
+  const FlightMode now_mode = modes_.mode();
+  fi.propellant_check = now_mode == FlightMode::kAscent || now_mode == FlightMode::kHover ||
+                        is_land_at_mode(now_mode);
   fi.imu_ok = frame.imu_valid && is_finite(Vec3::from(frame.imu_specific_force_mps2)) &&
               is_finite(Vec3::from(frame.imu_angular_rate_radps));
   fi.new_gnss_fix = new_fix;
@@ -158,11 +326,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   fi.expected_throttle = expected_throttle_;
   fi.measured_throttle = measured_throttle;
   fi.propellant_kg = mass_kg_ - vehicle_.dry_mass_kg;
-  const double hover_flow_kgps = mass_kg_ / vehicle_.isp_s;  // m g / (Isp g0) with g = g0
-  fi.propellant_needed_kg =
-      vehicle_.propellant_reserve_kg +
-      (hover_flow_kgps *
-       ((std::max(height, 0.0) / config_.guidance.descent_speed_mps) + kDescentMarginS));
+  fi.propellant_needed_kg = propellant_needed_kg(now_mode, met_s, height, vz);
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
   faults_.update(fi, events_);
 
@@ -202,6 +366,11 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   mc.touchdown = touchdown;
   mc.abort_fault = faults_.abort_required() || crashed_;
   mc.propellant_low = faults_.active(msgs::FaultCode::kPropellantLow);
+  const msgs::NavStatus nav_st = nav_status();
+  mc.nav_invalid = nav_st == msgs::NavStatus::kInvalid;
+  mc.nav_degraded = nav_st == msgs::NavStatus::kDegraded;
+  mc.divert_abandon = land_cmd_.abandon != guidance::AbandonReason::kNone;
+  mc.at_gate = land_cmd_.at_gate;
   modes_.update(mc, events_);
 
   const bool entered = modes_.transition_count() != seen_transitions_;
@@ -220,6 +389,15 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     if (mode == FlightMode::kDescent && mc.propellant_low) {
       events_.info(msgs::InfoCode::kPropellantDescent, msgs::Severity::kWarning,
                    static_cast<float>(fi.propellant_kg));
+    } else if (mode == FlightMode::kDescent && before == FlightMode::kDivert) {
+      const guidance::AbandonReason why =
+          mc.nav_degraded ? guidance::AbandonReason::kNavDegraded : land_cmd_.abandon;
+      events_.info(msgs::InfoCode::kDivertAbandoned, msgs::Severity::kWarning,
+                   static_cast<float>(why));
+    }
+    if (!is_land_at_mode(mode) && land_at_.active()) {
+      land_at_.cancel();  // the plan is dropped; target_pad_id stays until the next LAUNCH
+      land_cmd_ = guidance::LandAtCommand{};
     }
     if (mode == FlightMode::kAscent) {
       vertical_.reset();
@@ -231,6 +409,11 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // 5. Guidance.
   guidance_out_ = guidance_.update(mode, entered, met_s - modes_.mode_entry_met_s(),
                                    modes_.target_altitude_m(), height, vz, nav.position_m, dt);
+  if (is_land_at_mode(mode)) {
+    land_cmd_ =
+        land_at_.update(mode == FlightMode::kTerminalDescent, met_s, nav.position_m,
+                        nav.velocity_mps, mass_kg_, height, body_z_in_world(nav.attitude), dt);
+  }
 
   // 6. Control.
   control(dt);
@@ -280,6 +463,21 @@ void FlightComputer::control(double dt) noexcept {
     return;
   }
   const NavState& nav = estimator_->state();
+  if (is_land_at_mode(output_.mode)) {
+    // LAND_AT guidance: the tracker gives throttle and thrust direction together.
+    output_.engine_on = guidance_out_.engine_on;
+    output_.throttle = land_cmd_.throttle;
+    if (nav.imu_outage_cycles > 0) {
+      output_.gimbal_angle_cmd_rad = {0.0, 0.0};  // short dropout: as below
+      attitude_.reset();
+      return;
+    }
+    const AttitudeOutput a =
+        attitude_.update(land_cmd_.thrust_dir_world, nav.attitude, nav.body_rate_radps,
+                         thrust_est_n_, vehicle_.inertia_at(mass_kg_), dt, land_cmd_.max_tilt_rad);
+    output_.gimbal_angle_cmd_rad = a.gimbal_rad;
+    return;
+  }
   // Vertical channel: always flown. While the IMU is out the height and sink rate come from
   // the altimeter and GNSS (with the thrust model as the estimator's prediction input).
   const double cos_tilt = std::max(body_z_in_world(nav.attitude).z, 0.5);
@@ -356,15 +554,42 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
   // Stage-2 navigation and guidance fields (docs/icd.md section 7). The stage-1 estimator has
   // no covariance, bias states or measurement gating, so the sigmas, biases and counts stay at
   // their "not provided" value of zero and no plan exists (guidance_status NONE, pad 0).
-  if (modes_.mode() == FlightMode::kBoot) {
-    t.nav_status = msgs::NavStatus::kUninitialized;
-  } else {
-    t.nav_status = imu_degraded_ ? msgs::NavStatus::kDegraded : msgs::NavStatus::kNominal;
+  t.nav_status = nav_status();
+  t.target_pad_id = target_pad_id_;
+  t.guidance_status = land_at_.status();
+  t.guidance_plan_id = land_at_.plan_id();
+  // 0 while there is no plan (status NONE, docs/icd.md section 7).
+  t.time_to_go_s = t.guidance_status != msgs::GuidanceStatus::kNone
+                       ? static_cast<float>(land_at_.time_to_go_s())
+                       : 0.0F;
+  Vec3 touchdown;
+  t.predicted_touchdown_valid = land_at_.predicted_touchdown(touchdown);
+  if (t.predicted_touchdown_valid) {
+    t.predicted_touchdown_m = {static_cast<float>(touchdown.x), static_cast<float>(touchdown.y)};
   }
-  t.target_pad_id = 0;
-  t.guidance_status = msgs::GuidanceStatus::kNone;
-  t.predicted_touchdown_valid = false;
   return t;
+}
+
+bool FlightComputer::guidance_plan(msgs::GuidancePlan& out) const noexcept {
+  guidance::PlanPoints points;
+  if (!land_at_.plan_points(points)) {
+    return false;
+  }
+  out = msgs::GuidancePlan{};
+  out.plan_id = land_at_.plan_id();
+  out.target_pad_id = target_pad_id_;
+  out.status = land_at_.divert().active_plan().converged ? msgs::GuidanceStatus::kSolved
+                                                         : msgs::GuidanceStatus::kSuboptimal;
+  out.plan_met_us = static_cast<std::uint64_t>(std::llround(land_at_.plan_t0_s() * 1e6));
+  out.point_count = static_cast<std::uint8_t>(points.count);
+  for (std::size_t i = 0; i < points.count; ++i) {
+    const Vec3& p = element(points.base_position_m, i);
+    element(out.time_s, i) = static_cast<float>(element(points.time_s, i));
+    element(out.position_e_m, i) = static_cast<float>(p.x);
+    element(out.position_n_m, i) = static_cast<float>(p.y);
+    element(out.position_u_m, i) = static_cast<float>(p.z);
+  }
+  return true;
 }
 
 }  // namespace hoverslam

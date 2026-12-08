@@ -25,7 +25,7 @@ class FaultMonitorTest : public ::testing::Test {
   static FaultInputs nominal() {
     FaultInputs in;
     in.airborne = true;
-    in.climbing_or_hovering = true;
+    in.propellant_check = true;
     in.new_gnss_fix = true;
     in.height_m = 20.0;
     in.engine_on_cmd = true;
@@ -169,7 +169,7 @@ TEST_F(FaultMonitorTest, PropellantLowLatches) {
   run(in, 1);
   EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
   EXPECT_FALSE(monitor.abort_required());
-  in.climbing_or_hovering = false;
+  in.propellant_check = false;
   run(in, 10000);
   EXPECT_TRUE(monitor.active(FaultCode::kPropellantLow));
 }
@@ -205,6 +205,20 @@ TEST(CycleStats, TracksLastMaxMeanOverrunsAndPercentiles) {
   EXPECT_EQ(CycleStats::to_us(1), 1U);
   EXPECT_EQ(CycleStats::to_us(0), 0U);
   EXPECT_EQ(CycleStats::to_us(1500), 2U);
+}
+
+TEST(CycleStats, RemembersWhatTheSlowestCycleWasDoing) {
+  CycleStats s(10'000'000);
+  const auto divert = static_cast<std::uint8_t>(msgs::FlightMode::kDivert);
+  const auto hover = static_cast<std::uint8_t>(msgs::FlightMode::kHover);
+  s.record(800'000, 1'000'000, hover, 0);
+  s.record(3'400'000, 16'020'000, divert, 12);  // a first-plan cycle
+  s.record(900'000, 17'000'000, divert, 4);
+  s.record(3'400'000, 18'000'000, divert, 4);  // as slow: the first one is kept
+  EXPECT_EQ(s.max_ns(), 3'400'000U);
+  EXPECT_EQ(s.max_met_us(), 16'020'000U);
+  EXPECT_EQ(s.max_mode(), divert);
+  EXPECT_EQ(s.max_planner_units(), 12);
 }
 
 }  // namespace

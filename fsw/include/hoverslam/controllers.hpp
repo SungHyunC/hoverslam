@@ -84,6 +84,10 @@ class AttitudeController {
   [[nodiscard]] AttitudeOutput update(const Vec3& thrust_dir_world, const Quat& attitude,
                                       const Vec3& body_rate, double thrust_n, const Vec3& inertia,
                                       double dt) noexcept;
+  /// As above with a tilt limit other than max_tilt_cmd_rad (the LAND_AT tracker's).
+  [[nodiscard]] AttitudeOutput update(const Vec3& thrust_dir_world, const Quat& attitude,
+                                      const Vec3& body_rate, double thrust_n, const Vec3& inertia,
+                                      double dt, double max_tilt_rad) noexcept;
 
  private:
   AttitudeConfig config_;

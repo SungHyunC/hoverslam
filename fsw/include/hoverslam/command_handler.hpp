@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "hoverslam/event_queue.hpp"
 #include "hoverslam/msgs/messages.hpp"
@@ -23,6 +24,13 @@ inline constexpr float kMaxTargetAltitudeM = 50.0F;
 inline constexpr float kMinHoverDurationS = 0.0F;
 inline constexpr float kMaxHoverDurationS = 60.0F;
 
+/// Result of executing a command: the nack reason (kNone: accepted) and the event value
+/// (docs/icd.md section 7.1; for example the active-fault mask of FAULT_ACTIVE).
+struct CommandOutcome {
+  msgs::NackReason reason = msgs::NackReason::kNone;
+  float value = 0.0F;
+};
+
 class CommandHandler {
  public:
   static constexpr std::size_t kQueueCapacity = 8;
@@ -32,7 +40,8 @@ class CommandHandler {
   bool enqueue(const msgs::Command& cmd, msgs::CommandSource source, EventQueue& events) noexcept;
 
   /// Processes every queued command in arrival order. `execute(cmd)` applies a fresh,
-  /// argument-valid command and returns kNone (accepted) or the nack reason.
+  /// argument-valid command and returns kNone (accepted) or the nack reason, either as a
+  /// msgs::NackReason or as a CommandOutcome carrying an event value too.
   template <typename Execute>
   void process(const Execute& execute, EventQueue& events) noexcept {
     while (count_ > 0) {
@@ -41,7 +50,8 @@ class CommandHandler {
       const msgs::Command& cmd = item.cmd;
       if (state.any && cmd.cmd_seq == state.last_seq) {
         // Retransmission: re-emit the original outcome without executing again.
-        events.command_result(cmd.cmd_seq, state.last_opcode, item.source, state.last_reason);
+        events.command_result(cmd.cmd_seq, state.last_opcode, item.source, state.last_reason,
+                              state.last_value);
         continue;
       }
       if (state.any && cmd.cmd_seq < state.last_seq) {
@@ -49,15 +59,20 @@ class CommandHandler {
                               msgs::NackReason::kStaleSequence);
         continue;
       }
-      msgs::NackReason reason = validate_arguments(cmd);
-      if (reason == msgs::NackReason::kNone) {
-        reason = execute(cmd);
+      CommandOutcome outcome{.reason = validate_arguments(cmd), .value = 0.0F};
+      if (outcome.reason == msgs::NackReason::kNone) {
+        if constexpr (std::is_same_v<decltype(execute(cmd)), CommandOutcome>) {
+          outcome = execute(cmd);
+        } else {
+          outcome.reason = execute(cmd);
+        }
       }
       state.any = true;
       state.last_seq = cmd.cmd_seq;
       state.last_opcode = cmd.opcode;
-      state.last_reason = reason;
-      events.command_result(cmd.cmd_seq, cmd.opcode, item.source, reason);
+      state.last_reason = outcome.reason;
+      state.last_value = outcome.value;
+      events.command_result(cmd.cmd_seq, cmd.opcode, item.source, outcome.reason, outcome.value);
     }
   }
 
@@ -75,6 +90,7 @@ class CommandHandler {
     std::uint32_t last_seq = 0;
     msgs::CommandOpcode last_opcode = msgs::CommandOpcode::kNoop;
     msgs::NackReason last_reason = msgs::NackReason::kNone;
+    float last_value = 0.0F;
   };
 
   [[nodiscard]] Pending pop() noexcept;

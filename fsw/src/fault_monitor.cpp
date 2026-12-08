@@ -17,10 +17,8 @@ using msgs::Severity;
 /// Clear time for faults whose condition is instantaneous.
 constexpr double kDefaultClearS = 0.5;
 
-/// Bit of `code` in TelemetryState.active_faults (value - 1); 0 for NONE.
 [[nodiscard]] constexpr std::uint32_t bit(FaultCode code) noexcept {
-  const auto value = static_cast<std::uint32_t>(code);
-  return value == 0U || value > 32U ? 0U : 1U << (value - 1U);
+  return fault_bit(code);
 }
 
 }  // namespace
@@ -30,13 +28,6 @@ FaultMonitor::FaultMonitor(const FaultConfig& config, double settle_time_s) noex
 
 bool FaultMonitor::active(FaultCode code) const noexcept {
   return (mask_ & bit(code)) != 0U;
-}
-
-bool FaultMonitor::abort_required() const noexcept {
-  constexpr std::uint32_t kAbortMask = bit(FaultCode::kImuInvalid) | bit(FaultCode::kGnssLost) |
-                                       bit(FaultCode::kEnginePressure) |
-                                       bit(FaultCode::kAttitudeLimit);
-  return (mask_ & kAbortMask) != 0U;
 }
 
 void FaultMonitor::set(FaultCode code, bool active, float value, EventQueue& events) noexcept {
@@ -106,7 +97,7 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
            Severity::kCritical, static_cast<float>(in.tilt_rad), events);
   evaluate(FaultCode::kLoopOverrun, in.overrun, 0.0, 1.0, dt, Severity::kWarning, 0.0F, events);
   evaluate(FaultCode::kPropellantLow,
-           in.climbing_or_hovering && in.propellant_kg < in.propellant_needed_kg, 0.0, 1.0e9, dt,
+           in.propellant_check && in.propellant_kg < in.propellant_needed_kg, 0.0, 1.0e9, dt,
            Severity::kWarning, static_cast<float>(in.propellant_kg), events);
 }
 

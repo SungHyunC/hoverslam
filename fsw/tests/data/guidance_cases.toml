@@ -1,0 +1,180 @@
+# Powered-descent guidance test cases, shared by the offline reference
+# (tools/guidance-ref, Clarabel) and the fsw tests (test_guidance_pdg.cpp).
+#
+# Positions are CoM positions in the world ENU frame with the origin at the launch pad
+# centre (docs/icd.md); the CoM is 3 m above the landing-gear base when upright, so a target
+# z of 11 m is a gate 8 m above a pad at ground level. Thrust bounds, Isp, dry mass and the
+# propellant reserve come from config/vehicle.toml. After the edit, regenerate the reference:
+#
+#   cargo run --release -p guidance-ref
+
+[problem]
+intervals = 20          # must equal kPdgIntervals in fsw/include/hoverslam/guidance/pdg.hpp
+fine_intervals = 100    # reference only: estimates the continuous-time optimum
+max_tilt_deg = 12.0     # thrust-vector tilt limit of the plan (fsw tracks up to more)
+glide_slope_deg = 10.0  # minimum elevation of the vehicle seen from the target
+max_lateral_jerk_mps3 = 2.0  # rate limit of the horizontal thrust acceleration
+
+# --- Feasible: the onboard solution must match the reference optimum -------------------
+
+[[case]]
+name = "divert_50m_from_hover"
+description = "Stage-2 nominal: hover at 20 m base height, divert 50 m east to the gate"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "divert_50m_diagonal"
+description = "Same distance along a diagonal (exercises both horizontal axes)"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [-35.0, 35.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "divert_drifting_in_wind"
+description = "Off the hover point and drifting, as after a gust"
+position_m = [2.0, -1.5, 22.5]
+velocity_mps = [0.6, -0.4, 0.2]
+mass_kg = 1080.0
+target_position_m = [40.0, 30.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "replan_mid_divert"
+description = "A re-plan halfway through a divert, moving toward the target"
+position_m = [24.0, 0.0, 19.0]
+velocity_mps = [5.5, 0.0, -1.2]
+mass_kg = 1080.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "short_hop"
+description = "A 10 m repositioning"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [10.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "long_divert_120m"
+description = "A long divert from higher up"
+position_m = [0.0, 0.0, 43.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1150.0
+target_position_m = [120.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "descending_fast"
+description = "Coming down at 4 m/s from 40 m, divert to the gate"
+position_m = [10.0, 5.0, 43.0]
+velocity_mps = [0.0, 0.0, -4.0]
+mass_kg = 1150.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "to_the_ground"
+description = "Straight to the pad surface at rest (no terminal gate)"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [20.0, 0.0, 3.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "gate_with_sink_rate"
+description = "Target velocity 1 m/s down at the gate, for a continuous terminal descent"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, -1.0]
+expect = "feasible"
+
+[[case]]
+name = "light_vehicle"
+description = "Little propellant left, still enough above the reserve"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 900.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+[[case]]
+name = "heavy_vehicle"
+description = "Full tank (thrust-to-weight 1.7)"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1200.0
+target_position_m = [-30.0, -20.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "feasible"
+
+# --- Infeasible: guidance must detect and report these -----------------------------------
+
+[[case]]
+name = "too_far"
+description = "Target 2 km away: beyond the propellant"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 1100.0
+target_position_m = [2000.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "infeasible"
+
+[[case]]
+name = "too_little_propellant"
+description = "15 kg above the reserve cannot fly a 50 m divert"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 855.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "infeasible"
+
+[[case]]
+name = "below_reserve"
+description = "Already below the propellant reserve"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 830.0
+target_position_m = [10.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "infeasible"
+
+[[case]]
+name = "below_glide_slope_light"
+description = "Below the glide-slope cone with 60 kg above the reserve: climbing into the cone costs more"
+position_m = [0.0, 0.0, 6.0]
+velocity_mps = [0.0, 0.0, 0.0]
+mass_kg = 900.0
+target_position_m = [50.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "infeasible"
+
+[[case]]
+name = "falling_too_fast"
+description = "Falling at 35 m/s at 23 m: cannot stop above the gate"
+position_m = [0.0, 0.0, 23.0]
+velocity_mps = [0.0, 0.0, -35.0]
+mass_kg = 1100.0
+target_position_m = [10.0, 0.0, 11.0]
+target_velocity_mps = [0.0, 0.0, 0.0]
+expect = "infeasible"

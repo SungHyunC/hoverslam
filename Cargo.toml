@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "crates/hs-nav", "tools/msggen", "tools/nav-replay", "sim", "ground"]
+members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "crates/hs-nav", "tools/msggen", "tools/nav-replay", "tools/guidance-ref", "sim", "ground"]
 
 [workspace.package]
 version = "0.1.0"

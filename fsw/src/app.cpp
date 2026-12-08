@@ -80,10 +80,15 @@ void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode cod
       << s.mean_us() << " us, p50 <= " << s.percentile_us(0.5)
       << " us, p99 <= " << s.percentile_us(0.99) << " us, p99.9 <= " << s.percentile_us(0.999)
       << " us, max " << CycleStats::to_us(s.max_ns()) << " us, overruns " << s.overruns() << '\n'
+      << "  slowest cycle: MET " << std::setprecision(2)
+      << (static_cast<double>(s.max_met_us()) * 1e-6) << " s, mode "
+      << msgs::to_string(static_cast<msgs::FlightMode>(s.max_mode())) << ", planner units "
+      << s.max_planner_units() << '\n'
       << "  telemetry " << c.telemetry_sent << ", events " << c.events_sent << ", commands "
-      << c.commands << ", decode errors " << c.decode_errors << ", duplicate frames "
-      << c.duplicate_frames << ", stale " << c.stale_frames << ", gaps " << c.lockstep_gaps
-      << ", events dropped " << fc.events().dropped() << '\n';
+      << c.commands << ", unknown opcodes " << c.unknown_opcodes << ", plans " << c.plans_sent
+      << ", decode errors " << c.decode_errors << ", duplicate frames " << c.duplicate_frames
+      << ", stale " << c.stale_frames << ", gaps " << c.lockstep_gaps << ", events dropped "
+      << fc.events().dropped() << '\n';
 }
 
 }  // namespace
@@ -171,6 +176,10 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: " << *error << '\n';
     return ExitCode::kUsage;
   }
+  if (auto error = check_fsw_against_vehicle(config, vehicle); error.has_value()) {
+    err << "hs-fsw: " << opt.config_path << ": " << *error << '\n';
+    return ExitCode::kUsage;
+  }
   if (opt.handshake_timeout_s.has_value()) {
     config.executive.handshake_timeout_s = *opt.handshake_timeout_s;
   }
@@ -201,7 +210,7 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
   }
   CascadedEstimator estimator(vehicle, config.estimator);
   // Large fixed-size state lives on the heap, allocated once at init.
-  const auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence);
+  const auto fc = std::make_unique<FlightComputer>(vehicle, config, estimator, sequence, site);
   const SteadyClock clock;
   const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
   out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;

@@ -336,9 +336,61 @@ void read_fsw(Section& root, FswConfig& c) {
   f.number("altimeter_persist_s", c.faults.altimeter_persist_s, 0.0);
   f.integer("imu_persist_cycles", c.faults.imu_persist_cycles, 1, 100);
   f.finish();
+
+  Section dv = root.sub("divert");
+  dv.number("gate_height_m", c.divert.gate_height_m, 1.0, 50.0);
+  dv.number("gate_radius_m", c.divert.gate_radius_m, 0.01);
+  dv.number("gate_speed_mps", c.divert.gate_speed_mps, 0.01);
+  dv.number("gate_timeout_s", c.divert.gate_timeout_s, 0.0);
+  dv.number("plan_throttle_min", c.divert.plan_throttle_min, 0.0, 1.0);
+  dv.number("plan_throttle_max", c.divert.plan_throttle_max, 0.0, 1.0);
+  dv.number("plan_max_tilt_rad", c.divert.plan_max_tilt_rad, 0.01, 0.5);
+  dv.number("glide_slope_rad", c.divert.glide_slope_rad, 0.0, 1.5);
+  dv.number("max_lateral_jerk_mps3", c.divert.max_lateral_jerk_mps3, 0.01);
+  dv.number("thrust_lead_s", c.divert.thrust_lead_s, 0.0, 5.0);
+  dv.number("tracker_max_tilt_rad", c.divert.tracker_max_tilt_rad, 0.01, 0.5);
+  dv.integer("units_per_cycle", c.divert.units_per_cycle, 1, 1000);
+  dv.integer("first_plan_units_per_cycle", c.divert.first_plan_units_per_cycle, 1, 1000);
+  dv.number("replan_period_s", c.divert.replan_period_s, 0.1);
+  dv.number("launch_pad_margin_m", c.divert.launch_pad_margin_m, 0.0);
+  dv.finish();
+}
+
+/// Cross-checks of [divert] against the rest of fsw.toml.
+std::optional<std::string> check_divert(const FswConfig& c) {
+  const DivertSettings& d = c.divert;
+  if (d.plan_throttle_min >= d.plan_throttle_max) {
+    return "divert.plan_throttle_min must be below divert.plan_throttle_max";
+  }
+  if (d.plan_max_tilt_rad >= d.tracker_max_tilt_rad) {
+    return "divert.plan_max_tilt_rad must be below divert.tracker_max_tilt_rad (the tracker "
+           "needs tilt margin above the plan)";
+  }
+  if (d.tracker_max_tilt_rad >= c.faults.max_tilt_rad) {
+    return "divert.tracker_max_tilt_rad must be below faults.max_tilt_rad (ATTITUDE_LIMIT)";
+  }
+  const double half_budget_us = 0.5 * c.executive.cycle_budget_s * 1e6;
+  const int max_units = static_cast<int>(half_budget_us / kPlannerUnitBoundUs);
+  if (d.units_per_cycle > max_units || d.first_plan_units_per_cycle > max_units) {
+    return "divert.units_per_cycle and divert.first_plan_units_per_cycle must be at most " +
+           std::to_string(max_units) + " (half the cycle budget at " +
+           std::to_string(static_cast<int>(kPlannerUnitBoundUs)) + " us per unit)";
+  }
+  return std::nullopt;
 }
 
 }  // namespace
+
+std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
+                                                     const VehicleConfig& vehicle) {
+  if (fsw.divert.plan_throttle_min < vehicle.throttle_min ||
+      fsw.divert.plan_throttle_max > vehicle.throttle_max) {
+    return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
+           "throttle range [" +
+           std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) + "]";
+  }
+  return std::nullopt;
+}
 
 Vec3 VehicleConfig::inertia_at(double mass_kg) const noexcept {
   const double span = propellant_kg;
@@ -603,6 +655,9 @@ std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& o
   Section root(&table, "", error);
   read_fsw(root, c);
   root.finish();
+  if (!error.has_value()) {
+    error = check_divert(c);
+  }
   if (error.has_value()) {
     return prefixed(path, error);
   }

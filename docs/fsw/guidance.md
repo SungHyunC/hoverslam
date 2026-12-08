@@ -105,9 +105,10 @@ The objective is dt Σ σ_k plus the slack penalties (50 per metre, 50 per m/s, 
 metre of glide slope or ceiling, 10⁴ per unit of log mass). With the slacks the problem is
 always strictly feasible, which the interior-point method relies on. The penalties are
 meant to exceed the multipliers of the hard constraints, but that is not guaranteed for
-every problem, so the slacks are not exactly zero at a feasible optimum: across the
-reference cases and the closed-loop flights the terminal-position slack of feasible plans
-is 1e-5 to 2.7e-2 m, inside the 0.05 m tolerance below. A slack above its tolerance is how
+every problem: near the feasibility edge, where the fuel optimum usually sits, the
+glide-slope slack of a problem that Clarabel solves feasibly was measured at 1e-5 to
+2.7e-2 m. The slacks are therefore not exactly zero at a feasible optimum, and the 0.05 m
+tolerances below are what separate feasible from infeasible. A slack above its tolerance is how
 infeasibility is detected and classified:
 
 | Reason bit | Meaning | Detected by |
@@ -222,10 +223,15 @@ can be predicted.
 
 **Room for the navigation filter.** The config check (`check_fsw_against_vehicle`) requires
 `first_plan_units_per_cycle` × 400 µs ≤ half the cycle budget, so at most 12 units at a
-stated unit time of 400 µs (above the worst fastest-of-three unit measured here, 0.29 ms):
-the planner takes at most 4.8 ms of the 10 ms cycle, and the other half is left for the
+stated unit time of 400 µs: the planner is meant to take at most 4.8 ms of the 10 ms cycle, and the other half is left for the
 stage-1 step (about 30 µs) and the stage-2 navigation filter. On a processor with a slower
 unit, the unit count per cycle has to come down and the first-plan latency goes up with it.
+The 400 µs is a design value, not a measured bound: the worst fastest-of-three unit here was
+0.29 ms on a quiet host, while an independent run on the same kind of host under a load
+average of 17–30 measured a 238 µs mean and up to 0.4–0.87 ms per unit. A shared,
+non-real-time host cannot bound it; the flight processor's unit time has to be measured
+there, and `first_plan_units_per_cycle` revisited once the navigation filter's cost is
+known.
 Measured in the SIL flights (below; whole fsw cycle, SensorFrame in to ActuatorCommand out),
 the slowest cycle of each run is reported with its MET, mode and planner units in the exit
 summary (`CycleStats`), so a slow cycle can be told apart: a first-plan cycle (DIVERT,

@@ -364,5 +364,29 @@ class Campaign(unittest.TestCase):
             )
 
 
+class ProcessGroupExit(unittest.TestCase):
+    def test_stop_returns_only_when_the_group_is_gone(self) -> None:
+        # The leader exits at once and leaves a member of its group behind.
+        procs = hs_sil.ProcessGroups()
+        proc = procs.start(["/bin/sh", "-c", "sleep 30 >/dev/null & echo $!"], subprocess.PIPE)
+        assert proc.stdout is not None
+        with proc.stdout:
+            member = int(proc.stdout.readline())
+        proc.wait()
+        self.assertTrue(hs_sil._group_alive(proc.pid))
+        procs.stop(proc)
+        self.assertFalse(hs_sil._group_alive(proc.pid))
+        self.assertFalse(_alive(member))
+
+    def test_wait_reports_a_group_that_outlives_the_deadline(self) -> None:
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            self.assertFalse(hs_sil._wait_group_gone(proc.pid, 0.05))
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertTrue(hs_sil._wait_group_gone(proc.pid, 5.0))
+
+
 if __name__ == "__main__":
     unittest.main()

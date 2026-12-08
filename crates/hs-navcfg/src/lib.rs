@@ -26,6 +26,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const FRAME_PERIOD_US: u64 = 10_000;
 /// Largest fixed lag the readers accept [frames].
 pub const MAX_LAG_FRAMES: u32 = 64;
+/// Largest `fusion.max_gnss_latency_s` and `fusion.gnss_outage_degraded_s`
+/// [s] (docs/nav.md section 9.2), checked before [`seconds_to_us`] converts
+/// them.
+pub const MAX_DURATION_S: f64 = 3600.0;
 
 /// The whole nav file.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -139,7 +143,9 @@ pub struct Recovery {
 }
 
 /// `round(seconds * 1e6)` as an integer number of microseconds (half away
-/// from zero, as docs/nav.md section 9.2 specifies).
+/// from zero, as docs/nav.md section 1 specifies). The conversion saturates
+/// (negative and NaN: 0); [`NavConfig::validate`] bounds the configured
+/// durations to [`MAX_DURATION_S`] first.
 pub fn seconds_to_us(seconds: f64) -> u64 {
     (seconds * 1e6).round() as u64
 }
@@ -238,8 +244,10 @@ impl NavConfig {
             "fusion.lag_frames must be in [1, {MAX_LAG_FRAMES}]"
         );
         ensure!(
-            f.max_gnss_latency_s.is_finite() && f.max_gnss_latency_s >= 0.0,
-            "fusion.max_gnss_latency_s must be finite and >= 0"
+            f.max_gnss_latency_s.is_finite()
+                && (0.0..=MAX_DURATION_S).contains(&f.max_gnss_latency_s),
+            "fusion.max_gnss_latency_s must be in [0, {MAX_DURATION_S}] (is {})",
+            f.max_gnss_latency_s
         );
         let need = seconds_to_us(f.max_gnss_latency_s);
         let have = self.lag_coverage_us(frame_period_us);
@@ -250,6 +258,11 @@ impl NavConfig {
             f.lag_frames
         );
         positive("fusion.gnss_outage_degraded_s", f.gnss_outage_degraded_s)?;
+        ensure!(
+            f.gnss_outage_degraded_s <= MAX_DURATION_S,
+            "fusion.gnss_outage_degraded_s must be at most {MAX_DURATION_S} (is {})",
+            f.gnss_outage_degraded_s
+        );
 
         let g = &self.gating;
         positive("gating.gnss_position_chi2", g.gnss_position_chi2)?;
@@ -354,6 +367,44 @@ mod tests {
             "max_gnss_latency_s = 0.060001 "
         ))
         .is_err());
+    }
+
+    #[test]
+    fn durations_are_at_most_an_hour() {
+        // docs/nav.md section 9.2, checked before seconds_to_us converts them.
+        for (from, to, message) in [
+            (
+                "gnss_outage_degraded_s = 1.0 ",
+                "gnss_outage_degraded_s = 3600.000001 ",
+                "gnss_outage_degraded_s must be at most 3600",
+            ),
+            (
+                "gnss_outage_degraded_s = 1.0 ",
+                "gnss_outage_degraded_s = 1e300 ",
+                "gnss_outage_degraded_s must be at most 3600",
+            ),
+            (
+                "max_gnss_latency_s = 0.06 ",
+                "max_gnss_latency_s = 3600.000001 ",
+                "max_gnss_latency_s must be in [0, 3600]",
+            ),
+            (
+                "max_gnss_latency_s = 0.06 ",
+                "max_gnss_latency_s = 1e300 ",
+                "max_gnss_latency_s must be in [0, 3600]",
+            ),
+        ] {
+            let text = BASE.replace(from, to);
+            assert_ne!(text, BASE, "{from}");
+            let e = err(&text);
+            assert!(e.contains(message), "{to}: {e}");
+        }
+        let hour = NavConfig::parse(&BASE.replace(
+            "gnss_outage_degraded_s = 1.0 ",
+            "gnss_outage_degraded_s = 3600.0 ",
+        ))
+        .unwrap();
+        assert_eq!(seconds_to_us(hour.fusion.gnss_outage_degraded_s), 3_600_000_000);
     }
 
     #[test]

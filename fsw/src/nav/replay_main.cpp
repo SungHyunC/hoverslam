@@ -8,6 +8,14 @@
 #include "hoverslam/exit_code.hpp"
 #include "hoverslam/nav/replay_tool.hpp"
 
+namespace {
+
+/// An unexpected exception is a bug: exit 3 (as replay_ref.py), never 1 (the log was refused)
+/// or 2 (usage), so that the cross-check reports a tool failure (docs/nav.md section 10.3).
+constexpr int kExitUnexpected = 3;
+
+}  // namespace
+
 int main(int argc, char** argv) {
   try {
     const std::span<char*> raw(argv, static_cast<std::size_t>(argc));
@@ -22,5 +30,5 @@ int main(int argc, char** argv) {
   } catch (...) {
     std::cerr << "hs-fsw-nav-replay: fatal: unknown exception\n";
   }
-  return static_cast<int>(hoverslam::ExitCode::kError);
+  return kExitUnexpected;
 }

@@ -80,22 +80,36 @@ average and 26.8 µs at most; the other steps take 12.3 µs and 13.8 µs.
   and the variant pass fails on all 20 (every comparison with C++), first in `p_x` at frames
   373 to 377 on the flights and at frame 282 on the vector.
 
-**Sensor faults in hover** (`fsw/tests/sil_faults.py`, seeds 1 to 3: hs-sim and hs-fsw with
-`hs-fsw-fault-relay` between them, which corrupts the frames fsw receives from 2 s into
-HOVER). Each fault makes the filter `INVALID`; fsw aborts and flies the fallback descent on
-the gated backup (docs/icd.md section 9.1):
+**Sensor faults in hover** (`scripts/sil-faults.sh`, the CI job `sil-faults`: seven cases
+on seeds 1 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames
+fsw receives from 2 s into HOVER, `fsw/tests/sil_faults.py`). A jump, the altimeter offset
+and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
+the gated backup to touchdown (docs/icd.md section 9.1). The slow ramp is caught late, and
+a GNSS outage aborts on `GNSS_LOST` with the filter DEGRADED, so that ABORT flies the
+filter:
 
-| Case | Touchdown vertical / lateral | From the abort start to touchdown | HARD_IMPACT | NAV_INVALID raised / cleared (MET) | NAV_RESET events / resets | Backup rejected |
+| Case | Touchdown vertical / lateral | From the abort start to touchdown | HARD_IMPACT | Abort fault | NAV_INVALID episodes | NAV_RESET events / resets |
 |---|---|---|---|---|---|---|
-| Receiver off by (15, 0, 8) m for 3 s | 0.51 to 0.52 / 0.02 to 0.03 m/s | 0.23 to 0.33 m | none | 15.47 / 18.37 s | 3 / 27 | 30 GNSS fixes |
-| Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | none | 15.47 / 27.07 to 27.17 s (on the ground) | 12 / 114 to 115 | 145 GNSS fixes |
-| Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.03 to 0.16 m | none | 15.23 to 15.24 s / never | 14 to 15 / 140 to 142 | 1428 to 1441 altimeter samples |
+| Receiver off by (15, 0, 8) m for 3 s | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.12 m | none | NAV_INVALID | 1 (cleared 2.9 s later) | 3 / 27 |
+| Receiver off by (15, 0, 8) m for good | 0.52 / 0.01 to 0.03 m/s | 0.03 to 0.15 m | none | NAV_INVALID | 1 (cleared on the ground) | 12 / 114 to 115 |
+| Altimeter reads 8 m long for good | 0.52 to 0.54 / 0.01 to 0.03 m/s | 0.02 to 0.16 m | none | NAV_INVALID | 1 (never cleared) | 14 to 15 / 140 to 142 |
+| Receiver offset ramped to (15, 0, 8) m over 20 s | 0.51 to 0.53 / 0.02 to 0.04 m/s | 0.55 to 0.70 m | none | NAV_INVALID | 3 to 4 | 7 / 43 to 44 |
+| The same ramped over 60 s | 0.52 / 0.20 to 0.25 m/s | 0.92 to 1.15 m | none | NAV_INVALID | 1 to 2 | 1 to 2 / 1 to 2 |
+| No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.02 to 0.15 m | none | GNSS_LOST | 0 | 0 / 0 |
+| No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.07 m/s | 0.02 to 0.12 m | none | GNSS_LOST | 0 | 0 / 0 |
 
-All 9 flights end LANDED within the touchdown limits. After the 3 s jump the filter is
-confirmed again 2.9 s after it became `INVALID`, and the descent finishes on it. The
-closed-loop harness flies the same three cases
-(`ClosedLoop.SensorFaultsInHoverAbortOnTheGatedBackup`, seed 42): touchdown 0.52 to
-0.54 m/s, the vehicle ends 0.01 to 0.22 m from where the abort began.
+All 21 flights end LANDED within the touchdown limits, and no fallback descent switches
+back to the filter: after the 3 s jump the filter is valid again 2.9 s after it became
+`INVALID` and is reported so, but the descent stays on the backup. Before the fallback was
+held to touchdown, the descent went back to the filter whenever it recovered: the 3 s jump
+then landed 0.23 to 0.33 m from the abort start, and the 20 s ramp, whose filter is
+confirmed onto the drifting receiver 3 to 4 times, switched the source 6 to 8 times in one
+descent (0.23 to 0.59 m). The hold costs the ramps distance: the backup follows a slow
+drift until its gate catches it, and the vehicle now follows the backup to the ground (0.41
+to 0.90 m after the 60 s ramp without the hold; see Limits of the fallback). The closed-loop
+harness flies the first three cases (`ClosedLoop.SensorFaultsInHoverAbortOnTheGatedBackup`,
+seed 42): touchdown 0.53 to 0.54 m/s, the vehicle ends 0.01 to 0.11 m from where the abort
+began, and no ABORT cycle flies the filter.
 
 The rest of this section comes from the C++ test harness:
 
@@ -114,6 +128,24 @@ maximum altitude error happens at hover capture (ASCENT ends within 0.3 m and 0.
 of the target); after that the vehicle holds within a few centimetres. The vehicle lands
 36.8 s after the start (34.8 s after LAUNCH). Source: `ClosedLoop.*` in `fsw/tests/test_closed_loop.cpp` (each prints a
 one-line summary) and `hs_fsw.sil_smoke`.
+
+Two numbers of these runs got worse when the filter became the flight estimator, and their
+bounds in `test_closed_loop.cpp` were loosened:
+
+* **Height-estimate error** (noisy run, the largest |estimate − truth| of the base height while
+  airborne): 0.023 m, against 0.011 m with the stage-1 estimator; the bound
+  `est_height_err_max_m` went from < 0.03 to < 0.05 m. The largest error comes 0.2 m above
+  the pad, just before the filter fuses its first altimeter sample: below
+  `altimeter.min_range_m` (0.2 m) it has no altimeter, and its height rests on the pad
+  alignment and GNSS. Over seeds 1 to 10 of the wind run it is 0.010 to 0.040 m there
+  (stage 1: 0.010 to 0.016 m); once the altimeter is in range it stays under 0.01 m, and over
+  the whole flight its RMS error is lower than the backup's.
+* **Lateral drift in the wind run** (seed 7): 0.200 m, against 0.145 m; the bound
+  `hover_lateral_max_m` went from < 0.3 to < 0.4 m. Seed 7 is an unlucky seed for the
+  filter rather than a trend: over seeds 1 to 10 the filter drifts 0.06 to 0.23 m (mean
+  0.15 m) and stage 1 0.09 to 0.35 m (mean 0.23 m). At the largest drift most of it is the
+  horizontal estimate error, which GNSS noise sets for both estimators (0.11 of the 0.20 m on
+  seed 7).
 
 **Per-cycle execution time** from the stand-in sim (`hs_fsw.sil_smoke`, 3,883 cycles,
 measured from SensorFrame decode to ActuatorCommand sent, including the `sendto` call):
@@ -285,8 +317,9 @@ are covered by `ModeMachineTest.CommandMatrix`.
 ABORT is a controlled descent: it starts bumplessly from the measured height and vertical
 speed, holds the horizontal position where the abort began, and descends at up to 3 m/s
 (DESCENT: 2 m/s). It slows to 0.5 m/s for the last metre and lands like a normal descent.
-When the estimate it flies on changes during ABORT (the fallback descent of ICD §9.1 starts
-or ends), the profile restarts the same way from the new estimate.
+When the fallback descent of ICD §9.1 starts in an ABORT already flying the filter, the
+profile restarts the same way from the backup's estimate. The fallback lasts until
+touchdown, so this happens at most once per ABORT.
 
 INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum, defined in
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
@@ -457,12 +490,15 @@ and about twice that when it fuses a GNSS fix (Measured results).
   applied on each new fix, corrected for the antenna lever arm (including ω × r). The
   altimeter is tilt-compensated (`range · cos θ` minus the mount lever arm) and ignored
   beyond 37° of tilt or when flagged invalid.
-* **Innovation gates** (stage 2): while the IMU sample is usable, each GNSS position fix is
+* **Innovation gates** (stage 2): unless `IMU_INVALID` is active, each GNSS position fix is
   tested against the backup's own variances, `d² = Σ ν² / (P + R)` over the three axes, and
   not used above `estimator.gnss_gate_chi2` = 50; each altimeter sample is not used above
   `estimator.altimeter_gate_chi2` = 100 (1 degree of freedom). GNSS velocity is not gated.
-  Without the IMU the gates are off: there is nothing to coast on, and the IMU-loss descent
-  takes GNSS and the altimeter as stage 1 did. The thresholds are loose for nominal flight:
+  The gates stay on through an IMU dropout shorter than the `IMU_INVALID` persistence, which
+  the backup coasts through on the actuator model
+  (`ClosedLoop.ABadFixInAShortImuDropoutIsGatedByTheBackup`). Once `IMU_INVALID` is active
+  they are off: there is nothing to coast on, and the IMU-loss descent takes GNSS and the
+  altimeter as stage 1 did. The thresholds are loose for nominal flight:
   over the 10 SIL seeds the gates reject nothing (GNSS d² at most 21.3 over 392 fixes per
   flight, altimeter d² at most 16.2 over about 3,920 samples), and in the fault flights the
   (15, 0, 8) m receiver jump reaches d² ≈ 1,100 and the 8 m altimeter offset d² ≈ 155,000.
@@ -479,6 +515,9 @@ Each cycle (`FlightComputer::step`, `NavEstimator::select`):
 * the filter, when its status is NOMINAL or DEGRADED;
 * the backup, when it is not: on the pad before alignment, and while `INVALID` (the
   fallback descent of ICD §9.1, after the `NAV_INVALID` abort);
+* the backup for the rest of an ABORT that has flown on it: the fallback descent lasts until
+  touchdown even if the filter recovers. A filter that keeps recovering onto a drifting
+  receiver would otherwise switch the source back and forth (Measured results);
 * the backup when the IMU is lost in flight (`IMU_INVALID`): the fallback descent without
   the IMU, whatever the filter says;
 * the backup in the touchdown zone of a descent that is flying on it: below 1 m base height
@@ -487,7 +526,8 @@ Each cycle (`FlightComputer::step`, `NavEstimator::select`):
   its reset confirmed there; switching to it would put the vehicle on the ground while the
   estimate is metres above it, with the engine running.
 
-A change of source in ABORT restarts the ABORT profile from the new estimate (Flight modes).
+When the fallback starts in an ABORT already flying the filter, the ABORT profile restarts
+from the backup's estimate (Flight modes); with the hold, at most once per ABORT.
 `TelemetryState` carries the source's position, velocity, attitude and rate, and the filter's
 status, sigmas, biases and counters (ICD §7, §9.1).
 
@@ -502,11 +542,17 @@ status, sigmas, biases and counters (ICD §7, §9.1).
   vertical σ) and the IMU; touchdown at 0.52 to 0.54 m/s in SIL. The filter stays INVALID
   to the ground, because the altimeter refuses every GNSS reset (nav.md §7.4).
 * An offset small enough to pass the backup's gate pulls the backup: about 3.6 m
-  horizontally or 7 m vertically with the variances of a hover. A receiver that drifts
-  slowly is not caught either.
+  horizontally or 7 m vertically with the variances of a hover.
+* A receiver that drifts slowly is not caught either: the backup follows the drift while
+  each fix stays inside its gate. Ramped to (15, 0, 8) m over 20 s, the offset pulls the
+  backup about 1 m before the gate rejects the rest; ramped over 60 s, it is followed to the
+  ground (2.8 m of backup error by touchdown in the test plant). As the fallback lasts until
+  touchdown, the vehicle follows the backup: it lands 0.55 to 0.70 m and 0.92 to 1.15 m from
+  where the abort began in SIL, at up to 0.25 m/s laterally. The filter follows such a drift
+  too, until its gate trips (3 to 4 INVALID episodes with the 20 s ramp).
 * GNSS velocity is not gated, so a velocity fault pulls the backup.
-* An IMU loss together with a GNSS or altimeter fault is not covered: without the IMU the
-  gates are off.
+* An IMU loss together with a GNSS or altimeter fault is not covered: once `IMU_INVALID` is
+  active the gates are off.
 
 ## Control
 

@@ -623,43 +623,51 @@ Events that cause **no** transition, so that every case is decided:
 | `UNINITIALIZED`, `ALIGNING` | `LAUNCH` nacked (`NAV_NOT_READY`) | cannot happen: the filter initializes once, on the pad |
 | `NOMINAL` | normal | normal |
 | `DEGRADED` | `LAUNCH` nacked | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
-| `INVALID` | `LAUNCH` nacked; `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the fallback descent while it lasts |
+| `INVALID` | `LAUNCH` nacked; `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the fallback descent until touchdown |
 
 **The fallback descent** is the ABORT descent flown on fsw's backup
 estimator, the stage-1 cascaded estimator (docs/fsw/README.md), instead of
 the filter. The backup steps on every frame next to the filter and takes
 nothing from it. Attitude control and the horizontal hold stay active: the
 vehicle holds the horizontal position where the fallback began, as estimated
-by the backup.
+by the backup. Once begun, the fallback descent lasts until touchdown.
 
-* While the IMU is valid, the backup integrates it and tests each GNSS
-  position and altimeter sample against its own variances with chi-square
-  gates (fsw's `estimator.gnss_gate_chi2` and `estimator.altimeter_gate_chi2`).
-  The gates run whenever the IMU is valid, in nominal flight too, and are
-  set so that they reject nothing in nominal flight; they keep a GNSS jump
-  or an altimeter offset, the faults that make the filter `INVALID`, out of
-  the fallback.
-* Without the IMU (`IMU_INVALID`), the backup dead-reckons on the actuator
-  model (chamber pressure and gimbal resolver) and corrects the attitude from
-  the GNSS-derived acceleration. Its gates are off: it has no IMU to coast
-  on.
+* The backup integrates the IMU and tests each GNSS position and altimeter
+  sample against its own variances with chi-square gates (fsw's
+  `estimator.gnss_gate_chi2` and `estimator.altimeter_gate_chi2`). The gates
+  run unless `IMU_INVALID` is active: in nominal flight too, and through an
+  IMU dropout shorter than the `IMU_INVALID` persistence, which the backup
+  coasts through on the actuator model. They are set so that they reject
+  nothing in nominal flight, and they keep a GNSS jump or an altimeter
+  offset, the faults that make the filter `INVALID`, out of the fallback. A
+  receiver that drifts slowly is not caught: the backup follows the drift
+  while each fix stays inside its gate (docs/fsw/README.md, "Limits of the
+  fallback").
+* With `IMU_INVALID` active, the backup dead-reckons on the actuator model
+  (chamber pressure and gimbal resolver) and corrects the attitude from the
+  GNSS-derived acceleration. Its gates are off: it has no IMU to coast on.
 
 The cases:
 
 * `NAV_INVALID` alone (GNSS divergence, an altimeter fault, IMU fine): the
-  vehicle aborts and flies the fallback descent while `nav_status` stays
-  `INVALID`. No `IMU_DEGRADED` event is sent: that event means the IMU was
-  lost.
+  vehicle aborts and flies the fallback descent to touchdown. No
+  `IMU_DEGRADED` event is sent: that event means the IMU was lost.
 * IMU loss: with the default `recovery.max_imu_hold_frames` = 10, equal to
   fsw's `imu_persist_cycles`, `IMU_INVALID` and `NAV_INVALID` are raised in
   the same cycle. There is one abort and one fallback descent, with one
   `IMU_DEGRADED` event; the two faults are reported separately.
-* Recovery: when `NAV_INVALID` clears (a GNSS reset confirmed, nav.md section
-  7.4) and `IMU_INVALID` is not active, the mode stays `ABORT` and the normal
-  ABORT descent resumes from the filter's estimate, bumplessly, holding the
-  horizontal position where it resumed. If `nav_status` becomes `INVALID`
-  again, the fallback takes over again. `ABORT` is never left before
-  touchdown.
+* Recovery: the filter keeps running in the fallback descent.
+  `NAV_INVALID` clears when it is valid again (a GNSS reset confirmed, nav.md
+  section 7.4), and `NAV_RESET` and `nav_resets` report its resets (section
+  7.1), but the vehicle stays on the backup and in `ABORT` until touchdown.
+  A filter that recovers onto a slowly drifting receiver is confirmed again
+  and again; going back to it each time would switch the source back and
+  forth in one descent.
+* `NAV_INVALID` in an `ABORT` already flying on the filter (an `ABORT`
+  command, `GNSS_LOST`): the fallback descent starts there, and the ABORT
+  profile restarts from the backup's estimate as on entry, bumplessly,
+  holding the horizontal position where the fallback began. So the source
+  changes at most once in an `ABORT`.
 * Touchdown zone: a descent that is on the backup when its base height is
   below 1 m stays on the backup until touchdown, even if `NAV_INVALID` clears.
   Below the altimeter's `min_range_m` (nav.md section 7.4) only GNSS can

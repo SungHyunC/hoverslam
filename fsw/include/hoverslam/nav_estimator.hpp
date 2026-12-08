@@ -38,6 +38,9 @@ class NavEstimator {
   }
   /// Steps the filter and the backup on one SensorFrame (`meta`: its header).
   void update(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta, double dt_s) noexcept;
+  /// Whether IMU_INVALID is active, for the backup's gates (CascadedEstimator::set_imu_lost).
+  /// Call before update().
+  void set_imu_lost(bool lost) noexcept { backup_.set_imu_lost(lost); }
   /// Picks the source of state(): the backup if `backup` is true or the filter is not usable.
   /// Returns true if the source changed.
   bool select(bool backup) noexcept;

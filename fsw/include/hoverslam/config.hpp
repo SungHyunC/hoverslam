@@ -295,7 +295,8 @@ struct NavConfig {
 /// SensorFrame period the nav filter is configured for [us] (docs/nav.md section 9.2).
 inline constexpr std::int64_t kNavFramePeriodUs = 10000;
 
-/// round(seconds * 1e6), halves away from zero (docs/nav.md section 9.2).
+/// round(seconds * 1e6), halves away from zero (docs/nav.md section 1), saturated to the
+/// std::int64_t range (NaN: 0). Section 9.2 bounds the configured durations to 3600 s.
 [[nodiscard]] std::int64_t seconds_to_us(double seconds) noexcept;
 
 /// Loads config/nav.toml strictly and applies the checks of docs/nav.md section 9.2,

@@ -319,6 +319,50 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The sensor-fault cases of fsw/tests/sil_faults.py: hs-fsw-fault-relay between
+  # hs-sim and hs-fsw offsets or drops GNSS fixes or offsets the altimeter in
+  # HOVER, and fsw must abort and land (docs/icd.md section 9.1). Seven cases on
+  # seeds 1-3; fails if a run does not touch down inside hs-sim's limits or fsw
+  # reports HARD_IMPACT. The frames fsw received (the relay's records, which take
+  # the filter through INVALID, resets and recovery) go to the nav cross-check.
+  sil-faults:
+    name: sil-faults (hs-fsw + fault relay + hs-sim, 7 cases, seeds 1-3)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw, the relay and hs-sim, fly every case on seeds 1-3
+        run: scripts/sil-faults.sh --seeds 1-3 --jobs 4 --out out/sil-faults
+      - name: Report in the job summary
+        if: always()
+        run: if [ -f out/sil-faults/report.md ]; then cat out/sil-faults/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-faults-report
+          path: |
+            out/sil-faults/report.md
+            out/sil-faults/results.json
+            out/sil-faults/*/relay.json
+            out/sil-faults/*/sim/summary.json
+            out/sil-faults/*/*.log
+          if-no-files-found: warn
+      - name: Upload the frames fsw received (nav cross-check input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensor-logs-faults
+          path: out/sil-faults/*/*.hssens
+          if-no-files-found: error
+          retention-days: 14
+
   # Every navigation filter implementation on the same recorded sensor streams,
   # compared frame by frame (docs/nav.md sections 8.3 and 10.3): the Python
   # reference, the Rust filter and fsw's C++ filter (hs-fsw-nav-replay, the code
@@ -330,14 +374,16 @@ jobs:
   # the variant of tools/nav/testdata/variant (pass variant), whose off-axis lever
   # arms and distinct values reach the Jacobian terms and config keys the first
   # pass cannot. The Python reference takes about 13 s per precision log, so the
-  # passes and log sets run as six parallel cells; the reference vector, the
+  # passes and log sets run as eight parallel cells; the reference vector, the
   # section 10.1 conformance logs and the end-to-end tests run once, in the hover
-  # cells. The dispersed logs (10 of hover_dispersed.toml and 3 with a 30 s pad
-  # hold) carry sensor biases, which the hover logs do not. nav-crosscheck-summary
-  # merges the cells' summaries.
+  # cells, and the committed synthetic logs of tools/nav/testdata/synthetic
+  # (filter paths the flights miss) with the fault flights' logs. The dispersed
+  # logs (10 of hover_dispersed.toml and 3 with a 30 s pad hold) carry sensor
+  # biases, which the hover logs do not. nav-crosscheck-summary merges the
+  # cells' summaries.
   nav-crosscheck:
     name: nav cross-check (${{ matrix.pass }} pass, ${{ matrix.logs }} logs)
-    needs: [sil-hover, sil-dispersed, sil-precision]
+    needs: [sil-hover, sil-dispersed, sil-precision, sil-faults]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -345,7 +391,7 @@ jobs:
       fail-fast: false
       matrix:
         pass: [default, variant]
-        logs: [hover, dispersed, precision]
+        logs: [hover, dispersed, precision, faults]
         include:
           - logs: hover
             expect: 10
@@ -353,6 +399,10 @@ jobs:
             expect: 13
           - logs: precision
             expect: 18
+          # 21 fault flights (7 cases x seeds 1-3) and 1 synthetic log.
+          - logs: faults
+            expect: 22
+            extra: tools/nav/testdata/synthetic
           - pass: default
             config: ""
           - pass: variant
@@ -393,7 +443,7 @@ jobs:
           scripts/nav-crosscheck.sh --no-build --expect-logs ${{ matrix.expect }} ${{ matrix.checks }} \
             --jobs 4 --out out/nav-crosscheck ${{ matrix.config }} \
             --impl "cpp=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
-            out/nav-logs/${{ matrix.logs }}
+            out/nav-logs/${{ matrix.logs }} ${{ matrix.extra }}
       - name: Label the summary
         if: always()
         run: |
@@ -414,7 +464,7 @@ jobs:
             out/nav-crosscheck/**/*.json
           if-no-files-found: warn
 
-  # One summary and one status for the six cross-check cells.
+  # One summary and one status for the eight cross-check cells.
   nav-crosscheck-summary:
     name: nav cross-check (all passes and logs)
     needs: [nav-crosscheck]
@@ -429,7 +479,7 @@ jobs:
       - name: Merge the summaries
         run: |
           for pass in default variant; do
-            for logs in hover dispersed precision; do
+            for logs in hover dispersed precision faults; do
               f="out/nav-crosscheck-report-$pass-$logs/summary-cell.md"
               if [ -f "$f" ]; then cat "$f"; else echo "## Nav cross-check: $pass pass, $logs logs"; echo; echo "no summary (the cell failed before comparing)"; fi
               echo

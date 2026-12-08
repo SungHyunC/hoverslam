@@ -21,7 +21,11 @@
 namespace hoverslam::nav {
 
 inline constexpr std::size_t kReplayHeaderSize = 64;
-inline constexpr std::size_t kNavRecordSize = 1157;
+/// Section 10.2: tick, met_us, nav_status and fused_met_us (25 bytes), then the state, the upper
+/// triangle of the covariance and the counters.
+inline constexpr std::size_t kNavRecordSize =
+    25 + (8 * kNominalStates) + (8 * kCovarianceEntries) + (4 * kCounters);
+static_assert(kNavRecordSize == 1157, "docs/nav.md section 10.2: the record of format version 1");
 inline constexpr std::uint16_t kSensorLogVersion = 1;
 inline constexpr std::uint16_t kNavOutputVersion = 1;
 /// Nav output `implementation` codes (section 10.2).

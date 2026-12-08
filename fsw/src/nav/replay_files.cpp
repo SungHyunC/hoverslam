@@ -4,6 +4,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string>
@@ -37,10 +39,13 @@ class Put {
  public:
   explicit Put(std::array<std::uint8_t, N>& out) noexcept : out_(&out) {}
 
+  /// Big-endian. Bytes past the end of the array are counted but not written.
   void bytes(std::uint64_t v, std::size_t size) noexcept {
     for (std::size_t i = 0; i < size; ++i) {
-      const std::size_t shift = 8U * (size - 1U - i);
-      element(*out_, at_) = static_cast<std::uint8_t>((v >> shift) & 0xFFU);
+      if (at_ < N) {
+        const std::size_t shift = 8U * (size - 1U - i);
+        element(*out_, at_) = static_cast<std::uint8_t>((v >> shift) & 0xFFU);
+      }
       ++at_;
     }
   }
@@ -180,6 +185,11 @@ std::array<std::uint8_t, kNavRecordSize> encode_record(const Record& r) noexcept
   }
   for (const std::uint32_t c : r.counts) {
     put.u32(c);
+  }
+  if (put.written() != kNavRecordSize) {
+    // The fields above and kNavRecordSize disagree: a bug in this file, never a valid record.
+    std::fputs("encode_record: the record fields do not fill kNavRecordSize bytes\n", stderr);
+    std::abort();
   }
   return b;
 }

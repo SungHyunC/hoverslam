@@ -15,6 +15,7 @@
 #include <toml++/toml.hpp>
 
 #include "hoverslam/linalg.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
 
 namespace hoverslam {
 namespace {
@@ -25,6 +26,16 @@ constexpr double kFrameRateHz = 100.0;  ///< SensorFrame rate (docs/icd.md secti
 constexpr std::size_t kMaxPads = 16;
 constexpr double kMaxPadDistanceM = 1000.0;
 constexpr double kMaxZoneRadiusM = 50.0;
+
+/// A TOML float, or a TOML integer converted to the nearest double, as Python's float() and
+/// Rust's `as f64` read an integer literal in a float key (toml++'s value<double>() refuses one
+/// beyond 2^53). Nothing for another type.
+std::optional<double> number_value(const toml::node& node) {
+  if (const std::optional<std::int64_t> i = node.value_exact<std::int64_t>(); i.has_value()) {
+    return static_cast<double>(*i);
+  }
+  return node.value_exact<double>();
+}
 
 /// One TOML table read strictly: every key must be consumed exactly once and every
 /// consumed key must exist with the right type. The first error wins.
@@ -38,8 +49,8 @@ class Section {
     if (node == nullptr) {
       return;
     }
-    const std::optional<double> value = node->value<double>();
-    if (!value.has_value() || !(node->is_floating_point() || node->is_integer())) {
+    const std::optional<double> value = number_value(*node);
+    if (!value.has_value()) {
       fail(key, "must be a number");
       return;
     }
@@ -93,7 +104,7 @@ class Section {
     std::array<double, 3> values{};
     std::size_t i = 0;
     for (const toml::node& item : *arr) {
-      const std::optional<double> value = item.value<double>();
+      const std::optional<double> value = number_value(item);
       if (!value.has_value() || !std::isfinite(*value) || *value < min) {
         fail(key, "must be an array of 3 finite numbers in range");
         return;
@@ -582,13 +593,30 @@ std::optional<std::string> load_site_config(const std::string& path, SiteConfig&
 }
 
 std::int64_t seconds_to_us(double seconds) noexcept {
-  return static_cast<std::int64_t>(std::round(seconds * 1e6));  // std::round: halves away from 0
+  const double us = std::round(seconds * 1e6);  // std::round: halves away from 0
+  // Saturates where the conversion would be undefined, as Rust's `as` does (NaN: 0). 2^63 is
+  // exact in binary64, and every value in [-2^63, 2^63) converts.
+  constexpr double kTwo63 = 9223372036854775808.0;
+  if (std::isnan(us)) {
+    return 0;
+  }
+  if (us >= kTwo63) {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+  if (us < -kTwo63) {
+    return std::numeric_limits<std::int64_t>::min();
+  }
+  return static_cast<std::int64_t>(us);
 }
 
 namespace {
 
 constexpr double kPi = std::numbers::pi;
-constexpr int kMaxLagFrames = 64;
+/// Largest fusion.lag_frames: the nav filter's epoch buffer holds that many frames.
+constexpr int kMaxLagFrames = static_cast<int>(nav::kMaxLagFrames);
+/// Largest fusion.max_gnss_latency_s and fusion.gnss_outage_degraded_s (docs/nav.md section 9.2),
+/// checked before seconds_to_us converts them.
+constexpr double kMaxDurationS = 3600.0;
 
 /// Strictly positive and finite: the lower bound of Section::number is inclusive.
 constexpr double kTiny = std::numeric_limits<double>::denorm_min();
@@ -616,8 +644,8 @@ void read_nav(Section& root, NavConfig& n) {
   p.finish();
   Section f = root.sub("fusion");
   f.integer("lag_frames", n.fusion.lag_frames, 1, kMaxLagFrames);
-  f.number("max_gnss_latency_s", n.fusion.max_gnss_latency_s, 0.0);
-  f.number("gnss_outage_degraded_s", n.fusion.gnss_outage_degraded_s, kTiny);
+  f.number("max_gnss_latency_s", n.fusion.max_gnss_latency_s, 0.0, kMaxDurationS);
+  f.number("gnss_outage_degraded_s", n.fusion.gnss_outage_degraded_s, kTiny, kMaxDurationS);
   f.finish();
   Section g = root.sub("gating");
   g.number("gnss_position_chi2", n.gating.gnss_position_chi2, kTiny);

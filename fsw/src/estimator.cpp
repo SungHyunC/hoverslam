@@ -176,11 +176,11 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
     axis_z_.predict(accel.z, dt_s, q);
     state_.accel_world_mps2 = accel;
 
-    // The gates run only on an IMU prediction (class comment).
+    // The gates are off only once the IMU is declared lost (class comment).
     if (new_fix) {
-      apply_gnss(frame, imu);
+      apply_gnss(frame, !imu_lost_);
     }
-    apply_altimeter(frame, imu);
+    apply_altimeter(frame, !imu_lost_);
   }
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;

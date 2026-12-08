@@ -399,9 +399,9 @@ TEST_F(EstimatorTest, GatesRejectAJumpedFixAndAnOffsetAltimeterWhileTheImuIsVali
   EXPECT_EQ(est.gate_stats().altimeter_rejected, 0U);
 }
 
-TEST_F(EstimatorTest, GatesAreOffWithoutTheImu) {
-  // Without the IMU there is nothing to coast on: the backup takes GNSS and the altimeter as
-  // they come, as in stage 1.
+TEST_F(EstimatorTest, GatesStayOnThroughADropoutShorterThanThePersistence) {
+  // A jumped fix that arrives while the IMU is out for a few frames, before FDIR declares it
+  // lost, is still judged by the gate and rejected.
   CascadedEstimator est(vehicle, config);
   Synth synth(vehicle);
   Truth t;
@@ -412,6 +412,32 @@ TEST_F(EstimatorTest, GatesAreOffWithoutTheImu) {
   const GateStats before = est.gate_stats();
   const double mass = vehicle.wet_mass_kg();
   est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
+  for (int i = 0; i < 9; ++i) {  // frames 300 to 308; frame 300 brings a new fix
+    msgs::SensorFrame f = synth.frame(t);
+    f.imu_valid = false;
+    f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 8.0}).to_array();
+    est.update(f, kDt);
+  }
+  EXPECT_EQ(est.gate_stats().gnss_tested, before.gnss_tested + 1);
+  EXPECT_EQ(est.gate_stats().gnss_rejected, before.gnss_rejected + 1);
+  EXPECT_EQ(est.gate_stats().altimeter_tested, before.altimeter_tested + 9);
+  EXPECT_LT(norm(est.state().position_m - t.p), 0.05);
+}
+
+TEST_F(EstimatorTest, GatesAreOffOnceTheImuIsLost) {
+  // With IMU_INVALID active there is nothing to coast on: the backup takes GNSS and the
+  // altimeter as they come, as in stage 1.
+  CascadedEstimator est(vehicle, config);
+  Synth synth(vehicle);
+  Truth t;
+  t.p = Vec3{0.0, 0.0, 23.0};
+  for (int i = 0; i < 300; ++i) {
+    est.update(synth.frame(t), kDt);
+  }
+  const GateStats before = est.gate_stats();
+  const double mass = vehicle.wet_mass_kg();
+  est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
+  est.set_imu_lost(true);
   for (int i = 0; i < 100; ++i) {
     msgs::SensorFrame f = synth.frame(t);
     f.imu_valid = false;

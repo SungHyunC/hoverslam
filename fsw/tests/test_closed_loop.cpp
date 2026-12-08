@@ -572,6 +572,44 @@ TEST_F(ClosedLoop, ShortImuDropoutsDoNotAbortTheMission) {
   EXPECT_LT(r.touchdown_vz_mps, 0.65);
 }
 
+// The backup's gates stay on through IMU dropouts shorter than the IMU_INVALID persistence:
+// a receiver fault whose fix arrives during such a dropout is rejected, not taken.
+TEST_F(ClosedLoop, ABadFixInAShortImuDropoutIsGatedByTheBackup) {
+  PlantOptions options;
+  options.noise = true;
+  options.seed = 5;
+  Plant plant(vehicle, options);
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence);
+  // From 2 s into HOVER, every second: the receiver is off by (15, 0, 8) m for the fixes
+  // measured in the first 0.2 s (cycles 0 and 10, carried from cycles 5 and 15), and the IMU
+  // drops out for cycles 11 to 19 (9 samples, below the 10-sample persistence), so the fix of
+  // cycle 10 arrives without an IMU sample.
+  double backup_error_max_m = 0.0;
+  const CycleHook hook = [&backup_error_max_m](Plant& p, const FlightComputer& f) {
+    const std::uint64_t cycle = (p.tick() / 10) % 100;
+    const bool hover = f.mode() == FlightMode::kHover;
+    const bool active = hover && p.time_s() - f.modes().mode_entry_met_s() >= 2.0 && cycle < 20;
+    p.set_gnss_offset(active ? Vec3{15.0, 0.0, 8.0} : Vec3{});
+    p.set_imu_valid(!(active && cycle >= 11));
+    if (hover) {
+      const Vec3 e = f.estimator().backup_state().position_m - p.position();
+      backup_error_max_m = std::max(backup_error_max_m, norm(e));
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("bad fixes in short IMU dropouts", r);
+  const GateStats& gates = fc.estimator().backup_gates();
+  std::printf("  backup rejected %u GNSS fixes; its largest error in HOVER %.3f m\n",
+              gates.gnss_rejected, backup_error_max_m);
+  const std::vector<FlightMode> expected{
+      FlightMode::kIdle,    FlightMode::kArmed,  FlightMode::kAscent, FlightMode::kHover,
+      FlightMode::kDescent, FlightMode::kLanded, FlightMode::kIdle};
+  EXPECT_EQ(r.modes, expected);
+  EXPECT_EQ(count_info(r, msgs::InfoCode::kImuDegraded), 0);
+  EXPECT_GE(gates.gnss_rejected, 14U);    // both bad fixes of each of the 7 to 8 windows
+  EXPECT_LT(backup_error_max_m, 0.5);
+}
+
 /// Applies a sensor fault from `after_s` seconds into HOVER for `duration_s` (`apply` is
 /// called every cycle with whether the fault is active).
 CycleHook fault_in_hover(double after_s, double duration_s,
@@ -597,9 +635,9 @@ struct SensorFaultCase {
 
 // docs/icd.md section 9.1: a sensor fault that makes the filter INVALID aborts into the
 // fallback descent on the backup estimator, whose gates reject the faulty sensor, so the
-// vehicle comes down where the abort began (measured 0.01 to 0.22 m away). When the filter
-// is valid again (the transient jump) the descent continues on it, holding the position
-// where it resumed.
+// vehicle comes down where the abort began. The descent stays on the backup until touchdown
+// even when the filter is valid again (the transient jump): its recovery and resets are
+// reported, but the source does not switch back during the ABORT.
 TEST_F(ClosedLoop, SensorFaultsInHoverAbortOnTheGatedBackup) {
   constexpr double kForever = std::numeric_limits<double>::infinity();
   const std::vector<SensorFaultCase> cases{
@@ -615,11 +653,18 @@ TEST_F(ClosedLoop, SensorFaultsInHoverAbortOnTheGatedBackup) {
     Plant plant(vehicle, options);
     FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
                       testing::repo_site());
-    const FlightResult r = fly(plant, fc, 20.0, 90.0, {},
-                               fault_in_hover(2.0, c.duration_s, [&c](Plant& p, bool active) {
-                                 p.set_gnss_offset(active ? c.gnss_offset_m : Vec3{});
-                                 p.set_altimeter_offset(active ? c.altimeter_offset_m : 0.0);
-                               }));
+    const CycleHook fault = fault_in_hover(2.0, c.duration_s, [&c](Plant& p, bool active) {
+      p.set_gnss_offset(active ? c.gnss_offset_m : Vec3{});
+      p.set_altimeter_offset(active ? c.altimeter_offset_m : 0.0);
+    });
+    int abort_cycles_on_filter = 0;
+    const CycleHook hook = [&fault, &abort_cycles_on_filter](Plant& p, const FlightComputer& f) {
+      fault(p, f);
+      if (f.mode() == FlightMode::kAbort && !f.estimator().on_backup()) {
+        ++abort_cycles_on_filter;
+      }
+    };
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
     print(c.name, r);
     const double cleared = first_event_met(r, [](const msgs::TelemetryEvent& e) {
       return e.kind == msgs::EventKind::kFaultCleared && e.fault == msgs::FaultCode::kNavInvalid;
@@ -642,9 +687,11 @@ TEST_F(ClosedLoop, SensorFaultsInHoverAbortOnTheGatedBackup) {
     EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
     EXPECT_LT(r.max_tilt_rad, vehicle.max_touchdown_tilt_rad);
     EXPECT_LT(r.abort_lateral_m, c.max_abort_lateral_m);
+    // The whole ABORT flies the backup, also after the filter has recovered.
+    EXPECT_EQ(abort_cycles_on_filter, 0);
     if (c.recovers) {
       EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultCleared, msgs::FaultCode::kNavInvalid), 1);
-      EXPECT_FALSE(fc.estimator().on_backup());
+      EXPECT_FALSE(fc.estimator().on_backup());  // the latch ends at touchdown
     }
     // The backup rejected the faulty sensor and nothing else.
     if (c.gnss_offset_m.x != 0.0) {

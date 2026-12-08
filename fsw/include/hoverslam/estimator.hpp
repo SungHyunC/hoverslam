@@ -99,12 +99,12 @@ struct GateStats {
 /// to the world frame plus gravity; GNSS position and velocity (lever-arm corrected) and the
 /// tilt-compensated altimeter are the measurements.
 ///
-/// Gates: in a cycle with a usable IMU sample, a GNSS position fix whose innovation is beyond
-/// a chi-square gate on the filter's own variances (3 degrees of freedom) is not used, nor is
-/// such an altimeter sample (1 degree of freedom), so a receiver or altimeter fault does not
-/// pull the estimate. GNSS velocity is not gated. In a cycle without a usable IMU sample (a
-/// dropout, IMU loss) every measurement is used: the actuator-model prediction is too rough
-/// to judge them.
+/// Gates: a GNSS position fix whose innovation is beyond a chi-square gate on the filter's own
+/// variances (3 degrees of freedom) is not used, nor is such an altimeter sample (1 degree of
+/// freedom), so a receiver or altimeter fault does not pull the estimate. GNSS velocity is not
+/// gated. The gates stay on through a dropout shorter than the IMU_INVALID persistence (a few
+/// frames of the actuator-model prediction still judge a fix); once FDIR has declared the IMU
+/// lost (set_imu_lost) every measurement is used: there is nothing left to coast on.
 class CascadedEstimator final : public StateEstimator {
  public:
   CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept;
@@ -116,6 +116,9 @@ class CascadedEstimator final : public StateEstimator {
     thrust_n_ = thrust_n;
     mass_kg_ = mass_kg;
   }
+  /// Whether IMU_INVALID is active (FDIR declared the IMU lost): the gates are off only then.
+  /// Call before update(); false until called.
+  void set_imu_lost(bool lost) noexcept { imu_lost_ = lost; }
 
   /// Diagnostics for tests: whether the last update applied the gravity correction.
   [[nodiscard]] bool attitude_corrected() const noexcept { return corrected_; }
@@ -150,6 +153,7 @@ class CascadedEstimator final : public StateEstimator {
   bool have_fix_ = false;
   bool corrected_ = false;
   GateStats gates_;
+  bool imu_lost_ = false;
 };
 
 }  // namespace hoverslam

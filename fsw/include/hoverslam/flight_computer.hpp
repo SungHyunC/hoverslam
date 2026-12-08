@@ -130,8 +130,9 @@ class FlightComputer {
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
   /// Whether guidance and control must fly the backup estimator even if the filter is usable:
-  /// the IMU lost in flight, or a descent on the backup that has reached the touchdown zone
-  /// (docs/icd.md section 9.1).
+  /// the IMU lost in flight, an ABORT that has flown the backup (it stays on it until
+  /// touchdown), or a descent on the backup that has reached the touchdown zone (docs/icd.md
+  /// section 9.1).
   [[nodiscard]] bool backup_required() const noexcept;
   /// INFO NAV_RESET when the filter reset this cycle: the first reset of an INVALID episode,
   /// then at most one event per second (docs/icd.md section 7.1).
@@ -168,6 +169,7 @@ class FlightComputer {
   double engine_on_time_s_ = 0.0;
   double thrust_est_n_ = 0.0;
   bool imu_degraded_ = false;          ///< IMU_INVALID in flight: fly without the IMU.
+  bool fallback_latched_ = false;      ///< This ABORT has flown the backup: stay on it.
   std::uint32_t nav_resets_ = 0;       ///< The filter's nav_resets count seen so far.
   bool reset_reported_ = false;        ///< NAV_RESET sent in the current INVALID episode.
   double reset_event_met_s_ = 0.0;     ///< MET of the last NAV_RESET event.

@@ -1000,11 +1000,14 @@ refuses to run (exit code 2) if one fails:
 2. `alignment.frames` is in [1, 10000]; `|alignment.initial_yaw_rad| ≤ π`.
 3. Every sigma (each component of the vector ones), the two IMU bias random
    walks, every gate, `gnss_outage_degraded_s` and the ZUPT thresholds are
-   finite and > 0. The GNSS and altimeter bias random walks are finite and
-   ≥ 0 (0 makes the bias a random constant).
-4. `fusion.lag_frames` is in [1, 64]; `fusion.max_gnss_latency_s` is finite
-   and ≥ 0; and the **latency rule** of section 4.1 holds:
-   `(lag_frames − 1) × 10 000 ≥ us(max_gnss_latency_s)`, in integers.
+   finite and > 0; `gnss_outage_degraded_s` is at most 3600. The GNSS and
+   altimeter bias random walks are finite and ≥ 0 (0 makes the bias a random
+   constant).
+4. `fusion.lag_frames` is in [1, 64]; `fusion.max_gnss_latency_s` is in
+   [0, 3600]; and the **latency rule** of section 4.1 holds:
+   `(lag_frames − 1) × 10 000 ≥ us(max_gnss_latency_s)`, in integers. The
+   3600 s bounds come before any `us()`, so that both conversions fit a
+   64-bit integer.
 5. `altimeter.min_range_m` is finite and ≥ 0; `altimeter.max_tilt_rad` is in
    (0, π/2).
 6. `zupt.window_frames`, `recovery.gnss_reject_limit`,
@@ -1103,8 +1106,8 @@ The replay tools take `--vehicle`, `--site` and `--nav` (default
 `config/*.toml`) and `--stats PATH` (timing and final state as JSON). Exit
 code 0: written; 1: the log could not be read (a record section 10.1
 refuses) or the output could not be written; 2: usage or configuration error
-(section 9.2); `replay_ref.py` exits with 3 on an unexpected exception (a
-bug, never a refusal). The output and the stats appear together, only when
+(section 9.2); `replay_ref.py` and `hs-fsw-nav-replay` exit with 3 on an
+unexpected exception (a bug, never a refusal). The output and the stats appear together, only when
 the replay is complete. `hs-nav-compare` uses its first file as `b` of
 section 8.3. It refuses (exit 2) two files whose headers name different
 sensor logs or configuration files, or the same implementation (an
@@ -1121,7 +1124,7 @@ every pair, each against the reference and the others against each other:
 ```
 scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
 scripts/fsw.sh release   # builds hs-fsw-nav-replay in $HS_BUILD_ROOT/fsw-release
-fsw="$HOME/.cache/hoverslam/fsw-release/hs-fsw-nav-replay"   # the default HS_BUILD_ROOT
+fsw="${HS_BUILD_ROOT:-$HOME/.cache/hoverslam}/fsw-release/hs-fsw-nav-replay"   # scripts/env.sh's default
 scripts/nav-crosscheck.sh --vector --conformance --jobs 4 --impl "cpp=$fsw" out/sil
 scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-variant --impl "cpp=$fsw" \
   --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml out/sil
@@ -1136,7 +1139,10 @@ vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py))
 every implementation must refuse (`testdata/conformance/refuse`: a bad CRC, a
 bool byte of 2, record lengths 0 and 1025, another APID) or read
 (`testdata/conformance/read`: a truncated last record); `--impl NAME=COMMAND`
-adds another replay tool. Such a tool must use the exit codes above and write
+adds another replay tool. The committed logs of `tools/nav/testdata/synthetic`
+([`tools/nav/synthetic_logs.py`](../tools/nav/synthetic_logs.py)) reach filter
+paths that neither the flights nor the vector reach, such as the IMU-hold term
+of the section 7.4 reset precondition; pass the directory as an input. Such a tool must use the exit codes above and write
 an implementation code of its own: the cross-check requires 3 from the
 reference, 2 from Rust and a different code from every other tool. It writes
 `out/nav-crosscheck/summary.md`, `summary.json` and one comparison report per
@@ -1163,11 +1169,24 @@ and tighten the gates so that each one rejects updates in a nominal hover.
 The replay tools warn that the logs were recorded with another
 `vehicle.toml`; that is expected.
 
+**What each tool accepts.** All three read `nav.toml` with the checks of
+section 9.2, but they read `vehicle.toml` and `site.toml` differently:
+`replay_ref.py` takes the keys of section 9.1 and checks nothing else,
+`hs-nav-replay` uses hs-sim's and hs-site's readers, and `hs-fsw-nav-replay`
+uses fsw's own loaders, so that it refuses (exit 2) exactly the files hs-fsw
+would refuse to fly with. Those check keys the filter does not read: for
+example `engine.gimbal_limit_rad = 65` or `aero.air_density_kgpm3 = inf`
+stops the C++ tool and not the other two. A refusal is loud, never a silent
+difference, and every configuration the cross-check uses is accepted by all
+three.
+
 CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
 (artifacts named `sensor-logs-<scenario>`) as a matrix of the two passes and
-three log groups, each checked for its expected number of logs: `hover` (10),
+four log groups, each checked for its expected number of logs: `hover` (10),
 `dispersed` (13: 10 of `hover_dispersed.toml` and 3 with a 30 s pad hold,
-whose receiver and altimeter carry biases) and `precision` (18). The hover
+whose receiver and altimeter carry biases), `precision` (18) and `faults` (22:
+the 21 flights of fsw's sensor-fault campaign, as fsw received them, and the
+synthetic log of `tools/nav/testdata/synthetic`). The hover
 cells also replay the reference vector, the first pass with `--vector
 --conformance` and the second with `--vector`, and the first pass's hover
 cell runs the cross-check's end-to-end tests (`CrosscheckEndToEndTest` in

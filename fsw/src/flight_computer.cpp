@@ -309,8 +309,11 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;
   }
-  // Actuator model for the backup, used while the IMU is out.
+  // Actuator model for the backup, used while the IMU is out, and its gates, off once the IMU
+  // is declared lost: IMU_INVALID as of the last cycle (FDIR runs after the estimators), so a
+  // dropout shorter than the persistence keeps them.
   estimator_.set_thrust_estimate(burning ? thrust_est_n_ : 0.0, mass_kg_);
+  estimator_.set_imu_lost(faults_.active(msgs::FaultCode::kImuInvalid));
   estimator_.update(frame, meta, dt);
   const bool on_backup_before = estimator_.on_backup();
   estimator_.select(backup_required());
@@ -395,6 +398,9 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   const bool entered = modes_.transition_count() != seen_transitions_;
   seen_transitions_ = modes_.transition_count();
   const FlightMode mode = modes_.mode();
+  // The fallback latch (backup_required()): set from the first ABORT cycle on the backup,
+  // released when the ABORT ends at touchdown.
+  fallback_latched_ = mode == FlightMode::kAbort && (fallback_latched_ || estimator_.on_backup());
   if (entered) {
     if (mode == FlightMode::kLanded) {
       events_.info(msgs::InfoCode::kTouchdown, msgs::Severity::kInfo, static_cast<float>(vz));
@@ -425,10 +431,11 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     touchdown_.reset();
   }
 
-  // 5. Guidance. When the source changes in ABORT (the fallback descent starts or ends; the
-  // faults behind it abort, so no other airborne mode can see a change once the filter has
-  // flown), the ABORT profile restarts from the new estimate as on entry: bumplessly, holding
-  // the horizontal position where it changed (docs/icd.md section 9.1).
+  // 5. Guidance. When the source changes in ABORT (the fallback descent starts in an ABORT
+  // already flying the filter; it never ends before touchdown, and the faults behind it abort,
+  // so no other airborne mode can see a change once the filter has flown), the ABORT profile
+  // restarts from the new estimate as on entry: bumplessly, holding the horizontal position
+  // where it changed (docs/icd.md section 9.1).
   const bool restart = entered || (source_changed && mode == FlightMode::kAbort);
   guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
                                    modes_.target_altitude_m(), height, vz, nav.position_m, dt);
@@ -468,7 +475,10 @@ void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, 
 }
 
 bool FlightComputer::backup_required() const noexcept {
-  if (imu_degraded_) {
+  // An ABORT that has started on the backup (NAV_INVALID, the IMU lost) stays on it until
+  // touchdown, even if the filter recovers: one switch per ABORT, not one per INVALID episode
+  // of a filter that confirms a drifting receiver again and again.
+  if (imu_degraded_ || fallback_latched_) {
     return true;
   }
   // A descent on the backup does not return to the filter in the touchdown zone. Below the

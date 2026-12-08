@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -499,6 +501,26 @@ template <std::size_t M>
   return n < 1 ? 1U : static_cast<std::uint32_t>(n);
 }
 
+/// fusion.lag_frames, which load_nav_config bounds to [1, kMaxLagFrames] with the same constant.
+/// Params built another way with a lag the buffer cannot hold stop the program: shortening the
+/// lag would quietly run another filter than the reference.
+[[nodiscard]] std::size_t checked_lag(int lag_frames) noexcept {
+  if (lag_frames < 1 || static_cast<std::size_t>(lag_frames) > kMaxLagFrames) {
+    std::fputs("NavFilter: fusion.lag_frames is outside [1, kMaxLagFrames] (docs/nav.md 9.2)\n",
+               stderr);
+    std::abort();
+  }
+  return static_cast<std::size_t>(lag_frames);
+}
+
+/// The nominal state vector from one value per element: a list that is too short or too long
+/// does not compile.
+template <typename... T>
+[[nodiscard]] Vector<kNominalStates> nominal_vector(T... values) noexcept {
+  static_assert(sizeof...(T) == kNominalStates, "one value per nominal state (section 2)");
+  return {values...};
+}
+
 [[nodiscard]] double distance(const V3& a, const V3& b) noexcept {
   const V3 d{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
   return norm3(d);
@@ -580,15 +602,15 @@ Frame make_frame(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta) n
 }
 
 Vector<kNominalStates> State::vector() const noexcept {
-  return {p[0],  p[1],  p[2],  v[0],  v[1],  v[2],  q[0],  q[1],
-          q[2],  q[3],  ba[0], ba[1], ba[2], bg[0], bg[1], bg[2]};
+  return nominal_vector(p[0], p[1], p[2], v[0], v[1], v[2], q[0], q[1], q[2], q[3], ba[0], ba[1],
+                        ba[2], bg[0], bg[1], bg[2]);
 }
 
 // --- The filter (sections 4 and 7) -------------------------------------------------------------
 
 NavFilter::NavFilter(const Params& params) noexcept
     : params_(params),
-      lag_(std::min<std::size_t>(positive(params.lag_frames), kMaxLagFrames)),
+      lag_(checked_lag(params.lag_frames)),
       alignment_frames_(positive(params.alignment_frames)),
       zupt_window_(positive(params.zupt_window_frames)),
       reject_limit_(positive(params.gnss_reject_limit)),
@@ -736,6 +758,8 @@ void NavFilter::invalidate() noexcept {
   invalid_ = true;
   confirming_ = false;
   confirm_ = 0;
+  // No effect, kept to follow hs_nav_ref.py line by line: the altimeter run counts only while
+  // valid, and the reset that ends INVALID clears it.
   alt_reject_run_ = 0;
 }
 
@@ -815,6 +839,8 @@ void NavFilter::fuse_gnss(const Epoch& e) noexcept {
     if (confirming_) {
       // The reset was not confirmed: wait for the next reset.
       confirming_ = false;
+      // No effect, kept to follow hs_nav_ref.py line by line: waiting for a reset never reads
+      // the run, and the reset clears it.
       reject_run_ = 0;
       return;
     }
@@ -869,6 +895,8 @@ void NavFilter::fuse_altimeter(const Epoch& e) noexcept {
   } else if (confirming_) {
     confirming_ = false;  // the altimeter refuses the reset: the next usable fix resets
   } else if (!invalid_) {
+    // `!invalid_` changes nothing (kept as in hs_nav_ref.py): while waiting for a reset,
+    // invalidate() would set the state it is already in, and the run itself is not read.
     alt_reject_run_ = saturating_increment(alt_reject_run_);
     if (alt_reject_run_ >= alt_reject_limit_) {
       invalidate();  // no reset: the next fix decides

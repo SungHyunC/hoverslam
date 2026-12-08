@@ -1,12 +1,15 @@
 // hs-fsw-fault-relay: sensor-fault injection for SIL runs. It sits between hs-sim and hs-fsw on
 // the lockstep link (docs/icd.md sections 2 and 6) and forwards every packet unchanged except
-// the SensorFrames inside a fault window, where it adds
+// the SensorFrames inside a fault window, where it
 //
-//   * a receiver position offset to every GNSS fix measured in the window, and/or
-//   * a range offset to every altimeter sample taken in it.
+//   * adds a receiver position offset to every GNSS fix measured in the window, and/or
+//   * adds a range offset to every altimeter sample taken in it, or
+//   * drops every GNSS fix measured in it (--gnss-outage: the frames carry no valid fix).
 //
 // The window opens a given time after fsw enters HOVER (the mode of its ActuatorCommands) and
-// lasts a given time, or for the rest of the run. The relay also receives fsw's telemetry (the
+// lasts a given time, or for the rest of the run. With --ramp-s the offsets grow linearly from
+// zero over that time after the window opens (a drifting receiver), then stay at their full
+// value. The relay also receives fsw's telemetry (the
 // ground port of fsw's port base; no ground station runs in SIL) and writes the events and the
 // last TelemetryState to a JSON file when the run ends. With --record it also writes every
 // SensorFrame it passed to fsw, once per tick, as sensor-log records (docs/nav.md section
@@ -15,9 +18,11 @@
 //
 //   hs-fsw --port-base B ... &
 //   hs-fsw-fault-relay --sim-port-base A --fsw-port-base B --gnss-offset 15,0,8
-//       [--altimeter-offset 8] [--after-hover-s 2] [--duration-s 3] [--out relay.json] &
+//       [--altimeter-offset 8] [--ramp-s 20] [--gnss-outage] [--after-hover-s 2]
+//       [--duration-s 3] [--out relay.json] &
 //   hs-sim --port-base A ...
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -76,6 +81,8 @@ struct Options {
   std::uint16_t fsw_base = 48100;
   std::array<double, 3> gnss_offset{};
   double altimeter_offset = 0.0;
+  double ramp_s = 0.0;       ///< The offsets reach their full value this long after the start.
+  bool gnss_outage = false;  ///< Drop the GNSS fixes measured in the window.
   double after_hover_s = 2.0;
   double duration_s = std::numeric_limits<double>::infinity();
   std::string out;
@@ -181,6 +188,8 @@ class Relay {
     const auto num = [](double v) { return std::isfinite(v) ? std::to_string(v) : std::string("null"); };
     std::fprintf(f, "{\n  \"gnss_offset_m\": [%g, %g, %g],\n  \"altimeter_offset_m\": %g,\n",
                  o_.gnss_offset[0], o_.gnss_offset[1], o_.gnss_offset[2], o_.altimeter_offset);
+    std::fprintf(f, "  \"ramp_s\": %g,\n  \"gnss_outage\": %s,\n", o_.ramp_s,
+                 o_.gnss_outage ? "true" : "false");
     std::fprintf(f, "  \"after_hover_s\": %g,\n  \"duration_s\": %s,\n", o_.after_hover_s,
                  num(o_.duration_s).c_str());
     std::fprintf(f, "  \"hover_entry_met_s\": %s,\n  \"fault_start_met_s\": %s,\n",
@@ -188,8 +197,10 @@ class Relay {
                  hover_us_ ? num(start_s()).c_str() : "null");
     std::fprintf(f, "  \"fault_end_met_s\": %s,\n",
                  hover_us_ ? num(start_s() + o_.duration_s).c_str() : "null");
-    std::fprintf(f, "  \"frames\": %llu,\n  \"fixes_modified\": %llu,\n  \"altimeter_modified\": %llu,\n",
+    std::fprintf(f, "  \"frames\": %llu,\n  \"fixes_modified\": %llu,\n  \"fixes_dropped\": %llu,\n",
                  static_cast<unsigned long long>(frames_), static_cast<unsigned long long>(fixes_modified_),
+                 static_cast<unsigned long long>(fixes_dropped_));
+    std::fprintf(f, "  \"altimeter_modified\": %llu,\n",
                  static_cast<unsigned long long>(altimeter_modified_));
     if (last_state_.has_value()) {
       const msgs::TelemetryState& s = *last_state_;
@@ -230,6 +241,13 @@ class Relay {
     const double t = static_cast<double>(met_us) * 1e-6;
     return t >= start_s() && t - start_s() < o_.duration_s;
   }
+  /// The fraction of the offsets added to a measurement taken at `met_us` in the window.
+  [[nodiscard]] double ramp(std::uint64_t met_us) const {
+    if (o_.ramp_s <= 0.0) {
+      return 1.0;
+    }
+    return std::min(1.0, ((static_cast<double>(met_us) * 1e-6) - start_s()) / o_.ramp_s);
+  }
 
   void from_sim(std::span<std::uint8_t> packet) {
     const std::optional<std::uint16_t> apid = msgs::peek_apid(packet);
@@ -240,10 +258,25 @@ class Relay {
       ++frames_;
       last_met_us_ = meta.met_us;
       bool changed = false;
-      if (frame.gnss_valid && in_window(frame.gnss_time_met_us) &&
-          (o_.gnss_offset[0] != 0.0 || o_.gnss_offset[1] != 0.0 || o_.gnss_offset[2] != 0.0)) {
+      if (o_.gnss_outage && frame.gnss_valid && in_window(frame.gnss_time_met_us)) {
+        // No fix: what a frame carries before the first one (interface/messages.toml), with
+        // the count of the last fix passed, so the next real fix is the next new one.
+        if (frame.gnss_fix_count != last_dropped_fix_) {
+          last_dropped_fix_ = frame.gnss_fix_count;
+          ++fixes_dropped_;
+        }
+        frame.gnss_valid = false;
+        frame.gnss_position_m = {};
+        frame.gnss_velocity_mps = {};
+        frame.gnss_time_met_us = 0;
+        frame.gnss_fix_count = last_passed_fix_;
+        changed = true;
+      } else if (frame.gnss_valid && in_window(frame.gnss_time_met_us) &&
+                 (o_.gnss_offset[0] != 0.0 || o_.gnss_offset[1] != 0.0 ||
+                  o_.gnss_offset[2] != 0.0)) {
+        const double r = ramp(frame.gnss_time_met_us);
         for (std::size_t k = 0; k < 3; ++k) {
-          frame.gnss_position_m.at(k) += o_.gnss_offset.at(k);
+          frame.gnss_position_m.at(k) += r * o_.gnss_offset.at(k);
         }
         if (frame.gnss_fix_count != last_modified_fix_) {
           last_modified_fix_ = frame.gnss_fix_count;
@@ -251,9 +284,10 @@ class Relay {
         }
         changed = true;
       }
+      last_passed_fix_ = frame.gnss_fix_count;
       if (frame.altimeter_valid && in_window(frame.altimeter_time_met_us) &&
           o_.altimeter_offset != 0.0) {
-        frame.altimeter_range_m += o_.altimeter_offset;
+        frame.altimeter_range_m += ramp(frame.altimeter_time_met_us) * o_.altimeter_offset;
         ++altimeter_modified_;
         changed = true;
       }
@@ -323,7 +357,10 @@ class Relay {
   std::uint64_t frames_ = 0;
   std::uint64_t fixes_modified_ = 0;
   std::uint64_t altimeter_modified_ = 0;
+  std::uint64_t fixes_dropped_ = 0;
   std::uint32_t last_modified_fix_ = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t last_dropped_fix_ = std::numeric_limits<std::uint32_t>::max();
+  std::uint32_t last_passed_fix_ = 0;  ///< gnss_fix_count of the last frame sent to fsw.
   std::vector<EventRecord> events_;
   std::optional<msgs::TelemetryState> last_state_;
   FILE* record_ = nullptr;
@@ -348,6 +385,10 @@ int main(int argc, char** argv) {
       ok = parse_vec3(args[++i], o.gnss_offset);
     } else if (a == "--altimeter-offset" && more) {
       o.altimeter_offset = std::stod(std::string(args[++i]));
+    } else if (a == "--ramp-s" && more) {
+      o.ramp_s = std::stod(std::string(args[++i]));
+    } else if (a == "--gnss-outage") {
+      o.gnss_outage = true;
     } else if (a == "--after-hover-s" && more) {
       o.after_hover_s = std::stod(std::string(args[++i]));
     } else if (a == "--duration-s" && more) {
@@ -363,8 +404,8 @@ int main(int argc, char** argv) {
   if (!ok || o.sim_base == o.fsw_base) {
     std::fprintf(stderr,
                  "usage: hs-fsw-fault-relay --sim-port-base A --fsw-port-base B "
-                 "[--gnss-offset X,Y,Z] [--altimeter-offset M] [--after-hover-s S] "
-                 "[--duration-s S|inf] [--out PATH] [--record PATH]\n");
+                 "[--gnss-offset X,Y,Z] [--altimeter-offset M] [--ramp-s S] [--gnss-outage] "
+                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH]\n");
     return 2;
   }
   Relay relay(o);

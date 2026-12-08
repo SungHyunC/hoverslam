@@ -16,11 +16,16 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
+#include <toml++/toml.hpp>
 #include <unistd.h>
 
 #include "hoverslam/config.hpp"
@@ -359,19 +364,184 @@ nav::Frame resting(const nav::Params& p, std::uint64_t met_us) {
   return f;
 }
 
-TEST(NavFilter, ParamsComeFromTheThreeConfigFiles) {
-  const Configs c = load_configs();
-  EXPECT_EQ(c.params.g0_mps2, c.vehicle.g0_mps2);
-  EXPECT_EQ(c.params.lag_frames, c.nav.fusion.lag_frames);
-  EXPECT_EQ(c.params.alignment_frames, c.nav.alignment.frames);
-  EXPECT_EQ(c.params.launch_pad_position_m, c.site.pad(c.site.launch_pad_id)->position_m.to_array());
-  EXPECT_EQ(c.params.gnss_antenna_body_m, c.vehicle.gnss_antenna_body_m.to_array());
-  EXPECT_EQ(c.params.max_imu_hold_frames, c.nav.recovery.max_imu_hold_frames);
+// --- make_params, field by field -----------------------------------------------------------
 
+using ParamMember =
+    std::variant<double nav::Params::*, int nav::Params::*, nav::Vector<3> nav::Params::*>;
+
+/// A field of nav::Params, named as in hs_nav_ref.Params and the reference vector's params, and
+/// the key it comes from (docs/nav.md section 9.1): `file` is vehicle, nav or site (the launch
+/// pad's [[pad]] table).
+struct ParamField {
+  std::string_view name;
+  std::string_view file;
+  std::string_view key;
+  ParamMember member;
+};
+
+const std::array<ParamField, 41> kParamFields{{
+    {"g0_mps2", "vehicle", "environment.g0_mps2", &nav::Params::g0_mps2},
+    {"com_height_above_base_m", "vehicle", "geometry.com_height_above_base_m", &nav::Params::com_height_above_base_m},
+    {"gyro_noise_density_radps_rthz", "vehicle", "sensors.imu.gyro_noise_density_radps_rthz", &nav::Params::gyro_noise_density_radps_rthz},
+    {"gyro_bias_instability_radps", "vehicle", "sensors.imu.gyro_bias_instability_radps", &nav::Params::gyro_bias_instability_radps},
+    {"accel_noise_density_mps2_rthz", "vehicle", "sensors.imu.accel_noise_density_mps2_rthz", &nav::Params::accel_noise_density_mps2_rthz},
+    {"accel_bias_instability_mps2", "vehicle", "sensors.imu.accel_bias_instability_mps2", &nav::Params::accel_bias_instability_mps2},
+    {"gnss_position_sigma_m", "vehicle", "sensors.gnss.position_sigma_m", &nav::Params::gnss_position_sigma_m},
+    {"gnss_velocity_sigma_mps", "vehicle", "sensors.gnss.velocity_sigma_mps", &nav::Params::gnss_velocity_sigma_mps},
+    {"gnss_antenna_body_m", "vehicle", "sensors.gnss.antenna_body_m", &nav::Params::gnss_antenna_body_m},
+    {"altimeter_max_range_m", "vehicle", "sensors.altimeter.max_range_m", &nav::Params::altimeter_max_range_m},
+    {"altimeter_sigma_m", "vehicle", "sensors.altimeter.sigma_m", &nav::Params::altimeter_sigma_m},
+    {"altimeter_mount_body_m", "vehicle", "sensors.altimeter.mount_body_m", &nav::Params::altimeter_mount_body_m},
+    {"launch_pad_position_m", "site", "position_m", &nav::Params::launch_pad_position_m},
+    {"alignment_frames", "nav", "alignment.frames", &nav::Params::alignment_frames},
+    {"initial_yaw_rad", "nav", "alignment.initial_yaw_rad", &nav::Params::initial_yaw_rad},
+    {"position_sigma_m", "nav", "alignment.position_sigma_m", &nav::Params::position_sigma_m},
+    {"velocity_sigma_mps", "nav", "alignment.velocity_sigma_mps", &nav::Params::velocity_sigma_mps},
+    {"tilt_sigma_rad", "nav", "alignment.tilt_sigma_rad", &nav::Params::tilt_sigma_rad},
+    {"yaw_sigma_rad", "nav", "alignment.yaw_sigma_rad", &nav::Params::yaw_sigma_rad},
+    {"accel_bias_random_walk_mps2_rts", "nav", "process.accel_bias_random_walk_mps2_rts", &nav::Params::accel_bias_random_walk_mps2_rts},
+    {"gyro_bias_random_walk_radps_rts", "nav", "process.gyro_bias_random_walk_radps_rts", &nav::Params::gyro_bias_random_walk_radps_rts},
+    {"lag_frames", "nav", "fusion.lag_frames", &nav::Params::lag_frames},
+    {"max_gnss_latency_s", "nav", "fusion.max_gnss_latency_s", &nav::Params::max_gnss_latency_s},
+    {"gnss_outage_degraded_s", "nav", "fusion.gnss_outage_degraded_s", &nav::Params::gnss_outage_degraded_s},
+    {"gnss_position_chi2", "nav", "gating.gnss_position_chi2", &nav::Params::gnss_position_chi2},
+    {"gnss_velocity_chi2", "nav", "gating.gnss_velocity_chi2", &nav::Params::gnss_velocity_chi2},
+    {"altimeter_chi2", "nav", "gating.altimeter_chi2", &nav::Params::altimeter_chi2},
+    {"zupt_chi2", "nav", "gating.zupt_chi2", &nav::Params::zupt_chi2},
+    {"altimeter_min_range_m", "nav", "altimeter.min_range_m", &nav::Params::altimeter_min_range_m},
+    {"altimeter_max_tilt_rad", "nav", "altimeter.max_tilt_rad", &nav::Params::altimeter_max_tilt_rad},
+    {"zupt_window_frames", "nav", "zupt.window_frames", &nav::Params::zupt_window_frames},
+    {"zupt_max_specific_force_error_mps2", "nav", "zupt.max_specific_force_error_mps2", &nav::Params::zupt_max_specific_force_error_mps2},
+    {"zupt_max_rate_radps", "nav", "zupt.max_rate_radps", &nav::Params::zupt_max_rate_radps},
+    {"zupt_max_base_height_m", "nav", "zupt.max_base_height_m", &nav::Params::zupt_max_base_height_m},
+    {"zupt_max_speed_mps", "nav", "zupt.max_speed_mps", &nav::Params::zupt_max_speed_mps},
+    {"zupt_sigma_mps", "nav", "zupt.sigma_mps", &nav::Params::zupt_sigma_mps},
+    {"gnss_reject_limit", "nav", "recovery.gnss_reject_limit", &nav::Params::gnss_reject_limit},
+    {"altimeter_reject_limit", "nav", "recovery.altimeter_reject_limit", &nav::Params::altimeter_reject_limit},
+    {"confirm_fixes", "nav", "recovery.confirm_fixes", &nav::Params::confirm_fixes},
+    {"max_imu_hold_frames", "nav", "recovery.max_imu_hold_frames", &nav::Params::max_imu_hold_frames},
+    {"reset_attitude_sigma_rad", "nav", "recovery.reset_attitude_sigma_rad", &nav::Params::reset_attitude_sigma_rad},
+}};
+
+/// The numbers of a field: one, or three for a vector.
+std::vector<double> param_values(const nav::Params& p, const ParamMember& member) {
+  return std::visit(
+      [&p](auto field) -> std::vector<double> {
+        const auto& v = p.*field;
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(v)>, nav::Vector<3>>) {
+          return {v[0], v[1], v[2]};
+        } else {
+          return {static_cast<double>(v)};
+        }
+      },
+      member);
+}
+
+/// The numbers of a TOML value: one, or each element of an array (NaN for a non-number).
+std::vector<double> toml_values(toml::node_view<const toml::node> node) {
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  if (const toml::array* a = node.as_array(); a != nullptr) {
+    std::vector<double> out;
+    for (const toml::node& e : *a) {
+      out.push_back(e.value<double>().value_or(kNan));
+    }
+    return out;
+  }
+  return {node.value<double>().value_or(kNan)};
+}
+
+/// Every field of make_params(vehicle, site, nav) is the value of its own key in those files,
+/// read here with toml++ rather than the loaders.
+void expect_params_are_the_files(const std::string& vehicle, const std::string& site,
+                                 const std::string& nav_file) {
+  VehicleConfig vc;
+  SiteConfig sc;
+  NavConfig nc;
+  nav::Params p;
+  ASSERT_FALSE(load_vehicle_config(vehicle, vc).has_value());
+  ASSERT_FALSE(load_site_config(site, sc).has_value());
+  ASSERT_FALSE(load_nav_config(nav_file, nc).has_value());
+  ASSERT_FALSE(nav::make_params(vc, sc, nc, p).has_value());
+  const toml::table v = toml::parse_file(vehicle);
+  const toml::table s = toml::parse_file(site);
+  const toml::table n = toml::parse_file(nav_file);
+  const toml::table* pad = nullptr;
+  const auto launch = s.at_path("site.launch_pad_id").value<std::int64_t>();
+  if (const toml::array* pads = s["pad"].as_array(); pads != nullptr) {
+    for (const toml::node& node : *pads) {
+      const toml::table* t = node.as_table();
+      if (t != nullptr && (*t)["id"].value<std::int64_t>() == launch) {
+        pad = t;
+      }
+    }
+  }
+  ASSERT_NE(pad, nullptr);
+  const auto lookup = [&](const ParamField& f) -> toml::node_view<const toml::node> {
+    if (f.file == "vehicle") {
+      return v.at_path(f.key);
+    }
+    if (f.file == "nav") {
+      return n.at_path(f.key);
+    }
+    return (*pad)[f.key];
+  };
+  for (const ParamField& f : kParamFields) {
+    const toml::node_view<const toml::node> node = lookup(f);
+    ASSERT_TRUE(node) << f.file << ": " << f.key;
+    EXPECT_EQ(param_values(p, f.member), toml_values(node))
+        << f.name << " from " << f.file << " " << f.key;
+  }
+}
+
+TEST(NavFilter, ParamsComeFromTheThreeConfigFiles) {
+  expect_params_are_the_files(repo_path("config/vehicle.toml"), repo_path("config/site.toml"),
+                              repo_path("config/nav.toml"));
+  // The variant gives every value a number of its own (test_replay_tools.py checks), so a key
+  // read in place of another, which the repository's files hide where two keys share a value,
+  // shows here.
+  expect_params_are_the_files(repo_path("tools/nav/testdata/variant/vehicle.toml"),
+                              repo_path("config/site.toml"),
+                              repo_path("tools/nav/testdata/variant/nav.toml"));
+
+  const Configs c = load_configs();
   SiteConfig no_pad = c.site;
   no_pad.launch_pad_id = 200;
   nav::Params p;
   EXPECT_TRUE(nav::make_params(c.vehicle, no_pad, c.nav, p).has_value());
+}
+
+// The vector's params are make_params of the repository's configuration, every one of them.
+TEST_F(NavReference, ItsParamsAreTheRepositoryConfiguration) {
+  const Configs c = load_configs();
+  const Json& want = vec()["params"];
+  EXPECT_EQ(want.size(), kParamFields.size()) << "the vector has params that nav::Params lacks";
+  for (const ParamField& f : kParamFields) {
+    ASSERT_TRUE(want.has(f.name)) << f.name;
+    const Json& j = want[f.name];
+    std::vector<double> expected;
+    if (j.kind() == Json::Kind::kArray) {
+      for (std::size_t i = 0; i < j.size(); ++i) {
+        expected.push_back(j[i].as_double());
+      }
+    } else {
+      expected.push_back(j.as_double());
+    }
+    EXPECT_EQ(param_values(c.params, f.member), expected) << f.name;
+  }
+}
+
+// Section 9.2 bounds fusion.lag_frames to the epoch buffer; Params with another lag stop the
+// program instead of running a shorter lag than the other implementations.
+TEST(NavFilterDeathTest, ALagTheBufferCannotHoldStopsTheProgram) {
+  const Configs c = load_configs();
+  nav::Params p = c.params;
+  p.lag_frames = static_cast<int>(nav::kMaxLagFrames) + 1;
+  EXPECT_DEATH(nav::NavFilter{p}, "lag_frames");
+  p.lag_frames = 0;
+  EXPECT_DEATH(nav::NavFilter{p}, "lag_frames");
+  p.lag_frames = static_cast<int>(nav::kMaxLagFrames);
+  const auto longest = std::make_unique<nav::NavFilter>(p);
+  EXPECT_EQ(longest->status(), NavStatus::kUninitialized);
 }
 
 TEST(NavFilter, AlignsOnThePadAndReportsStatus) {
@@ -459,6 +629,107 @@ TEST(NavFilter, HeldImuMakesTheFilterInvalid) {
     // The held sample is the last usable one, never the invalid values.
     EXPECT_TRUE(std::isfinite(r.state.p[0]));
   }
+}
+
+/// At rest on the pad, as in tools/nav/synthetic_logs.py: frame k is measured at (k + 1) * 10 ms,
+/// a GNSS fix is measured every 10 frames (epochs 9, 19, ...) and carried from 2 frames later.
+/// The frames in `dropped` have no usable IMU sample; the fixes of the epochs in `jumped` are 30 m
+/// east.
+std::vector<nav::Frame> pad_script(const nav::Params& p, std::size_t frames,
+                                   const std::set<std::size_t>& dropped,
+                                   const std::set<std::size_t>& jumped) {
+  const nav::Vector<3> antenna{0.0, 0.0, p.com_height_above_base_m + p.gnss_antenna_body_m[2]};
+  std::vector<nav::Frame> out;
+  std::optional<std::size_t> fix;
+  std::uint32_t fixes = 0;
+  for (std::size_t k = 0; k < frames; ++k) {
+    nav::Frame f = resting(p, (k + 1) * 10'000);
+    f.tick = (k + 1) * 10;
+    if (k >= 2 && (k - 1) % 10 == 0) {  // epoch k - 2 is a fix epoch
+      fix = k - 2;
+      ++fixes;
+    }
+    if (fix.has_value()) {
+      f.gnss_valid = true;
+      f.gnss_fix_count = fixes;
+      f.gnss_time_met_us = (*fix + 1) * 10'000;
+      f.gnss_position_m = antenna;
+      if (jumped.contains(*fix)) {
+        f.gnss_position_m[0] += 30.0;
+      }
+    }
+    if (dropped.contains(k)) {
+      f.imu_valid = false;
+      f.imu_specific_force_mps2 = {0.0, 0.0, 0.0};
+    }
+    out.push_back(f);
+  }
+  return out;
+}
+
+/// The frames in which nav_resets changed, and the status of every frame.
+struct ScriptRun {
+  std::vector<std::size_t> resets;
+  std::vector<NavStatus> status;
+  nav::Counts counts{};
+};
+
+ScriptRun run_script(const nav::Params& p, const std::vector<nav::Frame>& frames) {
+  nav::NavFilter filter(p);
+  ScriptRun out;
+  std::uint32_t resets = 0;
+  for (std::size_t k = 0; k < frames.size(); ++k) {
+    const nav::Record& r = filter.step(frames.at(k));
+    const std::uint32_t n = r.counts.at(static_cast<std::size_t>(Counter::kNavResets));
+    if (n != resets) {
+      out.resets.push_back(k);
+      resets = n;
+    }
+    out.status.push_back(r.status);
+    out.counts = r.counts;
+  }
+  return out;
+}
+
+// Section 7.4: a GNSS reset needs a usable IMU sample in every epoch from the fused one to the
+// newest. These two cases have the fused epoch held and every newer one usable (the synthetic log
+// held-epoch-reset covers them in the cross-check, with both configurations).
+
+TEST(NavFilter, AFixOnTheLastHeldEpochOfADropoutDoesNotReset) {
+  // A dropout longer than max_imu_hold_frames makes the filter INVALID. The fix measured in its
+  // last frame is fused once the newer epochs are all usable; it must not reset (its own epoch was
+  // held), and the next fix resets.
+  const Configs c = load_configs();
+  const auto lag = static_cast<std::size_t>(c.params.lag_frames);
+  const std::size_t last_held = 219;  // a fix epoch
+  std::set<std::size_t> dropped;
+  const auto length = static_cast<std::size_t>(c.params.max_imu_hold_frames) + 2;
+  for (std::size_t k = last_held + 1 - length; k <= last_held; ++k) {
+    dropped.insert(k);
+  }
+  const ScriptRun r = run_script(c.params, pad_script(c.params, 300, dropped, {}));
+  EXPECT_EQ(r.status.at(last_held + lag), NavStatus::kInvalid);
+  EXPECT_EQ(r.resets, (std::vector<std::size_t>{last_held + 10 + lag}));
+  EXPECT_EQ(r.status.back(), NavStatus::kNominal);
+}
+
+TEST(NavFilter, TheRejectLimitOnAHeldEpochInvalidatesWithoutAReset) {
+  // The rejection that reaches gnss_reject_limit resets only where a reset may: with its epoch
+  // held (a one-frame IMU dropout) it makes the filter INVALID instead, and the next fix resets.
+  const Configs c = load_configs();
+  const auto lag = static_cast<std::size_t>(c.params.lag_frames);
+  const auto limit = static_cast<std::size_t>(c.params.gnss_reject_limit);
+  std::set<std::size_t> jumped;
+  for (std::size_t i = 0; i < limit; ++i) {
+    jumped.insert(209 + (10 * i));
+  }
+  const std::size_t limit_fix = 209 + (10 * (limit - 1));
+  const ScriptRun r = run_script(c.params, pad_script(c.params, 350, {limit_fix}, jumped));
+  EXPECT_EQ(r.status.at(limit_fix + lag - 1), NavStatus::kNominal);
+  EXPECT_EQ(r.status.at(limit_fix + lag), NavStatus::kInvalid);
+  EXPECT_EQ(r.resets, (std::vector<std::size_t>{limit_fix + 10 + lag}));
+  EXPECT_EQ(r.counts.at(static_cast<std::size_t>(Counter::kGnssPosRejected)), limit);
+  EXPECT_EQ(r.status.back(), NavStatus::kNominal);
 }
 
 TEST(NavFilter, LateAndReplacedMeasurementsAreCounted) {

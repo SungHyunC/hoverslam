@@ -37,8 +37,11 @@ inline constexpr std::size_t kNominalStates = kErrorStates + 1;  ///< p, v, q (w
 /// Upper triangle of the covariance with the diagonal (section 10.2).
 inline constexpr std::size_t kCovarianceEntries = kErrorStates * (kErrorStates + 1) / 2;
 inline constexpr std::size_t kCounters = 11;      ///< Section 6.4.
-inline constexpr std::size_t kMaxLagFrames = 64;  ///< Largest fusion.lag_frames (9.2).
+/// Largest fusion.lag_frames (9.2): load_nav_config reads this constant, and the epoch buffer
+/// holds that many frames.
+inline constexpr std::size_t kMaxLagFrames = 64;
 static_assert(kErrorStates == 15 && kCovarianceEntries == 120, "docs/nav.md section 2");
+static_assert(kMaxLagFrames == 64, "docs/nav.md section 9.2: fusion.lag_frames is in [1, 64]");
 
 using Covariance = Matrix<kErrorStates, kErrorStates>;
 using Counts = std::array<std::uint32_t, kCounters>;
@@ -160,8 +163,9 @@ struct Record {
 
 class NavFilter {
  public:
-  /// `params` must satisfy docs/nav.md section 9.2 (load_nav_config checks the file). The lag
-  /// is limited to kMaxLagFrames, the size of the epoch buffer.
+  /// `params` must satisfy docs/nav.md section 9.2 (load_nav_config checks the file). A lag
+  /// outside [1, kMaxLagFrames] stops the program here (std::abort): the epoch buffer could not
+  /// hold it, and a shorter lag would differ from the other implementations.
   explicit NavFilter(const Params& params) noexcept;
 
   /// Processes one SensorFrame (section 4.2) and returns its output record.

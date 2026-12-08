@@ -15,7 +15,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(HS_BUILD_TESTS "Build the GoogleTest suite" ON)
-option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (with float-cast-overflow)" OFF)
 option(HS_WERROR "Treat compiler warnings as errors" ON)
 
 include(cmake/Warnings.cmake)
@@ -26,9 +26,12 @@ include(cmake/Dependencies.cmake)
 # and sum rounded separately.
 add_compile_options(-ffp-contract=off)
 
+# float-cast-overflow: a float-to-integer conversion out of range is undefined, and GCC's
+# `undefined` group does not include the check (Clang's does).
 if(HS_SANITIZE)
-  add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-  add_link_options(-fsanitize=address,undefined)
+  add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all
+                      -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
 # Repository root, used to locate config/ and interface/ at build and test time.

@@ -161,21 +161,77 @@ class Pieces(unittest.TestCase):
             nav = tomllib.load(f)
         self.assertEqual(
             {k: sorted(v) for k, v in nav.items()},
-            {
-                "nav": ["schema_version"],
-                "alignment": sorted(["frames", "initial_yaw_rad", "position_sigma_m",
-                                     "velocity_sigma_mps", "tilt_sigma_rad", "yaw_sigma_rad"]),
-                "process": sorted(["accel_bias_random_walk_mps2_rts",
-                                   "gyro_bias_random_walk_radps_rts"]),
-                "fusion": ["gnss_outage_degraded_s", "lag_frames"],
-                "gating": ["altimeter_chi2", "gnss_position_chi2", "gnss_velocity_chi2"],
-                "altimeter": ["max_tilt_rad", "min_range_m"],
-            },
+            {k: sorted(v) for k, v in ref.NAV_KEYS.items()},
         )
+        ref.validate_nav(nav)
+
+    def test_nav_toml_validation(self):
+        """Section 9.2, the same checks as crates/hs-navcfg and fsw's loader."""
+        with open(ROOT / "config" / "nav.toml", "rb") as f:
+            base = tomllib.load(f)
+
+        def bad(sec, key, value):
+            nav = {k: dict(v) for k, v in base.items()}
+            if value is None:
+                del nav[sec][key]
+            else:
+                nav[sec][key] = value
+            with self.assertRaises(ValueError, msg=f"{sec}.{key} = {value!r}"):
+                ref.validate_nav(nav)
+
+        bad("fusion", "lag_frames", 6)  # 50 ms < 60 ms
+        bad("fusion", "lag_frames", 7.0)  # not an integer
+        bad("fusion", "max_gnss_latency_s", 0.0601)
+        bad("zupt", "sigma_mps", 0.0)
+        bad("zupt", "window_frames", None)
+        bad("zupt", "extra", 1)
+        bad("recovery", "confirm_fixes", 0)
+        bad("altimeter", "max_tilt_rad", 1.6)
+        bad("nav", "schema_version", 2)
+        ok = {k: dict(v) for k, v in base.items()}
+        ok["fusion"]["max_gnss_latency_s"] = 0.0600004  # rounds to 60000 us
+        ref.validate_nav(ok)
+
+    def test_interval_is_integer_subtraction_then_scale(self):
+        big = 2**53 + 10_000
+        self.assertEqual(ref.interval_s(big, 2**53), 10_000 * 1e-6)
+        self.assertEqual(ref.interval_s(30_000, 10_000), 20_000 * 1e-6)
+
+    def test_gnss_reset_sets_position_velocity_and_covariance(self):
+        """Section 7.4: the reset state reproduces the fix exactly through h()."""
+        p = params()
+        nav = ref.NavFilter(p)
+        nav.x = sample_state()
+        nav.cov = ref.eye(ref.N)
+        for i in range(ref.N):
+            for j in range(ref.N):
+                nav.cov[i][j] = 0.01 if i != j else 1e-6
+        w = [0.3, -0.2, 0.1]
+        e = ref.Epoch(1_000_000, [0.0, 0.0, 9.8], w, held=False, zupt=False,
+                      gnss={"time": 1_000_000, "position": [1.0, 2.0, 30.0],
+                            "velocity": [0.5, -0.5, 1.0]})
+        nav._gnss_reset(e)
+        h, _ = ref.h_gnss_position(p, nav.x)
+        for a, b in zip(h, e.gnss["position"]):
+            self.assertAlmostEqual(a, b, places=12)
+        h, _ = ref.h_gnss_velocity(p, nav.x, w)
+        for a, b in zip(h, e.gnss["velocity"]):
+            self.assertAlmostEqual(a, b, places=12)
+        for i in range(6):
+            for j in range(ref.N):
+                if i != j:
+                    self.assertEqual(nav.cov[i][j], 0.0)
+                    self.assertEqual(nav.cov[j][i], 0.0)
+        self.assertEqual(nav.cov[0][0], 0.25)
+        self.assertEqual(nav.cov[2][2], 1.0)
+        self.assertEqual(nav.cov[3][3], 0.05 * 0.05)
+        self.assertEqual(nav.cov[6][6], 0.05 * 0.05)  # floored
+        self.assertEqual(nav.cov[6][7], 0.01)  # attitude cross terms kept
+        self.assertEqual((nav.invalid, nav.confirm, nav.counts[ref.NAV_RESETS]), (True, 0, 1))
 
 
 class ReferenceVector(unittest.TestCase):
-    """The committed vector is what the reference filter computes (section 11)."""
+    """The committed vector is what the reference filter computes (section 11.1)."""
 
     @classmethod
     def setUpClass(cls):
@@ -231,22 +287,64 @@ class ReferenceVector(unittest.TestCase):
                         self.assertLessEqual(abs(rec.covariance[k] - c[k]), bound, where)
                         k += 1
 
+    def test_every_frame_carries_the_covariance(self):
+        self.assertTrue(all("covariance" in e for e in self.doc["expected"]))
+
     def test_scenario_exercises_every_path(self):
         exp = self.doc["expected"]
-        statuses = {e["nav_status"] for e in exp}
-        self.assertTrue({ref.ALIGNING, ref.NOMINAL} <= statuses)
+        frames = self.doc["frames"]
+        statuses = [e["nav_status"] for e in exp]
+        self.assertEqual(statuses[0], ref.UNINITIALIZED)
+        self.assertEqual(set(statuses), {ref.UNINITIALIZED, ref.ALIGNING, ref.NOMINAL,
+                                         ref.DEGRADED, ref.INVALID})
         first = next(i for i, e in enumerate(exp) if e["nav_status"] == ref.NOMINAL)
-        self.assertEqual(first, 20 + 100, "alignment restarted after the invalid IMU frame")
+        self.assertEqual(exp[first]["met_us"], 1_200_000, "alignment restarted at frame 20")
         final = exp[-1]["counts"]
-        self.assertGreater(final[ref.GNSS_POS_ACCEPTED], 10)
-        self.assertEqual(final[ref.GNSS_POS_REJECTED], 1, "the outlier")
-        self.assertGreater(final[ref.ALT_ACCEPTED], 50)
-        # The estimate tracks the synthetic truth (CoM position within a few GNSS sigmas).
+        for name in ("GNSS_POS_ACCEPTED", "GNSS_VEL_ACCEPTED", "ALT_ACCEPTED", "ZUPT_ACCEPTED"):
+            self.assertGreater(final[getattr(ref, name)], 10, name)
+        # The five jump fixes and the position outlier; the velocity outlier.
+        self.assertEqual(final[ref.GNSS_POS_REJECTED], 6)
+        # The velocity outlier, and the fix measured as the tilt manoeuvre starts
+        # (its lever-arm velocity uses a body rate the epoch's IMU mean lacks).
+        self.assertEqual(final[ref.GNSS_VEL_REJECTED], 2)
+        self.assertEqual(final[ref.ALT_REJECTED], 1, "the altimeter outlier")
+        self.assertEqual(final[ref.GNSS_LATE], 4, "late, off-grid, replaced, in the frame gap")
+        self.assertEqual(final[ref.ALT_LATE], 2, "late and replaced")
+        self.assertGreater(final[ref.ZUPT_REJECTED], 0, "after the IMU spike")
+        self.assertEqual(final[ref.NAV_RESETS], 2, "GNSS jump; IMU hold")
+        # Frame gap and the stale frame (ignored: repeats the previous output).
+        mets = [f["met_us"] for f in frames]
+        self.assertTrue(any(b - a > 10_000 for a, b in zip(mets, mets[1:])))
+        stale = next(i for i in range(1, len(mets)) if mets[i] <= mets[i - 1])
+        for k in ("nav_status", "fused_met_us", "state", "counts", "covariance"):
+            self.assertEqual(exp[stale][k], exp[stale - 1][k], k)
+        # Altimeter skips that are not counted: after the jump reset, h <= 0.
+        reset = next(i for i, e in enumerate(exp) if e["counts"][ref.NAV_RESETS] == 1)
+        self.assertEqual(exp[reset + 40]["counts"][ref.ALT_ACCEPTED],
+                         exp[reset]["counts"][ref.ALT_ACCEPTED])
+        # Velocity tracks the synthetic truth after liftoff.
         state = exp[-1]["state"]
         t = (exp[-1]["met_us"] * 1e-6) - gen.LIFTOFF_S
         for i in range(3):
-            truth_v = gen.ACCEL_WORLD[i] * t
-            self.assertAlmostEqual(state[3 + i], truth_v, delta=0.1)
+            self.assertAlmostEqual(state[3 + i], gen.ACCEL_WORLD[i] * t, delta=0.3)
+
+    def test_altimeter_skip_paths_change_the_output(self):
+        """Dropping the h <= 0 or the tilt check would fuse samples the vector skips."""
+        p = ref.Params.from_dict(self.doc["params"])
+        exp = self.doc["expected"]
+        for patch in ("tilt", "h"):
+            orig = ref.h_altimeter
+
+            def patched(pp, x, orig=orig, patch=patch):
+                h, hm, c = orig(pp, x)
+                return (abs(h) if patch == "h" else h), hm, (1.0 if patch == "tilt" else c)
+
+            ref.h_altimeter = patched
+            try:
+                recs = ref.run(p, self.doc["frames"])
+            finally:
+                ref.h_altimeter = orig
+            self.assertNotEqual(recs[-1].counts, exp[-1]["counts"], patch)
 
 
 if __name__ == "__main__":

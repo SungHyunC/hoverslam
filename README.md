@@ -81,6 +81,15 @@ load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw b
 10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
 is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
 
+**Stage-2 navigation filter, on the same 10 flights.** The job also records each
+flight's sensor stream and runs the reference navigation filter
+([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2)
+against the simulator's truth from alignment through touchdown: mean NEES (position,
+velocity, attitude; 9 states) 4.4 to 9.4, no frame above the 99.9 % chi-square bound,
+RMS position error 0.04 to 0.09 m, velocity 0.008 to 0.014 m/s, tilt 0.3 to 0.4 mrad,
+and the unobservable yaw within 0.057 rad of truth. A run outside the stated bounds fails
+CI.
+
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
 and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover error
 0.048 m max, touchdown 0.51 m/s, 0.07 m from the pad), commands acked in 7.2 ms and

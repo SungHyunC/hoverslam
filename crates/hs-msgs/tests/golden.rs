@@ -132,7 +132,7 @@ fn open_messages_keep_undefined_enums() {
         tick: 1,
         met_us: 1000,
     };
-    for raw in [11u32, 255, u32::MAX] {
+    for raw in [12u32, 255, u32::MAX] {
         let e = TelemetryEvent {
             event_id: 3,
             kind: EventKind::Info.into(),

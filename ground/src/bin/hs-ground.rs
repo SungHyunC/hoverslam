@@ -37,7 +37,9 @@ struct Cli {
     #[arg(long, global = true)]
     vehicle_config: Option<PathBuf>,
     /// Site file with the landing pads (docs/icd.md, section 11)
-    /// (default: the config/site.toml this binary was built with).
+    /// (default: config/site.toml in the working directory if it exists, so
+    /// the map follows a site edit like fsw and hs-sim do; otherwise the copy
+    /// this binary was built with).
     #[arg(long, global = true)]
     site_config: Option<PathBuf>,
     #[command(subcommand)]
@@ -183,6 +185,28 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `config/site.toml` of the working directory if present, warning when it
+/// differs from the built-in copy; the built-in copy otherwise.
+fn default_site() -> anyhow::Result<hs_site::SiteConfig> {
+    let path = std::path::Path::new(DEFAULT_SITE_PATH);
+    let builtin = hs_site::SiteConfig::baseline();
+    if !path.exists() {
+        tracing::info!("no {DEFAULT_SITE_PATH} here: using the built-in site file");
+        return Ok(builtin);
+    }
+    let site = hs_site::SiteConfig::load(path)?;
+    if site != builtin {
+        tracing::warn!(
+            "{DEFAULT_SITE_PATH} differs from the site file this hs-ground was built with; \
+             using {DEFAULT_SITE_PATH} (pass --site-config to choose explicitly)"
+        );
+    }
+    Ok(site)
+}
+
+/// Site file read by default, relative to the working directory.
+const DEFAULT_SITE_PATH: &str = "config/site.toml";
+
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let Some(ports) = Ports::from_base(cli.port_base) else {
         bail!("--port-base {} too high", cli.port_base);
@@ -193,7 +217,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
     let site = match &cli.site_config {
         Some(p) => hs_site::SiteConfig::load(p)?,
-        None => hs_site::SiteConfig::baseline(),
+        None => default_site()?,
     };
     let pads: Vec<String> = site
         .pads

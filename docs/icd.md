@@ -214,10 +214,15 @@ A receiver MUST use these fields, not the frame time, as the measurement time.
 GNSS fixes are measured at multiples of 100 ms of MET, so with the default
 latency a fix measured at `t` first appears in the frame at `t + 50 ms`.
 `gnss_time_met_us` and `altimeter_time_met_us` are 0 before the first sample.
+Every measurement time is the `met_us` of a frame (on the 10 ms grid); the
+navigation filter fuses a measurement only at the frame with exactly that
+time and counts any other as late (nav.md section 4.3). The GNSS latency MUST
+be at most `fusion.max_gnss_latency_s` of `config/nav.toml` (60 ms), which
+hs-sim checks at startup against the scenario (nav.md section 4.1).
 
 **Sensor replay log.** `hs-sim --record-sensors <path>` writes every
 `SensorFrame` packet the sim sends, byte for byte, with a header holding the
-vehicle and site config hashes (section 11.3). The format, and the nav output
+vehicle, site and scenario config hashes (section 11.3). The format, and the nav output
 format the replay tools write, are specified in nav.md section 10.
 
 ### 6.3 Timeouts and loss handling
@@ -274,7 +279,9 @@ both modes.
 * `GuidancePlan` is sent while a plan exists (`TelemetryState.guidance_plan_id`
   not 0) on cycles with `(tick / 10) % 50 == 25`, giving **2 Hz**, offset from
   the cycles that carry `TelemetryState` at 1 Hz boundaries. It carries up to
-  20 points of the trajectory being flown, for the dashboard map; a new
+  20 points of the trajectory being flown, for the dashboard map: positions
+  of the base center (section 1), the point that touches down, so the last
+  point is the planned touchdown on the pad; a new
   `plan_id` replaces the previous plan. fsw keeps no plan, and sends none,
   outside `DIVERT` and `TERMINAL_DESCENT` and after landing.
 * `TelemetryEvent` is sent in the cycle the event occurs. fsw keeps a bounded
@@ -308,10 +315,10 @@ both modes.
 
   | Fields | Meaning | Before the stage-2 filter and guidance exist |
   |---|---|---|
-  | `nav_status` | `NavStatus`: `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`, or fsw's IMU-loss mode) | `UNINITIALIZED` in BOOT, then `NOMINAL`, or `DEGRADED` once fsw's IMU-loss mode is active |
+  | `nav_status` | `NavStatus` (nav.md section 7.3): `UNINITIALIZED`, `ALIGNING` (averaging IMU on the pad), `NOMINAL`, `DEGRADED` (no GNSS position accepted for `gnss_outage_degraded_s`; the estimate drifts but is usable), `INVALID` (divergence detected; the estimate MUST NOT be used, section 9.1) | `UNINITIALIZED` in BOOT, then `NOMINAL`, or `DEGRADED` once fsw's IMU-loss mode is active; never `INVALID` |
   | `position_sigma_m`, `velocity_sigma_mps`, `attitude_sigma_rad` | 1-sigma of the filter's position (E N U), velocity (E N U) and attitude error (body x y z), the square roots of the covariance diagonal (nav.md section 2) | 0: the stage-1 estimator has no covariance. 0 means "not provided" |
   | `accel_bias_est_mps2`, `gyro_bias_est_radps` | estimated accelerometer and gyro biases, body axes | 0 |
-  | `gnss_pos_accepted` … `altimeter_rejected` | measurements the filter fused or rejected per sensor since boot (nav.md section 6.4) | 0 |
+  | `gnss_pos_accepted` … `nav_resets` | 11 counters since boot (nav.md section 6.4): updates accepted and rejected by the gate per sensor and for the zero-velocity update, measurements dropped as late (`gnss_late`, `altimeter_late`: no buffered epoch at their measurement time, or replaced), and GNSS resets | 0 |
   | `target_pad_id` | pad of the active `LAND_AT`; 0 when none | 0 |
   | `guidance_status` | `GuidanceStatus` of the latest divert solve; `NONE` outside `DIVERT` and `TERMINAL_DESCENT` | `NONE` |
   | `guidance_plan_id`, `time_to_go_s` | plan being flown (matches `GuidancePlan.plan_id`), time to touchdown | 0 |
@@ -340,7 +347,8 @@ both modes.
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
 | 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: sink rate or lateral speed in the last metre, or tilt at touchdown, over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Engine off, the mode stays ABORT and never becomes LANDED | peak sink rate in the last metre [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model | base height when IMU_INVALID was raised [m] |
-| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad: guidance has had no valid plan for longer than fsw's limit, so fsw descends vertically where it is (DIVERT → DESCENT) | horizontal distance to the target pad [m] |
+| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad: guidance has had no valid plan for longer than fsw's limit, or `nav_status` became `DEGRADED`, so fsw descends vertically where it is (DIVERT → DESCENT, section 9) | horizontal distance to the target pad [m] |
+| 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4; `nav_resets` increments) | magnitude of the position change [m] |
 
 **NACK reasons** (`NackReason`, field `nack_reason` of `CMD_NACK`):
 
@@ -355,12 +363,12 @@ both modes.
 | 6 | `NOT_IMPLEMENTED` | the command is valid but this fsw build cannot carry it out (stage-2 `LAND_AT` until guidance exists) |
 | 7 | `UNKNOWN_PAD` | `LAND_AT`: `pad_id` is not a pad of `config/site.toml` |
 | 8 | `TARGET_UNREACHABLE` | `LAND_AT`: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits) |
-| 9 | `NAV_NOT_READY` | `LAND_AT`: `nav_status` is not `NOMINAL` |
+| 9 | `NAV_NOT_READY` | `LAUNCH` or `LAND_AT`: `nav_status` is not `NOMINAL` (still aligning, `DEGRADED` or `INVALID`) |
 
 fsw checks in this order and nacks with the first failure: `QUEUE_FULL` (on
 arrival), `UNKNOWN_OPCODE` (on arrival, see section 8.2), `STALE_SEQUENCE`,
-`BAD_ARGUMENT`, `INVALID_IN_MODE`, then for `LAND_AT` `UNKNOWN_PAD`,
-`NAV_NOT_READY` and `TARGET_UNREACHABLE`. A duplicate `cmd_seq` re-emits the
+`BAD_ARGUMENT`, `INVALID_IN_MODE`, then for `LAUNCH` `NAV_NOT_READY`, and for
+`LAND_AT` `UNKNOWN_PAD`, `NAV_NOT_READY` and `TARGET_UNREACHABLE`. A duplicate `cmd_seq` re-emits the
 original outcome before any check (section 8.2). The stage-2 stub answers
 `NOT_IMPLEMENTED` in place of the three `LAND_AT` checks.
 
@@ -381,6 +389,7 @@ fault cleared:
 | 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget | |
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
+| 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
 
 Codes are never reused (section 10); a new code is a new enum value and changes
 the schema hash.
@@ -394,7 +403,7 @@ the schema hash.
 | `NOOP` | any | none, always acked | — |
 | `ARM` | `IDLE` | → `ARMED` | — |
 | `DISARM` | `ARMED` | → `IDLE` | — |
-| `LAUNCH` | `ARMED` | → `ASCENT` | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
+| `LAUNCH` | `ARMED` | → `ASCENT`, only if `nav_status` is `NOMINAL` (else `NAV_NOT_READY`) | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
 | `ABORT` | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | → `ABORT` | — |
 | `LAND_AT` | `ASCENT`, `HOVER` | → `DIVERT`: fly to pad `pad_id` and land on it (section 9) | `pad_id` in [1, 255], a pad of `config/site.toml` |
 
@@ -410,9 +419,17 @@ and guidance finds a feasible trajectory to it in that cycle
 current mode. LAND_AT names the launch pad too: returning to it is a divert
 like any other.
 
+`LAUNCH` requires `NOMINAL` so that the vehicle never leaves the pad on an
+estimate that is still aligning or that the filter does not trust. With the
+default alignment (100 frames from the first IMU sample) the filter is
+`NOMINAL` 1 s after the sim starts; the hover sequence launches at 2 s.
+
 **Stage-2 status:** until the divert guidance is implemented, fsw validates the
 arguments and the mode as above and then nacks `LAND_AT` with
-`NOT_IMPLEMENTED`; the vehicle carries on in its current mode.
+`NOT_IMPLEMENTED`; the vehicle carries on in its current mode. Until the
+stage-2 filter flies, fsw reports `NOMINAL` from IDLE on (section 7), so the
+`LAUNCH` check cannot fail; fsw implements it, and the `NAV_INVALID` fault of
+section 9.1, together with the filter.
 
 ### 8.2 Sequence numbers, acks and retries
 
@@ -524,10 +541,56 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `ASCENT`, `HOVER` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event) |
 | `ASCENT`, `HOVER` | `DIVERT` | `LAND_AT` accepted (section 8.1) |
 | `DIVERT` | `TERMINAL_DESCENT` | the vehicle reaches the terminal gate above the target pad (gate thresholds belong to fsw) |
-| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event), or no valid plan for longer than fsw's limit (`DIVERT_ABANDONED` event); the vehicle lands where it is |
+| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event); no valid plan for longer than fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event); the vehicle lands where it is |
 | `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
-| `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort |
+| `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort: `IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`, `NAV_INVALID` |
 | `LANDED` | `IDLE` | settled for fsw's `landed_settle_s` |
+
+Events that cause **no** transition, so that every case is decided:
+
+* `PROPELLANT_LOW` in `DESCENT`, `TERMINAL_DESCENT` or `ABORT`: the vehicle is
+  already landing; the fault is raised and nothing else changes.
+  `TERMINAL_DESCENT` keeps descending onto the target pad.
+* `nav_status` `DEGRADED` in `ASCENT`, `HOVER`, `DESCENT`, `TERMINAL_DESCENT`
+  or `ABORT`: flight continues on the drifting estimate (nav.md section 7.3).
+  Only `DIVERT`, which has the furthest to fly on it, gives up the target.
+  If GNSS stops altogether, `GNSS_LOST` aborts in every airborne mode.
+* IMU loss (`IMU_INVALID`) in `DIVERT` or `TERMINAL_DESCENT` is no different
+  from `HOVER`: abort, plan dropped, the IMU-loss descent of section 9.1.
+
+### 9.1 Response to the navigation status
+
+| `nav_status` | On the ground (`BOOT`, `IDLE`, `ARMED`, `LANDED`) | Airborne |
+|---|---|---|
+| `UNINITIALIZED`, `ALIGNING` | `LAUNCH` nacked (`NAV_NOT_READY`) | cannot happen: the filter initializes once, on the pad |
+| `NOMINAL` | normal | normal |
+| `DEGRADED` | `LAUNCH` nacked | `LAND_AT` nacked; `DIVERT → DESCENT` (section 9); otherwise flight continues |
+| `INVALID` | `LAUNCH` nacked; `NAV_INVALID` raised | `NAV_INVALID` raised; abort (→ `ABORT`, plan dropped), then the IMU-loss descent while it lasts |
+
+**The IMU-loss descent** is fsw's existing response to `IMU_INVALID`
+(docs/fsw/README.md): gimbal centred, vertical-only descent on the actuator
+model, using no navigation estimate. It is the only descent that does not
+need one, so it is also the response to `INVALID`:
+
+* `NAV_INVALID` alone (GNSS divergence, IMU fine): the vehicle aborts and
+  flies the IMU-loss descent while `nav_status` stays `INVALID`. No
+  `IMU_DEGRADED` event is sent: that event means the IMU was lost.
+* IMU loss: with the default `recovery.max_imu_hold_frames` = 10, equal to
+  fsw's `imu_persist_cycles`, `IMU_INVALID` and `NAV_INVALID` are raised in
+  the same cycle. There is one abort and one IMU-loss descent, with one
+  `IMU_DEGRADED` event; the two faults are reported separately.
+* Recovery: when `NAV_INVALID` clears (a GNSS reset confirmed, nav.md section
+  7.4) and `IMU_INVALID` is not active, the mode stays `ABORT` and the normal
+  ABORT descent resumes from the filter's estimate, bumplessly, holding the
+  horizontal position where it resumed. If `nav_status` becomes `INVALID`
+  again, the IMU-loss descent takes over again. `ABORT` is never left before
+  touchdown.
+* Touchdown in the IMU-loss descent is assessed as for IMU loss today (tilt
+  only while the IMU is valid; `HARD_IMPACT` otherwise as in section 7.1).
+
+Guidance and FDIR MUST NOT use the yaw estimate's sigma
+(`attitude_sigma_rad[2]`) in any of these decisions: yaw is not observable
+(nav.md section 7.5).
 
 **LAND_AT and LAUNCH's hover timer.** `LAUNCH` sets `target_altitude_m` and
 `hover_duration_s`. An accepted `LAND_AT` ends that profile:
@@ -607,7 +670,9 @@ landing_zone_radius_m = 3.0
 
 Readers: hs-sim (`--site`, default `config/site.toml`), hs-fsw (`--site`,
 default `site.toml` in the directory of `--vehicle`) and hs-ground
-(`--site-config`, default the built-in copy of `config/site.toml`). All three
+(`--site-config`; by default `config/site.toml` relative to the working
+directory, like hs-sim, with a warning if it differs from the copy built into
+hs-ground, and the built-in copy only when there is no such file). All three
 print the site and refuse to start on an invalid file (exit code 2).
 
 ### 11.2 Checks
@@ -615,9 +680,10 @@ print the site and refuse to start on an invalid file (exit code 2).
 Every reader applies all of these, so they can never disagree on a pad:
 
 1. Every key above is present with the right type, and there are no others.
-2. `schema_version` is 1; `name` is not blank.
-3. 1 to 16 pads. Pad ids are in 1..255 and unique; pad names are not blank and
-   unique.
+2. `schema_version` is 1; `name` follows the **name rule**: 1 to 32
+   characters, all printable ASCII (0x20–0x7E), not all spaces.
+3. 1 to 16 pads. Pad ids are in 1..255 and unique; pad names follow the name
+   rule and are unique.
 4. `position_m` is finite, east and north within ±1000 m, and up exactly 0
    (the flat ground plane).
 5. `landing_zone_radius_m` is in (0, 50].

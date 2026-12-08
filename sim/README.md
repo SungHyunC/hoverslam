@@ -31,6 +31,7 @@ cargo run --release -p hs-sim -- --pacing afap --port-base 48100 --seed 17
 | `--pacing realtime\|afap`, `--realtime` | realtime with fsw (ICD §6.5), afap standalone | Wall-clock pacing |
 | `--vehicle <file>` | `config/vehicle.toml` | Vehicle parameters (shared with fsw) |
 | `--site <file>` | `config/site.toml` | Landing pads (ICD §11), validated at start |
+| `--nav <file>` | `config/nav.toml` | Navigation filter tuning: the scenario must fit its GNSS latency bound and, on the pad, its initial yaw (docs/nav.md §4.1, §7.5) |
 | `--record-sensors <file>` | off | Write every `SensorFrame` sent to fsw to a sensor replay log (docs/nav.md §10.1) |
 | `--duration-s <s>` | scenario's | Simulated time limit |
 | `--port-base <p>` | 47100 | UDP ports are fixed offsets from it (ICD §2) |

@@ -142,6 +142,8 @@ pub struct SensorLogHeader {
     pub physics_rate_hz: u32,
     /// Ticks per SensorFrame (informational).
     pub fsw_rate_divider: u32,
+    /// [`config_hash`] of the scenario file the run used (informational).
+    pub scenario_hash: u64,
 }
 
 impl SensorLogHeader {
@@ -157,6 +159,7 @@ impl SensorLogHeader {
         h[40..48].copy_from_slice(&self.seed.to_be_bytes());
         h[48..52].copy_from_slice(&self.physics_rate_hz.to_be_bytes());
         h[52..56].copy_from_slice(&self.fsw_rate_divider.to_be_bytes());
+        h[56..64].copy_from_slice(&self.scenario_hash.to_be_bytes());
         h
     }
 
@@ -171,7 +174,7 @@ impl SensorLogHeader {
                 "sensor log version {version}, this build reads {SENSOR_LOG_VERSION}"
             )));
         }
-        check_reserved(h, &[(12, 16), (56, 64)])?;
+        check_reserved(h, &[(12, 16)])?;
         Ok(Self {
             protocol_version: be_u16(h, 10),
             schema_hash: be_u64(h, 16),
@@ -180,6 +183,7 @@ impl SensorLogHeader {
             seed: be_u64(h, 40),
             physics_rate_hz: be_u32(h, 48),
             fsw_rate_divider: be_u32(h, 52),
+            scenario_hash: be_u64(h, 56),
         })
     }
 }
@@ -354,8 +358,10 @@ impl NavOutputHeader {
 pub const ERROR_STATES: usize = 15;
 /// Unique covariance entries (upper triangle with the diagonal).
 pub const COVARIANCE_ENTRIES: usize = ERROR_STATES * (ERROR_STATES + 1) / 2;
+/// Number of counters in a nav output record (docs/nav.md section 10.2).
+pub const NAV_COUNTS: usize = 11;
 /// Size of one nav output record.
-pub const NAV_RECORD_SIZE: usize = 8 + 8 + 1 + 8 + 16 * 8 + COVARIANCE_ENTRIES * 8 + 6 * 4;
+pub const NAV_RECORD_SIZE: usize = 8 + 8 + 1 + 8 + 16 * 8 + COVARIANCE_ENTRIES * 8 + NAV_COUNTS * 4;
 
 /// One nav output record: the filter output after one `SensorFrame`
 /// (docs/nav.md section 10.2).
@@ -375,8 +381,10 @@ pub struct NavRecord {
     /// Output error-state covariance, upper triangle row by row
     /// (P00, P01, .., P0,14, P11, ..).
     pub covariance: [f64; COVARIANCE_ENTRIES],
-    /// Accepted and rejected counts: GNSS position, GNSS velocity, altimeter.
-    pub counts: [u32; 6],
+    /// Counters, in this order: GNSS position accepted, rejected; GNSS
+    /// velocity accepted, rejected; altimeter accepted, rejected; GNSS late;
+    /// altimeter late; ZUPT accepted, rejected; GNSS resets.
+    pub counts: [u32; NAV_COUNTS],
 }
 
 impl Default for NavRecord {
@@ -388,7 +396,7 @@ impl Default for NavRecord {
             fused_met_us: 0,
             state: [0.0; 16],
             covariance: [0.0; COVARIANCE_ENTRIES],
-            counts: [0; 6],
+            counts: [0; NAV_COUNTS],
         }
     }
 }
@@ -528,6 +536,7 @@ mod tests {
             seed: 7,
             physics_rate_hz: 1000,
             fsw_rate_divider: 10,
+            scenario_hash: 0x1122_3344_5566_7788,
         }
     }
 
@@ -574,14 +583,14 @@ mod tests {
         bad[9] = 2;
         assert!(SensorLogReader::new(&bad[..]).is_err());
         let mut bad = good;
-        bad[60] = 1;
+        bad[13] = 1;
         assert!(SensorLogReader::new(&bad[..]).is_err());
         assert!(SensorLogReader::new(&good[..10]).is_err());
     }
 
     #[test]
     fn nav_output_roundtrip() {
-        assert_eq!(NAV_RECORD_SIZE, 1137);
+        assert_eq!(NAV_RECORD_SIZE, 1157);
         assert_eq!(NavRecord::cov_index(0, 0), 0);
         assert_eq!(NavRecord::cov_index(0, 14), 14);
         assert_eq!(NavRecord::cov_index(1, 1), 15);
@@ -600,7 +609,7 @@ mod tests {
             met_us: 10_000,
             nav_status: 2,
             fused_met_us: 5_000,
-            counts: [1, 2, 3, 4, 5, 6],
+            counts: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             ..NavRecord::default()
         };
         for (i, v) in rec.state.iter_mut().enumerate() {

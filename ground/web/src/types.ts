@@ -92,6 +92,12 @@ export interface NavView {
   gnss_pos: [number, number];
   gnss_vel: [number, number];
   altimeter: [number, number];
+  /** Dropped for timing: [GNSS fixes, altimeter samples]. */
+  late: [number, number];
+  /** [accepted, rejected] zero-velocity updates. */
+  zupt: [number, number];
+  /** GNSS resets of the filter. */
+  resets: number;
 }
 
 export interface GuidanceView {

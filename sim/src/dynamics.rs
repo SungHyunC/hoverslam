@@ -78,6 +78,15 @@ pub struct Loads {
 
 /// Fixed physical parameters of the plant, precomputed from the vehicle
 /// file and the scenario's contact model.
+/// Ideal IMU means over one integration step (see [`Plant::rk4_step_imu`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepImu {
+    /// Mean specific force `a − g` at the CoM, body axes [m/s²].
+    pub specific_force: Vec3,
+    /// Mean body angular rate, body axes [rad/s].
+    pub rate: Vec3,
+}
+
 #[derive(Debug, Clone)]
 pub struct Plant {
     g0: f64,
@@ -224,6 +233,8 @@ impl Plant {
     }
 
     fn deriv(&self, s: &State, u: &Inputs) -> Deriv {
+        // Keep in step with rk4_step_imu, which recovers the specific force
+        // as dvel + g.
         let l = self.loads(s, u);
         let acc = l.force_world / s.mass - Vec3::Z * self.g0;
         let i = self.inertia(s.mass);
@@ -262,10 +273,32 @@ impl Plant {
     /// The quaternion is renormalized and the mass clamped at the dry mass
     /// after the step.
     pub fn rk4_step(&self, s: &State, u: &Inputs, h: f64) -> State {
+        self.rk4_step_imu(s, u, h).0
+    }
+
+    /// [`Self::rk4_step`], also returning what an ideal IMU measures over the
+    /// step: the means of the body-frame specific force and of the angular
+    /// rate over `(t, t + h]`, as the same RK4 quadrature (weights 1, 2, 2,
+    /// 1 over 6) of the four stage values that produces the velocity and
+    /// attitude increments. A contact force that switches on during the step
+    /// therefore enters the IMU mean exactly as it enters the step's Δv
+    /// (docs/icd.md section 6.2: the IMU value is the interval mean).
+    pub fn rk4_step_imu(&self, s: &State, u: &Inputs, h: f64) -> (State, StepImu) {
+        let s2 = |k: &Deriv, f: f64| Self::advance(s, k, f * h);
         let k1 = self.deriv(s, u);
-        let k2 = self.deriv(&Self::advance(s, &k1, 0.5 * h), u);
-        let k3 = self.deriv(&Self::advance(s, &k2, 0.5 * h), u);
-        let k4 = self.deriv(&Self::advance(s, &k3, h), u);
+        let st2 = s2(&k1, 0.5);
+        let k2 = self.deriv(&st2, u);
+        let st3 = s2(&k2, 0.5);
+        let k3 = self.deriv(&st3, u);
+        let st4 = s2(&k3, 1.0);
+        let k4 = self.deriv(&st4, u);
+        let g = Vec3::Z * self.g0;
+        let sf = |st: &State, k: &Deriv| st.q.normalized().rotate_inv(k.dvel + g);
+        let imu = StepImu {
+            specific_force: (sf(s, &k1) + (sf(&st2, &k2) + sf(&st3, &k3)) * 2.0 + sf(&st4, &k4))
+                * (1.0 / 6.0),
+            rate: (s.omega + (st2.omega + st3.omega) * 2.0 + st4.omega) * (1.0 / 6.0),
+        };
         let w = h / 6.0;
         let sum = Deriv {
             dpos: k1.dpos + (k2.dpos + k3.dpos) * 2.0 + k4.dpos,
@@ -281,7 +314,7 @@ impl Plant {
         let mut next = Self::advance(s, &sum, w);
         next.q = next.q.normalized();
         next.mass = next.mass.max(self.dry_mass);
-        next
+        (next, imu)
     }
 
     /// World position of a body-frame point.

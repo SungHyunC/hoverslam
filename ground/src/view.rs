@@ -166,6 +166,12 @@ pub struct NavView {
     pub gnss_vel: [u32; 2],
     /// Altimeter updates accepted / rejected.
     pub altimeter: [u32; 2],
+    /// Measurements dropped for timing: GNSS fixes, altimeter samples.
+    pub late: [u32; 2],
+    /// Zero-velocity updates accepted / rejected.
+    pub zupt: [u32; 2],
+    /// GNSS resets of the filter.
+    pub resets: u32,
 }
 
 /// Guidance fields of `TelemetryState`.
@@ -227,6 +233,9 @@ impl StateView {
                 gnss_pos: [s.gnss_pos_accepted, s.gnss_pos_rejected],
                 gnss_vel: [s.gnss_vel_accepted, s.gnss_vel_rejected],
                 altimeter: [s.altimeter_accepted, s.altimeter_rejected],
+                late: [s.gnss_late, s.altimeter_late],
+                zupt: [s.zupt_accepted, s.zupt_rejected],
+                resets: s.nav_resets,
             },
             guidance: GuidanceView {
                 target_pad_id: s.target_pad_id,
@@ -566,7 +575,8 @@ mod tests {
                 "PROPELLANT_DESCENT",
                 "HARD_IMPACT",
                 "IMU_DEGRADED",
-                "DIVERT_ABANDONED"
+                "DIVERT_ABANDONED",
+                "NAV_RESET"
             ]
         );
     }
@@ -595,7 +605,7 @@ mod tests {
     #[test]
     fn unknown_info_code_is_kept_and_shown() {
         use hs_msgs::{decode_any, AnyPacket, Message, PacketMeta};
-        for raw in [11u8, 255] {
+        for raw in [12u8, 255] {
             let bytes = event_with_raw_code(raw);
             let (AnyPacket::TelemetryEvent(e), _) = decode_any(&bytes).unwrap() else {
                 panic!("not an event");

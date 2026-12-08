@@ -25,6 +25,17 @@ pub const MAX_PADS: usize = 16;
 pub const MAX_PAD_DISTANCE_M: f64 = 1000.0;
 /// Largest landing-zone radius [m].
 pub const MAX_ZONE_RADIUS_M: f64 = 50.0;
+/// Longest site or pad name [characters].
+pub const MAX_NAME_LEN: usize = 32;
+
+/// The name rule of ICD section 11.2, shared with fsw's loader: 1 to
+/// [`MAX_NAME_LEN`] printable ASCII characters (0x20-0x7E), not all spaces.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && name.bytes().any(|b| b != b' ')
+}
 
 /// The whole site file.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -98,7 +109,10 @@ impl SiteConfig {
             "unsupported site schema_version {} (this build reads {SCHEMA_VERSION})",
             self.site.schema_version
         );
-        ensure!(!self.site.name.trim().is_empty(), "site.name is empty");
+        ensure!(
+            valid_name(&self.site.name),
+            "site.name must be 1 to {MAX_NAME_LEN} printable ASCII characters, not all spaces"
+        );
         ensure!(!self.pads.is_empty(), "no [[pad]]");
         ensure!(
             self.pads.len() <= MAX_PADS,
@@ -111,7 +125,11 @@ impl SiteConfig {
                 "pad {}: id 0 is reserved for \"no pad\"",
                 i + 1
             );
-            ensure!(!pad.name.trim().is_empty(), "pad {}: name is empty", pad.id);
+            ensure!(
+                valid_name(&pad.name),
+                "pad {}: name must be 1 to {MAX_NAME_LEN} printable ASCII characters, not all spaces",
+                pad.id
+            );
             let [x, y, z] = pad.position_m;
             ensure!(
                 x.is_finite() && y.is_finite() && z.is_finite(),
@@ -191,6 +209,18 @@ mod tests {
         assert_eq!(target.position_m, [40.0, 30.0, 0.0]);
         assert!((target.horizontal_distance_m([0.0, 0.0, 0.0]) - 50.0).abs() < 1e-12);
         assert!(s.pad(3).is_none());
+    }
+
+    #[test]
+    fn names_follow_the_shared_rule() {
+        assert!(valid_name("TP-1"));
+        assert!(valid_name(" a "));
+        assert!(valid_name(&"x".repeat(MAX_NAME_LEN)));
+        for bad in ["", "   ", "\t", "pad\u{a0}", "caf\u{e9}", "a\nb"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+        assert!(!valid_name(&"x".repeat(MAX_NAME_LEN + 1)));
+        assert!(err(&BASE.replace("\"TP-1\"", "\"  \"")).contains("printable ASCII"));
     }
 
     #[test]

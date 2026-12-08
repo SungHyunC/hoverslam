@@ -172,7 +172,7 @@ fn csv_export_has_every_packet() {
     let state = std::fs::read_to_string(dir.join("state.csv")).unwrap();
     let mut lines = state.lines();
     let header_cols = lines.next().unwrap().split(',').count();
-    assert_eq!(header_cols, 62);
+    assert_eq!(header_cols, 67);
     for l in lines {
         assert_eq!(l.split(',').count(), header_cols, "{l}");
     }
@@ -190,7 +190,7 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let info = TelemetryEvent {
         event_id: 1,
         kind: EventKind::Info.into(),
-        code: Open::Unknown(11),
+        code: Open::Unknown(12),
         value: 0.5,
         ..Default::default()
     };
@@ -229,9 +229,9 @@ fn csv_export_names_unknown_codes_and_leaves_unused_columns_empty() {
     let rows: Vec<Vec<&str>> = csv.lines().map(|l| l.split(',').collect()).collect();
     let col = |name: &str| rows[0].iter().position(|c| *c == name).unwrap();
     let (code, mode_to, opcode) = (col("code"), col("mode_to"), col("cmd_opcode"));
-    assert_eq!(rows[1][code], "UNKNOWN(11)");
+    assert_eq!(rows[1][code], "UNKNOWN(12)");
     assert_eq!((rows[1][mode_to], rows[1][opcode]), ("", ""));
-    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(11) (value 0.500)");
+    assert_eq!(*rows[1].last().unwrap(), "UNKNOWN(12) (value 0.500)");
     assert_eq!((rows[2][code], rows[2][mode_to]), ("", "ARMED"));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generates interface/nav/reference_vector.json (docs/nav.md section 11).
+"""Generates interface/nav/reference_vector.json (docs/nav.md section 11.1).
 
-A synthetic 3 s scenario exercises every path of the navigation filter:
-alignment with a restart, an IMU dropout after initialization, GNSS fixes
-with the 50 ms latency and a lever arm, a GNSS outlier the gate rejects, an
-altimeter that is skipped on the pad, accepted in flight and drops out for a
-few samples. Its sensor frames are synthesized from an analytic truth at
+A synthetic 6.8 s scenario exercises every path of the navigation filter
+(the event list is in docs/nav.md section 11.1): every NavStatus, alignment with
+a restart, ZUPTs on the pad, late, off-grid and replaced measurements, every
+gate rejection and altimeter skip, a GNSS outage, a frame gap, a stale frame,
+a GNSS jump that forces a reset and an IMU hold that makes the filter INVALID
+until a confirmed reset. Its sensor frames are synthesized from an analytic truth at
 1 kHz, with deterministic noise (no library RNG, only IEEE arithmetic), and
 run through the reference filter (hs_nav_ref.py). The vector embeds the frames,
 the parameters and the expected output, so implementations need nothing else.
@@ -31,22 +32,41 @@ import hs_nav_ref as ref  # noqa: E402
 ROOT = HERE.parent.parent
 OUT = ROOT / "interface" / "nav" / "reference_vector.json"
 
-FRAMES = 300  # 3 s at 100 Hz
+FRAMES = 680  # 6.8 s at 100 Hz (before the frame gap and the stale frame)
 PHYSICS_HZ = 1000
 DIVIDER = 10
 GNSS_PERIOD_US = 100_000
 GNSS_LATENCY_US = 50_000
-LIFTOFF_S = 1.5
+LIFTOFF_S = 2.0
 ACCEL_WORLD = [0.4, 0.3, 1.2]  # [m/s^2] after liftoff
 RATE_BODY = [0.02, -0.015, 0.01]  # [rad/s] after liftoff
+# Tilt manoeuvre: extra body-x rate [rad/s] over [start, end) s; beyond 30 deg in between.
+TILT_RATE = [(3.3, 4.1, 0.8), (4.1, 4.9, -0.8)]
 INITIAL_RPY = [0.01, -0.004, 0.01]  # [rad] roll, pitch, yaw of the truth on the pad
 ACCEL_BIAS = [2.0e-4, -1.0e-4, 3.0e-4]
 GYRO_BIAS = [2.0e-5, -1.0e-5, 1.0e-5]
-IMU_INVALID_FRAMES = (20, 200)  # restarts alignment; held sample after init
-GNSS_OUTLIER_TIME_US = 2_500_000
-GNSS_OUTLIER_M = [15.0, 0.0, 0.0]
-ALTIMETER_DROPOUT_FRAMES = range(250, 253)
-COVARIANCE_EVERY = 25  # frames that carry the expected covariance
+
+# Events, by frame number n (met = n x 10 ms) or GNSS measurement time [us].
+IMU_INVALID_FRAMES = {0, 20} | set(range(610, 622))  # UNINITIALIZED; restart; hold -> INVALID
+IMU_SPIKE_FRAME = 140  # +5 m/s^2 east for one frame on the pad: ZUPT rejections
+IMU_SPIKE_MPS2 = [5.0, 0.0, 0.0]
+ALTIMETER_DROPOUT_FRAMES = {350, 351, 352}
+ALTIMETER_RANGE = {130: 150.0}  # beyond max_range_m: skipped
+ALTIMETER_OUTLIER = {250: 5.0}  # [m] added: rejected by the gate
+ALTIMETER_LATE_FRAME = 300  # time stamp 80 ms old: late
+ALTIMETER_REPLACE_FRAME = 302  # same time as frame 301's sample: replaces it
+GNSS_VELOCITY_OUTLIER = {2_300_000: [1.0, 0.0, 0.0]}  # [m/s] added: velocity rejected
+GNSS_POSITION_OUTLIER = {2_800_000: [15.0, 0.0, 0.0]}  # [m] added: position rejected
+GNSS_LATE = {3_000_000: 80_000}  # measurement time -> latency: older than the buffer
+GNSS_OFF_BOUNDARY = {3_100_000: 5_000}  # time stamp moved off the frame grid: late
+GNSS_REPLACED = 3_200_000  # delivered twice (30 and 50 ms): the first is replaced
+GNSS_OUTAGE_US = (3_500_000, 4_700_000)  # fixes measured in [a, b] are not delivered
+GNSS_JUMP_FROM_US = 5_300_000  # receiver jump from here on: 5 rejections, then a reset
+GNSS_JUMP_M = [15.0, 0.0, -20.0]
+GAP_FRAMES = {510, 511}  # never sent: the fix measured at 5.1 s is late
+STALE_AFTER_FRAME = 515  # followed by a copy of frame 514: ignored
+COVARIANCE_EVERY = 1  # every expected record carries the covariance
+BOUNDARY_MARGIN = 1e-6  # relative distance of every decision from its limit (section 8.3)
 
 TOLERANCE = {
     "state_relative": 1e-9,
@@ -104,6 +124,16 @@ def quat_from_rpy(r: float, p: float, y: float) -> list:
     return ref.qnormalize(ref.qmul(ref.qmul(qz, qy), qx))
 
 
+def body_rate(t_s: float) -> list:
+    if t_s < LIFTOFF_S:
+        return [0.0, 0.0, 0.0]
+    w = list(RATE_BODY)
+    for a, b, r in TILT_RATE:
+        if a <= t_s < b:
+            w[0] += r
+    return w
+
+
 def synthesize(params: ref.Params) -> list[dict]:
     """Sensor frames from an analytic truth (docs/icd.md section 6.2 timing)."""
     noise = Noise(0x5EED_0F_4A7)
@@ -116,17 +146,22 @@ def synthesize(params: ref.Params) -> list[dict]:
     sigma_f = params.accel_noise_density_mps2_rthz * math.sqrt(PHYSICS_HZ / DIVIDER)
     sigma_w = params.gyro_noise_density_radps_rthz * math.sqrt(PHYSICS_HZ / DIVIDER)
 
-    fixes = {}  # measurement time -> (position, velocity)
+    deliveries = {}  # delivery time -> list of (measurement time, position, velocity)
     gnss = {"count": 0, "time": 0, "pos": [0.0] * 3, "vel": [0.0] * 3, "valid": False}
     frames = []
-    alt_count = 0
+    alt = {"count": 0, "time": 0, "range": 0.0, "valid": False}
     sum_f = [0.0] * 3
     sum_w = [0.0] * 3
+
+    def schedule(t_meas, t_stamp, latency, pos, vel):
+        deliveries.setdefault(t_meas + latency, []).append((t_stamp, pos, vel))
+
     for tick in range(FRAMES * DIVIDER + 1):
         t_us = tick * (1_000_000 // PHYSICS_HZ)
-        flying = t_us >= LIFTOFF_S * 1e6
+        t_s = t_us * 1e-6
+        flying = t_s >= LIFTOFF_S
         a = list(ACCEL_WORLD) if flying else [0.0, 0.0, 0.0]
-        w = list(RATE_BODY) if flying else [0.0, 0.0, 0.0]
+        w = body_rate(t_s)
         r = ref.rot(q)
 
         # GNSS measurement epochs: truth at the antenna, delivered after the latency.
@@ -135,9 +170,23 @@ def synthesize(params: ref.Params) -> list[dict]:
             ant_v = ref.matvec(r, ref.cross(w, params.gnss_antenna_body_m))
             pos = [p[i] + ant[i] + params.gnss_position_sigma_m[i] * noise.gauss() for i in range(3)]
             vel = [v[i] + ant_v[i] + params.gnss_velocity_sigma_mps * noise.gauss() for i in range(3)]
-            if t_us == GNSS_OUTLIER_TIME_US:
-                pos = [pos[i] + GNSS_OUTLIER_M[i] for i in range(3)]
-            fixes[t_us] = (pos, vel)
+            for i in range(3):
+                pos[i] += GNSS_POSITION_OUTLIER.get(t_us, [0.0] * 3)[i]
+                vel[i] += GNSS_VELOCITY_OUTLIER.get(t_us, [0.0] * 3)[i]
+                if t_us >= GNSS_JUMP_FROM_US:
+                    pos[i] += GNSS_JUMP_M[i]
+            if GNSS_OUTAGE_US[0] <= t_us <= GNSS_OUTAGE_US[1]:
+                pass
+            elif t_us in GNSS_LATE:
+                schedule(t_us, t_us, GNSS_LATE[t_us], pos, vel)
+            elif t_us in GNSS_OFF_BOUNDARY:
+                schedule(t_us, t_us + GNSS_OFF_BOUNDARY[t_us], GNSS_LATENCY_US, pos, vel)
+            elif t_us == GNSS_REPLACED:
+                first = [pos[i] + params.gnss_position_sigma_m[i] * noise.gauss() for i in range(3)]
+                schedule(t_us, t_us, 30_000, first, vel)
+                schedule(t_us, t_us, GNSS_LATENCY_US, pos, vel)
+            else:
+                schedule(t_us, t_us, GNSS_LATENCY_US, pos, vel)
 
         if tick % DIVIDER == 0:
             n = tick // DIVIDER
@@ -147,37 +196,50 @@ def synthesize(params: ref.Params) -> list[dict]:
             else:
                 f_mean = ref.matvec(ref.transpose(r), [0.0, 0.0, g0])
                 w_mean = [0.0, 0.0, 0.0]
+            if n == IMU_SPIKE_FRAME:
+                spike = ref.matvec(ref.transpose(r), IMU_SPIKE_MPS2)
+                f_mean = [f_mean[i] + spike[i] for i in range(3)]
             sum_f = [0.0] * 3
             sum_w = [0.0] * 3
             imu_valid = n not in IMU_INVALID_FRAMES
             if not imu_valid:
                 f_mean = [0.0, 0.0, 0.0]
                 w_mean = [0.0, 0.0, 0.0]
-            due = t_us - GNSS_LATENCY_US
-            if due in fixes:
-                pos, vel = fixes.pop(due)
-                gnss = {"count": gnss["count"] + 1, "time": due, "pos": pos, "vel": vel, "valid": True}
-            alt_count += 1
+            for t_stamp, pos, vel in deliveries.pop(t_us, []):
+                gnss = {"count": gnss["count"] + 1, "time": t_stamp, "pos": pos, "vel": vel, "valid": True}
             mount = ref.matvec(r, params.altimeter_mount_body_m)
             rng = (p[2] + mount[2]) / r[2][2] + params.altimeter_sigma_m * noise.gauss()
-            frames.append(
-                {
-                    "tick": tick,
-                    "met_us": t_us,
-                    "imu_valid": imu_valid,
-                    "imu_specific_force_mps2": f_mean,
-                    "imu_angular_rate_radps": w_mean,
-                    "gnss_position_m": gnss["pos"],
-                    "gnss_velocity_mps": gnss["vel"],
-                    "gnss_valid": gnss["valid"],
-                    "gnss_fix_count": gnss["count"],
-                    "gnss_time_met_us": gnss["time"],
-                    "altimeter_range_m": rng,
-                    "altimeter_valid": n not in ALTIMETER_DROPOUT_FRAMES,
-                    "altimeter_count": alt_count,
-                    "altimeter_time_met_us": t_us,
-                }
-            )
+            rng = max(rng, 0.0) + ALTIMETER_OUTLIER.get(n, 0.0)
+            rng = ALTIMETER_RANGE.get(n, rng)
+            if n in ALTIMETER_DROPOUT_FRAMES:
+                alt = dict(alt, valid=False)
+            else:
+                stamp = t_us
+                if n == ALTIMETER_LATE_FRAME:
+                    stamp = t_us - 80_000
+                elif n == ALTIMETER_REPLACE_FRAME:
+                    stamp = t_us - 10_000
+                alt = {"count": alt["count"] + 1, "time": stamp, "range": rng, "valid": True}
+            frame = {
+                "tick": tick,
+                "met_us": t_us,
+                "imu_valid": imu_valid,
+                "imu_specific_force_mps2": f_mean,
+                "imu_angular_rate_radps": w_mean,
+                "gnss_position_m": gnss["pos"],
+                "gnss_velocity_mps": gnss["vel"],
+                "gnss_valid": gnss["valid"],
+                "gnss_fix_count": gnss["count"],
+                "gnss_time_met_us": gnss["time"],
+                "altimeter_range_m": alt["range"],
+                "altimeter_valid": alt["valid"],
+                "altimeter_count": alt["count"],
+                "altimeter_time_met_us": alt["time"],
+            }
+            if n not in GAP_FRAMES:
+                frames.append(frame)
+            if n == STALE_AFTER_FRAME:
+                frames.append(dict(frames[-2]))
             if n == FRAMES - 1:
                 break
 
@@ -192,10 +254,19 @@ def synthesize(params: ref.Params) -> list[dict]:
     return frames
 
 
+def check_boundaries(trace: list) -> None:
+    """Section 8.3: no decision of the vector within BOUNDARY_MARGIN of its limit."""
+    for name, value, limit in trace:
+        if abs(value - limit) <= BOUNDARY_MARGIN * max(1.0, abs(limit)):
+            raise SystemExit(f"decision '{name}' sits on its boundary: {value!r} vs {limit!r}")
+
+
 def build() -> dict:
     params = load_params()
     frames = synthesize(params)
-    records = ref.run(params, frames)
+    trace = []
+    records = ref.run(params, frames, trace)
+    check_boundaries(trace)
     expected = []
     for i, rec in enumerate(records):
         e = {
@@ -215,9 +286,8 @@ def build() -> dict:
         "spec": "docs/nav.md",
         "generator": "tools/nav/make_reference_vector.py",
         "description": (
-            "Synthetic 3 s pad alignment and lift-off: alignment restart at frame 20, "
-            "IMU dropout at frame 200, GNSS outlier measured at 2.5 s, altimeter dropout "
-            "at frames 250-252."
+            "Synthetic 6.8 s pad alignment, ZUPT and lift-off exercising every path of "
+            "docs/nav.md: see section 11.1 for the event list."
         ),
         "config_hashes": {
             "vehicle": config_hash(ROOT / "config" / "vehicle.toml"),
@@ -246,7 +316,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="fail if the committed file differs")
     args = ap.parse_args()
-    text = dumps(build())
+    doc = build()
+    text = dumps(doc)
     if args.check:
         if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
             print(f"{OUT.relative_to(ROOT)} is stale: run {Path(__file__).relative_to(ROOT)}")
@@ -255,7 +326,7 @@ def main() -> int:
         return 0
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(text, encoding="utf-8", newline="\n")
-    print(f"wrote {OUT.relative_to(ROOT)}: {FRAMES} frames")
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(doc['frames'])} frames")
     return 0
 
 

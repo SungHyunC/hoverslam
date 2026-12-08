@@ -6,7 +6,7 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
 - Protocol version: `3`
-- Schema hash: `0x03CB9CB327DF8D6A`
+- Schema hash: `0x68A0C587C266C1A8`
 
 ## Packets
 
@@ -19,7 +19,7 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 | `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 179 |  |
 | `0x021` | [ActuatorCommand](#actuatorcommand) | TM | fsw -> sim (lockstep) | 50 | strict |
 | `0x030` | [TruthState](#truthstate) | TM | sim -> ground (truth, optional) | 161 |  |
-| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 228 | open |
+| `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 248 | open |
 | `0x101` | [TelemetryEvent](#telemetryevent) | TM | fsw -> ground (downlink) | 49 | open |
 | `0x102` | [GuidancePlan](#guidanceplan) | TM | fsw -> ground (downlink) | 359 | open |
 | `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 38 | strict |
@@ -132,7 +132,7 @@ Simulator ground truth at about 50 Hz, for the dashboard and post-run scoring. N
 
 ### TelemetryState
 
-APID `0x100`, link fsw -> ground (downlink), payload 204 B, packet 228 B, enum decode open.
+APID `0x100`, link fsw -> ground (downlink), payload 224 B, packet 248 B, enum decode open.
 
 Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 
@@ -155,24 +155,29 @@ Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 | 90 | `overruns` | `u32` |  |  | Cycles over budget since boot. |
 | 94 | `last_cmd_seq` | `u32` |  |  | Highest processed uplink cmd_seq (ack or nack). |
 | 98 | `events_dropped` | `u16` |  |  | Events lost to event-queue overflow since boot. |
-| 100 | `nav_status` | `NavStatus` |  |  | Navigation filter state (docs/nav.md section 8). |
+| 100 | `nav_status` | `NavStatus` |  |  | Navigation filter state (docs/nav.md section 7.3). |
 | 101 | `position_sigma_m` | `f32[3]` | m | world | 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). |
 | 113 | `velocity_sigma_mps` | `f32[3]` | m/s | world | 1-sigma of the estimated velocity, E N U. |
 | 125 | `attitude_sigma_rad` | `f32[3]` | rad | body | 1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md). |
 | 137 | `accel_bias_est_mps2` | `f32[3]` | m/s^2 | body | Estimated accelerometer bias. |
 | 149 | `gyro_bias_est_radps` | `f32[3]` | rad/s | body | Estimated gyro bias. |
-| 161 | `gnss_pos_accepted` | `u32` |  |  | GNSS position updates fused since alignment (docs/nav.md section 6). |
-| 165 | `gnss_pos_rejected` | `u32` |  |  | GNSS position updates rejected by the innovation gate or too late to fuse. |
-| 169 | `gnss_vel_accepted` | `u32` |  |  | GNSS velocity updates fused since alignment. |
-| 173 | `gnss_vel_rejected` | `u32` |  |  | GNSS velocity updates rejected by the innovation gate or too late to fuse. |
-| 177 | `altimeter_accepted` | `u32` |  |  | Altimeter updates fused since alignment. |
-| 181 | `altimeter_rejected` | `u32` |  |  | Altimeter updates rejected by the innovation gate or too late to fuse. |
-| 185 | `target_pad_id` | `u8` |  |  | Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none. |
-| 186 | `guidance_status` | `GuidanceStatus` |  |  | Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT. |
-| 187 | `guidance_plan_id` | `u32` |  |  | Id of the plan being flown (GuidancePlan.plan_id); 0 when none. |
-| 191 | `time_to_go_s` | `f32` | s |  | Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE. |
-| 195 | `predicted_touchdown_valid` | `bool` |  |  | predicted_touchdown_m holds a prediction. |
-| 196 | `predicted_touchdown_m` | `f32[2]` | m | world | Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown). |
+| 161 | `gnss_pos_accepted` | `u32` |  |  | GNSS position updates applied since boot (docs/nav.md section 6.4). |
+| 165 | `gnss_pos_rejected` | `u32` |  |  | GNSS position updates rejected by the innovation gate or a failed factorization since boot; timing drops count in gnss_late. |
+| 169 | `gnss_vel_accepted` | `u32` |  |  | GNSS velocity updates applied since boot. |
+| 173 | `gnss_vel_rejected` | `u32` |  |  | GNSS velocity updates rejected by the innovation gate or a failed factorization since boot. |
+| 177 | `altimeter_accepted` | `u32` |  |  | Altimeter updates applied since boot. |
+| 181 | `altimeter_rejected` | `u32` |  |  | Altimeter updates rejected by the innovation gate or a failed factorization since boot; timing drops count in altimeter_late. |
+| 185 | `gnss_late` | `u32` |  |  | GNSS fixes dropped for timing since boot: no buffered epoch at their measurement time (older than the fixed lag, off the frame grid, in a frame gap) or replaced by a newer fix for the same epoch (docs/nav.md section 4.3). |
+| 189 | `altimeter_late` | `u32` |  |  | Altimeter samples dropped for timing since boot, as gnss_late. |
+| 193 | `zupt_accepted` | `u32` |  |  | Zero-velocity updates applied since boot (docs/nav.md section 5.4). |
+| 197 | `zupt_rejected` | `u32` |  |  | Zero-velocity updates rejected by the innovation gate or a failed factorization since boot. |
+| 201 | `nav_resets` | `u32` |  |  | GNSS resets of the navigation filter since boot (docs/nav.md section 7.4). |
+| 205 | `target_pad_id` | `u8` |  |  | Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none. |
+| 206 | `guidance_status` | `GuidanceStatus` |  |  | Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT. |
+| 207 | `guidance_plan_id` | `u32` |  |  | Id of the plan being flown (GuidancePlan.plan_id); 0 when none. |
+| 211 | `time_to_go_s` | `f32` | s |  | Planned time from now to touchdown on the target pad; 0 when guidance_status is NONE. |
+| 215 | `predicted_touchdown_valid` | `bool` |  |  | predicted_touchdown_m holds a prediction. |
+| 216 | `predicted_touchdown_m` | `f32[2]` | m | world | Predicted touchdown point of the base center, E N, on the ground plane (the end of the plan being flown). |
 
 ### TelemetryEvent
 
@@ -209,9 +214,9 @@ The divert trajectory being flown, for the dashboard map: up to 20 points from t
 | 6 | `plan_met_us` | `u64` | us |  | MET of the plan's time origin (the GNC cycle that solved it). |
 | 14 | `point_count` | `u8` |  |  | Number of valid points, 2..20; entries from point_count on are zero. |
 | 15 | `time_s` | `f32[20]` | s |  | Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. |
-| 95 | `position_e_m` | `f32[20]` | m | world | Planned CoM position, east. |
-| 175 | `position_n_m` | `f32[20]` | m | world | Planned CoM position, north. |
-| 255 | `position_u_m` | `f32[20]` | m | world | Planned CoM position, up. |
+| 95 | `position_e_m` | `f32[20]` | m | world | Planned base-center position, east (docs/icd.md section 1: the landing-gear plane center, the point that touches down). |
+| 175 | `position_n_m` | `f32[20]` | m | world | Planned base-center position, north. |
+| 255 | `position_u_m` | `f32[20]` | m | world | Planned base-center height above the ground plane z = 0; 0 at the planned touchdown. |
 
 ### Command
 
@@ -274,7 +279,7 @@ Why a command was rejected. Encoded as `u8`.
 | 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it yet. |
 | 7 | `UNKNOWN_PAD` | `UnknownPad` | LAND_AT: pad_id is not a pad of config/site.toml. |
 | 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits). |
-| 9 | `NAV_NOT_READY` | `NavNotReady` | LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode). |
+| 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID). |
 
 ### CommandSource
 
@@ -325,6 +330,7 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
+| 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
 
 ### InfoCode
 
@@ -342,18 +348,20 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
 | 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
 | 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]. |
-| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]. |
+| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]. |
+| 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]. |
 
 ### NavStatus
 
-Navigation filter state (docs/nav.md section 8). Encoded as `u8`.
+Navigation filter state (docs/nav.md section 7.3). Encoded as `u8`.
 
 | Value | Name | Rust | Description |
 |---|---|---|---|
 | 0 | `UNINITIALIZED` | `Uninitialized` | No valid IMU sample yet; the state is not meaningful. |
 | 1 | `ALIGNING` | `Aligning` | Averaging IMU samples on the pad; the state is not meaningful yet. |
 | 2 | `NOMINAL` | `Nominal` | Filter running with recent GNSS position updates accepted. |
-| 3 | `DEGRADED` | `Degraded` | Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active. |
+| 3 | `DEGRADED` | `Degraded` | Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter. |
+| 4 | `INVALID` | `Invalid` | The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4). |
 
 ### GuidanceStatus
 

@@ -287,6 +287,7 @@ fn sensor_log_holds_exactly_the_bytes_fsw_received() {
         seed: 77,
         physics_rate_hz: 1000,
         fsw_rate_divider: 10,
+        scenario_hash: 3,
     };
     let mut writer = SensorLogWriter::new(Vec::new(), &header).unwrap();
     let out = run(

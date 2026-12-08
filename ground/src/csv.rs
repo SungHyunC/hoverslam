@@ -45,7 +45,7 @@ pos_sigma_e_m,pos_sigma_n_m,pos_sigma_u_m,vel_sigma_e_mps,vel_sigma_n_mps,vel_si
 att_sigma_x_rad,att_sigma_y_rad,att_sigma_z_rad,accel_bias_x_mps2,accel_bias_y_mps2,\
 accel_bias_z_mps2,gyro_bias_x_radps,gyro_bias_y_radps,gyro_bias_z_radps,gnss_pos_accepted,\
 gnss_pos_rejected,gnss_vel_accepted,gnss_vel_rejected,altimeter_accepted,altimeter_rejected,\
-target_pad_id,guidance_status,guidance_plan_id,time_to_go_s,predicted_touchdown_valid,\
+gnss_late,altimeter_late,zupt_accepted,zupt_rejected,nav_resets,target_pad_id,guidance_status,guidance_plan_id,time_to_go_s,predicted_touchdown_valid,\
 predicted_touchdown_e_m,predicted_touchdown_n_m";
 const EVENT_HEADER: &str = "rx_s,seq,tick,met_s,event_id,kind,severity,mode_from,mode_to,fault,\
 cmd_seq,cmd_opcode,cmd_source,nack_reason,code,value,text";
@@ -114,7 +114,7 @@ pub fn export(
                 writeln!(
                     state,
                     "{head},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\
-                     ,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                     ,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                     s.mode,
                     s.active_faults,
                     vehicle.base_altitude(
@@ -149,6 +149,11 @@ pub fn export(
                     s.gnss_vel_rejected,
                     s.altimeter_accepted,
                     s.altimeter_rejected,
+                    s.gnss_late,
+                    s.altimeter_late,
+                    s.zupt_accepted,
+                    s.zupt_rejected,
+                    s.nav_resets,
                     s.target_pad_id,
                     s.guidance_status,
                     s.guidance_plan_id,

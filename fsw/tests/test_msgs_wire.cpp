@@ -49,7 +49,7 @@ TEST(Wire, BadEnumIsRejected) {
 TEST(Wire, OpenMessageKeepsOutOfRangeEnum) {
   const msgs::TelemetryEvent sent{.event_id = 4, .kind = msgs::EventKind::kInfo,
                                   .code = msgs::InfoCode::kImuDegraded, .value = 1.5F};
-  for (const std::uint32_t raw : {11U, 255U, 0xFFFFFFFFU}) {
+  for (const std::uint32_t raw : {12U, 255U, 0xFFFFFFFFU}) {
     auto bytes = msgs::encode(sent, {});
     const std::size_t at = bytes.size() - msgs::kCrcSize - 4 - 4;  // code before value
     msgs::wire::put<std::uint32_t>(bytes, at, raw);

@@ -53,9 +53,11 @@ With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 All modes take `--port-base` (default 47100); ports are the ICD offsets
 (+100 telemetry, +101 fsw commands, +110 truth, +180 dashboard).
 `--vehicle-config` (default: the `config/vehicle.toml` built in) supplies
-`com_height_above_base_m` for the altitude. `--site-config` (default: the
-`config/site.toml` built in) supplies the landing pads (ICD §11); the
-station validates it like the sim and fsw do and logs the pads at start.
+`com_height_above_base_m` for the altitude. `--site-config` supplies the
+landing pads (ICD §11); by default the station reads `config/site.toml` of the
+working directory, warns if it differs from the copy built in, and falls back
+to that copy when the file is absent. It validates the file like the sim and
+fsw do and logs the pads at start.
 
 Altitude everywhere (dashboard, `altitude_m` in the JSON and CSV) is the base
 height above the pad as the ICD defines it, h = p_com,z −

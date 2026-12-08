@@ -412,11 +412,15 @@ async fn shutdown_flushes_recording() {
             .await
             .unwrap();
     }
-    // Nothing forces a flush yet (BufWriter, no 1 s tick).
-    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+    // Nothing forces a flush yet (BufWriter, no 1 s tick). The timeouts only
+    // catch a hang: finish() ends with fsync, which can take seconds while the
+    // rest of the test suite builds and writes in parallel, so a tight bound
+    // here made the test flaky without testing anything.
+    const HANG: Duration = Duration::from_secs(60);
+    tokio::time::timeout(HANG, handle.shutdown())
         .await
         .expect("shutdown acknowledged");
-    tokio::time::timeout(Duration::from_secs(2), core)
+    tokio::time::timeout(HANG, core)
         .await
         .expect("core stopped although senders are alive")
         .unwrap();

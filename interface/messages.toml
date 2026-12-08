@@ -82,7 +82,7 @@ variants = [
   { name = "NOT_IMPLEMENTED", value = 6, doc = "The opcode is defined but this fsw build does not execute it yet." },
   { name = "UNKNOWN_PAD", value = 7, doc = "LAND_AT: pad_id is not a pad of config/site.toml." },
   { name = "TARGET_UNREACHABLE", value = 8, doc = "LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits)." },
-  { name = "NAV_NOT_READY", value = 9, doc = "LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode)." },
+  { name = "NAV_NOT_READY", value = 9, doc = "LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID)." },
 ]
 
 [[enum]]
@@ -133,6 +133,7 @@ variants = [
   { name = "LOOP_OVERRUN", value = 6, doc = "GNC cycle exceeded its time budget." },
   { name = "LOCKSTEP_LOST", value = 7, doc = "No SensorFrame from the simulator within the timeout." },
   { name = "PROPELLANT_LOW", value = 8, doc = "Estimated propellant below the landing reserve." },
+  { name = "NAV_INVALID", value = 9, doc = "nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID." },
 ]
 
 [[enum]]
@@ -150,18 +151,20 @@ variants = [
   { name = "PROPELLANT_DESCENT", value = 7, doc = "Descent started early on low propellant. value: propellant remaining [kg]." },
   { name = "HARD_IMPACT", value = 8, doc = "Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]." },
   { name = "IMU_DEGRADED", value = 9, doc = "IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m]." },
-  { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]." },
+  { name = "DIVERT_ABANDONED", value = 10, doc = "DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m]." },
+  { name = "NAV_RESET", value = 11, doc = "The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m]." },
 ]
 
 [[enum]]
 name = "NavStatus"
 repr = "u8"
-doc = "Navigation filter state (docs/nav.md section 8)."
+doc = "Navigation filter state (docs/nav.md section 7.3)."
 variants = [
   { name = "UNINITIALIZED", value = 0, doc = "No valid IMU sample yet; the state is not meaningful." },
   { name = "ALIGNING", value = 1, doc = "Averaging IMU samples on the pad; the state is not meaningful yet." },
   { name = "NOMINAL", value = 2, doc = "Filter running with recent GNSS position updates accepted." },
-  { name = "DEGRADED", value = 3, doc = "Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active." },
+  { name = "DEGRADED", value = 3, doc = "Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter." },
+  { name = "INVALID", value = 4, doc = "The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4)." },
 ]
 
 [[enum]]
@@ -345,18 +348,23 @@ fields = [
   { name = "overruns", type = "u32", doc = "Cycles over budget since boot." },
   { name = "last_cmd_seq", type = "u32", doc = "Highest processed uplink cmd_seq (ack or nack)." },
   { name = "events_dropped", type = "u16", doc = "Events lost to event-queue overflow since boot." },
-  { name = "nav_status", type = "NavStatus", doc = "Navigation filter state (docs/nav.md section 8)." },
+  { name = "nav_status", type = "NavStatus", doc = "Navigation filter state (docs/nav.md section 7.3)." },
   { name = "position_sigma_m", type = "f32[3]", unit = "m", frame = "world", doc = "1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal)." },
   { name = "velocity_sigma_mps", type = "f32[3]", unit = "m/s", frame = "world", doc = "1-sigma of the estimated velocity, E N U." },
   { name = "attitude_sigma_rad", type = "f32[3]", unit = "rad", frame = "body", doc = "1-sigma of the attitude error angles about body x, y, z (error-state convention of docs/nav.md)." },
   { name = "accel_bias_est_mps2", type = "f32[3]", unit = "m/s^2", frame = "body", doc = "Estimated accelerometer bias." },
   { name = "gyro_bias_est_radps", type = "f32[3]", unit = "rad/s", frame = "body", doc = "Estimated gyro bias." },
-  { name = "gnss_pos_accepted", type = "u32", doc = "GNSS position updates fused since alignment (docs/nav.md section 6)." },
-  { name = "gnss_pos_rejected", type = "u32", doc = "GNSS position updates rejected by the innovation gate or too late to fuse." },
-  { name = "gnss_vel_accepted", type = "u32", doc = "GNSS velocity updates fused since alignment." },
-  { name = "gnss_vel_rejected", type = "u32", doc = "GNSS velocity updates rejected by the innovation gate or too late to fuse." },
-  { name = "altimeter_accepted", type = "u32", doc = "Altimeter updates fused since alignment." },
-  { name = "altimeter_rejected", type = "u32", doc = "Altimeter updates rejected by the innovation gate or too late to fuse." },
+  { name = "gnss_pos_accepted", type = "u32", doc = "GNSS position updates applied since boot (docs/nav.md section 6.4)." },
+  { name = "gnss_pos_rejected", type = "u32", doc = "GNSS position updates rejected by the innovation gate or a failed factorization since boot; timing drops count in gnss_late." },
+  { name = "gnss_vel_accepted", type = "u32", doc = "GNSS velocity updates applied since boot." },
+  { name = "gnss_vel_rejected", type = "u32", doc = "GNSS velocity updates rejected by the innovation gate or a failed factorization since boot." },
+  { name = "altimeter_accepted", type = "u32", doc = "Altimeter updates applied since boot." },
+  { name = "altimeter_rejected", type = "u32", doc = "Altimeter updates rejected by the innovation gate or a failed factorization since boot; timing drops count in altimeter_late." },
+  { name = "gnss_late", type = "u32", doc = "GNSS fixes dropped for timing since boot: no buffered epoch at their measurement time (older than the fixed lag, off the frame grid, in a frame gap) or replaced by a newer fix for the same epoch (docs/nav.md section 4.3)." },
+  { name = "altimeter_late", type = "u32", doc = "Altimeter samples dropped for timing since boot, as gnss_late." },
+  { name = "zupt_accepted", type = "u32", doc = "Zero-velocity updates applied since boot (docs/nav.md section 5.4)." },
+  { name = "zupt_rejected", type = "u32", doc = "Zero-velocity updates rejected by the innovation gate or a failed factorization since boot." },
+  { name = "nav_resets", type = "u32", doc = "GNSS resets of the navigation filter since boot (docs/nav.md section 7.4)." },
   { name = "target_pad_id", type = "u8", doc = "Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none." },
   { name = "guidance_status", type = "GuidanceStatus", doc = "Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT." },
   { name = "guidance_plan_id", type = "u32", doc = "Id of the plan being flown (GuidancePlan.plan_id); 0 when none." },
@@ -401,9 +409,9 @@ fields = [
   { name = "plan_met_us", type = "u64", unit = "us", doc = "MET of the plan's time origin (the GNC cycle that solved it)." },
   { name = "point_count", type = "u8", doc = "Number of valid points, 2..20; entries from point_count on are zero." },
   { name = "time_s", type = "f32[20]", unit = "s", doc = "Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown." },
-  { name = "position_e_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, east." },
-  { name = "position_n_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, north." },
-  { name = "position_u_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned CoM position, up." },
+  { name = "position_e_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned base-center position, east (docs/icd.md section 1: the landing-gear plane center, the point that touches down)." },
+  { name = "position_n_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned base-center position, north." },
+  { name = "position_u_m", type = "f32[20]", unit = "m", frame = "world", doc = "Planned base-center height above the ground plane z = 0; 0 at the planned touchdown." },
 ]
 
 # ---------------------------------------------------------------------------

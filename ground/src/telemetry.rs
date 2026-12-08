@@ -658,7 +658,7 @@ mod tests {
         let e = TelemetryEvent {
             event_id: 1,
             kind: EventKind::Info.into(),
-            code: Open::Unknown(11),
+            code: Open::Unknown(12),
             ..Default::default()
         };
         let s = TelemetryState {
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(
             views,
             [
-                Some("UNKNOWN(11)".to_owned()),
+                Some("UNKNOWN(12)".to_owned()),
                 Some("UNKNOWN(200)".to_owned())
             ]
         );

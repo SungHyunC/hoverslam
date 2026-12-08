@@ -59,6 +59,8 @@ TEST(App, DryRunLoadsAllConfiguration) {
   EXPECT_NE(out.str().find("sequence: 2 commands"), std::string::npos) << out.str();
   // The site defaults to site.toml next to the vehicle file.
   EXPECT_NE(out.str().find("site range-a: 2 pads, launch pad 1"), std::string::npos) << out.str();
+  // So does the nav tuning.
+  EXPECT_NE(out.str().find("nav: lag 7 frames"), std::string::npos) << out.str();
 }
 
 TEST(App, BadSiteIsExitTwo) {
@@ -70,6 +72,17 @@ TEST(App, BadSiteIsExitTwo) {
                                              "--site",    vehicle,  "--dry-run"};
   EXPECT_EQ(hoverslam::run(args, out, err), ExitCode::kUsage);
   EXPECT_NE(err.str().find("'site' is missing"), std::string::npos) << err.str();
+}
+
+TEST(App, BadNavIsExitTwo) {
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::string vehicle = repo("config/vehicle.toml");
+  const std::string config = repo("fsw/config/fsw.toml");
+  const std::array<std::string_view, 7> args{"--vehicle", vehicle,  "--config", config,
+                                             "--nav",     vehicle,  "--dry-run"};
+  EXPECT_EQ(hoverslam::run(args, out, err), ExitCode::kUsage);
+  EXPECT_NE(err.str().find("'nav' is missing"), std::string::npos) << err.str();
 }
 
 TEST(App, BadConfigurationIsExitTwo) {

@@ -115,9 +115,9 @@ jobs:
       - run: npm run build
 
   sil-hover:
-    name: sil-hover (hs-fsw + hs-sim, 10 seeds)
+    name: sil-hover (hs-fsw + hs-sim, 10 seeds, nav flight check)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -129,7 +129,9 @@ jobs:
       - name: Runner unit tests
         run: python3 -m unittest discover -s tools/sil -v
       - name: Build hs-fsw and hs-sim, fly seeds 1-10
-        run: scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil
+        run: scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
+      - name: Nav flight check (reference filter vs truth, docs/nav.md 11.2)
+        run: python3 tools/nav/check_flight.py out/sil/seed-* --jobs 4 --report out/sil/nav_check.json
       - name: Report in the job summary
         if: always()
         run: if [ -f out/sil/report.md ]; then cat out/sil/report.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -141,6 +143,7 @@ jobs:
           path: |
             out/sil/report.json
             out/sil/report.md
+            out/sil/nav_check.json
             out/sil/seed-*/sim/summary.json
             out/sil/seed-*/*.log
             out/sil/seed-*/commands.txt

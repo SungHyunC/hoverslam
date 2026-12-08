@@ -17,7 +17,7 @@ namespace hoverslam::msgs {
 /// meta.protocol_version of interface/messages.toml.
 inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0x03CB9CB327DF8D6AULL;
+inline constexpr std::uint64_t kSchemaHash = 0x68A0C587C266C1A8ULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -116,7 +116,7 @@ enum class NackReason : std::uint8_t {
   kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it yet.
   kUnknownPad = 7,  ///< LAND_AT: pad_id is not a pad of config/site.toml.
   kTargetUnreachable = 8,  ///< LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
-  kNavNotReady = 9,  ///< LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode).
+  kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID).
 };
 
 /// True if `value` is a defined NackReason enumerator.
@@ -261,6 +261,7 @@ enum class FaultCode : std::uint16_t {
   kLoopOverrun = 6,  ///< GNC cycle exceeded its time budget.
   kLockstepLost = 7,  ///< No SensorFrame from the simulator within the timeout.
   kPropellantLow = 8,  ///< Estimated propellant below the landing reserve.
+  kNavInvalid = 9,  ///< nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID.
 };
 
 /// True if `value` is a defined FaultCode enumerator.
@@ -275,6 +276,7 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLoopOverrun:
     case FaultCode::kLockstepLost:
     case FaultCode::kPropellantLow:
+    case FaultCode::kNavInvalid:
       return true;
   }
   return false;
@@ -292,6 +294,7 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLoopOverrun: return "LOOP_OVERRUN";
     case FaultCode::kLockstepLost: return "LOCKSTEP_LOST";
     case FaultCode::kPropellantLow: return "PROPELLANT_LOW";
+    case FaultCode::kNavInvalid: return "NAV_INVALID";
   }
   return "UNKNOWN";
 }
@@ -308,7 +311,8 @@ enum class InfoCode : std::uint32_t {
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
   kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s].
   kImuDegraded = 9,  ///< IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
-  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+  kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
 };
 
 /// True if `value` is a defined InfoCode enumerator.
@@ -325,6 +329,7 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kHardImpact:
     case InfoCode::kImuDegraded:
     case InfoCode::kDivertAbandoned:
+    case InfoCode::kNavReset:
       return true;
   }
   return false;
@@ -344,16 +349,18 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kHardImpact: return "HARD_IMPACT";
     case InfoCode::kImuDegraded: return "IMU_DEGRADED";
     case InfoCode::kDivertAbandoned: return "DIVERT_ABANDONED";
+    case InfoCode::kNavReset: return "NAV_RESET";
   }
   return "UNKNOWN";
 }
 
-/// Navigation filter state (docs/nav.md section 8).
+/// Navigation filter state (docs/nav.md section 7.3).
 enum class NavStatus : std::uint8_t {
   kUninitialized = 0,  ///< No valid IMU sample yet; the state is not meaningful.
   kAligning = 1,  ///< Averaging IMU samples on the pad; the state is not meaningful yet.
   kNominal = 2,  ///< Filter running with recent GNSS position updates accepted.
-  kDegraded = 3,  ///< Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active.
+  kDegraded = 3,  ///< Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter.
+  kInvalid = 4,  ///< The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4).
 };
 
 /// True if `value` is a defined NavStatus enumerator.
@@ -363,6 +370,7 @@ enum class NavStatus : std::uint8_t {
     case NavStatus::kAligning:
     case NavStatus::kNominal:
     case NavStatus::kDegraded:
+    case NavStatus::kInvalid:
       return true;
   }
   return false;
@@ -375,6 +383,7 @@ enum class NavStatus : std::uint8_t {
     case NavStatus::kAligning: return "ALIGNING";
     case NavStatus::kNominal: return "NOMINAL";
     case NavStatus::kDegraded: return "DEGRADED";
+    case NavStatus::kInvalid: return "INVALID";
   }
   return "UNKNOWN";
 }
@@ -1013,7 +1022,7 @@ struct TelemetryState {
   static constexpr std::string_view kName = "TelemetryState";
   static constexpr std::uint16_t kApid = 0x100;
   static constexpr PacketType kPacketType = PacketType::kTelemetry;
-  static constexpr std::size_t kPayloadSize = 204;
+  static constexpr std::size_t kPayloadSize = 224;
   static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
   using Buffer = std::array<std::uint8_t, kPacketSize>;
 
@@ -1051,7 +1060,7 @@ struct TelemetryState {
   std::uint32_t last_cmd_seq{};
   /// Events lost to event-queue overflow since boot.
   std::uint16_t events_dropped{};
-  /// Navigation filter state (docs/nav.md section 8).
+  /// Navigation filter state (docs/nav.md section 7.3).
   NavStatus nav_status{};
   /// 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). [unit: m, frame: world]
   std::array<float, 3> position_sigma_m{};
@@ -1063,18 +1072,28 @@ struct TelemetryState {
   std::array<float, 3> accel_bias_est_mps2{};
   /// Estimated gyro bias. [unit: rad/s, frame: body]
   std::array<float, 3> gyro_bias_est_radps{};
-  /// GNSS position updates fused since alignment (docs/nav.md section 6).
+  /// GNSS position updates applied since boot (docs/nav.md section 6.4).
   std::uint32_t gnss_pos_accepted{};
-  /// GNSS position updates rejected by the innovation gate or too late to fuse.
+  /// GNSS position updates rejected by the innovation gate or a failed factorization since boot; timing drops count in gnss_late.
   std::uint32_t gnss_pos_rejected{};
-  /// GNSS velocity updates fused since alignment.
+  /// GNSS velocity updates applied since boot.
   std::uint32_t gnss_vel_accepted{};
-  /// GNSS velocity updates rejected by the innovation gate or too late to fuse.
+  /// GNSS velocity updates rejected by the innovation gate or a failed factorization since boot.
   std::uint32_t gnss_vel_rejected{};
-  /// Altimeter updates fused since alignment.
+  /// Altimeter updates applied since boot.
   std::uint32_t altimeter_accepted{};
-  /// Altimeter updates rejected by the innovation gate or too late to fuse.
+  /// Altimeter updates rejected by the innovation gate or a failed factorization since boot; timing drops count in altimeter_late.
   std::uint32_t altimeter_rejected{};
+  /// GNSS fixes dropped for timing since boot: no buffered epoch at their measurement time (older than the fixed lag, off the frame grid, in a frame gap) or replaced by a newer fix for the same epoch (docs/nav.md section 4.3).
+  std::uint32_t gnss_late{};
+  /// Altimeter samples dropped for timing since boot, as gnss_late.
+  std::uint32_t altimeter_late{};
+  /// Zero-velocity updates applied since boot (docs/nav.md section 5.4).
+  std::uint32_t zupt_accepted{};
+  /// Zero-velocity updates rejected by the innovation gate or a failed factorization since boot.
+  std::uint32_t zupt_rejected{};
+  /// GNSS resets of the navigation filter since boot (docs/nav.md section 7.4).
+  std::uint32_t nav_resets{};
   /// Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none.
   std::uint8_t target_pad_id{};
   /// Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT.
@@ -1090,7 +1109,7 @@ struct TelemetryState {
 
   friend constexpr bool operator==(const TelemetryState&, const TelemetryState&) = default;
 };
-static_assert(TelemetryState::kPacketSize == 228);
+static_assert(TelemetryState::kPacketSize == 248);
 
 /// Encodes `msg` with header metadata `meta` into exactly TelemetryState::kPacketSize bytes.
 constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, std::span<std::uint8_t, TelemetryState::kPacketSize> out) noexcept {
@@ -1144,13 +1163,18 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
   wire::put(out, kHeaderSize + 173, msg.gnss_vel_rejected);
   wire::put(out, kHeaderSize + 177, msg.altimeter_accepted);
   wire::put(out, kHeaderSize + 181, msg.altimeter_rejected);
-  wire::put(out, kHeaderSize + 185, msg.target_pad_id);
-  wire::put(out, kHeaderSize + 186, static_cast<std::uint8_t>(msg.guidance_status));
-  wire::put(out, kHeaderSize + 187, msg.guidance_plan_id);
-  wire::put(out, kHeaderSize + 191, msg.time_to_go_s);
-  wire::put_bool(out, kHeaderSize + 195, msg.predicted_touchdown_valid);
-  wire::put(out, kHeaderSize + 196, msg.predicted_touchdown_m[0]);
-  wire::put(out, kHeaderSize + 200, msg.predicted_touchdown_m[1]);
+  wire::put(out, kHeaderSize + 185, msg.gnss_late);
+  wire::put(out, kHeaderSize + 189, msg.altimeter_late);
+  wire::put(out, kHeaderSize + 193, msg.zupt_accepted);
+  wire::put(out, kHeaderSize + 197, msg.zupt_rejected);
+  wire::put(out, kHeaderSize + 201, msg.nav_resets);
+  wire::put(out, kHeaderSize + 205, msg.target_pad_id);
+  wire::put(out, kHeaderSize + 206, static_cast<std::uint8_t>(msg.guidance_status));
+  wire::put(out, kHeaderSize + 207, msg.guidance_plan_id);
+  wire::put(out, kHeaderSize + 211, msg.time_to_go_s);
+  wire::put_bool(out, kHeaderSize + 215, msg.predicted_touchdown_valid);
+  wire::put(out, kHeaderSize + 216, msg.predicted_touchdown_m[0]);
+  wire::put(out, kHeaderSize + 220, msg.predicted_touchdown_m[1]);
   wire::write_crc(out);
 }
 
@@ -1219,15 +1243,20 @@ constexpr void encode_into(const TelemetryState& msg, const PacketMeta& meta, st
   tmp.gnss_vel_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 173);
   tmp.altimeter_accepted = wire::get<std::uint32_t>(in, kHeaderSize + 177);
   tmp.altimeter_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 181);
-  tmp.target_pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 185);
-  tmp.guidance_status = static_cast<GuidanceStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 186));
-  tmp.guidance_plan_id = wire::get<std::uint32_t>(in, kHeaderSize + 187);
-  tmp.time_to_go_s = wire::get<float>(in, kHeaderSize + 191);
-  if (!wire::get_bool(in, kHeaderSize + 195, tmp.predicted_touchdown_valid)) {
+  tmp.gnss_late = wire::get<std::uint32_t>(in, kHeaderSize + 185);
+  tmp.altimeter_late = wire::get<std::uint32_t>(in, kHeaderSize + 189);
+  tmp.zupt_accepted = wire::get<std::uint32_t>(in, kHeaderSize + 193);
+  tmp.zupt_rejected = wire::get<std::uint32_t>(in, kHeaderSize + 197);
+  tmp.nav_resets = wire::get<std::uint32_t>(in, kHeaderSize + 201);
+  tmp.target_pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 205);
+  tmp.guidance_status = static_cast<GuidanceStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 206));
+  tmp.guidance_plan_id = wire::get<std::uint32_t>(in, kHeaderSize + 207);
+  tmp.time_to_go_s = wire::get<float>(in, kHeaderSize + 211);
+  if (!wire::get_bool(in, kHeaderSize + 215, tmp.predicted_touchdown_valid)) {
     return DecodeError::kBadBool;
   }
-  tmp.predicted_touchdown_m[0] = wire::get<float>(in, kHeaderSize + 196);
-  tmp.predicted_touchdown_m[1] = wire::get<float>(in, kHeaderSize + 200);
+  tmp.predicted_touchdown_m[0] = wire::get<float>(in, kHeaderSize + 216);
+  tmp.predicted_touchdown_m[1] = wire::get<float>(in, kHeaderSize + 220);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;
@@ -1345,11 +1374,11 @@ struct GuidancePlan {
   std::uint8_t point_count{};
   /// Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. [unit: s]
   std::array<float, 20> time_s{};
-  /// Planned CoM position, east. [unit: m, frame: world]
+  /// Planned base-center position, east (docs/icd.md section 1: the landing-gear plane center, the point that touches down). [unit: m, frame: world]
   std::array<float, 20> position_e_m{};
-  /// Planned CoM position, north. [unit: m, frame: world]
+  /// Planned base-center position, north. [unit: m, frame: world]
   std::array<float, 20> position_n_m{};
-  /// Planned CoM position, up. [unit: m, frame: world]
+  /// Planned base-center height above the ground plane z = 0; 0 at the planned touchdown. [unit: m, frame: world]
   std::array<float, 20> position_u_m{};
 
   friend constexpr bool operator==(const GuidancePlan&, const GuidancePlan&) = default;

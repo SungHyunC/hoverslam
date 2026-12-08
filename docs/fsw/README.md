@@ -342,7 +342,8 @@ fsw/tests/sil_smoke.sh $B/hs-fsw $B/tests/hs-fsw-fake-sim . 47100 --noise
 ```
 
 `hs-fsw --help` lists the options: `--vehicle`, `--site` (default: `site.toml` next to the
-vehicle file), `--config`, `--sequence`, `--port-base`,
+vehicle file), `--nav` (default: `nav.toml` next to the vehicle file; checked at startup,
+docs/nav.md section 9.2, though the stage-2 filter does not fly yet), `--config`, `--sequence`, `--port-base`,
 `--handshake-timeout`, `--dry-run`, `--version`. Exit codes follow ICD §6.6. On exit,
 hs-fsw prints a summary with the final mode, the timing percentiles and the link counters.
 

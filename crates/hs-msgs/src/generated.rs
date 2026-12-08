@@ -8,7 +8,7 @@ use crate::wire::{
 /// `meta.protocol_version` of interface/messages.toml.
 pub const PROTOCOL_VERSION: u16 = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0x03CB9CB327DF8D6A;
+pub const SCHEMA_HASH: u64 = 0x68A0C587C266C1A8;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -201,7 +201,7 @@ pub enum NackReason {
     UnknownPad = 7,
     /// LAND_AT: guidance found no feasible trajectory to the pad (range, propellant, thrust or tilt limits).
     TargetUnreachable = 8,
-    /// LAND_AT: navigation is not NOMINAL (aligning, degraded or in the IMU-loss mode).
+    /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID).
     NavNotReady = 9,
 }
 
@@ -501,11 +501,13 @@ pub enum FaultCode {
     LockstepLost = 7,
     /// Estimated propellant below the landing reserve.
     PropellantLow = 8,
+    /// nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the IMU-loss descent (docs/icd.md section 9.1). value: consecutive cycles INVALID.
+    NavInvalid = 9,
 }
 
 impl FaultCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 9] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow];
+    pub const ALL: [Self; 10] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow, Self::NavInvalid];
 
     /// Wire value.
     pub const fn to_repr(self) -> u16 {
@@ -524,6 +526,7 @@ impl FaultCode {
             6 => Some(Self::LoopOverrun),
             7 => Some(Self::LockstepLost),
             8 => Some(Self::PropellantLow),
+            9 => Some(Self::NavInvalid),
             _ => None,
         }
     }
@@ -540,6 +543,7 @@ impl FaultCode {
             Self::LoopOverrun => "LOOP_OVERRUN",
             Self::LockstepLost => "LOCKSTEP_LOST",
             Self::PropellantLow => "PROPELLANT_LOW",
+            Self::NavInvalid => "NAV_INVALID",
         }
     }
 }
@@ -591,13 +595,15 @@ pub enum InfoCode {
     HardImpact = 8,
     /// IMU lost in flight: gimbal centred, vertical-only descent on the actuator model. value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
-    /// DIVERT -> DESCENT because guidance lost its plan; vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
+    /// DIVERT -> DESCENT because guidance lost its plan or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: horizontal distance to the target pad center [m].
     DivertAbandoned = 10,
+    /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). value: magnitude of the position change [m].
+    NavReset = 11,
 }
 
 impl InfoCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 11] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned];
+    pub const ALL: [Self; 12] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned, Self::NavReset];
 
     /// Wire value.
     pub const fn to_repr(self) -> u32 {
@@ -618,6 +624,7 @@ impl InfoCode {
             8 => Some(Self::HardImpact),
             9 => Some(Self::ImuDegraded),
             10 => Some(Self::DivertAbandoned),
+            11 => Some(Self::NavReset),
             _ => None,
         }
     }
@@ -636,6 +643,7 @@ impl InfoCode {
             Self::HardImpact => "HARD_IMPACT",
             Self::ImuDegraded => "IMU_DEGRADED",
             Self::DivertAbandoned => "DIVERT_ABANDONED",
+            Self::NavReset => "NAV_RESET",
         }
     }
 }
@@ -662,7 +670,7 @@ impl WireEnum for InfoCode {
     }
 }
 
-/// Navigation filter state (docs/nav.md section 8).
+/// Navigation filter state (docs/nav.md section 7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(u8)]
 pub enum NavStatus {
@@ -673,13 +681,15 @@ pub enum NavStatus {
     Aligning = 1,
     /// Filter running with recent GNSS position updates accepted.
     Nominal = 2,
-    /// Filter running, but no GNSS position accepted for gnss_outage_degraded_s, or fsw's IMU-loss mode is active.
+    /// Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter.
     Degraded = 3,
+    /// The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4).
+    Invalid = 4,
 }
 
 impl NavStatus {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 4] = [Self::Uninitialized, Self::Aligning, Self::Nominal, Self::Degraded];
+    pub const ALL: [Self; 5] = [Self::Uninitialized, Self::Aligning, Self::Nominal, Self::Degraded, Self::Invalid];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -693,6 +703,7 @@ impl NavStatus {
             1 => Some(Self::Aligning),
             2 => Some(Self::Nominal),
             3 => Some(Self::Degraded),
+            4 => Some(Self::Invalid),
             _ => None,
         }
     }
@@ -704,6 +715,7 @@ impl NavStatus {
             Self::Aligning => "ALIGNING",
             Self::Nominal => "NOMINAL",
             Self::Degraded => "DEGRADED",
+            Self::Invalid => "INVALID",
         }
     }
 }
@@ -1454,7 +1466,7 @@ impl TruthState {
 
 /// Periodic vehicle state at 50 Hz (every 2nd fsw cycle).
 ///
-/// Link: fsw -> ground (downlink). APID 0x100, 228 bytes. Enum decode: open.
+/// Link: fsw -> ground (downlink). APID 0x100, 248 bytes. Enum decode: open.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TelemetryState {
     /// Current flight mode.
@@ -1491,7 +1503,7 @@ pub struct TelemetryState {
     pub last_cmd_seq: u32,
     /// Events lost to event-queue overflow since boot.
     pub events_dropped: u16,
-    /// Navigation filter state (docs/nav.md section 8).
+    /// Navigation filter state (docs/nav.md section 7.3).
     pub nav_status: Open<NavStatus>,
     /// 1-sigma of the estimated CoM position, E N U (square roots of the covariance diagonal). [unit: `m`, frame: world]
     pub position_sigma_m: [f32; 3],
@@ -1503,18 +1515,28 @@ pub struct TelemetryState {
     pub accel_bias_est_mps2: [f32; 3],
     /// Estimated gyro bias. [unit: `rad/s`, frame: body]
     pub gyro_bias_est_radps: [f32; 3],
-    /// GNSS position updates fused since alignment (docs/nav.md section 6).
+    /// GNSS position updates applied since boot (docs/nav.md section 6.4).
     pub gnss_pos_accepted: u32,
-    /// GNSS position updates rejected by the innovation gate or too late to fuse.
+    /// GNSS position updates rejected by the innovation gate or a failed factorization since boot; timing drops count in gnss_late.
     pub gnss_pos_rejected: u32,
-    /// GNSS velocity updates fused since alignment.
+    /// GNSS velocity updates applied since boot.
     pub gnss_vel_accepted: u32,
-    /// GNSS velocity updates rejected by the innovation gate or too late to fuse.
+    /// GNSS velocity updates rejected by the innovation gate or a failed factorization since boot.
     pub gnss_vel_rejected: u32,
-    /// Altimeter updates fused since alignment.
+    /// Altimeter updates applied since boot.
     pub altimeter_accepted: u32,
-    /// Altimeter updates rejected by the innovation gate or too late to fuse.
+    /// Altimeter updates rejected by the innovation gate or a failed factorization since boot; timing drops count in altimeter_late.
     pub altimeter_rejected: u32,
+    /// GNSS fixes dropped for timing since boot: no buffered epoch at their measurement time (older than the fixed lag, off the frame grid, in a frame gap) or replaced by a newer fix for the same epoch (docs/nav.md section 4.3).
+    pub gnss_late: u32,
+    /// Altimeter samples dropped for timing since boot, as gnss_late.
+    pub altimeter_late: u32,
+    /// Zero-velocity updates applied since boot (docs/nav.md section 5.4).
+    pub zupt_accepted: u32,
+    /// Zero-velocity updates rejected by the innovation gate or a failed factorization since boot.
+    pub zupt_rejected: u32,
+    /// GNSS resets of the navigation filter since boot (docs/nav.md section 7.4).
+    pub nav_resets: u32,
     /// Pad of the active LAND_AT (DIVERT, TERMINAL_DESCENT, and LANDED after a divert); 0 when none.
     pub target_pad_id: u8,
     /// Outcome of the latest divert guidance solve; NONE outside DIVERT and TERMINAL_DESCENT.
@@ -1533,7 +1555,7 @@ impl Message for TelemetryState {
     const NAME: &'static str = "TelemetryState";
     const APID: u16 = 0x100;
     const PACKET_TYPE: PacketType = PacketType::Telemetry;
-    const PAYLOAD_SIZE: usize = 204;
+    const PAYLOAD_SIZE: usize = 224;
 
     fn encode_payload(&self, p: &mut [u8]) {
         put(p, 0, self.mode.to_repr().to_be_bytes());
@@ -1585,13 +1607,18 @@ impl Message for TelemetryState {
         put(p, 173, self.gnss_vel_rejected.to_be_bytes());
         put(p, 177, self.altimeter_accepted.to_be_bytes());
         put(p, 181, self.altimeter_rejected.to_be_bytes());
-        put(p, 185, self.target_pad_id.to_be_bytes());
-        put(p, 186, self.guidance_status.to_repr().to_be_bytes());
-        put(p, 187, self.guidance_plan_id.to_be_bytes());
-        put(p, 191, self.time_to_go_s.to_be_bytes());
-        put(p, 195, [u8::from(self.predicted_touchdown_valid)]);
-        put(p, 196, self.predicted_touchdown_m[0].to_be_bytes());
-        put(p, 200, self.predicted_touchdown_m[1].to_be_bytes());
+        put(p, 185, self.gnss_late.to_be_bytes());
+        put(p, 189, self.altimeter_late.to_be_bytes());
+        put(p, 193, self.zupt_accepted.to_be_bytes());
+        put(p, 197, self.zupt_rejected.to_be_bytes());
+        put(p, 201, self.nav_resets.to_be_bytes());
+        put(p, 205, self.target_pad_id.to_be_bytes());
+        put(p, 206, self.guidance_status.to_repr().to_be_bytes());
+        put(p, 207, self.guidance_plan_id.to_be_bytes());
+        put(p, 211, self.time_to_go_s.to_be_bytes());
+        put(p, 215, [u8::from(self.predicted_touchdown_valid)]);
+        put(p, 216, self.predicted_touchdown_m[0].to_be_bytes());
+        put(p, 220, self.predicted_touchdown_m[1].to_be_bytes());
     }
 
     fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
@@ -1665,14 +1692,19 @@ impl Message for TelemetryState {
             gnss_vel_rejected: u32::from_be_bytes(take(p, 173)),
             altimeter_accepted: u32::from_be_bytes(take(p, 177)),
             altimeter_rejected: u32::from_be_bytes(take(p, 181)),
-            target_pad_id: u8::from_be_bytes(take(p, 185)),
-            guidance_status: Open::from_repr(u8::from_be_bytes(take(p, 186))),
-            guidance_plan_id: u32::from_be_bytes(take(p, 187)),
-            time_to_go_s: f32::from_be_bytes(take(p, 191)),
-            predicted_touchdown_valid: get_bool(p, 195)?,
+            gnss_late: u32::from_be_bytes(take(p, 185)),
+            altimeter_late: u32::from_be_bytes(take(p, 189)),
+            zupt_accepted: u32::from_be_bytes(take(p, 193)),
+            zupt_rejected: u32::from_be_bytes(take(p, 197)),
+            nav_resets: u32::from_be_bytes(take(p, 201)),
+            target_pad_id: u8::from_be_bytes(take(p, 205)),
+            guidance_status: Open::from_repr(u8::from_be_bytes(take(p, 206))),
+            guidance_plan_id: u32::from_be_bytes(take(p, 207)),
+            time_to_go_s: f32::from_be_bytes(take(p, 211)),
+            predicted_touchdown_valid: get_bool(p, 215)?,
             predicted_touchdown_m: [
-                f32::from_be_bytes(take(p, 196)),
-                f32::from_be_bytes(take(p, 200)),
+                f32::from_be_bytes(take(p, 216)),
+                f32::from_be_bytes(take(p, 220)),
             ],
         })
     }
@@ -1688,8 +1720,8 @@ impl Message for TelemetryState {
 
 impl TelemetryState {
     /// Encodes into a fixed-size packet buffer.
-    pub fn encode(&self, meta: &PacketMeta) -> [u8; 228] {
-        let mut buf = [0u8; 228];
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 248] {
+        let mut buf = [0u8; 248];
         // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
         let _ = self.encode_into(meta, &mut buf);
         buf
@@ -1807,11 +1839,11 @@ pub struct GuidancePlan {
     pub point_count: u8,
     /// Time of each point after plan_met_us, strictly increasing from 0; the last valid point is the planned touchdown. [unit: `s`]
     pub time_s: [f32; 20],
-    /// Planned CoM position, east. [unit: `m`, frame: world]
+    /// Planned base-center position, east (docs/icd.md section 1: the landing-gear plane center, the point that touches down). [unit: `m`, frame: world]
     pub position_e_m: [f32; 20],
-    /// Planned CoM position, north. [unit: `m`, frame: world]
+    /// Planned base-center position, north. [unit: `m`, frame: world]
     pub position_n_m: [f32; 20],
-    /// Planned CoM position, up. [unit: `m`, frame: world]
+    /// Planned base-center height above the ground plane z = 0; 0 at the planned touchdown. [unit: `m`, frame: world]
     pub position_u_m: [f32; 20],
 }
 

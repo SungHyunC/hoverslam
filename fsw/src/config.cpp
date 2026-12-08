@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -379,6 +380,16 @@ std::optional<std::string> load_vehicle_config(const std::string& path, VehicleC
   return std::nullopt;
 }
 
+bool valid_site_name(std::string_view name) noexcept {
+  if (name.empty() || name.size() > kMaxSiteNameLength) {
+    return false;
+  }
+  const bool printable =
+      std::ranges::all_of(name, [](char c) { return c >= '\x20' && c <= '\x7e'; });
+  const bool not_all_spaces = std::ranges::any_of(name, [](char c) { return c != ' '; });
+  return printable && not_all_spaces;
+}
+
 const Pad* SiteConfig::pad(std::uint8_t id) const noexcept {
   const auto it = std::ranges::find_if(pads, [id](const Pad& p) { return p.id == id; });
   return it == pads.end() ? nullptr : &*it;
@@ -387,11 +398,11 @@ const Pad* SiteConfig::pad(std::uint8_t id) const noexcept {
 namespace {
 
 std::optional<std::string> validate_site(const SiteConfig& s) {
-  const auto blank = [](const std::string& t) {
-    return t.find_first_not_of(" \t\r\n") == std::string::npos;
-  };
-  if (blank(s.name)) {
-    return "site.name is empty";
+  const auto bad_name = [](const std::string& t) { return !valid_site_name(t); };
+  const std::string name_rule = "must be 1 to " + std::to_string(kMaxSiteNameLength) +
+                                " printable ASCII characters, not all spaces";
+  if (bad_name(s.name)) {
+    return "site.name " + name_rule;
   }
   if (s.pads.empty()) {
     return "no [[pad]]";
@@ -406,8 +417,11 @@ std::optional<std::string> validate_site(const SiteConfig& s) {
     if (p.id == 0) {
       return which + "id 0 is reserved for \"no pad\"";
     }
-    if (blank(p.name)) {
-      return which + "name is empty";
+    if (bad_name(p.name)) {
+      std::string message = which;
+      message += "name ";
+      message += name_rule;
+      return message;
     }
     if (std::abs(p.position_m.x) > kMaxPadDistanceM ||
         std::abs(p.position_m.y) > kMaxPadDistanceM) {
@@ -485,6 +499,96 @@ std::optional<std::string> load_site_config(const std::string& path, SiteConfig&
     return prefixed(path, error);
   }
   out = std::move(s);
+  return std::nullopt;
+}
+
+std::int64_t seconds_to_us(double seconds) noexcept {
+  return static_cast<std::int64_t>(std::round(seconds * 1e6));  // std::round: halves away from 0
+}
+
+namespace {
+
+constexpr double kPi = std::numbers::pi;
+constexpr int kMaxLagFrames = 64;
+
+/// Strictly positive and finite: the lower bound of Section::number is inclusive.
+constexpr double kTiny = std::numeric_limits<double>::denorm_min();
+
+void read_nav(Section& root, NavConfig& n) {
+  Section nav = root.sub("nav");
+  nav.integer("schema_version", n.schema_version, 1, 1);
+  nav.finish();
+  Section a = root.sub("alignment");
+  a.integer("frames", n.alignment.frames, 1, 10000);
+  a.number("initial_yaw_rad", n.alignment.initial_yaw_rad, -kPi, kPi);
+  a.vec3("position_sigma_m", n.alignment.position_sigma_m, kTiny);
+  a.number("velocity_sigma_mps", n.alignment.velocity_sigma_mps, kTiny);
+  a.number("tilt_sigma_rad", n.alignment.tilt_sigma_rad, kTiny);
+  a.number("yaw_sigma_rad", n.alignment.yaw_sigma_rad, kTiny);
+  a.finish();
+  Section p = root.sub("process");
+  p.number("accel_bias_random_walk_mps2_rts", n.process.accel_bias_random_walk_mps2_rts, kTiny);
+  p.number("gyro_bias_random_walk_radps_rts", n.process.gyro_bias_random_walk_radps_rts, kTiny);
+  p.finish();
+  Section f = root.sub("fusion");
+  f.integer("lag_frames", n.fusion.lag_frames, 1, kMaxLagFrames);
+  f.number("max_gnss_latency_s", n.fusion.max_gnss_latency_s, 0.0);
+  f.number("gnss_outage_degraded_s", n.fusion.gnss_outage_degraded_s, kTiny);
+  f.finish();
+  Section g = root.sub("gating");
+  g.number("gnss_position_chi2", n.gating.gnss_position_chi2, kTiny);
+  g.number("gnss_velocity_chi2", n.gating.gnss_velocity_chi2, kTiny);
+  g.number("altimeter_chi2", n.gating.altimeter_chi2, kTiny);
+  g.number("zupt_chi2", n.gating.zupt_chi2, kTiny);
+  g.finish();
+  Section al = root.sub("altimeter");
+  al.number("min_range_m", n.altimeter.min_range_m, 0.0);
+  al.number("max_tilt_rad", n.altimeter.max_tilt_rad, kTiny, std::nextafter(kHalfPi, 0.0));
+  al.finish();
+  Section z = root.sub("zupt");
+  z.integer("window_frames", n.zupt.window_frames, 1, std::numeric_limits<int>::max());
+  z.number("max_specific_force_error_mps2", n.zupt.max_specific_force_error_mps2, kTiny);
+  z.number("max_rate_radps", n.zupt.max_rate_radps, kTiny);
+  z.number("max_base_height_m", n.zupt.max_base_height_m, kTiny);
+  z.number("max_speed_mps", n.zupt.max_speed_mps, kTiny);
+  z.number("sigma_mps", n.zupt.sigma_mps, kTiny);
+  z.finish();
+  Section r = root.sub("recovery");
+  const int int_max = std::numeric_limits<int>::max();
+  r.integer("gnss_reject_limit", n.recovery.gnss_reject_limit, 1, int_max);
+  r.integer("confirm_fixes", n.recovery.confirm_fixes, 1, int_max);
+  r.integer("max_imu_hold_frames", n.recovery.max_imu_hold_frames, 1, int_max);
+  r.number("reset_attitude_sigma_rad", n.recovery.reset_attitude_sigma_rad, kTiny);
+  r.finish();
+}
+
+}  // namespace
+
+std::optional<std::string> load_nav_config(const std::string& path, NavConfig& out) {
+  toml::table table;
+  if (const auto error = parse(path, table); error.has_value()) {
+    return prefixed(path, error);
+  }
+  NavConfig n;
+  std::optional<std::string> error;
+  Section root(&table, "", error);
+  read_nav(root, n);
+  root.finish();
+  if (!error.has_value()) {
+    const std::int64_t have =
+        static_cast<std::int64_t>(n.fusion.lag_frames - 1) * kNavFramePeriodUs;
+    const std::int64_t need = seconds_to_us(n.fusion.max_gnss_latency_s);
+    if (have < need) {
+      error = "fusion.lag_frames = " + std::to_string(n.fusion.lag_frames) +
+              " covers (lag_frames - 1) x " + std::to_string(kNavFramePeriodUs) +
+              " us = " + std::to_string(have) +
+              " us, less than fusion.max_gnss_latency_s = " + std::to_string(need) + " us";
+    }
+  }
+  if (error.has_value()) {
+    return prefixed(path, error);
+  }
+  out = n;
   return std::nullopt;
 }
 

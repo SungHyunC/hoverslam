@@ -35,6 +35,7 @@ constexpr std::string_view kUsage =
     "options:\n"
     "  --vehicle <path>            vehicle parameters (default: config/vehicle.toml)\n"
     "  --site <path>               landing pads (default: site.toml next to --vehicle)\n"
+    "  --nav <path>                nav filter tuning (default: nav.toml next to --vehicle)\n"
     "  --config <path>             fsw tuning (default: fsw/config/fsw.toml)\n"
     "  --sequence <path>           deterministic command sequence file (docs/icd.md 8.3)\n"
     "  --port-base <port>          base UDP port (default: 47100)\n"
@@ -49,6 +50,7 @@ struct Options {
   std::string vehicle_path = "config/vehicle.toml";
   std::string config_path = "fsw/config/fsw.toml";
   std::string site_path;  ///< Empty: site.toml in the directory of vehicle_path.
+  std::string nav_path;   ///< Empty: nav.toml in the directory of vehicle_path.
   std::string sequence_path;
   std::uint16_t port_base = kDefaultPortBase;
   std::optional<double> handshake_timeout_s;
@@ -114,6 +116,8 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       opt.config_path = std::string(value);
     } else if (arg == "--site") {
       opt.site_path = std::string(value);
+    } else if (arg == "--nav") {
+      opt.nav_path = std::string(value);
     } else if (arg == "--sequence") {
       opt.sequence_path = std::string(value);
     } else if (arg == "--port-base") {
@@ -151,6 +155,17 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: " << *error << '\n';
     return ExitCode::kUsage;
   }
+  // The stage-2 filter does not fly yet; the file is checked now so that a fixed lag too short
+  // for the GNSS latency bound fails at startup (docs/nav.md section 9.2).
+  const std::string nav_path =
+      opt.nav_path.empty()
+          ? (std::filesystem::path(opt.vehicle_path).parent_path() / "nav.toml").string()
+          : opt.nav_path;
+  NavConfig nav;
+  if (auto error = load_nav_config(nav_path, nav); error.has_value()) {
+    err << "hs-fsw: " << *error << '\n';
+    return ExitCode::kUsage;
+  }
   FswConfig config;
   if (auto error = load_fsw_config(opt.config_path, config); error.has_value()) {
     err << "hs-fsw: " << *error << '\n';
@@ -171,6 +186,8 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       << vehicle.propellant_kg << " kg, max thrust " << vehicle.max_thrust_n << " N\n"
       << "site " << site.name << ": " << site.pads.size() << " pads, launch pad "
       << static_cast<int>(site.launch_pad_id) << '\n'
+      << "nav: lag " << nav.fusion.lag_frames << " frames, GNSS latency up to "
+      << nav.fusion.max_gnss_latency_s << " s\n"
       << "sequence: " << sequence.size() << " commands, port base " << opt.port_base << '\n';
   if (opt.dry_run) {
     return ExitCode::kOk;

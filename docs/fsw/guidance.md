@@ -565,21 +565,20 @@ controller, `DivertGuidance` and `PlanTracker`:
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) | Throttle-saturated cycles |
 |---|---|---|---|---|---|---|---|---|
-| Noise-free | 11.07 s / 49.7 kg | 58.0 kg (arrives 1.9 s after the plan) | 0.58 m / 0.16 m | 0.28 m/s | 15.2° | 0.73 m | 4 (0) | 140 |
+| Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.59 m / 0.09 m | 0.13 m/s | 15.2° | 0.60 m | 4 (0) | 159 |
 | Sensor noise, 3.6 m/s wind | 11.09 s / 49.8 kg | 54.8 kg | 0.57 m / 0.10 m | 0.13 m/s | 15.3° | 0.58 m | 4 (0) | 150 |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.00 s / 49.3 kg | 55.5 kg | 0.49 m / 0.09 m | 0.15 m/s | 14.2° | 0.51 m | 4 (0) | 38 |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.00 s / 49.3 kg | 55.5 kg | 0.49 m / 0.09 m | 0.15 m/s | 14.2° | 0.51 m | 4 (0) | 37 |
 | 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.42 s / 42.7 kg | 47.0 kg | 0.75 m / 0.04 m | 0.20 m/s | 15.9° | 0.75 m | 4 (0) | 21 |
-| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.67 m / 0.04 m | 0.21 m/s | 15.3° | 0.67 m | 4 (0) | 23 |
+| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.66 m / 0.04 m | 0.21 m/s | 15.3° | 0.66 m | 4 (0) | 21 |
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
-within −10 %/+20 % of the first plan. The divert flies fsw's attitude controller as it
-leaves HOVER, with the gimbal trim it learned (docs/fsw/README.md, "Gimbal trim"). Which
-re-plan sequence a flight takes is sensitive to tiny differences: with the trim (at most
-0.45 mrad in these flights, which have no CoM offset) the noise-free divert arrives 1.9 s
-after its plan and burns 58.0 kg (1.17 times the plan; 54.8 kg before the trim), and a
-0.003 mrad change in the trim at the handoff moved the diagonal flight between 55.5 and
-57.5 kg. The upper bound was +15 %. **The throttle saturates**, every cycle of it at the
+within −10 %/+15 % of the first plan. These flights run with the gimbal trim off
+(docs/fsw/README.md, "Gimbal trim"): which re-plan sequence a flight takes is sensitive to
+differences far below anything the trim learns without a CoM offset (a 0.003 mrad trim at
+the handoff moved the diagonal flight from 55.5 to 57.5 kg, and with the trim running the
+noise-free divert arrived 1.9 s late at 58.0 kg). The trim through a divert is covered by
+`LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` and the SIL campaigns. **The throttle saturates**, every cycle of it at the
 engine's 0.40 minimum and none at the top: the plan's 0.42 floor leaves only 0.02 (400 N)
 for the tracker, so when the plan sits at its floor (the start of the plan, braking the
 climb) a small correction downward reaches the engine's. The tracker freezes its vertical

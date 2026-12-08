@@ -207,5 +207,19 @@ TEST(CycleStats, TracksLastMaxMeanOverrunsAndPercentiles) {
   EXPECT_EQ(CycleStats::to_us(1500), 2U);
 }
 
+TEST(CycleStats, RemembersWhatTheSlowestCycleWasDoing) {
+  CycleStats s(10'000'000);
+  const auto divert = static_cast<std::uint8_t>(msgs::FlightMode::kDivert);
+  const auto hover = static_cast<std::uint8_t>(msgs::FlightMode::kHover);
+  s.record(800'000, 1'000'000, hover, 0);
+  s.record(3'400'000, 16'020'000, divert, 12);  // a first-plan cycle
+  s.record(900'000, 17'000'000, divert, 4);
+  s.record(3'400'000, 18'000'000, divert, 4);  // as slow: the first one is kept
+  EXPECT_EQ(s.max_ns(), 3'400'000U);
+  EXPECT_EQ(s.max_met_us(), 16'020'000U);
+  EXPECT_EQ(s.max_mode(), divert);
+  EXPECT_EQ(s.max_planner_units(), 12);
+}
+
 }  // namespace
 }  // namespace hoverslam

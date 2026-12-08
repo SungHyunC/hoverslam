@@ -38,6 +38,12 @@ struct CycleTiming {
   std::uint32_t overruns = 0;
 };
 
+/// LAND_AT guidance settings from the vehicle and [divert] / [guidance] of fsw.toml: plan
+/// limits (thrust band, tilt, glide slope, ceiling, final-mass floor), search and re-plan
+/// settings, tracker, gate and terminal descent.
+[[nodiscard]] guidance::LandAtConfig land_at_config(const VehicleConfig& vehicle,
+                                                    const FswConfig& config) noexcept;
+
 class FlightComputer {
  public:
   /// `estimator` is owned by the caller and must outlive the flight computer.

@@ -287,11 +287,53 @@ TEST(FswConfig, RejectsAnEmptyPlanThrottleBand) {
   const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
   FswConfig c;
   const auto error = load_fsw_config(
-      write_temp("fsw_band.toml", std::regex_replace(base, std::regex("plan_throttle_min = 0.45"),
+      write_temp("fsw_band.toml", std::regex_replace(base, std::regex("plan_throttle_min = 0.42"),
                                                      "plan_throttle_min = 0.9")),
       c);
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("plan_throttle_min"), std::string::npos) << *error;
+}
+
+TEST(FswConfig, DivertCrossChecks) {
+  const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
+  struct Bad {
+    const char* from;
+    const char* to;
+    const char* says;
+  };
+  // Tilt order: plan < tracker < ATTITUDE_LIMIT (faults.max_tilt_rad 0.35); planner work per
+  // cycle within half the cycle budget at kPlannerUnitBoundUs (12 units).
+  for (const Bad& b : {Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.36",
+                           "ATTITUDE_LIMIT"},
+                       Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.17",
+                           "plan_max_tilt_rad"},
+                       Bad{"first_plan_units_per_cycle = 12", "first_plan_units_per_cycle = 13",
+                           "units_per_cycle"},
+                       Bad{"units_per_cycle = 4 ", "units_per_cycle = 40 ", "units_per_cycle"}}) {
+    FswConfig c;
+    const std::string text = std::regex_replace(base, std::regex(b.from), b.to);
+    ASSERT_NE(text, base) << b.from;
+    const auto error = load_fsw_config(write_temp("fsw_divert_check.toml", text), c);
+    ASSERT_TRUE(error.has_value()) << b.to;
+    EXPECT_NE(error->find(b.says), std::string::npos) << *error;
+  }
+  FswConfig ok;
+  ASSERT_FALSE(load_fsw_config(testing::repo_path("fsw/config/fsw.toml"), ok).has_value());
+  EXPECT_LE(ok.divert.first_plan_units_per_cycle * kPlannerUnitBoundUs,
+            0.5 * ok.executive.cycle_budget_s * 1e6);
+}
+
+TEST(FswConfig, ThePlanThrustBandMustFitTheEngine) {
+  const VehicleConfig v = testing::repo_vehicle();
+  FswConfig c = testing::repo_fsw_config();
+  EXPECT_FALSE(check_fsw_against_vehicle(c, v).has_value());
+  c.divert.plan_throttle_min = 0.38;  // below the engine's 0.40
+  ASSERT_TRUE(check_fsw_against_vehicle(c, v).has_value());
+  EXPECT_NE(check_fsw_against_vehicle(c, v)->find("throttle range"), std::string::npos);
+  c = testing::repo_fsw_config();
+  VehicleConfig small = v;
+  small.throttle_max = 0.8;  // below the plan's 0.85
+  EXPECT_TRUE(check_fsw_against_vehicle(c, small).has_value());
 }
 
 TEST(FswConfig, RejectsUnknownAndMissingKeys) {

@@ -53,6 +53,12 @@ ModeTimings mode_timings(const FswConfig& c) noexcept {
   return t;
 }
 
+bool is_land_at_mode(FlightMode mode) noexcept {
+  return mode == FlightMode::kDivert || mode == FlightMode::kTerminalDescent;
+}
+
+}  // namespace
+
 /// LAND_AT guidance settings from the vehicle and [divert] / [guidance] of fsw.toml.
 guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c) noexcept {
   guidance::LandAtConfig l;
@@ -91,12 +97,6 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   l.descent_accel_mps2 = c.guidance.descent_accel_mps2;
   return l;
 }
-
-bool is_land_at_mode(FlightMode mode) noexcept {
-  return mode == FlightMode::kDivert || mode == FlightMode::kTerminalDescent;
-}
-
-}  // namespace
 
 FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& config,
                                StateEstimator& estimator, std::span<const SequenceEntry> sequence,

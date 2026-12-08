@@ -182,7 +182,8 @@ TEST(GuidancePdg, InfeasibleTargetsAreDetectedAndReported) {
     EXPECT_EQ(p.reasons & kPdgInvalidInput, 0U) << c.name;
     EXPECT_TRUE(finite_plan(p)) << c.name;
     // The reason names the constraint the case was built to break.
-    const std::uint8_t expected = c.name == "too_far"                   ? kPdgUnreachable
+    // too_far also starts below the glide cone, which a first plan refuses before solving.
+    const std::uint8_t expected = c.name == "too_far" ? (kPdgUnreachable | kPdgGlideSlope)
                                   : c.name == "too_little_propellant"   ? kPdgPropellant
                                   : c.name == "below_reserve"           ? kPdgPropellant
                                   : c.name == "below_glide_slope_light" ? kPdgGlideSlope

@@ -178,7 +178,7 @@ struct DivertSettings {
   double gate_radius_m = 1.0;       ///< DIVERT -> TERMINAL_DESCENT within this horizontally...
   double gate_speed_mps = 0.5;      ///< ...and slower than this,
   double gate_timeout_s = 10.0;     ///< ...within this long of the plan's end (else abandon).
-  double plan_throttle_min = 0.45;  ///< Thrust band of the plan, fraction of max_thrust_n.
+  double plan_throttle_min = 0.42;  ///< Thrust band of the plan, fraction of max_thrust_n.
   double plan_throttle_max = 0.85;
   double plan_max_tilt_rad = 0.17453292519943295;  ///< 10 deg.
   double glide_slope_rad = 0.17453292519943295;    ///< 10 deg above the gate.

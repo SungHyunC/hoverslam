@@ -79,7 +79,9 @@ class PdgPlanner {
   /// `evaluations` solves (at least 1; 1 solves at tf_lo_s). Used by re-plans, which may
   /// arrive later than the plan they replace when the vehicle lags it. With `anchor_tf_s` > 0
   /// the first solve is at that time of flight (a re-plan's time left), and the search uses
-  /// the remaining solves. No upward probes: a rejected re-plan keeps the active plan.
+  /// the remaining solves. No upward probes: a rejected re-plan keeps the active plan. When
+  /// the solve at the shorter interior point fails (no usable iterate), the search keeps the
+  /// shorter side: a failure is no evidence that the later arrival is cheaper.
   void request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
                       int evaluations, double anchor_tf_s = 0.0) noexcept;
   /// Units a window request with `evaluations` solves can take at most.
@@ -167,6 +169,7 @@ class PdgPlanner {
   bool below_cone_ = false;
   bool eval_is_c_ = true;
   bool best_converged_ = false;
+  bool window_ = false;  ///< The request is a window search (a re-plan).
 };
 
 }  // namespace hoverslam::guidance

@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "hoverslam/config.hpp"
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
 #include "hoverslam/linalg.hpp"
@@ -250,6 +251,7 @@ namespace {
 
 struct TimingStats {
   double mean_us = 0.0;
+  double median_us = 0.0;
   double p99_us = 0.0;
   double max_us = 0.0;
 };
@@ -265,6 +267,7 @@ TimingStats stats_of(std::vector<double> us) {
     sum += u;
   }
   t.mean_us = sum / static_cast<double>(us.size());
+  t.median_us = us[us.size() / 2];
   t.p99_us = us[(us.size() * 99) / 100];
   t.max_us = us.back();
   return t;
@@ -276,6 +279,14 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
   // The time a unit of planner work takes, and the time added to a control cycle that does
   // units_per_cycle = 4 units, over every reference case and a set of random problems
   // (whole plans, every unit timed). The numbers go into docs/fsw/guidance.md.
+  //
+  // What is asserted is what does not depend on the host: the work. A step(n) does at most n
+  // units, a plan at most max_units(), and the unit sequence is the same every time. The
+  // time is bounded only through the median unit, against the unit time the config check
+  // assumes (kPlannerUnitBoundUs): a unit's work depends only on the problem's dimensions,
+  // so the median of the fastest-of-three times is the unit's compute time, which a loaded
+  // host cannot move by much, while the slowest cycle (a sum of four units, any one of them
+  // preempted) is the host's scheduling and is only reported.
   constexpr int kUnitsPerCycle = 4;
   auto planner = std::make_unique<PdgPlanner>(suite().limits, PdgWeights{}, PdgSearchSettings{});
   std::vector<PdgInput> inputs;
@@ -315,6 +326,7 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
           const auto t0 = std::chrono::steady_clock::now();
           done = planner->step(1);
           const auto t1 = std::chrono::steady_clock::now();
+          ASSERT_LE(planner->last_step_units(), 1);
           const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
           raw_us.push_back(us);
           if (rep == 0) {
@@ -333,6 +345,19 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
     }
     ASSERT_EQ(n, unit_us.size()) << "the unit sequence must not change between repeats";
   }
+  // The same plans in whole cycles: no cycle does more than kUnitsPerCycle units, and each
+  // plan takes as many units as unit by unit.
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    planner->request(inputs[i], 0.0);
+    int units = 0;
+    bool done = false;
+    while (!done) {
+      done = planner->step(kUnitsPerCycle);
+      ASSERT_LE(planner->last_step_units(), kUnitsPerCycle);
+      units += planner->last_step_units();
+    }
+    EXPECT_EQ(units, planner->plan().units) << i;
+  }
   std::vector<double> cycle_us;
   std::size_t begin = 0;
   for (const std::size_t end : cycle_end) {
@@ -347,16 +372,17 @@ TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
   const TimingStats unit = stats_of(unit_us);
   const TimingStats cycle = stats_of(cycle_us);
   std::printf(
-      "[guidance timing] %zu plans, %zu units (worst plan %d of %d): unit mean %.1f us p99 %.1f "
-      "us max %.1f us; per cycle (%d units) mean %.1f us p99 %.1f us max %.1f us; raw unit max "
+      "[guidance timing] %zu plans, %zu units (worst plan %d of %d): unit mean %.1f us median "
+      "%.1f us p99 %.1f us max %.1f us; per cycle (%d units) mean %.1f us p99 %.1f us max %.1f us; raw unit max "
       "%.1f us (with host preemption)\n",
       inputs.size(), unit_us.size(), worst_units, PdgSearchSettings{}.max_units(), unit.mean_us,
-      unit.p99_us, unit.max_us, kUnitsPerCycle, cycle.mean_us, cycle.p99_us, cycle.max_us,
+      unit.median_us, unit.p99_us, unit.max_us, kUnitsPerCycle, cycle.mean_us, cycle.p99_us, cycle.max_us,
       raw.max_us);
   EXPECT_LE(worst_units, PdgSearchSettings{}.max_units());
 #ifdef NDEBUG
-  // Generous bound (shared CI runners): the planner never takes half the 10 ms cycle.
-  EXPECT_LT(cycle.max_us, 5000.0);
+  // About 170 us on the development host, 2.4 times below the 400 us: the bound fails if a
+  // unit's work grows by that much, not when a shared runner preempts a few units.
+  EXPECT_LT(unit.median_us, kPlannerUnitBoundUs);
 #endif
 }
 

@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -66,24 +68,29 @@ struct DivertRun {
   int throttle_floor_cycles = 0;  ///< Of which at the engine's minimum (0.40).
   int replans = 0;
   int replans_rejected = 0;
+  double trim_max_mrad = 0.0;  ///< Largest gimbal trim during the divert.
+  double gate_arrival_moved_s = 0.0;  ///< Last plan's arrival time minus the first plan's.
+  std::vector<double> plan_arrival_s;  ///< Arrival time of each plan that took over.
   std::vector<double> cycle_us;  ///< Guidance time per cycle (divert + tracker).
+};
+
+/// Adds an independent N(0, sigma) error per axis to the velocity the divert manager sees,
+/// every cycle: a re-plan starts from a state a few cm/s off the estimate. The tracker
+/// still flies the estimate.
+struct ReplanPerturbation {
+  double sigma_mps = 0.0;
+  std::uint32_t seed = 0;
 };
 
 DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
                      const VehicleConfig& plant_vehicle,
-                     const std::optional<DivertConfig>& divert_cfg = std::nullopt) {
+                     const std::optional<DivertConfig>& divert_cfg = std::nullopt,
+                     const ReplanPerturbation& perturb = {}) {
   // fsw models the repo vehicle with the plant's propellant load (the dispersion tests change
   // only the plant's engine).
   VehicleConfig vehicle = testing::repo_vehicle();
   vehicle.propellant_kg = plant_vehicle.propellant_kg;
-  // The gimbal trim is off: these flights measure the divert guidance and tracker, and which
-  // re-plan sequence a flight takes is sensitive to differences far below anything the trim
-  // learns without a CoM offset (on the stage-1 estimator a 0.003 mrad trim at the handoff
-  // moved the diagonal flight's propellant from 55.5 to 57.5 kg; on the 15-state filter the
-  // trim moved it from 58.7 to 55.6 kg). The trim through a divert is covered by
-  // LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert and the SIL campaigns.
-  FswConfig config = testing::repo_fsw_config();
-  config.attitude.trim_observer_radps = 0.0;
+  const FswConfig config = testing::repo_fsw_config();
   auto plant = std::make_unique<Plant>(plant_vehicle, options);
   // fsw's estimator for stage 2: a copy of the flight computer's, stepped beside it on the same
   // frames from the start (the navigation filter, with the stage-1 estimator as its backup).
@@ -128,11 +135,12 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   EXPECT_GE(hover_since, 0.0) << "never reached HOVER";
 
   // --- Stage 2: divert, with the flight computer's estimator and mass model. ---
-  AttitudeConfig att_cfg = config.attitude;
   const DivertConfig dcfg = divert_cfg.value_or(divert_config(vehicle));
   TrackerConfig tcfg;
-  att_cfg.max_tilt_cmd_rad = tcfg.max_tilt_rad;
-  AttitudeController attitude(att_cfg, vehicle);
+  // fsw's attitude controller carries on, with the gimbal trim it learned in stage 1 and its
+  // observer running (airborne and thrusting), as in the flight computer's LAND_AT.
+  AttitudeController attitude = fc->attitude();
+  attitude.set_trim_integration(true);
   PlanTracker tracker(tcfg, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                       vehicle.throttle_max);
   auto divert = std::make_unique<DivertGuidance>(dcfg);
@@ -142,6 +150,8 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   divert->begin(est->state().position_m, mass, gate, Vec3{}, t);
 
   DivertRun r;
+  std::mt19937 rng(perturb.seed);
+  std::normal_distribution<double> noise(0.0, 1.0);
   double plan_start_mass = 0.0;
   double arrival_time = -1.0;
   const double dt = 0.01;
@@ -161,14 +171,21 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
     const NavState& nav = est->state();
 
     const auto c0 = std::chrono::steady_clock::now();
-    const DivertStatus st = divert->update(t, nav.position_m, nav.velocity_mps, mass);
+    Vec3 divert_velocity = nav.velocity_mps;
+    if (perturb.sigma_mps > 0.0) {
+      divert_velocity += Vec3{noise(rng), noise(rng), noise(rng)} * perturb.sigma_mps;
+    }
+    const DivertStatus st = divert->update(t, nav.position_m, divert_velocity, mass);
     const TrackerOutput tr = tracker.update(st.reference, nav.position_m, nav.velocity_mps, mass,
                                             body_z_in_world(nav.attitude), true, dt);
     const auto c1 = std::chrono::steady_clock::now();
     r.cycle_us.push_back(std::chrono::duration<double, std::micro>(c1 - c0).count());
 
-    const AttitudeOutput a = attitude.update(tr.thrust_dir_world, nav.attitude, nav.body_rate_radps,
-                                             thrust, vehicle.inertia_at(mass), dt);
+    const AttitudeOutput a =
+        attitude.update(tr.thrust_dir_world, nav.attitude, nav.body_rate_radps, thrust,
+                        vehicle.inertia_at(mass), dt, tcfg.max_tilt_rad);
+    r.trim_max_mrad = std::max({r.trim_max_mrad, 1e3 * std::abs(attitude.trim_rad()[0]),
+                                1e3 * std::abs(attitude.trim_rad()[1])});
     cmd.throttle = tr.throttle;
     cmd.gimbal_angle_cmd_rad = a.gimbal_rad;
     EXPECT_TRUE(std::isfinite(cmd.throttle) && std::isfinite(a.gimbal_rad[0]) &&
@@ -177,6 +194,11 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
     if (st.failed) {
       r.failed = true;
       break;
+    }
+    if (st.plan_started) {
+      const PdgPlan& p = divert->active_plan();
+      r.plan_arrival_s.push_back(p.t0_s + p.trajectory.tf_s);
+      r.gate_arrival_moved_s = r.plan_arrival_s.back() - r.plan_arrival_s.front();
     }
     if (st.plan_started && plan_start_mass == 0.0) {
       plan_start_mass = plant->mass();
@@ -227,13 +249,13 @@ void print(const char* name, const DivertRun& r) {
   std::printf(
       "[%s] plan tf %.2f s, plan propellant %.1f kg, flown %.1f kg; arrival %.2f m horizontal "
       "%.2f m vertical %.2f m/s; hold error max %.2f m; tracking error max %.2f m; max tilt %.1f "
-      "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected); guidance "
-      "per cycle mean "
-      "%.1f us p99 %.1f us max %.1f us\n",
+      "deg; throttle saturated %d cycles (%d at the floor); re-plans %d (%d rejected), gate arrival "
+      "moved %+.2f s; gimbal trim max %.3f mrad; guidance per cycle mean %.1f us p99 %.1f us "
+      "max %.1f us\n",
       name, r.plan_tf_s, r.plan_propellant_kg, r.propellant_kg, r.arrival_horizontal_m,
       r.arrival_vertical_m, r.arrival_speed_mps, r.hold_error_max_m, r.max_tracking_error_m,
       r.max_tilt_rad * 180.0 / M_PI, r.throttle_saturated_cycles, r.throttle_floor_cycles,
-      r.replans, r.replans_rejected, mean, p99, mx);
+      r.replans, r.replans_rejected, r.gate_arrival_moved_s, r.trim_max_mrad, mean, p99, mx);
 }
 
 void expect_good_divert(const DivertRun& r, double max_arrival_speed_mps = 0.5,
@@ -298,18 +320,90 @@ TEST(GuidanceTracking, DiagonalDivertWithThrustAndIspDispersion) {
   o.wind_mps = Vec3{2.0, 2.0, 0.0};
   const DivertRun r = fly_divert(o, Vec3{-35.0, 35.0, 0.0}, v);
   print("diagonal, thrust -3%, Isp -2%, wind", r);
-  // Bounded at 0.6 m/s and +20 % instead of 0.5 m/s and +15 %: the arrival-time search of a
-  // re-plan is sensitive to its start state. On the 15-state filter the first three re-plans
-  // each moved the arrival 0.29 s later. At the fourth, 4.5 s before the gate, the start state
-  // differed from the one the stage-1 estimator flew by 0.15 m and 0.19 m/s horizontally (5 cm
-  // and 0.02 m/s vertically), and the search settled on an arrival 1.06 s later instead of
-  // 0.29 s: a plan that brakes, coasts at the throttle floor and brakes again. The vehicle
-  // reached the gate at 0.56 m/s with 58.7 kg flown against the first plan's 49.3 kg. On the
-  // 19-state filter, as on the stage-1 estimator, it arrives at 0.24 m/s with 55.6 kg flown
-  // (+13 %), inside 0.5 m/s and +15 %. The bound stays loosened because the search is as
-  // sensitive as before; a guidance follow-up makes it less sensitive and restores 0.5 m/s
-  // and +15 % here.
-  expect_good_divert(r, 0.6, 1.20);
+  expect_good_divert(r);
+}
+
+// --- Re-plan sensitivity (docs/fsw/guidance.md, "The diagonal case and re-plan sensitivity")
+// The diagonal flight again, with every re-plan started from a state a few cm/s off the
+// estimate (ReplanPerturbation, 3 cm/s per axis). The plan family (how far the gate arrival
+// moved over the flight) and the propellant must not depend on which draw it is.
+
+struct Spread {
+  std::vector<double> moved_s;
+  std::vector<double> propellant_kg;
+  std::vector<double> speed_mps;
+  int failed = 0;
+};
+
+Spread fly_perturbed(int draws, std::uint32_t first_seed, double sigma_mps,
+                     const DivertConfig& c) {
+  VehicleConfig v = testing::repo_vehicle();
+  v.max_thrust_n *= 0.97;
+  v.isp_s *= 0.98;
+  PlantOptions o;
+  o.noise = true;
+  o.seed = 11;
+  o.wind_mps = Vec3{2.0, 2.0, 0.0};
+  Spread s;
+  for (int i = 0; i < draws; ++i) {
+    const ReplanPerturbation perturb{sigma_mps, first_seed + static_cast<std::uint32_t>(i)};
+    const DivertRun r = fly_divert(o, Vec3{-35.0, 35.0, 0.0}, v, c, perturb);
+    if (r.failed || !r.arrived) {
+      ++s.failed;
+      continue;
+    }
+    s.moved_s.push_back(r.gate_arrival_moved_s);
+    s.propellant_kg.push_back(r.propellant_kg);
+    s.speed_mps.push_back(r.arrival_speed_mps);
+    std::printf("[perturbed %u] gate arrival moved %+.2f s, flown %.1f kg, arrival %.2f m/s\n",
+                perturb.seed, r.gate_arrival_moved_s, r.propellant_kg, r.arrival_speed_mps);
+  }
+  std::sort(s.moved_s.begin(), s.moved_s.end());
+  std::sort(s.propellant_kg.begin(), s.propellant_kg.end());
+  std::sort(s.speed_mps.begin(), s.speed_mps.end());
+  if (!s.moved_s.empty()) {
+    const std::size_t n = s.moved_s.size();
+    std::printf(
+        "[perturbed, %zu flights, %d failed] gate arrival moved %+.2f / %+.2f / %+.2f s, flown "
+        "%.1f / %.1f / %.1f kg, arrival speed %.2f / %.2f / %.2f m/s (min / median / max)\n",
+        n, s.failed, s.moved_s.front(), s.moved_s[n / 2], s.moved_s.back(),
+        s.propellant_kg.front(), s.propellant_kg[n / 2], s.propellant_kg.back(),
+        s.speed_mps.front(), s.speed_mps[n / 2], s.speed_mps.back());
+  }
+  return s;
+}
+
+/// A few of the study's draws, in CI. Before the solver kept its last accurate iterate and
+/// accepted a dual residual up to 1e-5, draws 1000 and 1009 (of the first ten) took another
+/// plan family: the gate arrival moved 0.18 s further and the flight burnt 0.7 kg more.
+TEST(GuidanceTracking, ReplanChoiceIgnoresCmPerSecondStateErrors) {
+#ifdef NDEBUG
+  constexpr int kDraws = 10;
+#else
+  constexpr int kDraws = 3;
+#endif
+  const Spread s = fly_perturbed(kDraws, 1000, 0.03, divert_config(testing::repo_vehicle()));
+  EXPECT_EQ(s.failed, 0);
+  ASSERT_FALSE(s.moved_s.empty());
+  // The unperturbed flight: +1.17 s, 55.6 kg, 0.24 m/s.
+  EXPECT_LT(s.moved_s.back() - s.moved_s.front(), 0.05);
+  EXPECT_LT(s.propellant_kg.back() - s.propellant_kg.front(), 0.3);
+  EXPECT_LT(s.speed_mps.back(), 0.5);
+}
+
+/// The study quoted in the docs: HS_REPLAN_DRAWS flights (default 100) from seed
+/// HS_REPLAN_FIRST (1000) with HS_REPLAN_SIGMA m/s per axis (0.03). Run with
+/// --gtest_also_run_disabled_tests.
+TEST(GuidanceTracking, DISABLED_ReplanPerturbationStudy) {
+  const auto env = [](const char* name, double fallback) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::strtod(value, nullptr) : fallback;
+  };
+  const DivertConfig c = divert_config(testing::repo_vehicle());
+  const Spread s = fly_perturbed(static_cast<int>(env("HS_REPLAN_DRAWS", 100.0)),
+                                 static_cast<std::uint32_t>(env("HS_REPLAN_FIRST", 1000.0)),
+                                 env("HS_REPLAN_SIGMA", 0.03), c);
+  EXPECT_EQ(s.failed, 0);
 }
 
 // --- Why the tracker workarounds are there (docs/fsw/guidance.md, "Tracking") -------------

@@ -318,6 +318,9 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // dropout shorter than the persistence keeps them.
   estimator_.set_thrust_estimate(burning ? thrust_est_n_ : 0.0, mass_kg_);
   estimator_.set_imu_lost(faults_.active(msgs::FaultCode::kImuInvalid));
+  // The trim cancels an angle bias beta = -trim; the IMU-free model starts from its torque.
+  const std::array<double, 2>& trim = attitude_.trim_rad();
+  estimator_.set_gimbal_bias({-std::get<0>(trim), -std::get<1>(trim)});
   estimator_.update(frame, meta, dt);
   const bool on_backup_before = estimator_.on_backup();
   estimator_.select(backup_required());

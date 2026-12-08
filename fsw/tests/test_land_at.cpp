@@ -1027,6 +1027,38 @@ TEST(LandAt, ImuLossInDivertOrTerminalDescentAborts) {
   }
 }
 
+// IMU loss 3 s into TERMINAL_DESCENT with a lateral CoM offset along body x (docs/fsw/README.md,
+// "IMU loss with a lateral CoM offset"); the study behind the table there. Run with
+// --gtest_also_run_disabled_tests.
+TEST(LandAt, DISABLED_ImuLossCoMOffsetStudy) {
+  for (const double offset_mm : {0.0, 5.0, 10.0, 15.0, 20.0}) {
+    for (const std::uint64_t seed : {1U, 2U, 3U}) {
+      PlantOptions o;
+      o.noise = true;
+      o.seed = seed;
+      o.wind_mps = Vec3{2.0, 1.0, 0.0};
+      o.com_offset_m = Vec3{offset_mm * 1e-3, 0.0, 0.0};
+      Rig rig(o);
+      double terminal_s = -1.0;
+      const LandRun r = fly_land_at(rig, kTargetPad, [&terminal_s](Rig& g) {
+        if (g.fc->mode() == FlightMode::kTerminalDescent && terminal_s < 0.0) {
+          terminal_s = g.t();
+        }
+        if (terminal_s >= 0.0 && g.t() - terminal_s >= 3.0) {
+          g.frame.imu_valid = false;
+        }
+      });
+      const double miss_m =
+          std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0);
+      std::printf(
+          "[imu loss TD+3, %2.0f mm, seed %d] LANDED %d, HARD_IMPACT %d, touchdown %.2f m/s "
+          "vertical %.2f m/s lateral, %.2f m from TP-1\n",
+          offset_mm, static_cast<int>(seed), r.landed ? 1 : 0, r.hard_impact ? 1 : 0,
+          r.touchdown_vz_mps, r.touchdown_lat_mps, miss_m);
+    }
+  }
+}
+
 TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
   // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).

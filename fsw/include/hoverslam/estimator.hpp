@@ -4,6 +4,7 @@
 // CascadedEstimator (complementary attitude filter + per-axis position/velocity Kalman
 // filters); stage 2 can swap in a full error-state EKF behind the same interface.
 
+#include <array>
 #include <cstdint>
 
 #include "hoverslam/config.hpp"
@@ -119,6 +120,13 @@ class CascadedEstimator final : public StateEstimator {
   /// Whether IMU_INVALID is active (FDIR declared the IMU lost): the gates are off only then.
   /// Call before update(); false until called.
   void set_imu_lost(bool lost) noexcept { imu_lost_ = lost; }
+  /// The equivalent gimbal-angle bias beta (rad, about body x and y) the attitude controller
+  /// has learned: minus its gimbal trim (AttitudeController::trim_rad). At the start of an IMU
+  /// outage the IMU-free model's angular-acceleration bias starts from the torque it makes,
+  /// r_z T beta / I, instead of zero. Call before update(); zero until called.
+  void set_gimbal_bias(const std::array<double, 2>& beta_rad) noexcept {
+    gimbal_bias_rad_ = beta_rad;
+  }
 
   /// Diagnostics for tests: whether the last update applied the gravity correction.
   [[nodiscard]] bool attitude_corrected() const noexcept { return corrected_; }
@@ -147,6 +155,7 @@ class CascadedEstimator final : public StateEstimator {
   double mass_kg_ = 0.0;     ///< Mass estimate for the IMU-free model (0: unknown).
   Vec3 model_force_;         ///< Body specific force from the model, last outage cycle.
   Vec3 model_alpha_bias_;    ///< Estimated unmodelled angular acceleration (body).
+  std::array<double, 2> gimbal_bias_rad_{};  ///< set_gimbal_bias().
   double recovery_s_ = 0.0;  ///< Remaining fast-correction time after a long IMU outage.
   double since_last_fix_s_ = 0.0;
   std::uint32_t last_fix_count_ = 0;

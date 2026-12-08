@@ -10,9 +10,10 @@
 //   tracking  the reference is the active plan sampled at the current time.
 //   re-plan   every replan_period_s while enough time is left, a re-plan starts from the
 //             state predicted lookahead_s ahead (the estimate plus the plan's own motion over
-//             the lookahead) and takes over at that time. It solves first at T, the time the
-//             active plan has left, then searches [T - replan_tf_back_s,
-//             T - replan_tf_back_s + replan_tf_window_s]; the best valid solve wins. The glide
+//             the lookahead) and takes over at that time. It searches [T - replan_tf_back_s,
+//             T - replan_tf_back_s + replan_tf_window_s], T the time the active plan has left
+//             (with replan_solve_at_time_left, solving at T first); the best valid solve wins,
+//             and a failed solve never moves the search to later arrivals. The glide
 //             cone applies from replan_glide_recovery_s into the re-plan, so a start that
 //             tracking error has put slightly below the cone is not refused. An infeasible
 //             re-plan is reported and the active plan is kept.

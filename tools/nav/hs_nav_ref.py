@@ -9,7 +9,11 @@ in the comments refer to docs/nav.md.
 
 Every sum over an index starts from 0.0 and adds the terms in ascending index
 order with plain `+=` (never `sum()`, which compensates since Python 3.12), so
-the arithmetic is the one the specification prescribes (section 8.1).
+the arithmetic is the one the specification prescribes (section 8.1). Every
+square root, sine, cosine and atan2 of the filter, and every division whose
+divisor an input can make zero, goes through the ieee_* helpers below, so that
+an extreme but finite input gives the IEEE 754 result (NaN or an infinity) as
+in C++ and Rust instead of a Python exception or a NaN of Python's own.
 """
 
 from __future__ import annotations
@@ -48,6 +52,53 @@ COUNTS = 11
 
 EXP_SMALL_ANGLE_RAD = 1e-6
 FRAME_PERIOD_US = 10_000  # fsw_rate_divider / physics_rate_hz (docs/icd.md section 3)
+
+
+# --------------------------------------------------------------------------
+# IEEE 754 binary64 results where Python raises or makes a NaN of its own
+# instead (section 8.1). For every other argument they return exactly what
+# math and `/` return. An invalid operation gives INVALID_NAN, the NaN the
+# hardware gives it (here the result of inf - inf), as C++ and Rust get it, and
+# a NaN argument passes through, so that the outputs stay bit-identical on one
+# platform.
+# --------------------------------------------------------------------------
+
+INVALID_NAN = math.inf - math.inf
+
+
+def ieee_sqrt(x: float) -> float:
+    """sqrt(x); INVALID_NAN for x < 0 (math.sqrt raises ValueError)."""
+    return INVALID_NAN if x < 0.0 else math.sqrt(x)
+
+
+def ieee_sin(x: float) -> float:
+    """sin(x); INVALID_NAN for an infinity (math.sin raises ValueError)."""
+    return INVALID_NAN if math.isinf(x) else math.sin(x)
+
+
+def ieee_cos(x: float) -> float:
+    """cos(x); INVALID_NAN for an infinity (math.cos raises ValueError)."""
+    return INVALID_NAN if math.isinf(x) else math.cos(x)
+
+
+def ieee_atan2(y: float, x: float) -> float:
+    """atan2(y, x); for a NaN argument that NaN, x's first, as glibc returns it (math.atan2 makes a NaN of its own)."""
+    if math.isnan(x):
+        return x
+    if math.isnan(y):
+        return y
+    return math.atan2(y, x)
+
+
+def ieee_div(a: float, b: float) -> float:
+    """a / b; for b = ±0 a signed infinity, or INVALID_NAN for 0 / 0 (Python raises ZeroDivisionError)."""
+    if b != 0.0:
+        return a / b
+    if math.isnan(a):
+        return a
+    if a == 0.0:
+        return INVALID_NAN
+    return math.copysign(math.inf, a) * math.copysign(1.0, b)
 
 
 # --------------------------------------------------------------------------
@@ -109,7 +160,7 @@ def norm3(v) -> float:
     s = 0.0
     for e in v:
         s += e * e
-    return math.sqrt(s)
+    return ieee_sqrt(s)
 
 
 def set_block(m, r, c, b):
@@ -128,7 +179,7 @@ def cholesky(s):
             d -= lo[j][k] * lo[j][k]
         if not d > 0.0:  # also catches NaN
             return None
-        lo[j][j] = math.sqrt(d)
+        lo[j][j] = ieee_sqrt(d)
         for i in range(j + 1, n):
             t = s[i][j]
             for k in range(j):
@@ -178,17 +229,17 @@ def qmul(a, b):
 
 
 def qnormalize(q):
-    n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    n = ieee_sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
     return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
 
 
 def qexp(phi):
     """Exp map of a rotation vector (section 3.2)."""
-    t = math.sqrt(phi[0] * phi[0] + phi[1] * phi[1] + phi[2] * phi[2])
+    t = ieee_sqrt(phi[0] * phi[0] + phi[1] * phi[1] + phi[2] * phi[2])
     if t < EXP_SMALL_ANGLE_RAD:
         return qnormalize([1.0, 0.5 * phi[0], 0.5 * phi[1], 0.5 * phi[2]])
-    s = math.sin(0.5 * t) / t
-    return [math.cos(0.5 * t), s * phi[0], s * phi[1], s * phi[2]]
+    s = ieee_sin(0.5 * t) / t  # t >= 1e-6 or NaN here
+    return [ieee_cos(0.5 * t), s * phi[0], s * phi[1], s * phi[2]]
 
 
 def rot(q):
@@ -560,12 +611,12 @@ def h_altimeter(p: Params, x: State):
     rm = p.altimeter_mount_body_m
     c = r[2][2]
     rho = list(r[2])  # R^T e_z: the third row of R
-    h = (x.p[2] + dot(r[2], rm)) / c
+    h = ieee_div(x.p[2] + dot(r[2], rm), c)  # c = 0 at 90 deg tilt
     hm = zeros(1, N)
-    hm[0][P_ + 2] = 1.0 / c
+    hm[0][P_ + 2] = ieee_div(1.0, c)
     jt = cross(rho, [-rm[0], -rm[1], h - rm[2]])
     for j in range(3):
-        hm[0][TH + j] = jt[j] / c
+        hm[0][TH + j] = ieee_div(jt[j], c)
     return h, hm, c
 
 
@@ -724,14 +775,14 @@ class NavFilter:
         p = self.params
         n = float(self.align_n)
         m = [self.align_sum[i] / n for i in range(3)]
-        norm = math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
-        u = [m[i] / norm for i in range(3)]
-        roll = math.atan2(u[1], u[2])
-        pitch = math.atan2(-u[0], math.sqrt(u[1] * u[1] + u[2] * u[2]))
+        norm = ieee_sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+        u = [ieee_div(m[i], norm) for i in range(3)]  # norm = 0 if the mean specific force is 0
+        roll = ieee_atan2(u[1], u[2])
+        pitch = ieee_atan2(-u[0], ieee_sqrt(u[1] * u[1] + u[2] * u[2]))
         yaw = p.initial_yaw_rad
-        qx = [math.cos(0.5 * roll), math.sin(0.5 * roll), 0.0, 0.0]
-        qy = [math.cos(0.5 * pitch), 0.0, math.sin(0.5 * pitch), 0.0]
-        qz = [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)]
+        qx = [ieee_cos(0.5 * roll), ieee_sin(0.5 * roll), 0.0, 0.0]
+        qy = [ieee_cos(0.5 * pitch), 0.0, ieee_sin(0.5 * pitch), 0.0]
+        qz = [ieee_cos(0.5 * yaw), 0.0, 0.0, ieee_sin(0.5 * yaw)]
         q = qnormalize(qmul(qmul(qz, qy), qx))
         lever = matvec(rot(q), [0.0, 0.0, p.com_height_above_base_m])
         pos = [p.launch_pad_position_m[i] + lever[i] for i in range(3)]
@@ -890,10 +941,10 @@ class NavFilter:
             self._fuse_gnss(e)
         if e.altimeter is not None:
             h, hm, c = h_altimeter(p, self.x)
-            self._decide("altimeter tilt", c, math.cos(p.altimeter_max_tilt_rad))
+            self._decide("altimeter tilt", c, ieee_cos(p.altimeter_max_tilt_rad))
             # No h > 0 condition: an in-range return with h <= 0 is a gross
             # disagreement for the gate and the recovery logic (section 5.3).
-            if c >= math.cos(p.altimeter_max_tilt_rad):
+            if c >= ieee_cos(p.altimeter_max_tilt_rad):
                 r = [p.altimeter_sigma_m * p.altimeter_sigma_m]
                 self.x, self.cov, ok = update(
                     self.x, self.cov, [e.altimeter], [h], hm, r, p.altimeter_chi2, self.trace

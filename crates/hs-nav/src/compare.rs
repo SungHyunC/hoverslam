@@ -175,10 +175,15 @@ impl Default for Worst {
     }
 }
 
-/// The normalized difference of `a` against `b` with scale `scale`.
+/// The normalized difference of `a` against `b` with scale `scale`: 0 for
+/// equal values, infinite if they differ and either is NaN or the scale is
+/// not finite.
 pub fn normalized_difference(a: f64, b: f64, scale: f64) -> f64 {
     if a == b {
         return 0.0;
+    }
+    if !scale.is_finite() {
+        return f64::INFINITY;
     }
     let n = (a - b).abs() / scale;
     if n.is_nan() {
@@ -188,10 +193,12 @@ pub fn normalized_difference(a: f64, b: f64, scale: f64) -> f64 {
     }
 }
 
-/// The condition of section 8.3: `|a − b| ≤ tol · scale` (equal values
-/// always agree).
+/// The condition of section 8.3: `|a − b| ≤ tol · scale`. Equal values always
+/// agree; with a scale that is not finite (an infinite reference value, `σ`
+/// or diagonal element) only equal values do, or an infinite bound would
+/// accept anything.
 pub fn within(a: f64, b: f64, tol: f64, scale: f64) -> bool {
-    a == b || (a - b).abs() <= tol * scale
+    a == b || (scale.is_finite() && (a - b).abs() <= tol * scale)
 }
 
 /// Running comparison of two record streams.
@@ -480,6 +487,60 @@ mod tests {
         // The first difference is kept, the others counted.
         assert_eq!(c.first.unwrap().frame, 0);
         assert_eq!(c.differing_frames, 2);
+    }
+
+    #[test]
+    fn a_scale_that_is_not_finite_only_lets_equal_values_agree() {
+        let inf = f64::INFINITY;
+        let compare = |b: &NavRecord, a: &NavRecord| {
+            let mut c = Comparison::new(Tolerance::default());
+            let agree = c.add(b, a);
+            (agree, c)
+        };
+        let p00 = NavRecord::cov_index(0, 0);
+        let p01 = NavRecord::cov_index(0, 1);
+        // p_x = +inf against -inf, and against the finite value.
+        let mut b = record();
+        b.state[0] = inf;
+        let mut a = record();
+        a.state[0] = -inf;
+        let (agree, c) = compare(&b, &a);
+        assert!(!agree);
+        assert_eq!(c.first.unwrap().quantity, Quantity::State(0));
+        assert_eq!(c.state[0].normalized, inf);
+        let (agree, c) = compare(&b, &record());
+        assert!(!agree);
+        assert_eq!(c.first.unwrap().quantity, Quantity::State(0));
+        // P00 = +inf in the reference only, p_x off by 1e6 m: sigma_0 is
+        // infinite, so neither p_x nor P00 may pass.
+        let mut b = record();
+        b.covariance[p00] = inf;
+        let mut a = record();
+        a.state[0] += 1e6;
+        let (agree, c) = compare(&b, &a);
+        assert!(!agree);
+        assert_eq!(c.first.unwrap().quantity, Quantity::State(0));
+        assert_eq!(c.state[0].normalized, inf);
+        assert_eq!(c.covariance.normalized, inf);
+        // P01 = -inf against +inf, with P00 = +inf in both.
+        let mut b = record();
+        b.covariance[p00] = inf;
+        b.covariance[p01] = -inf;
+        let mut a = b.clone();
+        a.covariance[p01] = inf;
+        let (agree, c) = compare(&b, &a);
+        assert!(!agree);
+        assert_eq!(c.first.unwrap().quantity, Quantity::Covariance(0, 1));
+        assert_eq!(c.covariance.element, (0, 1));
+        // Equal infinities still agree, with an infinite scale too.
+        let mut b = record();
+        b.state[0] = inf;
+        b.covariance[p00] = inf;
+        b.covariance[p01] = -inf;
+        let (agree, c) = compare(&b, &b);
+        assert!(agree);
+        assert_eq!(c.state[0].normalized, 0.0);
+        assert_eq!(c.covariance.normalized, 0.0);
     }
 
     #[test]

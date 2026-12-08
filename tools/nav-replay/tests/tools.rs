@@ -7,9 +7,11 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 use hs_msgs::{Message, PacketMeta, SensorFrame, HEADER_SIZE};
-use hs_nav::compare::{Quantity, Tolerance};
+use hs_nav::compare::Quantity;
 use hs_nav::{count, Frame, NavFilter};
-use hs_nav_replay::{compare_files, replay, replay_file, CompareError, CompareOutcome, Config};
+use hs_nav_replay::{
+    compare_files, replay, replay_file, CompareError, CompareOptions, CompareOutcome, Config,
+};
 use hs_sensorlog::{
     config_hash, fnv1a64, implementation, NavOutputHeader, NavOutputReader, NavRecord,
     SensorLogHeader, SensorLogWriter, FILE_HEADER_SIZE, NAV_RECORD_SIZE,
@@ -162,7 +164,7 @@ fn compare_bytes(test: &str, reference: &[u8], candidate: &[u8]) -> CompareOutco
     let d = scratch(test);
     let b = write(&d, "reference.hsnav", reference);
     let a = write(&d, "candidate.hsnav", candidate);
-    match compare_files(&b, &a, Tolerance::default()) {
+    match compare_files(&b, &a, CompareOptions::default()) {
         Ok(o) => o,
         Err(e) => panic!("{e}"),
     }
@@ -306,12 +308,23 @@ fn replay_file_leaves_no_output_when_it_fails() {
     log[log_record(100) + 2 + HEADER_SIZE] ^= 0xFF;
     let log = write(&d, "bad.hssens", &log);
     let out = d.join("bad.hsnav");
-    assert!(replay_file(&log, &fx.config, &out).is_err());
+    let stats = d.join("stats.json");
+    assert!(replay_file(&log, &fx.config, &out, Some(&stats)).is_err());
     assert!(!out.exists());
     assert!(!d.join("bad.hsnav.partial").exists());
+    assert!(!stats.exists());
+    // Stats that cannot be written fail the replay before the output appears.
     let good = write(&d, "good.hssens", &fx.log);
-    replay_file(&good, &fx.config, &out).unwrap();
+    let nowhere = d.join("missing-directory").join("stats.json");
+    assert!(replay_file(&good, &fx.config, &out, Some(&nowhere)).is_err());
+    assert!(!out.exists());
+    assert!(!d.join("bad.hsnav.partial").exists());
+    // On success both exist.
+    replay_file(&good, &fx.config, &out, Some(&stats)).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), fx.nav);
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats).unwrap()).unwrap();
+    assert_eq!(report["frames"], fx.frames.len());
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +446,7 @@ fn a_missing_record_is_a_difference() {
     let b = write(&d, "reference.hsnav", &as_python(&fx.nav));
     let a = write(&d, "candidate.hsnav", &fx.nav[..fx.nav.len() - 9]);
     assert!(matches!(
-        compare_files(&b, &a, Tolerance::default()),
+        compare_files(&b, &a, CompareOptions::default()),
         Err(CompareError::Failed(_))
     ));
 }
@@ -452,7 +465,7 @@ fn outputs_of_different_inputs_are_refused() {
         let mut a = fx.nav.clone();
         a[offset + 7] ^= 1;
         let a = write(&d, "candidate.hsnav", &a);
-        match compare_files(&b, &a, Tolerance::default()) {
+        match compare_files(&b, &a, CompareOptions::default()) {
             Err(CompareError::Refused(s)) => assert!(s.contains(what), "{s}"),
             Err(e) => panic!("{what}: {e}"),
             Ok(_) => panic!("{what}: compared"),
@@ -462,9 +475,41 @@ fn outputs_of_different_inputs_are_refused() {
     let mut a = fx.nav.clone();
     a[55] ^= 1;
     let a = write(&d, "candidate.hsnav", &a);
-    let o = compare_files(&b, &a, Tolerance::default()).unwrap();
+    let o = compare_files(&b, &a, CompareOptions::default()).unwrap();
     assert!(o.agree());
     assert_eq!(o.warnings.len(), 1);
+}
+
+#[test]
+fn outputs_of_the_same_implementation_are_refused_unless_asked() {
+    let fx = fixture();
+    let d = scratch("outputs_of_the_same_implementation_are_refused_unless_asked");
+    let rust = write(&d, "rust.hsnav", &fx.nav);
+    let python = write(&d, "python.hsnav", &as_python(&fx.nav));
+    // A file against itself, and two files of the same implementation.
+    for (b, a) in [(&rust, &rust), (&python, &python)] {
+        match compare_files(b, a, CompareOptions::default()) {
+            Err(e @ CompareError::SameImplementation(_)) => {
+                assert!(e.to_string().contains("cross-checks nothing"), "{e}")
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("compared {} with itself", b.display()),
+        }
+    }
+    let regression = CompareOptions {
+        same_implementation: true,
+        ..CompareOptions::default()
+    };
+    let o = compare_files(&rust, &rust, regression).unwrap();
+    assert!(o.agree());
+    assert_eq!(o.comparison.frames, fx.frames.len());
+    // Only the codes matter: any two different ones compare.
+    let mut cpp = fx.nav.clone();
+    cpp[10..12].copy_from_slice(&implementation::FSW_CPP.to_be_bytes());
+    let cpp = write(&d, "cpp.hsnav", &cpp);
+    assert!(compare_files(&rust, &cpp, CompareOptions::default())
+        .unwrap()
+        .agree());
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +563,18 @@ fn compare_cli_exit_codes_and_report() {
 
     let o = run(COMPARE, &[&b, &d.join("missing.hsnav")]);
     assert_eq!(o.status.code(), Some(2));
+
+    // One implementation against itself: refused unless asked.
+    let o = run(COMPARE, &[&same, &same]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("implementation 2 (Rust)") && err.contains("--same-implementation"),
+        "{err}"
+    );
+    let o = run(COMPARE, &[Path::new("--same-implementation"), &same, &same]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).starts_with("AGREE"));
 }
 
 #[test]
@@ -607,4 +664,59 @@ fn replay_cli_writes_what_the_library_writes() {
     );
     assert_eq!(o.status.code(), Some(2));
     assert!(!bad_out.exists());
+}
+
+/// The committed logs of the section 10.1 rules (tools/nav/conformance_logs.py):
+/// refused with exit code 1 and no output, or read up to the truncated tail.
+#[test]
+fn replay_cli_refuses_or_reads_the_conformance_logs() {
+    let d = scratch("replay_cli_refuses_or_reads_the_conformance_logs");
+    let dir = root().join("tools/nav/testdata/conformance");
+    let (v, s, n) = (
+        config_file("vehicle.toml"),
+        config_file("site.toml"),
+        config_file("nav.toml"),
+    );
+    let flag = |f: &'static str| Path::new(f);
+    let mut checked = 0;
+    for (expect, code) in [("refuse", 1), ("read", 0)] {
+        let mut logs: Vec<PathBuf> = std::fs::read_dir(dir.join(expect))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "hssens"))
+            .collect();
+        logs.sort();
+        for log in logs {
+            let out = d.join("out.hsnav");
+            let _ = std::fs::remove_file(&out);
+            let args = [
+                flag("--vehicle"),
+                &v,
+                flag("--site"),
+                &s,
+                flag("--nav"),
+                &n,
+                flag("-q"),
+                &log,
+                &out,
+            ];
+            let o = run(REPLAY, &args);
+            let what = log.display();
+            assert_eq!(o.status.code(), Some(code), "{what}: {}", text(&o.stderr));
+            assert_eq!(out.exists(), code == 0, "{what}");
+            if code == 0 {
+                let len = std::fs::metadata(&out).unwrap().len() as usize;
+                // Eight frames, the last one cut short.
+                assert_eq!(len, nav_record(7), "{what}");
+            } else {
+                assert!(
+                    text(&o.stderr).contains("at byte 969"),
+                    "{what}: {}",
+                    text(&o.stderr)
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6);
 }

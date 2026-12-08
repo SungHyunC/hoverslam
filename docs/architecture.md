@@ -121,6 +121,7 @@ crates/hs-sensorlog/ sensor replay log and nav output file formats
 crates/hs-nav/       navigation filter of nav.md in Rust (replay and cross-check)
 tools/nav/           Python reference navigation filter, reference vector,
                      flight check, Python replay and the cross-check driver
+  testdata/          cross-check conformance logs and variant configuration
 tools/nav-replay/    hs-nav-replay and hs-nav-compare (nav cross-check)
 scripts/             build/test entry points used locally and in CI
 docs/                ICD, architecture, message reference, dev setup

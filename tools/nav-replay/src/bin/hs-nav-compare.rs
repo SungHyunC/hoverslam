@@ -10,14 +10,16 @@
 //! sigmas scale the tolerances), the second the implementation under test.
 //! Exit codes: 0 the files agree; 1 they differ; 2 usage error, unreadable
 //! file, or files refused because their headers name different sensor logs
-//! or configuration files.
+//! or configuration files, or the same implementation: an implementation
+//! compared with itself cross-checks nothing. `--same-implementation`
+//! compares such files anyway, as a regression test.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use hs_nav::compare::{Tolerance, STATE_NAMES};
-use hs_nav_replay::{compare_files, implementation_name, CompareError};
+use hs_nav_replay::{compare_files, implementation_name, CompareError, CompareOptions};
 
 /// Compares two nav output files (docs/nav.md section 8.3).
 #[derive(Debug, Parser)]
@@ -33,6 +35,10 @@ struct Cli {
     /// Tolerance for every quantity (section 8.3: 1e-9).
     #[arg(long, default_value_t = 1e-9)]
     tolerance: f64,
+    /// Compare two outputs of the same implementation instead of refusing
+    /// them (a regression test, not a cross-check).
+    #[arg(long)]
+    same_implementation: bool,
     /// Print only the verdict line.
     #[arg(long, short)]
     quiet: bool,
@@ -49,11 +55,21 @@ fn main() -> ExitCode {
         quaternion_absolute: cli.tolerance,
         covariance_relative: cli.tolerance,
     };
-    let outcome = match compare_files(&cli.reference, &cli.candidate, tolerance) {
+    let options = CompareOptions {
+        tolerance,
+        same_implementation: cli.same_implementation,
+    };
+    let outcome = match compare_files(&cli.reference, &cli.candidate, options) {
         Ok(o) => o,
-        Err(e @ CompareError::Refused(_)) => {
+        Err(e @ (CompareError::Refused(_) | CompareError::SameImplementation(_))) => {
+            let hint = match e {
+                CompareError::SameImplementation(_) => {
+                    " (--same-implementation compares them anyway)"
+                }
+                _ => "",
+            };
             eprintln!(
-                "hs-nav-compare: {} vs {}: {e}",
+                "hs-nav-compare: {} vs {}: {e}{hint}",
                 cli.reference.display(),
                 cli.candidate.display()
             );

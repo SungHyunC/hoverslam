@@ -16,7 +16,13 @@ struct Vector {
     frames: Vec<Frame>,
 }
 
+// assert_no_alloc counts only when debug assertions are on (`cargo test`, as in
+// CI): a release run would pass without checking anything.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "assert_no_alloc is inactive in release"
+)]
 fn step_does_not_allocate() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -25,12 +31,10 @@ fn step_does_not_allocate() {
     let v: Vector = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     // The vector exercises every path, ignored frames and GNSS resets included.
     let mut nav = NavFilter::new(v.params).unwrap();
-    if cfg!(debug_assertions) {
-        // The check is active in this build: an allocation (and its free) is counted.
-        reset_violation_count();
-        assert_no_alloc(|| drop(std::hint::black_box(vec![0u8; 16])));
-        assert!(violation_count() > 0, "the allocation counter works");
-    }
+    // The check is active in this build: an allocation (and its free) is counted.
+    reset_violation_count();
+    assert_no_alloc(|| drop(std::hint::black_box(vec![0u8; 16])));
+    assert!(violation_count() > 0, "the allocation counter works");
     reset_violation_count();
     for frame in &v.frames {
         assert_no_alloc(|| {

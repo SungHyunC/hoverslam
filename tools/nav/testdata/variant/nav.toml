@@ -1,0 +1,81 @@
+# Navigation cross-check variant of config/nav.toml (docs/nav.md section
+# 10.3): a test configuration, not a tuning. Every value differs from the
+# repository's and from every other value the filter reads, here and in
+# tools/nav/testdata/variant/vehicle.toml, the initial yaw is not zero, and the
+# gates are tight enough that each rejects updates in a nominal hover, so that
+# a value read in place of another, or a gate applied to the wrong
+# measurement, changes the output. test_replay_tools.py checks both
+# properties.
+#
+# hoverslam navigation filter tuning: the values of docs/nav.md that are not
+# sensor specifications.
+#
+# Sensor noise comes from config/vehicle.toml ([sensors.*]) and the launch pad
+# from config/site.toml; this file holds only filter tuning. Every reader (the
+# C++ loader in fsw, crates/hs-navcfg in Rust, tools/nav in Python) rejects
+# unknown or missing keys, applies the checks of docs/nav.md section 9.2 and
+# must use every value exactly as written here. Its FNV-1a 64 hash goes into
+# every nav output file.
+
+[nav]
+schema_version = 1                  # [-] bump when keys are added, renamed or removed
+
+[alignment]
+# Pad alignment (docs/nav.md section 7): average the first `frames` valid IMU
+# samples, level from gravity, take yaw and position from here and site.toml.
+frames = 90                         # [-] SensorFrames averaged (1 s at 100 Hz)
+initial_yaw_rad = 0.015             # [rad] heading of the vehicle on the launch pad; the sim refuses a scenario that starts with another yaw
+position_sigma_m = [0.12, 0.08, 0.06] # [m] 1-sigma of the pad-derived CoM position, E N U
+velocity_sigma_mps = 0.03           # [m/s] 1-sigma per axis (vehicle at rest)
+tilt_sigma_rad = 6.0e-4             # [rad] 1-sigma of the levelled roll and pitch (body x, y); levelling noise is about 1e-4
+yaw_sigma_rad = 0.07                # [rad] 1-sigma of the assumed heading (body z)
+
+[process]
+# Bias random walks assumed by the filter. White-noise densities and the
+# initial bias sigmas are the [sensors.imu] values of vehicle.toml.
+accel_bias_random_walk_mps2_rts = 1.2e-5  # [m/s^2/sqrt(s)]
+gyro_bias_random_walk_radps_rts = 1.4e-6  # [rad/s/sqrt(s)]
+
+[fusion]
+# Fixed-lag fusion (docs/nav.md section 4). A GNSS fix measured at t arrives
+# max_gnss_latency_s later at most; the buffer keeps lag_frames frames, and
+# every reader requires (lag_frames - 1) x frame period >= max_gnss_latency_s:
+# one frame of margin over the largest latency including jitter.
+lag_frames = 8                      # [-] 80 ms at 100 Hz
+max_gnss_latency_s = 0.065          # [s] nominal 50 ms + 10 ms jitter allowance; the sim refuses a scenario latency above it
+gnss_outage_degraded_s = 0.9        # [s] nav_status DEGRADED after this long without an accepted GNSS position
+
+[gating]
+# Chi-square innovation gates (docs/nav.md section 6), far tighter than the
+# repository's 99.9 % quantiles so that each one rejects updates.
+gnss_position_chi2 = 11.344866730144373  # [-] 3 degrees of freedom, 99 % quantile
+gnss_velocity_chi2 = 7.814727903251178   # [-] 3 degrees of freedom, 95 % quantile
+altimeter_chi2 = 3.841458820694124       # [-] 1 degree of freedom, 95 % quantile
+zupt_chi2 = 1.0                          # [-] 3 degrees of freedom, about the 20 % quantile
+
+[altimeter]
+# Filter-side validity limits (docs/nav.md section 5.3); the sensor's own
+# limits (max range, incidence) are in vehicle.toml.
+min_range_m = 0.35                  # [m] ignore shorter ranges (on the pad the sensor reads about 0)
+max_tilt_rad = 0.47                 # [rad] ignore samples while the estimated tilt exceeds this
+
+[zupt]
+# Zero-velocity update on the ground (docs/nav.md section 5.4): applied when
+# the last window_frames IMU samples are all stationary, the estimated base
+# height is at most max_base_height_m and the estimated speed at most
+# max_speed_mps (on the pad before launch and after touchdown; a constant-speed
+# descent looks stationary to the IMU, the speed check excludes it).
+window_frames = 12                  # [-] consecutive stationary frames required (120 ms)
+max_specific_force_error_mps2 = 0.055  # [m/s^2] stationary: | |f| - g0 | at most this
+max_rate_radps = 0.012              # [rad/s] stationary: |omega| at most this
+max_base_height_m = 0.25            # [m] estimated base-center height at most this
+max_speed_mps = 0.11                # [m/s] estimated speed |v| at most this
+sigma_mps = 0.009                   # [m/s] 1-sigma of the zero-velocity pseudo-measurement per axis
+
+[recovery]
+# Divergence detection and recovery (docs/nav.md section 7.4).
+gnss_reject_limit = 4               # [-] consecutive GNSS position rejections that trigger a GNSS reset
+altimeter_reject_limit = 17         # [-] consecutive altimeter rejections that make the filter INVALID
+confirm_fixes = 2                   # [-] accepted GNSS positions after a reset that confirm it
+max_imu_hold_frames = 11            # [-] consecutive frames without a usable IMU sample before INVALID (fsw IMU_INVALID persistence)
+reset_attitude_sigma_rad = 0.04     # [rad] attitude 1-sigma floor applied by a GNSS reset

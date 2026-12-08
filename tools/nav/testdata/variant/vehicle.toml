@@ -1,0 +1,92 @@
+# Navigation cross-check variant of config/vehicle.toml (docs/nav.md section
+# 10.3): a test configuration, not a vehicle. Only the values the filter reads
+# (section 9.1) differ from config/vehicle.toml, so the strict reader accepts
+# it. The lever arms are off the body z axis, so every Jacobian term that
+# multiplies their x or y component is non-zero, and every value differs from
+# the repository's and from every other value the filter reads, here and in
+# tools/nav/testdata/variant/nav.toml, so that a value read in place of
+# another changes the output. The sensor logs were recorded with
+# config/vehicle.toml: the replay tools warn that the vehicle hash differs.
+#
+# hoverslam vehicle parameters: the single source of truth for sim/ and fsw/.
+#
+# Small single-engine hopper. SI units throughout; every value states its unit.
+# Frames (see docs/icd.md): body origin at the center of mass (CoM), +z toward
+# the nose; world ENU with the origin at the pad center, z up.
+#
+# Readers: sim (Rust, toml crate) and fsw (C++, toml++). Both must reject
+# unknown or missing keys so the two sides never silently diverge.
+
+[vehicle]
+name = "hopper-1"
+schema_version = 2                  # [-] bump when keys are added, renamed or removed (2: altimeter rate, incidence, dropout)
+
+[mass]
+dry_kg = 800.0                      # [kg] structure, engine, avionics, landing gear
+propellant_kg = 400.0               # [kg] usable propellant at liftoff
+propellant_reserve_kg = 40.0        # [kg] fsw starts descent before going below this
+
+[geometry]
+# Solid-cylinder approximation used for inertia, drag and ground contact.
+diameter_m = 1.2                    # [m]
+length_m = 6.0                      # [m] base to nose
+com_height_above_base_m = 3.05      # [m] CoM height above the landing-gear base, assumed fixed
+leg_footprint_radius_m = 1.5        # [m] radius of the landing-leg contact circle
+
+[inertia]
+# Principal moments about the CoM, body axes. Solid cylinder:
+#   Ixx = Iyy = m (3 r^2 + h^2) / 12,  Izz = m r^2 / 2,  r = 0.6 m, h = 6 m.
+# Interpolate linearly in mass between the dry and full values.
+dry_kg_m2 = [2472.0, 2472.0, 144.0]   # [kg m^2] at 800 kg
+full_kg_m2 = [3708.0, 3708.0, 216.0]  # [kg m^2] at 1200 kg
+
+[engine]
+max_thrust_n = 20000.0              # [N] at throttle 1.0, sea level
+throttle_min = 0.4                  # [-] fraction of max thrust; lowest stable setting while running
+throttle_max = 1.0                  # [-]
+isp_s = 250.0                       # [s] specific impulse; mass flow = thrust / (isp * g0)
+throttle_time_constant_s = 0.1      # [s] first-order lag from commanded to actual thrust
+chamber_pressure_max_pa = 2.0e6     # [Pa] chamber pressure at max thrust; thrust ~ proportional
+ignition_delay_s = 0.2              # [s] engine_on to start of thrust rise
+gimbal_limit_rad = 0.12217304763960307   # [rad] +/-7 deg about each of body x and y
+gimbal_rate_limit_radps = 0.3490658503988659  # [rad/s] 20 deg/s per axis
+gimbal_time_constant_s = 0.02       # [s] first-order servo lag (inside the rate limit)
+gimbal_point_body_m = [0.0, 0.0, -2.5]  # [m] gimbal pivot relative to the CoM, body frame
+
+[aero]
+drag_coefficient = 0.8              # [-] axial and lateral, on the reference area
+reference_area_m2 = 1.1309733552923256  # [m^2] pi * (0.6 m)^2
+air_density_kgpm3 = 1.225           # [kg/m^3] constant (low altitude)
+
+[environment]
+g0_mps2 = 9.8                       # [m/s^2] standard gravity, also used for Isp
+
+[sensors.imu]
+gyro_noise_density_radps_rthz = 1.2e-4    # [rad/s/sqrt(Hz)] white noise
+gyro_bias_instability_radps = 1.3e-5      # [rad/s]
+accel_noise_density_mps2_rthz = 1.1e-3    # [m/s^2/sqrt(Hz)] white noise
+accel_bias_instability_mps2 = 1.5e-4      # [m/s^2]
+
+[sensors.gnss]
+rate_hz = 10.0                      # [Hz] fix rate
+position_sigma_m = [0.45, 0.55, 1.05]  # [m] 1-sigma noise, world E, N, U
+velocity_sigma_mps = 0.045          # [m/s] 1-sigma noise per axis
+antenna_body_m = [0.3, -0.2, 2.75]  # [m] antenna position relative to the CoM, body frame
+
+[sensors.altimeter]
+# Downward laser rangefinder. The beam points along body -z (docs/icd.md
+# section 1); it measures the slant range from the mount to the ground plane.
+rate_hz = 100.0                     # [Hz] sample rate; must divide the 100 Hz SensorFrame rate
+max_range_m = 85.0                  # [m] range beyond which altimeter_valid is false
+max_incidence_rad = 0.5235987755982988  # [rad] 30 deg: no return when the beam is further than this from vertical
+sigma_m = 0.025                     # [m] 1-sigma noise
+dropout_probability = 0.0           # [-] chance that a sample within range and incidence returns nothing (altimeter_valid false)
+mount_body_m = [0.15, 0.1, -2.95]   # [m] sensor position relative to the CoM, body frame (base)
+
+[sensors.chamber_pressure]
+sigma_pa = 5000.0                   # [Pa] 1-sigma noise
+
+[landing]
+max_touchdown_speed_mps = 2.0       # [m/s] vertical speed above which touchdown is a crash
+max_touchdown_lateral_mps = 0.5     # [m/s] horizontal speed limit at touchdown
+max_touchdown_tilt_rad = 0.17453292519943295  # [rad] 10 deg from vertical

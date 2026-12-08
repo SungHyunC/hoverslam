@@ -13,8 +13,11 @@ The configuration files default to the repository's config/vehicle.toml,
 site.toml and nav.toml. Every packet is decoded as strictly as the generated
 codecs do (navfiles.py), so a log hs-nav-replay refuses is refused here too.
 
-Exit code 0: written; 1: the log could not be read or the output written;
-2: usage or configuration error.
+Exit code 0: written; 1: the log could not be read (a record the codec
+rejects, section 10.1) or the output could not be written; 2: usage or
+configuration error; 3: unexpected exception (a bug in this tool or the
+reference, never a refusal). After exit code 1 or 3 neither the output nor
+the --stats file exists.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import os
 import sys
 import time
 import tomllib
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -122,16 +126,26 @@ def replay(log: bytes, config: Config, out) -> ReplayStats:
     return ReplayStats(len(frames), ignored, time.perf_counter() - start, step_s, record, warnings)
 
 
-def replay_file(log: Path, config: Config, output: Path) -> ReplayStats:
-    """replay() from and to files; the output appears only when complete."""
+def replay_file(log: Path, config: Config, output: Path, stats_path: Path | None = None) -> ReplayStats:
+    """replay() from and to files, and ReplayStats.to_json() to stats_path if given.
+
+    The output is renamed into place last: on success both files exist, on
+    failure neither.
+    """
     data = log.read_bytes()
     tmp = output.with_name(output.name + ".partial")
+    stats_written = False
     try:
         with open(tmp, "wb") as f:
             stats = replay(data, config, f)
+        if stats_path is not None:
+            stats_path.write_text(json.dumps(stats.to_json(), indent=2) + "\n", encoding="utf-8")
+            stats_written = True
         os.replace(tmp, output)
     except BaseException:
         tmp.unlink(missing_ok=True)
+        if stats_written:
+            stats_path.unlink(missing_ok=True)
         raise
     return stats
 
@@ -147,6 +161,15 @@ def main(argv=None) -> int:
     p.add_argument("-q", "--quiet", action="store_true", help="print only errors and warnings")
     args = p.parse_args(argv)
     try:
+        return run(args)
+    except Exception:  # noqa: BLE001 - a bug: exit 3, so that it never passes for a refusal (exit 1)
+        traceback.print_exc()
+        print("replay_ref: unexpected exception (exit code 3)", file=sys.stderr)
+        return 3
+
+
+def run(args) -> int:
+    try:
         config = load_config(args.vehicle, args.site, args.nav)
     except ConfigError as e:
         print(f"replay_ref: {e}", file=sys.stderr)
@@ -155,14 +178,12 @@ def main(argv=None) -> int:
         print(f"replay_ref: sensor log {args.log} does not exist", file=sys.stderr)
         return 2
     try:
-        stats = replay_file(args.log, config, args.output)
+        stats = replay_file(args.log, config, args.output, args.stats)
     except (OSError, navfiles.FormatError) as e:
         print(f"replay_ref: replaying {args.log}: {e}", file=sys.stderr)
         return 1
     for w in stats.warnings:
         print(f"replay_ref: warning: {w}", file=sys.stderr)
-    if args.stats:
-        args.stats.write_text(json.dumps(stats.to_json(), indent=2) + "\n", encoding="utf-8")
     if not args.quiet:
         s = stats.to_json()
         print(

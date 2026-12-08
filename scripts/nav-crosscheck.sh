@@ -5,10 +5,11 @@
 #
 #   scripts/nav-crosscheck.sh [--no-build] [crosscheck.py options...] INPUT...   (--no-build may appear anywhere)
 #   scripts/sil.sh --seeds 1-10 --jobs 4 --out out/sil --record-sensors
-#   scripts/nav-crosscheck.sh --vector --jobs 4 out/sil
+#   scripts/nav-crosscheck.sh --vector --conformance --jobs 4 out/sil
 #
 # INPUT: .hssens files or directories holding them. Results: out/nav-crosscheck/.
-# Exit code: 0 every comparison agrees, 1 a comparison differs, 2 a tool failed or usage error.
+# Exit code: 0 every comparison agrees, 1 a comparison differs (or a log was refused by some
+# implementations only, or read where section 10.1 requires a refusal), 2 a tool failed or usage error.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 cd "$REPO_ROOT"

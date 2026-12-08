@@ -1,23 +1,35 @@
 """Tests of the Python side of the navigation cross-check (docs/nav.md section 10.3):
-navfiles.py, replay_ref.py, vector_log.py and crosscheck.py.
+navfiles.py, replay_ref.py, vector_log.py, conformance_logs.py, crosscheck.py
+and the variant configuration.
 
     python3 -m unittest discover -s tools/nav -v
+
+CrosscheckEndToEndTest runs crosscheck.py on the release builds of
+hs-nav-replay and hs-nav-compare, and is skipped where they are not built:
+it looks in $HS_NAV_BIN, then $CARGO_TARGET_DIR/release, then
+$HS_BUILD_ROOT/target/release (scripts/env.sh), then target/release.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
+import math
+import os
+import shlex
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import conformance_logs  # noqa: E402
 import crosscheck  # noqa: E402
 import hs_nav_ref as ref  # noqa: E402
 import navfiles  # noqa: E402
@@ -25,10 +37,32 @@ import replay_ref  # noqa: E402
 import vector_log  # noqa: E402
 
 ROOT = HERE.parent.parent
+VARIANT = HERE / "testdata" / "variant"
+FAKE_IMPL = HERE / "testdata" / "fake_impl.py"
 
 
 def load_vector() -> dict:
     return json.loads(vector_log.VECTOR.read_text(encoding="utf-8"))
+
+
+def rust_tools() -> tuple[Path, Path] | None:
+    """The release hs-nav-replay and hs-nav-compare: in $HS_NAV_BIN if set (then the tests run, and fail
+    if they are not there), else in the first build directory that has both, else None."""
+    exe = ".exe" if os.name == "nt" else ""
+    if os.environ.get("HS_NAV_BIN"):
+        d = Path(os.environ["HS_NAV_BIN"])
+        return d / f"hs-nav-replay{exe}", d / f"hs-nav-compare{exe}"
+    dirs = [Path(os.environ[v]) / sub for v, sub in (("CARGO_TARGET_DIR", "release"),
+                                                     ("HS_BUILD_ROOT", "target/release")) if os.environ.get(v)]
+    dirs.append(ROOT / "target" / "release")
+    for d in dirs:
+        tools = (d / f"hs-nav-replay{exe}", d / f"hs-nav-compare{exe}")
+        if all(t.is_file() for t in tools):
+            return tools
+    return None
+
+
+RUST_TOOLS = rust_tools()
 
 
 def with_crc(pkt: bytearray) -> bytearray:
@@ -201,6 +235,19 @@ class ReplayTest(unittest.TestCase):
             nav = d / "nav.toml"
             nav.write_text("", encoding="utf-8")
             self.assertEqual(replay_ref.main([str(log), str(out), "--nav", str(nav)]), 2)
+            # Stats that cannot be written fail the replay before the output appears.
+            good = d / "good.hssens"
+            good.write_bytes(self.log[: navfiles.FILE_HEADER_SIZE + 50 * 181])
+            self.assertEqual(replay_ref.main([str(good), str(out), "-q", "--stats", str(d / "no" / "s.json")]), 1)
+            self.assertFalse(out.exists())
+            self.assertFalse((d / "python.hsnav.partial").exists())
+            # An unexpected exception is exit 3, never 1 (a refusal), and leaves nothing behind.
+            stats = d / "s3.json"
+            with mock.patch.object(replay_ref, "replay", side_effect=ZeroDivisionError("a bug")):
+                self.assertEqual(replay_ref.main([str(good), str(out), "-q", "--stats", str(stats)]), 3)
+            self.assertFalse(out.exists())
+            self.assertFalse(stats.exists())
+            self.assertFalse((d / "python.hsnav.partial").exists())
 
 
 class CrosscheckTest(unittest.TestCase):
@@ -235,9 +282,185 @@ class CrosscheckTest(unittest.TestCase):
             impl.argv(Path("l.hssens"), Path("o.hsnav"), Path("s.json"), config),
             ["tool", "--in", "l.hssens", "--out", "o.hsnav", "--nav-config", "n.toml"],
         )
+        # Braces in the paths, and placeholders inside them, stay as they are.
+        impl = crosscheck.parse_impl("cpp=tool {log} {output} --x={other} {nav}")
+        self.assertEqual(
+            impl.argv(Path("a{nav}.hssens"), Path("o{}.hsnav"), Path("s.json"), {**config, "nav": Path("{n}.toml")}),
+            ["tool", "a{nav}.hssens", "o{}.hsnav", "--x={other}", "{n}.toml"],
+        )
         for spec in ("cpp", "=tool", "rust=tool", "c-pp=tool"):
             with self.assertRaises(Exception):
                 crosscheck.parse_impl(spec)
+
+    def test_conformance_cases(self):
+        cases = {c.name: c.must_refuse for c in crosscheck.conformance_cases()}
+        self.assertEqual(cases, {
+            "conformance/read/truncated-tail": False,
+            **{f"conformance/refuse/{n}": True
+               for n in ("bad-crc", "bool-byte-2", "length-0", "length-1025", "wrong-apid")},
+        })
+
+
+class ConformanceLogTest(unittest.TestCase):
+    """The committed logs of the section 10.1 reading rules."""
+
+    def test_the_committed_logs_are_the_generated_ones(self):
+        generated = conformance_logs.conformance_logs()
+        committed = conformance_logs.committed()
+        self.assertEqual(sorted(committed), sorted(generated))
+        for name, (expect, data) in generated.items():
+            self.assertEqual(committed[name][0], expect, name)
+            self.assertEqual(committed[name][1].read_bytes(), data,
+                             f"{name}: regenerate with python3 tools/nav/conformance_logs.py --write")
+
+    def test_the_python_reader_refuses_or_reads_them(self):
+        broken_at = navfiles.FILE_HEADER_SIZE + conformance_logs.BROKEN * (2 + 179)
+        for name, (expect, path) in conformance_logs.committed().items():
+            data = path.read_bytes()
+            if expect == "refuse":
+                with self.assertRaisesRegex(navfiles.FormatError, f"at byte {broken_at}", msg=name):
+                    navfiles.read_sensor_log(data)
+            else:
+                _, frames = navfiles.read_sensor_log(data)
+                self.assertEqual(len(frames), conformance_logs.FRAMES - 1, name)
+
+
+class VariantConfigTest(unittest.TestCase):
+    """tools/nav/testdata/variant: what lets the second cross-check pass see what the first cannot."""
+
+    @classmethod
+    def setUpClass(cls):
+        site = ROOT / "config" / "site.toml"
+        cls.variant = replay_ref.load_config(VARIANT / "vehicle.toml", site, VARIANT / "nav.toml").params
+        cls.repository = replay_ref.load_config(ROOT / "config" / "vehicle.toml", site,
+                                                ROOT / "config" / "nav.toml").params
+
+    @staticmethod
+    def values(params) -> dict:
+        """Every value the filter reads but the launch pad, which site.toml puts at the origin."""
+        out = {}
+        for f in dataclasses.fields(params):
+            v = getattr(params, f.name)
+            if f.name == "launch_pad_position_m":
+                continue
+            if isinstance(v, (list, tuple)):
+                out.update({f"{f.name}[{i}]": e for i, e in enumerate(v)})
+            else:
+                out[f.name] = v
+        return out
+
+    def test_the_lever_arms_are_off_the_body_z_axis(self):
+        for arm in (self.variant.gnss_antenna_body_m, self.variant.altimeter_mount_body_m):
+            self.assertTrue(arm[0] != 0.0 and arm[1] != 0.0 and abs(arm[0]) != abs(arm[1]), arm)
+
+    def test_every_value_differs_from_the_repository_and_from_every_other(self):
+        variant, repository = self.values(self.variant), self.values(self.repository)
+        self.assertEqual(variant.keys(), repository.keys())
+        seen: dict = {}
+        for k, v in variant.items():
+            self.assertNotEqual(v, repository[k], f"{k} is the repository's value")
+            self.assertNotIn(abs(v), seen, f"{k} and {seen.get(abs(v))} are both {v}")
+            seen[abs(v)] = k
+
+    def test_the_gates_are_tighter(self):
+        for gate in ("gnss_position_chi2", "gnss_velocity_chi2", "altimeter_chi2", "zupt_chi2"):
+            self.assertLess(getattr(self.variant, gate), getattr(self.repository, gate), gate)
+
+
+@unittest.skipUnless(RUST_TOOLS, "hs-nav-replay and hs-nav-compare are not built "
+                                 "(cargo build --release -p hs-nav-replay; HS_NAV_BIN=DIR names their directory)")
+class CrosscheckEndToEndTest(unittest.TestCase):
+    """crosscheck.main() with real tools and a stand-in third implementation (testdata/fake_impl.py):
+    the exit codes the CI job's verdict rests on."""
+
+    FRAMES = 150  # of the vector: alignment, then the first fixes; the reference needs about a second
+    FLIP = 120
+
+    @classmethod
+    def setUpClass(cls):
+        for tool in RUST_TOOLS:
+            if not tool.is_file():
+                raise FileNotFoundError(f"{tool} does not exist")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        cls.log = cls.dir / "vector-head.hssens"
+        cls.log.write_bytes(vector_log.vector_sensor_log(load_vector())[: navfiles.FILE_HEADER_SIZE
+                                                                           + cls.FRAMES * (2 + 179)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def crosscheck(self, mode: str | None, *args: str) -> tuple[int, dict]:
+        replay, compare = RUST_TOOLS
+        out = self.dir / self.id().rsplit(".", 1)[-1]
+        argv = ["--rust", str(replay), "--compare", str(compare), "--out", str(out), *args]
+        if mode is not None:
+            command = " ".join(shlex.quote(str(a)) for a in (sys.executable, FAKE_IMPL, mode, replay))
+            argv += ["--impl", f"fake={command}"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = crosscheck.main(argv)
+        return code, json.loads((out / "summary.json").read_text(encoding="utf-8"))
+
+    def pairs(self, summary: dict, case: str) -> dict:
+        (c,) = [c for c in summary["cases"] if c["name"] == case]
+        return {(p["candidate"], p["reference"]): p for p in c["pairs"]}
+
+    def test_agreeing_implementations_exit_0(self):
+        code, summary = self.crosscheck("faithful", "--conformance", str(self.log))
+        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
+        self.assertTrue(summary["agree"])
+        pairs = self.pairs(summary, "vector-head")
+        self.assertEqual(set(pairs), {("rust", "python"), ("fake", "python"), ("fake", "rust")})
+        self.assertTrue(all(p["verdict"] == "AGREE" and p["bit_identical"] for p in pairs.values()))
+        refused = [c for c in summary["cases"] if c["expect"] == "refuse"]
+        self.assertEqual(len(refused), 5)
+        for c in refused:
+            self.assertEqual({r["outcome"] for r in c["replays"].values()}, {"refused"}, c["name"])
+        (tail,) = [c for c in summary["cases"] if c["name"] == "conformance/read/truncated-tail"]
+        self.assertEqual(tail["replays"]["rust"]["stats"]["frames"], conformance_logs.FRAMES - 1)
+
+    def test_a_flipped_byte_exits_1_and_names_the_frame(self):
+        code, summary = self.crosscheck(f"flip:{self.FLIP}", str(self.log))
+        self.assertEqual(code, 1)
+        pairs = self.pairs(summary, "vector-head")
+        self.assertEqual(pairs[("rust", "python")]["verdict"], "AGREE")
+        for key in (("fake", "python"), ("fake", "rust")):
+            first = pairs[key]["report"]["first_difference"]
+            self.assertEqual((pairs[key]["verdict"], first["frame"], first["quantity"]), ("DIFFER", self.FLIP, "tick"))
+
+    def test_a_failing_tool_exits_2(self):
+        code, summary = self.crosscheck("crash", str(self.log))
+        self.assertEqual(code, 2)
+        (case,) = summary["cases"]
+        self.assertIn("fake replay failed (exit 3)", " ".join(case["errors"]))
+
+    def test_a_refusal_the_others_do_not_share_exits_1_with_every_exit_code(self):
+        code, summary = self.crosscheck("refuse", str(self.log))
+        self.assertEqual(code, 1)
+        (case,) = summary["cases"]
+        self.assertEqual(case["errors"], [])
+        (text,) = case["differences"]
+        self.assertIn("refused by fake but read by Python reference, Rust", text)
+        self.assertIn("fake exit 1", text)
+        self.assertIn("Rust exit 0", text)
+
+    def test_an_output_with_another_implementations_code_exits_2(self):
+        code, summary = self.crosscheck("same-code", str(self.log))
+        self.assertEqual(code, 2)
+        (case,) = summary["cases"]
+        self.assertIn("fake wrote implementation code 2, the code of Rust", " ".join(case["errors"]))
+        self.assertEqual(set(self.pairs(summary, "vector-head")), {("rust", "python")})
+
+    def test_reading_a_log_that_must_be_refused_exits_1(self):
+        code, summary = self.crosscheck("read-all", "--conformance")
+        self.assertEqual(code, 1)
+        for c in summary["cases"]:
+            if c["expect"] == "refuse":
+                (text,) = c["differences"]
+                self.assertTrue(text.startswith("fake read a log that section 10.1 requires to be refused"), text)
+            else:
+                self.assertEqual(c["differences"], [])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@
 //!   (`.hssens`, section 10.1) and writes its nav output (`.hsnav`, section
 //!   10.2) as implementation 2;
 //! * [`compare_files`]: applies the agreement test of section 8.3 to two nav
-//!   output files made from the same log and configuration.
+//!   output files made from the same log and configuration by different
+//!   implementations.
 //!
 //! The binaries `hs-nav-replay` and `hs-nav-compare` are thin wrappers.
 
@@ -244,26 +245,41 @@ pub fn replay<W: Write>(log: &[u8], config: &Config, mut out: W) -> Result<Repla
     })
 }
 
-/// [`replay`] from and to files. The output is written next to `output`
-/// and renamed into place when complete, so a failed replay never leaves a
-/// partial nav output file behind.
-pub fn replay_file(log: &Path, config: &Config, output: &Path) -> Result<ReplayStats> {
+/// [`replay`] from and to files, and the replay's [`ReplayStats::to_json`]
+/// to `stats` if given. The output is written next to `output` and renamed
+/// into place last, so a failed replay leaves neither a partial nav output
+/// file nor stats behind: on success both files exist, on failure neither.
+pub fn replay_file(
+    log: &Path,
+    config: &Config,
+    output: &Path,
+    stats: Option<&Path>,
+) -> Result<ReplayStats> {
     let bytes =
         std::fs::read(log).with_context(|| format!("reading sensor log {}", log.display()))?;
     let mut tmp = output.as_os_str().to_owned();
     tmp.push(".partial");
     let tmp = std::path::PathBuf::from(tmp);
+    let mut stats_written = false;
     let result = (|| {
         let file =
             std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        let stats = replay(&bytes, config, std::io::BufWriter::new(file))
+        let replayed = replay(&bytes, config, std::io::BufWriter::new(file))
             .with_context(|| format!("replaying {}", log.display()))?;
+        if let Some(path) = stats {
+            std::fs::write(path, format!("{:#}\n", replayed.to_json()))
+                .with_context(|| format!("writing {}", path.display()))?;
+            stats_written = true;
+        }
         std::fs::rename(&tmp, output)
             .with_context(|| format!("renaming {} to {}", tmp.display(), output.display()))?;
-        Ok(stats)
+        Ok(replayed)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        if let (true, Some(path)) = (stats_written, stats) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     result
 }
@@ -277,6 +293,9 @@ pub fn replay_file(log: &Path, config: &Config, output: &Path) -> Result<ReplayS
 pub enum CompareError {
     /// The headers say the files do not come from the same input.
     Refused(String),
+    /// Both headers name this implementation code (see
+    /// [`CompareOptions::same_implementation`]).
+    SameImplementation(u16),
     /// A file could not be read.
     Failed(anyhow::Error),
 }
@@ -285,6 +304,12 @@ impl fmt::Display for CompareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(s) => write!(f, "refused: {s}"),
+            Self::SameImplementation(code) => write!(
+                f,
+                "refused: both files were written by implementation {code} ({}): an \
+                 implementation compared with itself cross-checks nothing",
+                implementation_name(*code)
+            ),
             Self::Failed(e) => write!(f, "{e:#}"),
         }
     }
@@ -432,13 +457,27 @@ fn open_nav(path: &Path) -> Result<NavOutputReader<BufReader<std::fs::File>>> {
         .with_context(|| format!("reading {}", path.display()))
 }
 
+/// Options of [`compare_files`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CompareOptions {
+    /// The tolerances of section 8.3.
+    pub tolerance: Tolerance,
+    /// Compare two outputs of the same implementation (regression use)
+    /// instead of refusing them: such a comparison does not cross-check
+    /// anything.
+    pub same_implementation: bool,
+}
+
 /// Compares two nav output files record by record (docs/nav.md section
 /// 8.3), `reference` as `b` and `candidate` as `a`. Refuses files whose
-/// headers name different sensor logs or configuration files.
+/// headers name different sensor logs or configuration files, and, unless
+/// [`CompareOptions::same_implementation`], files that name the same
+/// implementation: comparing an implementation with itself, or a file with
+/// itself, would agree whatever the filter does.
 pub fn compare_files(
     reference: &Path,
     candidate: &Path,
-    tolerance: Tolerance,
+    options: CompareOptions,
 ) -> Result<CompareOutcome, CompareError> {
     let mut b = open_nav(reference).map_err(CompareError::Failed)?;
     let mut a = open_nav(candidate).map_err(CompareError::Failed)?;
@@ -460,6 +499,9 @@ pub fn compare_files(
             refused.join("; ")
         )));
     }
+    if hb.implementation == ha.implementation && !options.same_implementation {
+        return Err(CompareError::SameImplementation(hb.implementation));
+    }
     let mut warnings = Vec::new();
     if hb.schema_hash != ha.schema_hash {
         warnings.push(format!(
@@ -467,7 +509,7 @@ pub fn compare_files(
             hb.schema_hash, ha.schema_hash
         ));
     }
-    let mut comparison = Comparison::new(tolerance);
+    let mut comparison = Comparison::new(options.tolerance);
     let (mut nb, mut na) = (0usize, 0usize);
     loop {
         let rb = b

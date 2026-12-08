@@ -6,14 +6,14 @@
 //! hs-nav-replay --nav my-nav.toml --stats stats.json LOG OUTPUT
 //! ```
 //!
-//! Exit codes: 0 written; 1 the log could not be read or the output written;
-//! 2 usage or configuration error (including the checks of docs/nav.md
-//! section 9.2).
+//! Exit codes: 0 written; 1 the log could not be read (a record the codec
+//! rejects, docs/nav.md section 10.1) or the output could not be written; 2
+//! usage or configuration error (including the checks of docs/nav.md section
+//! 9.2). After exit code 1 neither the output nor the `--stats` file exists.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Context;
 use clap::Parser;
 use hs_nav_replay::{replay_file, require_file, status_name, Config};
 
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         eprintln!("hs-nav-replay: {e:#}");
         return ExitCode::from(2);
     }
-    let stats = match replay_file(&cli.log, &config, &cli.output) {
+    let stats = match replay_file(&cli.log, &config, &cli.output, cli.stats.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("hs-nav-replay: {e:#}");
@@ -65,15 +65,6 @@ fn main() -> ExitCode {
     };
     for w in &stats.warnings {
         eprintln!("hs-nav-replay: warning: {w}");
-    }
-    if let Some(path) = &cli.stats {
-        let text = format!("{:#}\n", stats.to_json());
-        if let Err(e) =
-            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
-        {
-            eprintln!("hs-nav-replay: {e:#}");
-            return ExitCode::from(1);
-        }
     }
     if !cli.quiet {
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;

@@ -323,6 +323,16 @@ class DeriveBoundsTest(unittest.TestCase):
 
 
 class Stage2ResultsTest(unittest.TestCase):
+    def test_lists_every_invocation(self) -> None:
+        self.assertEqual(stage2_results._commands(["a --jobs 4"]), "Command: `a --jobs 4`.")
+        self.assertEqual(stage2_results._commands(["a", "a --only timing"]),
+                         "Commands, in order: `a`; then `a --only timing`.")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "commands.txt").write_text("s --jobs 4 --write-bounds\ns --only timing,summary\n")
+            self.assertEqual(stage2_results.main([tmp]), 0)
+            md = (Path(tmp) / "results.md").read_text()
+            self.assertIn("Commands, in order: `s --jobs 4 --write-bounds`; then `s --only timing,summary`.", md)
+
     def test_collects_what_exists_and_reports_what_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

@@ -101,7 +101,11 @@ def render(runs: list[dict[str, Any]], pads: list[dict[str, Any]], title: str, c
         px, py = p["position_m"][0], p["position_m"][1]
         ax.circle(px, py, p["landing_zone_radius_m"], "#888", fill="#f2f2f2", fill_opacity=1.0)
         ax.marker(px, py, svgplot.INK, 3, "x")
-        ax.label(px, py, f'{p["name"]} ({p["landing_zone_radius_m"]:g} m zone)', dx=10, dy=-10, color=svgplot.INK)
+        # Outside the zone, on the side away from the other pads, clear of the circle and the tracks.
+        rpx = abs(ax.px(px + p["landing_zone_radius_m"]) - ax.px(px))
+        above = py >= statistics.mean(q["position_m"][1] for q in pads)
+        ax.label(px, py, f'{p["name"]} ({p["landing_zone_radius_m"]:g} m zone)', dx=0,
+                 dy=-(rpx + 6) if above else rpx + 14, color=svgplot.INK, anchor="middle")
     for r in runs:
         ax.line([x for x, _ in r["track"]], [y for _, y in r["track"]], track_col, 1.0, opacity=0.45)
     for r in runs:

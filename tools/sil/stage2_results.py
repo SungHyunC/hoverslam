@@ -66,8 +66,9 @@ def provenance() -> dict[str, Any]:
         "rustc": _run(["rustc", "--version"]),
         "cxx": (_run(["c++", "--version"]).splitlines() or [""])[0],
         "python": platform.python_version(),
-        # scripts/stage2-results.sh exports its options as used (--out relative to the repository).
-        "command": os.environ.get("HS_STAGE2_COMMAND") or "scripts/stage2-results.sh",
+        # scripts/stage2-results.sh exports its options as used (--out relative to the repository);
+        # main() replaces this with <out>/commands.txt, every invocation that wrote the directory.
+        "commands": [os.environ.get("HS_STAGE2_COMMAND") or "scripts/stage2-results.sh"],
     }
 
 
@@ -208,12 +209,18 @@ def _f(v: Any, fmt: str = "{:.2f}") -> str:
     return "n/a" if v is None else fmt.format(v)
 
 
+def _commands(cmds: Sequence[str] | None) -> str:
+    cmds = list(cmds or ["scripts/stage2-results.sh"])
+    if len(cmds) == 1:
+        return f"Command: `{cmds[0]}`."
+    return "Commands, in order: " + "; then ".join(f"`{c}`" for c in cmds) + "."
+
+
 def render(r: dict[str, Any]) -> str:
     p = r["provenance"]
     lines = ["# Stage-2 results", "",
              f"Commit `{p['commit'][:12] if re.fullmatch(r'[0-9a-f]{40}', p['commit']) else p['commit']}`{' (with local changes)' if p['dirty'] else ''}, {p['cpu']}, "
-             f"{p['os']}; {p['rustc']}; {p['cxx']}; Python {p['python']}. Command: "
-             f"`{p.get('command') or 'scripts/stage2-results.sh'}`.", "",
+             f"{p['os']}; {p['rustc']}; {p['cxx']}; Python {p['python']}. " + _commands(p.get("commands")), "",
              "## Precision landing on TP-1 (under the bounds)", "",
              "| Scenario | Seeds | Passed | Truth miss median / max | fsw-estimated miss median / max | "
              "Touchdown down median / max | Touchdown lateral median / max | Propellant LAND_AT → touchdown "
@@ -318,9 +325,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     out = Path(args[0])
     bmd = out / "bounds.md"
+    prov = provenance()
+    cmd_file = out / "commands.txt"
+    if cmd_file.is_file():
+        prov["commands"] = [c for c in cmd_file.read_text(encoding="utf-8").splitlines() if c.strip()] or prov["commands"]
     result = {
         "schema": "hoverslam.stage2-results/1",
-        "provenance": provenance(),
+        "provenance": prov,
         "precision": precision(out),
         "bounds_md": bmd.read_text(encoding="utf-8") if bmd.is_file() else None,
         "nav": nav(out),

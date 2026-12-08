@@ -26,7 +26,7 @@
 #                             [--publish]
 #                             [--only STEP[,STEP...]]   (steps: precision nav ci timing wind figures summary)
 #
-# About 25 min with --jobs 4 on the development host (most of it the Python reference filter
+# About 21 min with --jobs 4 on the development host (most of it the Python reference filter
 # in nav and ci). Exit code: 0 everything ran and every gate passed, 1 a gate failed, 2 usage.
 # --port-base must be at most 48975: the fault flights use up to 16380 ports above it.
 set -euo pipefail
@@ -91,6 +91,10 @@ salts=$(seq -s " " 0 15)   # sensor-noise salts of the median-bound campaigns (0
 fsw_dir="$HS_BUILD_ROOT/fsw-sil"
 replay="$fsw_dir/hs-fsw-nav-replay"
 mkdir -p "$out"
+# results.md lists every invocation that wrote this output directory, in order: a run of every
+# step starts the list, a run with --only (a step again, e.g. timing on an idle host) adds to it.
+if [ -z "$only" ]; then : > "$out/commands.txt"; fi
+echo "$cmd" >> "$out/commands.txt"
 
 log "building hs-fsw, hs-fsw-nav-replay, hs-sim and the Rust replay tools (release)"
 cmake -S fsw -B "$fsw_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHS_BUILD_TESTS=OFF >/dev/null
@@ -129,7 +133,7 @@ if step precision; then
   before=$out/bounds-before.toml   # the committed bounds, for a "Before" column (needs git)
   if git show HEAD:"$bounds" > "$before" 2>/dev/null; then derive+=(--before "$before")
   else log "precision: no git checkout, so bounds.md has no Before column"; fi
-  commit=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "${HS_COMMIT:-unknown}")
+  commit=$(git rev-parse --short=12 HEAD 2>/dev/null || { c=${HS_COMMIT:-unknown}; echo "${c:0:12}"; })
   if [ "$write_bounds" = 1 ]; then derive+=(--write "$bounds" --commit "$commit"); fi
   "${derive[@]}" >/dev/null || fail "derive_bounds"
   log "precision: the same 200 runs under $bounds"

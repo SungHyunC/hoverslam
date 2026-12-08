@@ -48,31 +48,40 @@ GCC 15.2), pinned for every job in `ci.yml`; the development host is Ubuntu 24.0
 and headwind runs compared were not bit-identical to the development host; 9 of them
 differed by less than 1 mm and 1 mm/s, but `precision_landing` seed 6 (before the gimbal
 trim) landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-relative
-0.199 m against 0.253 m, touchdown 0.24 s earlier. What the review of #15 established:
+0.199 m against 0.253 m, touchdown 0.24 s earlier. Where that comes from:
 
-* The toolchain, the glibc version and glibc's libm dispatch are ruled out. hs-fsw built
-  by the 26.04 GCC 15.2, binutils 2.46 and glibc 2.43 headers, both binaries run against
-  the 26.04 libm and libstdc++, and libm's ifunc selection forced off
-  (`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,...`) all reproduce the development host's
-  0.838 m, not CI's. The libm symbol versions are the same for both images.
-* The first difference is 1 ULP in the IMU specific force, in the frame where the vehicle
-  crosses the Dryden model's 10 ft clamp (pos_z ≈ 3.0 m), where `powf` and `exp` in
-  [`sim/src/wind.rs`](../sim/src/wind.rs) start taking new inputs; CI's and the local
-  sensor logs are identical frame by frame before that (frames 249-282 of seeds 2, 6, 7).
-* A discrete re-plan amplifies it: fsw adopts 41 plans locally against 40 on CI, which
-  turns the ULP into 22 mm and 0.24 s. Scaling the turbulence length `L_uv` by 1 ULP
-  reproduces CI's 0.816161 m exactly.
-* **Where the ULP comes from on CI's CPU is open.** It is not libm: CI's
-  runner (AMD EPYC 9V45, Zen 5, under Hyper-V; glibc 2.43 with the x86-64-v4 hwcaps
-  active) gives the same libm fingerprint as the development host, all five hashes and the
-  per-height listing byte for byte, so `powf` and `exp` over every input `wind.rs` gives
-  them between 3 and 30 m, and `dryden_low_altitude`'s outputs, are bit-identical on both.
-  On 3aefc69 the CI runs still differ: 16 of the 18 CI runs land differently than on the
-  development host, 15 of them in the truth miss by between
-  1e-14 m and 0.22 mm, and calm seed 2 by 59 mm (0.097 m
-  on CI, 0.156 m locally); calm seeds 5 and 8 are identical. Other floating-point paths
-  that depend on the CPU (the simulator's other `f64` math, fsw's `<cmath>` calls in
-  guidance and navigation) are not fingerprinted yet.
+* **The difference is the glibc version, and `hypot` is the only libm function that
+  differs.** A fingerprint of every libm function the
+  simulator and fsw call (sin, cos, sin_cos, tan, acos, atan2, ln, log1p, exp,
+  pow/powf, hypot and sqrt; 2²¹ inputs per domain, through Rust std and C++ `<cmath>`)
+  is bit-identical between CI and the development host for every function but `hypot`,
+  in both languages. On CI's own runner (AMD EPYC 9V74), `hypot` under an
+  `ubuntu:24.04` container (glibc 2.39) gives the development host's hash, and under the
+  runner's glibc 2.43 it does not.
+* **The proof:** the 18 `sil-precision` CI runs (calm seeds 1-10, headwind and crosswind
+  seeds 1-3 and 6), flown on that runner inside `ubuntu:24.04` (glibc 2.39), are
+  byte-identical to the development host's: every `truth.csv` and every truth miss
+  (code of e3d2225, 2026-12-08). The same seeds on the same runner with glibc 2.43
+  (`main`'s CI) land differently in 16 of 18 runs, 15 of them by less than 0.22 mm and
+  calm seed 2 by 59 mm (0.097 m against 0.156 m). The CPU, the toolchain (rustc 1.100.1
+  on both; hs-fsw built by GCC 15.2 or 13.3) and libm's ifunc dispatch (both hosts take
+  the FMA variants) are not the cause.
+* `hypot` enters the flight in the simulator's leg-friction cap
+  ([`sim/src/dynamics.rs`](../sim/src/dynamics.rs), at liftoff and touchdown) and
+  `Vec3::horizontal_norm` ([`sim/src/math.rs`](../sim/src/math.rs)), and in fsw's
+  horizontal position controller, divert planner, tracker and touchdown assessment. The
+  first difference is 1 ULP in the IMU specific force at pos_z ≈ 3.0 m, the CoM height
+  on the pad: liftoff, where the leg-friction `hypot` acts (frames 249-282 of seeds 2,
+  6, 7 are identical before it). A discrete re-plan amplifies it: fsw adopted 41 plans
+  locally against 40 on CI for calm seed 6 before the gimbal trim, which turned the ULP
+  into 22 mm and 0.24 s (0.816 m truth miss on CI, 0.838 m locally).
+* The #15 review's earlier conclusions are wrong for `hypot`: its "glibc version ruled
+  out" (a development-host run against the 26.04 libm reproduced the local numbers) and
+  its "not libm" (its fingerprint covered only `powf` and `exp`, which do agree). Making
+  the simulator and fsw independent of the glibc version (a correctly rounded
+  `sqrt(x * x + y * y)` instead of `hypot`) is a separate change (integration part B);
+  once `hypot` is replaced, CI and the development host should fly bit-identically, which
+  closes the argument.
 
 So the bounds keep a margin over the spread of a large campaign, not over one host's
 value for the CI seeds (the worst cases come from 50-100 seeds). Perturbing a seed, for
@@ -89,7 +98,8 @@ bit patterns of `d.powf(1.2)`, `d.powf(0.4)`, `exp(-dt v / L)` and
 `dryden_low_altitude` over heights 3.000-30.000 m in 1 mm steps, through the simulator's
 own code, plus dense sweeps of `powf` and `exp` over the same ranges. `sil-precision`
 runs it and uploads the full listing (`libm-fingerprint.txt`); run it locally and compare
-the hashes.
+the hashes. It does not cover `hypot`, the one function that differs (see above): equal hashes
+there do not mean equal flights across glibc versions.
 
 For each precision run the runner also reports, beyond `summary.json`:
 
@@ -137,13 +147,17 @@ take 1.6-2.5 min each (run 48058533840), and `sil-faults` takes 0.8 min with its
 Every `sil-precision` run must, on top of the simulator's verdict:
 
 * be scored against TP-1 (`target_pad_id = 2`);
-* end with fsw in LANDED. HARD_IMPACT leaves fsw in ABORT and never LANDED
-  ([icd.md](icd.md) section 7), so this rules it out;
+* end with fsw in LANDED, or in IDLE right after LANDED (`truth.csv`'s mode sequence ends
+  LANDED > IDLE): fsw returns to IDLE 5 s after touchdown on a timer
+  (`landed_settle_s`), so a run the simulator ends later than that, because the vehicle
+  has not settled on its legs in a strong wind, ends in IDLE. HARD_IMPACT leaves fsw in
+  ABORT and never LANDED ([icd.md](icd.md) section 7), so this rules it out; an IDLE
+  without LANDED before it fails;
 * never enter ABORT (`forbidden_modes`): not in `truth.csv`'s commanded mode and not as a
   `MODE_CHANGE` event. Every other ABORT (commanded, fault-triggered, a future fsw
   self-abort) descends and still ends in LANDED, so the final mode alone would pass it;
-* fly exactly HOVER > DIVERT > TERMINAL_DESCENT > LANDED from LAND_AT on
-  (`land_at_modes`, from `truth.csv`). A DIVERT_ABANDONED that lands where the vehicle is
+* fly exactly HOVER > DIVERT > TERMINAL_DESCENT > LANDED from LAND_AT on, optionally
+  followed by IDLE (`land_at_modes`, from `truth.csv`). A DIVERT_ABANDONED that lands where the vehicle is
   shows DESCENT after DIVERT and fails;
 * raise no fault (`forbid_faults`, from fsw's event stream, which must arrive complete)
   except LOOP_OVERRUN (`allowed_faults`). LOOP_OVERRUN is raised by any cycle over the
@@ -302,8 +316,10 @@ divert, with the distance to the pad and the drift off LP-1 at the LAND_AT time)
 the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 `--report-only` re-renders from existing campaigns.
 
-**First results** (this branch on 3aefc69, seeds 1-10 per point, 170 runs; "landed" is
-the CI gate's criteria above, without its regression bounds):
+**Results** (fsw judging the touchdown at contact with a 5-cycle look-back and the gate
+accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is the CI gate's criteria
+above, without its regression bounds; the first look-back, 3 cycles on e3d2225, gave the
+same verdicts run by run):
 
 | Mean wind (= W20) | Headwind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max | Crosswind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max |
 |---|---|---|---|---|---|---|
@@ -312,15 +328,62 @@ the CI gate's criteria above, without its regression bounds):
 | 10 m/s | 10/10 | 0.34 (0.82) / 0.11 (0.24) m | 0.19 m/s | 10/10 | 0.32 (0.75) / 0.15 (0.24) m | 0.15 m/s |
 | 15 m/s | 10/10 | 0.38 (0.84) / 0.18 (0.34) m | 0.21 m/s | 10/10 | 0.35 (0.70) / 0.19 (0.36) m | 0.16 m/s |
 | 20 m/s | 10/10 | 0.42 (0.88) / 0.24 (0.45) m | 0.23 m/s | 10/10 | 0.39 (0.73) / 0.26 (0.45) m | 0.22 m/s |
-| 25 m/s | 10/10 | 0.26 (0.96) / 0.35 (0.57) m | 0.42 m/s | 9/10 | 0.38 (0.86) / 0.40 (0.62) m | 0.36 m/s |
+| 25 m/s | 10/10 | 0.26 (0.96) / 0.35 (0.57) m | 0.42 m/s | 10/10 | 0.38 (0.86) / 0.40 (0.62) m | 0.36 m/s |
 | 30 m/s | 10/10 | 0.32 (0.57) / 0.38 (0.91) m | 0.46 m/s | 8/10 | 0.53 (1.11) / 0.53 (0.77) m | 0.51 m/s |
-| 35 m/s | 3/10 | 0.53 (1.64) / 0.56 (1.75) m | 0.53 m/s | 3/10 | 0.88 (1.24) / 0.71 (1.17) m | 0.51 m/s |
-| 40 m/s | 1/10 | 1.16 (55.7) / 1.38 (55.3) m | 0.59 m/s | 2/10 | 0.57 (1.17) / 0.66 (1.40) m | 0.79 m/s |
+| 35 m/s | 8/10 | 0.53 (1.64) / 0.56 (1.75) m | 0.53 m/s | 6/10 | 0.88 (1.24) / 0.71 (1.17) m | 0.51 m/s |
+| 40 m/s | 4/10 | 1.16 (55.7) / 1.38 (55.3) m | 0.59 m/s | 5/10 | 0.57 (1.17) / 0.66 (1.40) m | 0.79 m/s |
 
-Misses are over every run with a touchdown, landed or not. The earlier sweep (on 2d43dc9,
-landed = the simulator's verdict) had headwind 35/40 m/s at 7/10 and 2/10, crosswind
-25-40 m/s at 10, 9, 7 and 7 of 10. Of the drop, 15 runs the simulator passes fail the gate:
-9 enter ABORT and 6 end in IDLE (below); the rest is the gimbal trim's new trajectories.
+Misses are over every run with a touchdown, landed or not. The flights are the same as in
+the sweep before the touchdown fix (on 3aefc69: the same misses and touchdown speeds); only
+the verdicts changed. That sweep had headwind 35/40 m/s at 3/10 and 1/10 and crosswind
+25-40 m/s at 9, 8, 3 and 2 of 10, because 15 runs the simulator passed failed the gate: 9
+on fsw's own HARD_IMPACT and 6 ending in IDLE. Both were artifacts, and neither happens
+now:
+
+* **The 9 HARD_IMPACTs** (25-40 m/s) all came from fsw's **lateral** criterion, not the
+  sink rate (the sink rate peaked at 0.50-0.54 m/s, a quarter of the 2.0 m/s limit). fsw
+  judged the largest estimated horizontal speed over the whole last metre, and that went
+  over 0.5 m/s in two ways the simulator's touchdown limits do not count:
+  * 7 runs: a gust pushed the vehicle sideways above 0.5 m/s (0.53-0.68 m/s estimated)
+    higher in the last metre, and guidance braked it before the feet touched;
+  * 2 runs (head-40 and cross-40 seed 1): the vehicle touched down tilted 7-9° on its
+    downwind leg with the base centre still 0.16-0.22 m up, then pivoted about that foot;
+    the CoM's sideways swing after contact was counted as approach speed.
+
+  fsw now judges the horizontal speed **at contact** (docs/icd.md 7.1): the largest of
+  its estimate over the contact cycle and the 5 cycles before it (50 ms; the descent is
+  arrested 2-5 cycles after the first foot falls in the 160 sweep runs that reach
+  contact). fsw's own values at the contact cycle in these 9 runs, traced at 100 Hz:
+
+  | Run | Base height | Tilt | vz | Horizontal at contact | Sink (zone max) |
+  |---|---|---|---|---|---|
+  | cross-25 s4 | 0.018 m | 1.3° | −0.246 m/s | 0.148 m/s | 0.52 m/s |
+  | cross-35 s5 | 0.063 m | 1.7° | −0.237 m/s | **0.468 m/s** | 0.53 m/s |
+  | cross-35 s6 | 0.027 m | 2.5° | −0.224 m/s | 0.209 m/s | 0.51 m/s |
+  | cross-40 s1 (class B) | 0.211 m | 8.5° | **−0.239 m/s** | 0.235 m/s | 0.53 m/s |
+  | cross-40 s10 | 0.051 m | 2.9° | −0.246 m/s | 0.248 m/s | 0.53 m/s |
+  | head-35 s5 | 0.069 m | 2.7° | −0.218 m/s | 0.316 m/s | 0.52 m/s |
+  | head-35 s7 | 0.064 m | 3.7° | −0.199 m/s | 0.223 m/s | 0.52 m/s |
+  | head-35 s9 | 0.032 m | 0.8° | −0.211 m/s | 0.359 m/s | 0.50 m/s |
+  | head-40 s1 (class B) | 0.160 m | 6.6° | **−0.225 m/s** | 0.408 m/s | 0.54 m/s |
+
+  All 9 are in limits (0.15-0.47 m/s against 0.5), and no sweep run trips with the
+  5-cycle window. The thinnest margin is cross-35 s5: 0.468 m/s, 0.032 below the limit
+  (its truth at first contact is 0.432 m/s; with the 3-cycle window its 50 Hz telemetry
+  showed 0.38 m/s). The truth at first contact in the 9 runs is 0.08-0.43 m/s, which the
+  simulator passed.
+
+  **The class B margin is thin.** The two pivots are caught as contact only because the
+  estimated |vz| is under `touchdown.speed_mps` (0.25 m/s) on the cycle fsw latches, by
+  0.011 m/s (cross-40 s1) and 0.025 m/s (head-40 s1). With |vz| a little over 0.25 m/s
+  during the pivot, contact comes later, when the base settles, and the swing would be
+  judged: `ImpactMonitor.OneLegPivotJustOverTheArrestSpeedLatchesLate` pins that case.
+  The figures come from the current estimator; a new estimator (the EKF) must
+  re-measure them.
+* **The 6 LANDED → IDLE runs** (35-40 m/s): fsw leaves LANDED for IDLE on a 5 s timer
+  (`landed_settle_s`), and in these winds the simulator, which ends a run when the vehicle
+  has settled (under 0.05 m/s and 0.02 rad/s), had not ended them by then. The landing was
+  within limits; the gate now accepts IDLE after LANDED (above).
 
 Where and why it stops landing:
 
@@ -331,28 +394,21 @@ Where and why it stops landing:
   the 0.5 m/s limit (0.42-0.46 m/s headwind at 25-30 m/s). The truth miss does not grow as
   fast because the guidance error is independent of the GNSS bias and sometimes cancels
   it. Propellant from LAND_AT to touchdown rises from 91 kg to 115 kg (headwind, 30 m/s).
-* **The edge is 25-35 m/s, the crosswind first.** The first failure is a crosswind
-  25 m/s ABORT; at 30 m/s a touchdown over the 0.5 m/s lateral limit and a 1.11 m miss;
-  at 35 m/s seven of ten fail either way. The largest airborne tilt reaches 16-17°, the
-  tracker's 16° limit in DIVERT and TERMINAL_DESCENT, so the vehicle runs out of lateral
-  authority against the wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height in a
-  35 m/s wind). Three kinds of failure the simulator alone would pass:
-  * **fsw ABORT on its own HARD_IMPACT check** (9 runs, 25-40 m/s): a peak sink rate of
-    0.52 m/s in the touchdown zone, over fsw's limit, under the simulator's; fsw goes to
-    ABORT from TERMINAL_DESCENT and lands in it.
-  * **LANDED → IDLE** (6 runs, 35-40 m/s): fsw leaves LANDED for IDLE after
-    `landed_settle_s` (5 s), and in these winds the simulator has not seen the vehicle
-    settled (under 0.05 m/s and 0.02 rad/s) by then, so the run goes on past it. The
-    landing itself was within limits; the gate fails it on the final mode and the mode
-    sequence. Calm flights settle and end well within the 5 s.
-  * Touchdowns too fast sideways end the run before fsw sees the touchdown, so fsw is
-    still in TERMINAL_DESCENT.
+* **The edge is 30-35 m/s, the crosswind first.** Every failure is the simulator's
+  verdict: a touchdown over the 0.5 m/s lateral limit (0.50-0.79 m/s at first contact;
+  crosswind 30 m/s seed 5, 35 m/s seeds 4 and 10, 40 m/s seeds 4-7; headwind 35 and
+  40 m/s seed 10, and headwind 40 m/s seed 2 at 0.55 m/s after a refused LAND_AT, below)
+  or a miss over 1 m (1.10-2.38 m). The largest airborne tilt reaches
+  16-17°, the tracker's 16° limit in DIVERT and TERMINAL_DESCENT, so the vehicle runs out
+  of lateral authority against the wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height
+  in a 35 m/s wind). A touchdown too fast sideways ends the run before fsw confirms the
+  touchdown, so fsw is still in TERMINAL_DESCENT; no run enters ABORT.
 * **At 40 m/s headwind the divert often never starts**: during the climb and the hover
   the stage-1 position hold is blown 18-26 m downwind of LP-1, which puts TP-1 68-76 m
   away, outside the glide-slope cone over the gate (about 68 m from a 20 m hover), so fsw
   refuses LAND_AT (seeds 2, 3, 6) and the vehicle lands where it is, 54-56 m from TP-1.
   The crosswind does not push the vehicle away from TP-1, so it keeps diverting at
-  40 m/s, but only 2 of 10 meet the gate.
+  40 m/s, and 5 of 10 meet the gate.
 
 The full table, the failed runs one by one and the plot are in `out/wind-sweep/` after
 `tools/sil/wind_sweep.py --speeds 0,5,10,15,20,25,30,35,40 --seeds 1-10 --jobs 8`.

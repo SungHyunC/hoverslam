@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
@@ -130,6 +131,46 @@ bool TouchdownDetector::update(bool descending, double height, double vz) noexce
     count_ = 0;
   }
   return count_ >= config_.confirm_cycles;
+}
+
+void ImpactMonitor::reset() noexcept {
+  contact_ = false;
+  sink_max_ = 0.0;
+  recent_count_ = 0;
+  recent_next_ = 0;
+}
+
+void ImpactMonitor::update(bool descending, double height_m, double tilt_rad, double vz_mps,
+                           double horizontal_mps, bool may_latch) noexcept {
+  if (!descending) {
+    reset();
+    return;
+  }
+  if (height_m >= kZoneM) {
+    // Out of the zone (or back up above it): forget the contact and the look-back.
+    contact_ = false;
+    recent_count_ = 0;
+    recent_next_ = 0;
+    return;
+  }
+  sink_max_ = std::max(sink_max_, -vz_mps);  // never frozen: fast_ground_contact stays armed
+  const double lowest_foot_m = height_m - (foot_radius_m_ * std::sin(std::abs(tilt_rad)));
+  if (contact_) {
+    if (lowest_foot_m <= config_.height_m + kReleaseM) {
+      return;  // still on its feet: the horizontal speed at contact stays frozen
+    }
+    contact_ = false;  // airborne again (a glitch that recovered, or a bounce): re-arm
+  }
+  *std::next(recent_.begin(), recent_next_) = horizontal_mps;
+  recent_next_ = (recent_next_ + 1) % static_cast<int>(recent_.size());
+  recent_count_ = std::min(recent_count_ + 1, static_cast<int>(recent_.size()));
+  contact_ =
+      may_latch && lowest_foot_m < config_.height_m && std::abs(vz_mps) < config_.speed_mps;
+}
+
+double ImpactMonitor::horizontal_mps() const noexcept {
+  const auto* const end = std::next(recent_.begin(), recent_count_);
+  return recent_count_ > 0 ? *std::max_element(recent_.begin(), end) : 0.0;
 }
 
 }  // namespace hoverslam

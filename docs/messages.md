@@ -6,7 +6,7 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
 - Protocol version: `3`
-- Schema hash: `0xE7747B9D1F59A20B`
+- Schema hash: `0xC216957F884C03A4`
 
 ## Packets
 
@@ -347,10 +347,14 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 5 | `STALE_SENSOR_FRAME` | `StaleSensorFrame` | Reserved; not sent. fsw drops a stale SensorFrame and counts it (exit summary) instead. |
 | 6 | `HOVER_START` | `HoverStart` | Hover timer started. value: hover duration [s]. |
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
-| 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. value: peak sink rate in the touchdown zone [m/s]. |
+| 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s]. |
 | 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m]. |
 | 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1). |
 | 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m]. |
+| 12 | `IMPACT_SINK_RATE` | `ImpactSinkRate` | Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s]. |
+| 13 | `IMPACT_HORIZONTAL_SPEED` | `ImpactHorizontalSpeed` | Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s]. |
+| 14 | `IMPACT_TILT` | `ImpactTilt` | Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad]. |
+| 15 | `IMPACT_TIP_OVER` | `ImpactTipOver` | Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes. |
 
 ### NavStatus
 

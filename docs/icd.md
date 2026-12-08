@@ -345,10 +345,14 @@ both modes.
 | 5 | `STALE_SENSOR_FRAME` | | reserved, not sent: fsw drops a stale frame and counts it | |
 | 6 | `HOVER_START` | INFO | the hover timer starts (ASCENT → HOVER) | hover duration [s] |
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
-| 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: sink rate or lateral speed in the last metre, or tilt at touchdown, over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Engine off, the mode stays ABORT and never becomes LANDED | peak sink rate in the last metre [m/s] |
+| 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: the peak sink rate below 1 m, the horizontal speed at contact, or the tilt at touchdown confirmation over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Contact is a cycle with the estimated base height below 1 m in which the descent is arrested: \|vz\| below fsw's `touchdown.speed_mps` with the lowest foot (base height minus the leg footprint radius times sin(tilt), tilt taken as 0 while the IMU is invalid) below `touchdown.height_m`, so a landing on one leg counts. The horizontal speed at contact is the largest estimated horizontal speed of the CoM over the contact cycle and the 5 cycles before it (50 ms: the descent is arrested 2-5 cycles after the first foot touches). It stays frozen while the vehicle is on its feet, so rocking or pivoting about a planted foot afterwards is judged only by the tilt and tip-over checks; the contact is released, and the next one judged, when the lowest foot rises more than 0.10 m above `touchdown.height_m` or the base leaves the 1 m zone. The sink rate is the largest estimated sink rate below 1 m this descent, never frozen. Engine off, the mode stays ABORT and never becomes LANDED. Followed by one `IMPACT_*` event (codes 12-15) per criterion that fired, in code order. At touchdown confirmation all four criteria are evaluated; ground contact faster than the limit before confirmation emits only `IMPACT_SINK_RATE` (12), and a tip-over before confirmation only `IMPACT_TIP_OVER` (15) (both, if both fire in the same cycle) | peak sink rate below 1 m [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight (`IMU_INVALID` while airborne): fsw aborts and flies the fallback descent of section 9.1 without the IMU | base height when IMU_INVALID was raised [m] |
 | 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible or failed, the gate above the pad was not reached, or `nav_status` became `DEGRADED` | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended |
 | 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4). Rate-limited: sent for the first reset of an `INVALID` episode (a reset makes the filter `INVALID`; the episode ends when `nav_status` leaves `INVALID`), then for a later reset of the same episode only if the last `NAV_RESET` is at least 1 s of MET old. `nav_resets` counts every reset | magnitude of the position change of the reset that sent it [m]; the reset takes the estimated receiver bias off the fix (nav.md section 7.4), so the change includes it |
+| 12 | `IMPACT_SINK_RATE` | CRITICAL | after `HARD_IMPACT`: the peak sink rate below 1 m was over `max_touchdown_speed_mps` (at touchdown confirmation, or ground contact faster than it) | peak sink rate [m/s] |
+| 13 | `IMPACT_HORIZONTAL_SPEED` | CRITICAL | after `HARD_IMPACT`: the horizontal speed at contact was over `max_touchdown_lateral_mps` | horizontal speed at contact [m/s] |
+| 14 | `IMPACT_TILT` | CRITICAL | after `HARD_IMPACT`: the tilt at touchdown confirmation was over `max_touchdown_tilt_rad` | tilt [rad] |
+| 15 | `IMPACT_TIP_OVER` | CRITICAL | after `HARD_IMPACT`: the vehicle tipped over (GNSS antenna check) | consecutive low GNSS fixes |
 
 **NACK reasons** (`NackReason`, field `nack_reason` of `CMD_NACK`):
 
@@ -577,7 +581,7 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `ASCENT` | 3 | climbing to `target_altitude_m` over the launch pad |
 | `HOVER` | 4 | holding altitude for `hover_duration_s` |
 | `DESCENT` | 5 | vertical descent to land where the vehicle is |
-| `LANDED` | 6 | touchdown confirmed, engine off; → `IDLE` after settling |
+| `LANDED` | 6 | touchdown confirmed, engine off; → `IDLE` after `landed_settle_s` |
 | `ABORT` | 7 | fast vertical descent after an abort command or fault |
 | `DIVERT` | 8 | flying the guidance plan toward the target pad of `LAND_AT` (stage 2) |
 | `TERMINAL_DESCENT` | 9 | final, near-vertical descent onto the target pad (stage 2) |
@@ -596,7 +600,7 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is |
 | `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
 | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort: `IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`, `NAV_INVALID` |
-| `LANDED` | `IDLE` | settled for fsw's `landed_settle_s` |
+| `LANDED` | `IDLE` | `landed_settle_s` (5 s) after entering `LANDED`, on a timer: fsw does not check that the vehicle has settled |
 
 Events that cause **no** transition, so that every case is decided:
 

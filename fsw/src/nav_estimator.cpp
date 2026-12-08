@@ -100,7 +100,19 @@ bool NavEstimator::filter_usable() const noexcept {
 bool NavEstimator::select(bool backup) noexcept {
   const bool before = on_backup_;
   on_backup_ = backup || !filter_usable();
+  refresh_shown();
   return on_backup_ != before;
+}
+
+void NavEstimator::refresh_shown() noexcept {
+  if (!error_.any()) {
+    return;
+  }
+  shown_ = selected();
+  shown_.position_m = shown_.position_m + error_.position_m;
+  shown_.velocity_mps = shown_.velocity_mps + error_.velocity_mps;
+  const double h = 0.5 * error_.roll_rad;
+  shown_.attitude = normalized(shown_.attitude * Quat{std::cos(h), std::sin(h), 0.0, 0.0});
 }
 
 }  // namespace hoverslam

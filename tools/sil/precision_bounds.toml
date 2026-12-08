@@ -12,13 +12,15 @@
 # [pass.landing] score precision_landing_ok with its 1.0 m miss limit), every run
 # must:
 #   * be scored against TP-1 (target_pad_id);
-#   * end with fsw in LANDED (fsw_final_mode): HARD_IMPACT leaves fsw in ABORT;
+#   * end with fsw in LANDED (fsw_final_mode), or in IDLE right after LANDED
+#     (fsw returns to IDLE on a 5 s timer, so a run that ends later ends there):
+#     HARD_IMPACT leaves fsw in ABORT;
 #   * never enter ABORT (forbidden_modes), neither in truth.csv's commanded mode
 #     nor as a MODE_CHANGE event. Any other ABORT (commanded, fault-triggered)
 #     descends and still ends in LANDED, so the final mode alone misses it;
-#   * fly exactly HOVER > DIVERT > TERMINAL_DESCENT > LANDED from LAND_AT on
-#     (land_at_modes, truth.csv): no DESCENT after LAND_AT, so a DIVERT_ABANDONED
-#     landing where the vehicle is fails;
+#   * fly exactly HOVER > DIVERT > TERMINAL_DESCENT > LANDED from LAND_AT on,
+#     optionally followed by IDLE (land_at_modes, truth.csv): no DESCENT after
+#     LAND_AT, so a DIVERT_ABANDONED landing where the vehicle is fails;
 #   * raise no fault (forbid_faults, fsw's TelemetryEvent stream, which the runner
 #     receives complete or fails the run) except LOOP_OVERRUN (allowed_faults).
 #     LOOP_OVERRUN is a wall-clock fault: in afap SIL it measures the host's
@@ -41,14 +43,16 @@
 #     sits at that cap, so it adds nothing beyond precision_landing_ok.
 # On one host the simulator is deterministic per seed (bit-identical summaries
 # across reruns and host loads). Across hosts it is not: CI (ubuntu-26.04, pinned
-# in ci.yml) and the development host agree frame by frame until the vehicle
-# crosses the Dryden model's 10 ft clamp, where the IMU specific force differs
-# by 1 ULP, and a discrete re-plan (41 plans against 40) amplifies that to 22 mm
-# of truth miss (calm seed 6, before the gimbal trim: 0.816 m on CI, 0.838 m
-# locally). The toolchain, the glibc version, glibc's libm ifunc dispatch and
-# libm itself are ruled out (CI's libm fingerprint of wind.rs's powf/exp inputs
-# equals the development host's bit for bit); where the ULP comes from on CI's
-# CPU is open (docs/sil.md, "Determinism"). A perturbed seed redraws its guidance error, not its GNSS
+# in ci.yml, glibc 2.43) and the development host (glibc 2.39) agree frame by
+# frame until liftoff, where the IMU specific force differs by 1 ULP, and a
+# discrete re-plan (41 plans against 40) amplifies that to 22 mm of truth miss
+# (calm seed 6, before the gimbal trim: 0.816 m on CI, 0.838 m locally). The
+# ULP is glibc's hypot, the only libm function that differs between glibc 2.39
+# and 2.43: every other one the sim and fsw call fingerprints bit-identical,
+# and the CI seeds flown on CI's runner inside ubuntu:24.04 (glibc 2.39) are
+# byte-identical to the development host's (docs/sil.md, "Determinism"). The
+# toolchain, the CPU and libm's ifunc dispatch are not the cause. Replacing hypot
+# (integration part B) should make the hosts agree and close the argument. A perturbed seed redraws its guidance error, not its GNSS
 # bias, and 450 perturbed CI runs (up to 100 ULP) stayed inside these margins:
 # the bounds catch regressions, not noise. Re-derive them after a change that
 # moves the numbers on purpose, with the commands in docs/sil.md.

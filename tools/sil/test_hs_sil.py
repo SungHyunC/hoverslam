@@ -217,7 +217,7 @@ class PrecisionBounds(unittest.TestCase):
         fsw = dict(self.fsw, final_mode="ABORT")
         r = hs_sil.evaluate(self.spec, 0, 0, s, fsw, hs_sil.Criteria(bounds=self.bounds))
         self.assertEqual(r["failures"], [
-            "bounds: fsw final mode ABORT (expected LANDED)",
+            "bounds: fsw final mode ABORT (expected LANDED, or IDLE after LANDED)",
             "bounds: truth miss 0.970 m > 0.95 m",
             "bounds: guidance-relative miss 0.707 m > 0.35 m",
             "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
@@ -292,9 +292,9 @@ def truth_csv(path: Path, modes: list[str]) -> Path:
 
 
 def event_packet(event_id: int, kind: int, mode_from: int = 0, mode_to: int = 0, fault: int = 0,
-                 value: float = 0.0, met_us: int = 30_000_000) -> bytes:
+                 value: float = 0.0, met_us: int = 30_000_000, code: int = 0) -> bytes:
     """A TelemetryEvent packet as fsw encodes it (docs/icd.md sections 3 and 4)."""
-    payload = struct.pack(">IBBBBHIBBBIf", event_id, kind, 1, mode_from, mode_to, fault, 0, 0, 0, 0, 0, value)
+    payload = struct.pack(">IBBBBHIBBBIf", event_id, kind, 1, mode_from, mode_to, fault, 0, 0, 0, 0, code, value)
     body = struct.pack(">QQ", met_us // 1000, met_us) + payload
     head = struct.pack(">HHH", (1 << 11) | 0x101, (0b11 << 14) | event_id, len(body) + 2 - 1)
     data = head + body
@@ -335,6 +335,49 @@ class ModeAndEventGate(unittest.TestCase):
             "(expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)",
         ])
 
+    def test_landed_then_idle_passes(self) -> None:
+        # fsw returns to IDLE 5 s after touchdown; a run that ends later ends in IDLE.
+        modes = NOMINAL_MODES + ["IDLE"]
+        with tempfile.TemporaryDirectory() as tmp:
+            truth = hs_sil.truth_metrics(truth_csv(Path(tmp) / "truth.csv", modes), None)
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), dict(self.fsw, final_mode="IDLE"),
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}), truth=truth,
+                            events=self.nominal_events())
+        self.assertTrue(r["pass"], r["failures"])
+
+    def test_idle_after_the_last_truth_row_passes(self) -> None:
+        # fsw switched to IDLE after the simulator's last truth.csv row, which still says LANDED.
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), dict(self.fsw, final_mode="IDLE"),
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}),
+                            truth={"mode_sequence": NOMINAL_MODES}, events=self.nominal_events())
+        self.assertTrue(r["pass"], r["failures"])
+
+    def test_idle_without_landed_fails(self) -> None:
+        modes = NOMINAL_MODES[:-1] + ["IDLE"]
+        with tempfile.TemporaryDirectory() as tmp:
+            truth = hs_sil.truth_metrics(truth_csv(Path(tmp) / "truth.csv", modes), None)
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), dict(self.fsw, final_mode="IDLE"),
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}), truth=truth,
+                            events=self.nominal_events())
+        self.assertEqual(r["failures"], [
+            "bounds: fsw final mode IDLE (expected LANDED, or IDLE after LANDED)",
+            "bounds: mode sequence from LAND_AT HOVER > DIVERT > TERMINAL_DESCENT > IDLE "
+            "(expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)",
+        ])
+
+    def test_abort_landed_idle_fails_on_the_abort(self) -> None:
+        modes = NOMINAL_MODES[:-1] + ["ABORT", "LANDED", "IDLE"]
+        with tempfile.TemporaryDirectory() as tmp:
+            truth = hs_sil.truth_metrics(truth_csv(Path(tmp) / "truth.csv", modes), None)
+        r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(), dict(self.fsw, final_mode="IDLE"),
+                            hs_sil.Criteria(bounds={"precision_landing": self.gate}), truth=truth,
+                            events=self.nominal_events())
+        self.assertEqual(r["failures"], [
+            "bounds: entered ABORT (mode sequence " + " > ".join(modes) + ")",
+            "bounds: mode sequence from LAND_AT HOVER > DIVERT > TERMINAL_DESCENT > ABORT > LANDED > IDLE "
+            "(expected HOVER > DIVERT > TERMINAL_DESCENT > LANDED)",
+        ])
+
     def test_descent_after_land_at_fails(self) -> None:
         # DIVERT_ABANDONED: the vehicle lands where it is, in DESCENT.
         r = self.evaluate(["BOOT", "IDLE", "ARMED", "ASCENT", "HOVER", "DIVERT", "DESCENT", "LANDED"])
@@ -361,6 +404,23 @@ class ModeAndEventGate(unittest.TestCase):
         ])
         self.assertEqual(r["metrics"]["fsw_faults_raised"], ["NAV_INVALID"])
 
+    def test_hard_impact_and_impact_events_fail(self) -> None:
+        # Defence in depth: fsw's own HARD_IMPACT verdict fails the run whatever the modes say.
+        events = self.nominal_events()
+        codes = {name: i for i, name in enumerate(hs_sil.INFO_CODES)}
+        events[7] = hs_sil.decode_event(event_packet(7, 0, code=codes["HARD_IMPACT"], value=0.52, met_us=34_000_000))
+        events[8] = hs_sil.decode_event(event_packet(8, 0, code=codes["IMPACT_HORIZONTAL_SPEED"], value=0.61,
+                                                     met_us=34_000_000))
+        r = self.evaluate(NOMINAL_MODES, events)
+        self.assertEqual(r["failures"], [
+            "fsw event: INFO HARD_IMPACT at MET 34.00 s (value 0.52)",
+            "fsw event: INFO IMPACT_HORIZONTAL_SPEED at MET 34.00 s (value 0.61)",
+        ])
+        # Other INFO events (TOUCHDOWN here) pass.
+        events = self.nominal_events()
+        events[7] = hs_sil.decode_event(event_packet(7, 0, code=codes["TOUCHDOWN"], value=0.5, met_us=34_000_000))
+        self.assertTrue(self.evaluate(NOMINAL_MODES, events)["pass"])
+
     def test_allowed_fault_is_reported_not_failed(self) -> None:
         events = self.nominal_events()
         events[6] = hs_sil.decode_event(event_packet(6, 2, fault=6, met_us=14_010_000))  # LOOP_OVERRUN
@@ -385,7 +445,7 @@ class ModeAndEventGate(unittest.TestCase):
         schema = tomllib.loads((REPO / "interface/messages.toml").read_text(encoding="utf-8"))
         enums = {e["name"]: e for e in schema["enum"]}
         for name, names in (("FlightMode", hs_sil.FLIGHT_MODES), ("EventKind", hs_sil.EVENT_KINDS),
-                            ("FaultCode", hs_sil.FAULT_CODES)):
+                            ("FaultCode", hs_sil.FAULT_CODES), ("InfoCode", hs_sil.INFO_CODES)):
             self.assertEqual(tuple(v["name"] for v in sorted(enums[name]["variants"], key=lambda v: v["value"])),
                              names, name)
         sizes = {"u8": 1, "u16": 2, "u32": 4, "f32": 4}

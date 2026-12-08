@@ -396,6 +396,191 @@ TEST(Touchdown, NeedsConsecutiveConfirmations) {
   }
 }
 
+// --- Impact assessment (docs/icd.md 7.1) ---------------------------------------------------
+
+constexpr double kFootRadiusM = 1.5;
+
+/// One ImpactMonitor cycle while descending.
+void impact_cycle(ImpactMonitor& m, double height, double vz, double horizontal,
+                  double tilt = 0.0) {
+  m.update(true, height, tilt, vz, horizontal);
+}
+
+TEST(ImpactMonitor, ExcursionBrakedBeforeContactPasses) {
+  // A gust pushes the vehicle to 0.65 m/s at 0.6 m; guidance brakes it to 0.3 m/s before the
+  // feet touch. The approach maximum over the last metre (the old rule) was 0.65 m/s.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  double h = 1.2;
+  while (h > 0.12) {
+    const double lateral = (h < 0.7 && h > 0.5) ? 0.65 : 0.3;
+    impact_cycle(m, h, -0.4, lateral);
+    EXPECT_FALSE(m.contact()) << h;
+    h -= 0.004;
+  }
+  impact_cycle(m, 0.1, -0.1, 0.3);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.3);
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.4);
+  // The horizontal speed is frozen while the vehicle stays on its feet; the sink rate is not.
+  impact_cycle(m, 0.05, -1.0, 0.9);
+  EXPECT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.3);
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 1.0);
+}
+
+TEST(ImpactMonitor, AGlitchThatRecoversReleasesTheContact) {
+  // Review of #17: a 2-cycle estimate glitch at 0.5 m reads low and arrested, which latches
+  // contact. Once the lowest foot is clearly airborne again the latch releases, and the real
+  // contact, 0.7 m/s sideways, is judged.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  for (double h = 0.9; h > 0.5; h -= 0.005) {
+    impact_cycle(m, h, -0.5, 0.2);
+  }
+  impact_cycle(m, 0.05, -0.05, 0.2);
+  impact_cycle(m, 0.05, -0.05, 0.2);
+  ASSERT_TRUE(m.contact());
+  impact_cycle(m, c.height_m + ImpactMonitor::kReleaseM, -0.5, 0.2);  // not yet clearly up
+  EXPECT_TRUE(m.contact());
+  impact_cycle(m, 0.49, -0.5, 0.2);
+  EXPECT_FALSE(m.contact());
+  for (double h = 0.48; h > 0.12; h -= 0.005) {
+    impact_cycle(m, h, -0.5, h < 0.3 ? 0.7 : 0.2);
+    ASSERT_FALSE(m.contact()) << h;
+  }
+  impact_cycle(m, 0.1, -0.1, 0.7);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.7);
+}
+
+TEST(ImpactMonitor, NoContactIsLatchedOnACycleWhoseSourceChanged) {
+  // The estimate source switched (filter to backup) and the new source looks arrested and
+  // low: that cycle is sampled but latches nothing; the next arrested cycle does.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  for (double h = 0.6; h > 0.2; h -= 0.005) {
+    impact_cycle(m, h, -0.5, 0.2);
+  }
+  m.update(true, 0.08, 0.0, -0.05, 0.3, false);
+  EXPECT_FALSE(m.contact());
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.5);
+  impact_cycle(m, 0.19, -0.5, 0.7);
+  EXPECT_FALSE(m.contact());
+  impact_cycle(m, 0.1, -0.1, 0.7);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.7);
+}
+
+TEST(ImpactMonitor, LeavingTheZoneReleasesTheContact) {
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  impact_cycle(m, 0.05, -0.05, 0.9);
+  ASSERT_TRUE(m.contact());
+  impact_cycle(m, ImpactMonitor::kZoneM, -0.5, 0.2);
+  EXPECT_FALSE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);  // the look-back starts over
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.05);       // the zone's sink maximum is kept
+}
+
+TEST(ImpactMonitor, SinkRateIsNeverFrozen) {
+  // A fall after contact (here: a contact that holds, then a drop) still shows in the sink
+  // rate, so fast_ground_contact stays armed.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  impact_cycle(m, 0.5, -0.5, 0.2);
+  impact_cycle(m, 0.1, -0.1, 0.2);
+  ASSERT_TRUE(m.contact());
+  impact_cycle(m, 0.08, -3.5, 0.2);
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 3.5);
+}
+
+TEST(ImpactMonitor, OneLegPivotAfterContactPasses) {
+  // Tilted 7 deg in a crosswind, the vehicle touches down on its downwind leg with the base
+  // centre still 0.2 m up (above touchdown.height_m); the descent is arrested there. It then
+  // pivots about that foot: the CoM swings sideways at 0.7 m/s while the base settles.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  const double tilt = 7.0 * kDeg;
+  ASSERT_GT(0.2, c.height_m);
+  ASSERT_LT(0.2 - kFootRadiusM * std::sin(tilt), c.height_m);
+  for (double h = 0.9; h > 0.25; h -= 0.005) {
+    impact_cycle(m, h, -0.4, 0.3, tilt);
+  }
+  impact_cycle(m, 0.21, -0.3, 0.32, tilt);
+  EXPECT_FALSE(m.contact());  // still descending
+  impact_cycle(m, 0.2, -0.1, 0.35, tilt);
+  ASSERT_TRUE(m.contact());
+  for (int i = 0; i < 20; ++i) {
+    impact_cycle(m, 0.14, -0.05, 0.7, tilt * (1.0 - i / 20.0));
+  }
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.35);
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.4);
+}
+
+TEST(ImpactMonitor, OneLegPivotJustOverTheArrestSpeedLatchesLate) {
+  // The class B landings in the sweep latch on the first leg with only 0.011 and 0.025 m/s of
+  // margin on |vz| (docs/sil.md). Pinned here: if |vz| stays at 0.26 m/s while the vehicle
+  // pivots, contact latches only when the pivot slows below 0.25 m/s, with the CoM's swing in
+  // the window, and the horizontal speed judged is the swing's.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  const double tilt = 8.5 * kDeg;
+  for (double h = 0.9; h > 0.25; h -= 0.005) {
+    impact_cycle(m, h, -0.4, 0.3, tilt);
+  }
+  for (int i = 0; i < 10; ++i) {
+    impact_cycle(m, 0.21, -0.26, 0.7, tilt);  // on one leg, CoM swinging
+    ASSERT_FALSE(m.contact()) << i;
+  }
+  impact_cycle(m, 0.2, -0.1, 0.4, tilt);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.7);  // over the 0.5 m/s limit: HARD_IMPACT
+}
+
+TEST(ImpactMonitor, LateralAtContactCounts) {
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  for (double h = 0.9; h > 0.2; h -= 0.005) {
+    impact_cycle(m, h, -0.4, 0.6);
+  }
+  impact_cycle(m, 0.1, -0.1, 0.6);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.6);
+}
+
+TEST(ImpactMonitor, LookBackReachesTheFirstFootFall) {
+  // The speed of the last kLookbackCycles cycles before contact counts (the descent is
+  // arrested 2-5 cycles after the first foot touches); earlier ones do not.
+  const TouchdownConfig c;
+  for (int back = 1; back <= ImpactMonitor::kLookbackCycles + 2; ++back) {
+    ImpactMonitor m(c, kFootRadiusM);
+    for (int i = 0; i < 50; ++i) {
+      impact_cycle(m, 0.9 - 0.01 * i, -0.4, i == 50 - back ? 0.6 : 0.2);
+    }
+    impact_cycle(m, 0.1, -0.1, 0.2);
+    ASSERT_TRUE(m.contact());
+    EXPECT_DOUBLE_EQ(m.horizontal_mps(), back <= ImpactMonitor::kLookbackCycles ? 0.6 : 0.2)
+        << back;
+  }
+}
+
+TEST(ImpactMonitor, OnlyInTheZoneWhileDescending) {
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kFootRadiusM);
+  impact_cycle(m, 1.5, -3.0, 2.0);  // above the zone
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.0);
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);
+  impact_cycle(m, 0.5, -0.5, 0.2);
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.5);
+  m.update(false, 0.5, 0.0, 0.0, 0.0);  // left DESCENT/ABORT: forget
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.0);
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);
+  EXPECT_FALSE(m.contact());
+  impact_cycle(m, 0.9, 0.1, 0.0);  // climbing in the zone: no sink
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.0);
+}
+
 // --- Attitude trim -------------------------------------------------------------------------
 
 /// Flies the attitude loop against a constant offset torque for `seconds` and returns the

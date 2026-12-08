@@ -57,8 +57,8 @@ def landing_gate(bounds_file: Path = BOUNDS_FILE) -> hs_sil.Bounds:
     """The sil-precision CI gate of precision_landing without its numeric bounds.
 
     A sweep point counts a run as landed with the same criteria as CI: scored on
-    TP-1, fsw ends in LANDED, never enters ABORT, the HOVER > DIVERT >
-    TERMINAL_DESCENT > LANDED sequence after LAND_AT, no fault raised, plus the
+    TP-1, fsw ends in LANDED (or IDLE after it), never enters ABORT, the HOVER >
+    DIVERT > TERMINAL_DESCENT > LANDED sequence after LAND_AT, no fault raised, plus the
     simulator's verdict. Only the regression bounds (miss and touchdown-speed
     limits derived from calm-wind campaigns) are left out.
     """
@@ -143,11 +143,15 @@ def classify(run: dict[str, Any], summary: dict[str, Any] | None, truth_csv: Pat
             why.append(("fsw ABORT", f.split(": ", 1)[1]))
         elif f.startswith("bounds: mode sequence"):
             why.append(("left the LAND_AT mode sequence", f.split("LAND_AT ", 1)[1]))
+        elif f.startswith("fsw event: INFO"):
+            why.append(("fsw HARD_IMPACT", f.split("INFO ", 1)[1]))
         elif f.startswith("fsw event: FAULT_RAISED"):
             why.append(("fsw fault", f.split("FAULT_RAISED ", 1)[1]))
         elif f.startswith("fsw events:"):
             why.append(("fsw event stream incomplete", f.split(": ", 1)[1]))
-    if m.get("final_mode") not in (None, "LANDED") and not any(c == "fsw ABORT" for c, _ in why):
+    if (m.get("final_mode") is not None
+            and not hs_sil.final_mode_ok("LANDED", m["final_mode"], m.get("mode_sequence"))
+            and not any(c == "fsw ABORT" for c, _ in why)):
         why.append((f"fsw final mode {m['final_mode']}", ""))
     if not (summary.get("pass") or {}).get("hover_ok", True):
         why.append(("hover altitude error", ""))
@@ -193,7 +197,8 @@ def render_md(points: dict[str, dict[float, dict[str, Any]]], seeds: str, comman
         "Dryden W20 equal to it, no Gauss-Markov gusts; dispersions as in the base scenario. "
         f"Seeds {seeds} per point. A run counts as landed with the sil-precision CI gate's criteria except "
         "its regression bounds: the simulator's verdict (intact, touchdown limits, within TP-1's zone, the "
-        "1.0 m precision score), both processes exit 0, fsw ends in LANDED, never enters ABORT, flies "
+        "1.0 m precision score), both processes exit 0, fsw ends in LANDED (or in IDLE after it: fsw's "
+        "5 s timer), never enters ABORT, flies "
         "HOVER > DIVERT > TERMINAL_DESCENT > LANDED after LAND_AT and raises no fault "
         f"(`{BOUNDS_FILE}`, `[precision_landing]`). "
         "Misses are over every run with a touchdown (min / median / max). "

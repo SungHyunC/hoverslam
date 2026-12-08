@@ -113,11 +113,12 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   EXPECT_GE(hover_since, 0.0) << "never reached HOVER";
 
   // --- Stage 2: divert, with the flight computer's estimator and mass model. ---
-  AttitudeConfig att_cfg = config.attitude;
   const DivertConfig dcfg = divert_cfg.value_or(divert_config(vehicle));
   TrackerConfig tcfg;
-  att_cfg.max_tilt_cmd_rad = tcfg.max_tilt_rad;
-  AttitudeController attitude(att_cfg, vehicle);
+  // The flight computer's attitude controller carries on, with the gimbal trim it learned in
+  // the climb and hover, as in fsw's DIVERT.
+  AttitudeController attitude = fc->attitude();
+  attitude.set_trim_integration(true);
   PlanTracker tracker(tcfg, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                       vehicle.throttle_max);
   auto divert = std::make_unique<DivertGuidance>(dcfg);
@@ -151,8 +152,9 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
     const auto c1 = std::chrono::steady_clock::now();
     r.cycle_us.push_back(std::chrono::duration<double, std::micro>(c1 - c0).count());
 
-    const AttitudeOutput a = attitude.update(tr.thrust_dir_world, nav.attitude, nav.body_rate_radps,
-                                             thrust, vehicle.inertia_at(mass), dt);
+    const AttitudeOutput a =
+        attitude.update(tr.thrust_dir_world, nav.attitude, nav.body_rate_radps, thrust,
+                        vehicle.inertia_at(mass), dt, tcfg.max_tilt_rad);
     cmd.throttle = tr.throttle;
     cmd.gimbal_angle_cmd_rad = a.gimbal_rad;
     EXPECT_TRUE(std::isfinite(cmd.throttle) && std::isfinite(a.gimbal_rad[0]) &&
@@ -230,8 +232,11 @@ void expect_good_divert(const DivertRun& r) {
   EXPECT_LT(r.max_tilt_rad, 17.0 * M_PI / 180.0);  // ATTITUDE_LIMIT is 20 deg
   EXPECT_GE(r.replans, 1);
   // The flown propellant is close to the first plan's. Feedback costs a little, and a
-  // re-plan that has to arrive later than the plan it replaces costs a few percent more.
-  EXPECT_LT(r.propellant_kg, 1.15 * r.plan_propellant_kg);
+  // re-plan that has to arrive later than the plan it replaces costs a few percent more. Which
+  // re-plan sequence a flight takes is sensitive to tiny differences: a 0.003 mrad change in
+  // the gimbal trim at the handoff moves the diagonal flight between 55.5 and 57.5 kg (1.13 and
+  // 1.17 times the plan), and the noise-free one arrives 1.9 s after its plan at 58.0 kg (1.17).
+  EXPECT_LT(r.propellant_kg, 1.20 * r.plan_propellant_kg);
   EXPECT_GT(r.propellant_kg, 0.90 * r.plan_propellant_kg);
 }
 

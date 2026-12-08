@@ -565,15 +565,21 @@ controller, `DivertGuidance` and `PlanTracker`:
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) | Throttle-saturated cycles |
 |---|---|---|---|---|---|---|---|---|
-| Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.59 m / 0.09 m | 0.13 m/s | 15.2° | 0.60 m | 4 (0) | 159 |
+| Noise-free | 11.07 s / 49.7 kg | 58.0 kg (arrives 1.9 s after the plan) | 0.58 m / 0.16 m | 0.28 m/s | 15.2° | 0.73 m | 4 (0) | 140 |
 | Sensor noise, 3.6 m/s wind | 11.09 s / 49.8 kg | 54.8 kg | 0.57 m / 0.10 m | 0.13 m/s | 15.3° | 0.58 m | 4 (0) | 150 |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.00 s / 49.3 kg | 55.5 kg | 0.49 m / 0.09 m | 0.15 m/s | 14.2° | 0.51 m | 4 (0) | 37 |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.00 s / 49.3 kg | 55.5 kg | 0.49 m / 0.09 m | 0.15 m/s | 14.2° | 0.51 m | 4 (0) | 38 |
 | 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.42 s / 42.7 kg | 47.0 kg | 0.75 m / 0.04 m | 0.20 m/s | 15.9° | 0.75 m | 4 (0) | 21 |
-| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.66 m / 0.04 m | 0.21 m/s | 15.3° | 0.66 m | 4 (0) | 21 |
+| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.67 m / 0.04 m | 0.21 m/s | 15.3° | 0.67 m | 4 (0) | 23 |
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
-within −10 %/+15 % of the first plan. **The throttle saturates**, every cycle of it at the
+within −10 %/+20 % of the first plan. The divert flies fsw's attitude controller as it
+leaves HOVER, with the gimbal trim it learned (docs/fsw/README.md, "Gimbal trim"). Which
+re-plan sequence a flight takes is sensitive to tiny differences: with the trim (at most
+0.45 mrad in these flights, which have no CoM offset) the noise-free divert arrives 1.9 s
+after its plan and burns 58.0 kg (1.17 times the plan; 54.8 kg before the trim), and a
+0.003 mrad change in the trim at the handoff moved the diagonal flight between 55.5 and
+57.5 kg. The upper bound was +15 %. **The throttle saturates**, every cycle of it at the
 engine's 0.40 minimum and none at the top: the plan's 0.42 floor leaves only 0.02 (400 N)
 for the tracker, so when the plan sits at its floor (the start of the plan, braking the
 climb) a small correction downward reaches the engine's. The tracker freezes its vertical
@@ -619,17 +625,22 @@ pad|, the part guidance controls.
 
 | Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
 |---|---|---|---|---|---|
-| `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.27 / 0.84 m | 0.12 / 0.21 m | 0.53 / 0.17 m/s | 90.6–95.7 kg |
-| The same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.36 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–95.6 kg |
-| The same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.34 / 0.77 m | 0.14 / 0.25 m | 0.53 / 0.17 m/s | 90.5–92.5 kg |
-| `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
-| Late divert: `precision_landing` with a 60 s hover and LAND_AT at T+55 s (958–979 kg), seeds 1–3 | 3/3 | 0.20 / 0.50 m | 0.10 / 0.13 m | 0.53 / 0.14 m/s | 77.2–80.8 kg (80–98 kg left) |
-| The same, LAND_AT at T+60 s (939–960 kg) | 3/3 | 0.35 / 0.53 m | 0.10 / 0.19 m | 0.60 / 0.19 m/s | 75.1–80.6 kg (64–79 kg left) |
-| The same, LAND_AT at T+63 s (927–948 kg) | 3/3 | 0.37 / 0.56 m | 0.12 / 0.20 m | 0.69 / 0.14 m/s | 74.2–77.6 kg (53–71 kg left) |
+| **After** the trim: `precision_landing.toml` + `precision_landing` sequence (LAND_AT at 14 s), seeds 1–20 | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
+| **Before** the trim: the same | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
+| **Before** the trim: the same with a 6 m/s headwind against the divert, gusts 1.5 m/s, Dryden W20 15.4 m/s, seeds 1–10 | 10/10 | 0.36 / 0.86 m | 0.14 / 0.33 m | 0.54 / 0.18 m/s | 90.2–95.6 kg |
+| **After** the trim: the same with a 6 m/s crosswind, seeds 1–10 | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
+| **Before** the trim: the same crosswind | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
+| **Before** the trim: `hover_dispersed.toml` + `divert_demo` (LAND_AT at 16 s), seeds 1–10 | 10/10 | 0.42 / 0.86 m | 0.16 / 0.24 m | 0.52 / 0.13 m/s | 89.9–97.4 kg |
+| **Before** the trim: late divert, `precision_landing` with a 60 s hover and LAND_AT at T+55 s (958–979 kg), seeds 1–3 | 3/3 | 0.20 / 0.50 m | 0.10 / 0.13 m | 0.53 / 0.14 m/s | 77.2–80.8 kg (80–98 kg left) |
+| **Before** the trim: the same, LAND_AT at T+60 s (939–960 kg) | 3/3 | 0.35 / 0.53 m | 0.10 / 0.19 m | 0.60 / 0.19 m/s | 75.1–80.6 kg (64–79 kg left) |
+| **Before** the trim: the same, LAND_AT at T+63 s (927–948 kg) | 3/3 | 0.37 / 0.56 m | 0.12 / 0.20 m | 0.69 / 0.14 m/s | 74.2–77.6 kg (53–71 kg left) |
 
-The first and third rows were re-flown with the gimbal trim (docs/fsw/README.md "Gimbal
-trim"; before it: 0.28 / 0.85, 0.13 / 0.27 m and 0.33 / 0.85, 0.12 / 0.25 m, README
-"Results"); the other rows are from before it. Every run flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and lands on TP-1 within the
+Each row says whether it was flown before or after the gimbal trim (docs/fsw/README.md
+"Gimbal trim", PR #14). The **after** rows are the angle-bias trim as merged; the **before**
+rows are `main` at `2d43dc9`. The headwind, `divert_demo` and late-divert rows were not
+re-flown with the trim. `LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert` checks the
+trim through a divert's throttle range on the test plant (4.0 mrad needed, 3.5–4.1 mrad
+held at 8–18 kN). Every run flies ASCENT, HOVER, DIVERT, TERMINAL_DESCENT and lands on TP-1 within the
 `vehicle.toml` touchdown limits (2.0 / 0.5 m/s); the divert's apex is 29.6–30.7 m (the
 53 m ceiling is not reached). The truth miss follows the GNSS bias seed by seed.
 (`hover_dispersed.toml` scores a landing on the launch pad, so the sim marks the

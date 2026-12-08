@@ -307,6 +307,60 @@ TEST(LandAt, NoiseFreeLandingOnTheTargetPad) {
   EXPECT_FALSE(rig.fc->guidance_plan(plan));
 }
 
+/// Review M1: the gimbal trim is an angle, so a 10 mm lateral CoM offset (4.0 mrad of gimbal
+/// at any thrust) gives a trim that stays near 4.0 mrad through the divert's throttle swings.
+/// With the earlier torque estimate it reached 6.5 mrad in DIVERT.
+TEST(LandAt, TrimStaysAtTheCoMOffsetAngleThroughTheDivert) {
+  PlantOptions o;
+  o.com_offset_m = Vec3{0.01, 0.0, 0.0};
+  Rig rig(o);
+  const double needed = -o.com_offset_m.x / rig.vehicle.gimbal_point_body_m.z;  // body y
+  struct Span {
+    double trim_min = 1.0;
+    double trim_max = -1.0;
+    double thrust_min = 1e9;
+    double thrust_max = 0.0;
+  };
+  std::array<Span, 2> spans{};  // DIVERT, TERMINAL_DESCENT (above 0.3 m)
+  double at_land_at = 0.0;
+  bool first = true;
+  const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+    if (first) {
+      at_land_at = g.fc->attitude().trim_rad()[1];  // learned in the climb and hover
+      first = false;
+    }
+    const FlightMode m = g.fc->mode();
+    const int i = m == FlightMode::kDivert                                            ? 0
+                  : m == FlightMode::kTerminalDescent && g.plant->base_height() > 0.3 ? 1
+                                                                                      : -1;
+    if (i < 0) {
+      return;
+    }
+    Span& s = spans.at(static_cast<std::size_t>(i));
+    const double trim = g.fc->attitude().trim_rad()[1];
+    s.trim_min = std::min(s.trim_min, trim);
+    s.trim_max = std::max(s.trim_max, trim);
+    s.thrust_min = std::min(s.thrust_min, g.plant->thrust_n());
+    s.thrust_max = std::max(s.thrust_max, g.plant->thrust_n());
+  });
+  print("10 mm CoM offset", r);
+  expect_good_landing(r, rig.vehicle);
+  std::printf("[trim vs throttle] at LAND_AT %.2f mrad (needed %.2f)\n", at_land_at * 1e3,
+              needed * 1e3);
+  EXPECT_NEAR(at_land_at, needed, 0.3e-3);
+  const std::array<const char*, 2> names{"DIVERT", "TERMINAL_DESCENT"};
+  for (std::size_t i = 0; i < spans.size(); ++i) {
+    const Span& s = spans.at(i);
+    std::printf(
+        "[trim vs throttle] %-16s thrust %5.0f-%5.0f N, trim %.2f-%.2f mrad (needed "
+        "%.2f)\n",
+        names.at(i), s.thrust_min, s.thrust_max, s.trim_min * 1e3, s.trim_max * 1e3, needed * 1e3);
+    EXPECT_GT(s.thrust_max - s.thrust_min, 1000.0) << names.at(i);  // the throttle moved
+    EXPECT_GT(s.trim_min, needed - 0.8e-3) << names.at(i);
+    EXPECT_LT(s.trim_max, needed + 0.8e-3) << names.at(i);
+  }
+}
+
 /// Wind, sensor noise and engine dispersions over several seeds: the terminal descent nulls
 /// the lateral error over the pad. The 10-seed statistics with the sim are in the SIL report
 /// (docs/fsw/guidance.md); these seeds keep the unit suite fast.

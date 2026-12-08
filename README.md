@@ -84,7 +84,7 @@ is in the `sil-hover` job summary and the `sil-hover-report` artifact of every C
 **Dispersed hover, seeds 1 to 20** (`scripts/sil.sh --seeds 1-20 --scenario
 sim/scenarios/hover_dispersed.toml`: the same mission in Dryden turbulence with every
 per-seed dispersion, including a lateral CoM offset of 10 mm 1σ per axis). The attitude
-loop has a gimbal trim (an offset-torque observer, [docs/fsw/README.md](docs/fsw/README.md)
+loop has a gimbal trim (an angle-bias observer, [docs/fsw/README.md](docs/fsw/README.md)
 "Gimbal trim"). Before it, a CoM offset left a steady attitude error, so the thrust pointed
 about 2.3 times the needed gimbal angle off vertical and the hover drifted off the pad:
 
@@ -94,8 +94,8 @@ about 2.3 times the needed gimbal angle off vertical and the hover drifted off t
 | Touchdown distance from LP-1, min / median / max | 0.11 / 0.57 / 1.12 m | 0.05 / 0.14 / 0.45 m |
 | Touchdown vertical speed, max | 0.52 m/s | 0.52 m/s |
 | Touchdown lateral speed, max | 0.07 m/s | 0.07 m/s |
-| Touchdown tilt, max | 0.66° | 0.58° |
-| Largest tilt while airborne, median / max | 0.98 / 1.61° | 1.28 / 2.19° |
+| Touchdown tilt, max | 0.66° | 0.54° |
+| Largest tilt while airborne, median / max | 0.98 / 1.61° | 1.24 / 2.13° |
 
 The largest airborne tilt is worse, by design: with the trim the engine points the thrust
 vertically, so the body leans by the trim angle (CoM offset / 2.5 m lever arm, up to
@@ -103,7 +103,10 @@ vertically, so the body leans by the trim angle (CoM offset / 2.5 m lever arm, u
 thrust misalignment (0.1° 1σ, indistinguishable from a CoM offset to fsw) and wind.
 The first five rows are `report.md`; the airborne tilt is the largest `tilt_rad` in each
 run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover above (seeds 1 to 10,
-no CoM offset) every flight metric is identical with and without the trim.
+no CoM offset) every flight metric is identical with and without the trim. A known limit,
+with and without the trim: an IMU loss with a lateral CoM offset of 7–10 mm or more does
+not land on the test plant (docs/fsw/README.md, "IMU loss with a lateral CoM offset"); the
+held trim is never worse than a centred gimbal there, and the fix belongs to the estimator.
 
 **Stage-2 precision landing** (LAUNCH from LP-1, LAND_AT TP-1 50 m away, in turbulence
 with every dispersion): `scripts/sil.sh --seeds 1-20 --scenario
@@ -117,13 +120,14 @@ guidance controls ([docs/fsw/guidance.md](docs/fsw/guidance.md)).
 | Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
 |---|---|---|---|---|---|
 | precision_landing, seeds 1–20, without trim | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
-| precision_landing, seeds 1–20, with trim | 20/20 | 0.27 / 0.84 m | 0.12 / 0.21 m | 0.53 / 0.17 m/s | 90.6–95.7 kg |
+| precision_landing, seeds 1–20, with trim | 20/20 | 0.29 / 0.85 m | 0.11 / 0.23 m | 0.53 / 0.17 m/s | 90.6–93.2 kg |
 | 6 m/s crosswind, seeds 1–10, without trim | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
-| 6 m/s crosswind, seeds 1–10, with trim | 10/10 | 0.34 / 0.77 m | 0.14 / 0.25 m | 0.53 / 0.17 m/s | 90.5–92.5 kg |
+| 6 m/s crosswind, seeds 1–10, with trim | 10/10 | 0.30 / 0.81 m | 0.15 / 0.23 m | 0.53 / 0.14 m/s | 90.5–93.8 kg |
 
 The truth miss is set by the GNSS bias (0.3 m 1σ per axis), which no controller can see;
-the trim changes it within noise. The crosswind guidance-relative median rose 0.02 m,
-within the seed-to-seed spread of 10 runs.
+the trim changes it within noise (precision truth median +0.01 m). The crosswind
+guidance-relative median rose 0.03 m (0.12 to 0.15 m) while its maximum fell (0.25 to
+0.23 m): within the seed-to-seed spread of 10 runs.
 
 **Stage-2 navigation filter, on the same 10 flights.** The job also records each
 flight's sensor stream and runs the reference navigation filter
@@ -165,7 +169,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 254 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 260 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |

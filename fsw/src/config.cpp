@@ -290,8 +290,8 @@ void read_fsw(Section& root, FswConfig& c) {
   att.number("kd_per_s", c.attitude.kd_per_s, 0.0);
   att.number("max_tilt_cmd_rad", c.attitude.max_tilt_cmd_rad, 0.0, 0.5);
   att.number("min_thrust_n", c.attitude.min_thrust_n, 1.0);
-  att.number("trim_observer_radps", c.attitude.trim_observer_radps, 0.0, 5.0);
-  att.number("trim_limit_rad", c.attitude.trim_limit_rad, 0.0, 0.2);
+  att.number("trim_observer_radps", c.attitude.trim_observer_radps, 0.0, 2.0);
+  att.number("trim_limit_rad", c.attitude.trim_limit_rad, 0.0, 0.1);
   att.finish();
 
   Section vert = root.sub("vertical");
@@ -358,6 +358,19 @@ void read_fsw(Section& root, FswConfig& c) {
   dv.finish();
 }
 
+/// [attitude]: the trim observer at least kTrimObserverCrossoverRatio below the attitude
+/// loop's crossover, where it costs at most 1.4 deg of phase margin (docs/fsw/README.md,
+/// "Gimbal trim").
+std::optional<std::string> check_attitude(const FswConfig& c) {
+  const double wc = attitude_crossover_radps(c.attitude);
+  if (c.attitude.trim_observer_radps * kTrimObserverCrossoverRatio > wc) {
+    return "attitude.trim_observer_radps must be at most the attitude crossover (" +
+           std::to_string(wc) + " rad/s from kp_per_s2 and kd_per_s) / " +
+           std::to_string(static_cast<int>(kTrimObserverCrossoverRatio));
+  }
+  return std::nullopt;
+}
+
 /// Cross-checks of [divert] against the rest of fsw.toml.
 std::optional<std::string> check_divert(const FswConfig& c) {
   const DivertSettings& d = c.divert;
@@ -383,8 +396,18 @@ std::optional<std::string> check_divert(const FswConfig& c) {
 
 }  // namespace
 
+double attitude_crossover_radps(const AttitudeConfig& a) noexcept {
+  // |kp + j kd w| = w^2 for the normalised loop (kp + kd s) / s^2.
+  const double kd2 = a.kd_per_s * a.kd_per_s;
+  return std::sqrt(0.5 * (kd2 + std::sqrt((kd2 * kd2) + (4.0 * a.kp_per_s2 * a.kp_per_s2))));
+}
+
 std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
                                                      const VehicleConfig& vehicle) {
+  if (fsw.attitude.trim_limit_rad > kTrimLimitGimbalFraction * vehicle.gimbal_limit_rad) {
+    return "attitude.trim_limit_rad must be at most half the gimbal limit (" +
+           std::to_string(vehicle.gimbal_limit_rad) + " rad), so the PD keeps authority";
+  }
   if (fsw.divert.plan_throttle_min < vehicle.throttle_min ||
       fsw.divert.plan_throttle_max > vehicle.throttle_max) {
     return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
@@ -657,6 +680,9 @@ std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& o
   Section root(&table, "", error);
   read_fsw(root, c);
   root.finish();
+  if (!error.has_value()) {
+    error = check_attitude(c);
+  }
   if (!error.has_value()) {
     error = check_divert(c);
   }

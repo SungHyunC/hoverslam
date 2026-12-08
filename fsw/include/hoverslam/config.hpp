@@ -304,17 +304,27 @@ inline constexpr std::int64_t kNavFramePeriodUs = 10000;
                                                              VehicleConfig& out);
 
 /// Loads and validates fsw/config/fsw.toml. Returns an error message on failure. Besides each
-/// key's range it checks the [divert] section against the rest of the file: the plan's tilt
-/// below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and the planner work
-/// per cycle within half the cycle budget at kPlannerUnitBoundUs per unit.
+/// key's range it checks the trim observer against the attitude crossover (at least
+/// kTrimObserverCrossoverRatio below) and the [divert] section against the rest of the file: the
+/// plan's tilt below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and the planner
+/// work per cycle within half the cycle budget at kPlannerUnitBoundUs per unit.
 [[nodiscard]] std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out);
 
 /// Time per planner work unit that the [divert] units-per-cycle check assumes, µs: above
 /// the slowest unit measured on the development host (0.29 ms; docs/fsw/guidance.md).
 inline constexpr double kPlannerUnitBoundUs = 400.0;
 
+/// The gimbal trim observer must sit at least this factor below the attitude crossover.
+inline constexpr double kTrimObserverCrossoverRatio = 4.0;
+/// The trim clamp may use at most this fraction of the gimbal limit (the rest is the PD's).
+inline constexpr double kTrimLimitGimbalFraction = 0.5;
+
+/// Crossover of the attitude PD's normalised loop (kp + kd s) / s^2, rad/s.
+[[nodiscard]] double attitude_crossover_radps(const AttitudeConfig& a) noexcept;
+
 /// Checks fsw.toml against the vehicle: the plan's thrust band must lie inside the engine's
-/// throttle range. Returns an error message on failure.
+/// throttle range, and the trim clamp within half the gimbal limit. Returns an error message
+/// on failure.
 [[nodiscard]] std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
                                                                    const VehicleConfig& vehicle);
 

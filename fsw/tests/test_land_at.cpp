@@ -560,18 +560,16 @@ TEST(Launch, OneSlowCycleDoesNotBlockIt) {
 
 TEST(Launch, RefusedWhileAFlightFaultIsActive) {
   // The blocking set: the abort faults, NAV_INVALID and PROPELLANT_LOW (icd.md 8.1).
-  EXPECT_EQ(kCommandBlockingFaultMask,
-            kAbortFaultMask | fault_bit(msgs::FaultCode::kNavInvalid) |
-                fault_bit(msgs::FaultCode::kPropellantLow));
+  EXPECT_EQ(kCommandBlockingFaultMask, kAbortFaultMask | fault_bit(msgs::FaultCode::kNavInvalid) |
+                                           fault_bit(msgs::FaultCode::kPropellantLow));
   for (const msgs::FaultCode code :
        {msgs::FaultCode::kLoopOverrun, msgs::FaultCode::kAltimeterInvalid}) {
     EXPECT_EQ(kCommandBlockingFaultMask & fault_bit(code), 0U) << msgs::to_string(code);
   }
   // NAV_INVALID cannot be raised yet (the filter PR adds it); the others can.
   for (const msgs::FaultCode code :
-       {msgs::FaultCode::kImuInvalid, msgs::FaultCode::kGnssLost,
-        msgs::FaultCode::kEnginePressure, msgs::FaultCode::kAttitudeLimit,
-        msgs::FaultCode::kPropellantLow}) {
+       {msgs::FaultCode::kImuInvalid, msgs::FaultCode::kGnssLost, msgs::FaultCode::kEnginePressure,
+        msgs::FaultCode::kAttitudeLimit, msgs::FaultCode::kPropellantLow}) {
     Rig rig;
     rig.run_for(1.0);
     ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
@@ -583,8 +581,7 @@ TEST(Launch, RefusedWhileAFlightFaultIsActive) {
     EXPECT_EQ(e.nack_reason, NackReason::kFaultActive) << msgs::to_string(code);
     // The value is the whole active_faults mask, warnings included.
     EXPECT_EQ(static_cast<std::uint32_t>(e.value), mask);
-    EXPECT_NE(static_cast<std::uint32_t>(e.value) & fault_bit(msgs::FaultCode::kLoopOverrun),
-              0U);
+    EXPECT_NE(static_cast<std::uint32_t>(e.value) & fault_bit(msgs::FaultCode::kLoopOverrun), 0U);
     EXPECT_EQ(rig.fc->mode(), FlightMode::kArmed);
     rig.fc->set_fault(code, false, 0.0F);
     EXPECT_EQ(rig.send(launch(++rig.seq)).kind, msgs::EventKind::kCmdAck) << msgs::to_string(code);
@@ -713,16 +710,16 @@ std::vector<FlightMode> raised_in(const Rig& rig, msgs::FaultCode code,
 
 TEST(LandAt, PropellantLowInDivertEndsItInDescent) {
   // The engine gives 25 % less thrust than fsw's model: to fly the plan it burns more than
-  // the plan says (by fsw's own mass estimate, from the chamber pressure). Once the propellant left falls below the
-  // divert requirement (reserve + the plan's remaining propellant + the terminal descent),
-  // the fault monitor raises PROPELLANT_LOW and DIVERT ends in DESCENT (icd.md section 9).
+  // the plan says (by fsw's own mass estimate, from the chamber pressure). Once the propellant left
+  // falls below the divert requirement (reserve + the plan's remaining propellant + the terminal
+  // descent), the fault monitor raises PROPELLANT_LOW and DIVERT ends in DESCENT (icd.md section
+  // 9).
   const VehicleConfig v = with_propellant(300.0);
   VehicleConfig weak = v;
   weak.max_thrust_n *= 0.75;
   Rig rig({}, weak, {}, v);
   rig.run_for(1.0);
-  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
-            msgs::EventKind::kCmdAck);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind, msgs::EventKind::kCmdAck);
   rig.run_for(1.0);
   ASSERT_EQ(rig.send(launch(++rig.seq)).kind, msgs::EventKind::kCmdAck);
   // The weak engine climbs slowly; LAND_AT goes up 30 s after LAUNCH, still in ASCENT.
@@ -738,8 +735,8 @@ TEST(LandAt, PropellantLowInDivertEndsItInDescent) {
          rig.fc->mode() != FlightMode::kIdle) {
     rig.cycle();
     modes.resize(rig.events.size(), rig.fc->mode());
-    divert_to_descent = divert_to_descent || (before == FlightMode::kDivert &&
-                                              rig.fc->mode() == FlightMode::kDescent);
+    divert_to_descent = divert_to_descent ||
+                        (before == FlightMode::kDivert && rig.fc->mode() == FlightMode::kDescent);
     before = rig.fc->mode();
   }
   EXPECT_TRUE(divert_to_descent);
@@ -847,8 +844,8 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
     double after_s;
     bool hard_impact;
   };
-  for (const Expect& x : {Expect{3.0, true}, Expect{6.0, true}, Expect{9.0, true},
-                          Expect{12.0, false}}) {
+  for (const Expect& x :
+       {Expect{3.0, true}, Expect{6.0, true}, Expect{9.0, true}, Expect{12.0, false}}) {
     PlantOptions o;
     o.noise = true;
     o.seed = 3;

@@ -362,7 +362,7 @@ both modes.
 | 5 | `UNKNOWN_OPCODE` | the opcode is not defined in this fsw build (section 8.2); `cmd_opcode` echoes the raw value |
 | 6 | `NOT_IMPLEMENTED` | the command is valid but this fsw build cannot carry it out (no opcode since stage 2; it answered `LAND_AT` before guidance existed) |
 | 7 | `UNKNOWN_PAD` | `LAND_AT`: `pad_id` is not a pad of `config/site.toml` |
-| 8 | `TARGET_UNREACHABLE` | `LAND_AT`: the pad fails guidance's necessary checks (section 8.1: range, time of flight, propellant). `value`: the reasons, bits of fsw's `PdgReason` (docs/fsw/guidance.md) |
+| 8 | `TARGET_UNREACHABLE` | `LAND_AT`: the pad fails guidance's acceptance checks (section 8.1: glide slope, time of flight, thrust floor, propellant). `value`: the reasons, bits of fsw's `PdgReason` (docs/fsw/guidance.md): 0x01 invalid input, 0x02 unreachable, 0x04 glide slope, 0x08 propellant, 0x10 solver failure, 0x20 constraint check, 0x40 ceiling |
 | 9 | `NAV_NOT_READY` | `LAUNCH` or `LAND_AT`: `nav_status` is not `NOMINAL` (still aligning, `DEGRADED` or `INVALID`); or for `LAUNCH`, the position estimate is not on a pad (section 8.1; `value`: horizontal distance to the nearest pad center [m]) |
 | 10 | `FAULT_ACTIVE` | `LAUNCH` or `LAND_AT`: a fault is active. `value`: `TelemetryState.active_faults` |
 
@@ -405,7 +405,7 @@ the schema hash.
 | `NOOP` | any | none, always acked | — |
 | `ARM` | `IDLE` | → `ARMED` | — |
 | `DISARM` | `ARMED` | → `IDLE` | — |
-| `LAUNCH` | `ARMED` | → `ASCENT`, only if no fault is active (else `FAULT_ACTIVE`), `nav_status` is `NOMINAL` and the position estimate is on a pad (else `NAV_NOT_READY`) | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
+| `LAUNCH` | `ARMED` | → `ASCENT`, only if no flight-blocking fault is active (else `FAULT_ACTIVE`, below), `nav_status` is `NOMINAL` and the position estimate is on a pad (else `NAV_NOT_READY`) | `target_altitude_m` in [1, 50] (altitude of the base center above the pad, section 1; not the CoM height), `hover_duration_s` in [0, 60] |
 | `ABORT` | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | → `ABORT` | — |
 | `LAND_AT` | `ASCENT`, `HOVER` | → `DIVERT`: fly to pad `pad_id` and land on it (section 9) | `pad_id` in [1, 255], a pad of `config/site.toml` |
 
@@ -414,9 +414,13 @@ Arguments an opcode does not use MUST be zero; `pad_id` is used only by
 `INVALID_IN_MODE`, never silently ignored. `LAND_AT` in `DIVERT` or
 `TERMINAL_DESCENT` is `INVALID_IN_MODE`: a divert cannot be retargeted.
 
-`LAUNCH` and `LAND_AT` are refused with `FAULT_ACTIVE` while any fault is
-active (`TelemetryState.active_faults` not 0); the nack's `value` carries the
-mask.
+`LAUNCH` and `LAND_AT` are refused with `FAULT_ACTIVE` while a
+**flight-blocking fault** is active: the abort set (`IMU_INVALID`,
+`GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`) plus `NAV_INVALID` and
+`PROPELLANT_LOW` (`kCommandBlockingFaultMask` in fsw's `fault_monitor.hpp`).
+Other faults are warnings and do not block: `LOOP_OVERRUN` after one slow
+cycle, `ALTIMETER_INVALID` (GNSS still gives height) and `LOCKSTEP_LOST`. The
+nack's `value` carries the whole `active_faults` mask, warnings included.
 
 `LAND_AT` is accepted (`CMD_ACK`, mode → `DIVERT` in the same cycle) only if
 the pad exists (`UNKNOWN_PAD`), `nav_status` is `NOMINAL` (`NAV_NOT_READY`)
@@ -427,14 +431,31 @@ like any other.
 
 * **The ack means the target passed the necessary checks**, not that a full
   plan exists. The checks are bounds that every feasible trajectory meets
-  (time of flight within guidance's limit, propellant above the reserve; fsw
-  documents them in docs/fsw/guidance.md), so a target they refuse is
-  certainly unreachable, and a target they pass may still turn out
-  infeasible.
+  (time of flight within guidance's limit, thrust able to descend, propellant
+  above the final-mass floor; fsw documents them in docs/fsw/guidance.md), so a
+  target they refuse is certainly unreachable, and a target they pass may
+  still turn out infeasible.
+* **The vehicle must be inside the glide-slope cone over the target.** The
+  cone has its apex at the terminal gate (fsw: 8 m above the pad) and a 10°
+  half-angle above the horizontal: the vehicle's height above the gate must be
+  at least tan 10° times its horizontal distance from it, less 0.05 m. A start
+  below the cone is nacked `TARGET_UNREACHABLE` with the glide-slope bit
+  (0x04); fsw's planner refuses the same start, so the ack and the plan agree.
+  From a 20 m hover this limits `LAND_AT` to pads within about 68 m.
+* **The vehicle must be heavy enough to plan with.** The plan must end at the
+  gate with the propellant for the terminal descent and the reserve: final
+  mass at least (dry + reserve) / (1 − 10 s / Isp), 875 kg for the shipped
+  vehicle. A lighter start is nacked with the propellant bit (0x08). Inside
+  the cone, a divert from rest plans at every start down to 950 kg; below
+  that some starts are refused by the plan after the ack (docs/fsw/guidance.md).
+* **The plan stays below the highest point `LAUNCH` may reach**: 50 m base
+  height (53 m CoM), or the start or gate height if higher. A target that
+  cannot be reached under it is refused with the ceiling bit (0x40).
 * **DIVERT holds the hover until the first full plan is ready.** The vehicle
   holds its position where `LAND_AT` was accepted; `guidance_status` is
-  `NONE` and no `GuidancePlan` is sent meanwhile. fsw's planning latency is
-  fixed (0.36 s with the shipped settings).
+  `NONE` and no `GuidancePlan` is sent meanwhile; `time_to_go_s` counts down
+  to the plan's start. fsw's planning latency is fixed (0.53 s with the
+  shipped settings).
 * **An infeasible plan leaves DIVERT for DESCENT** with a `DIVERT_ABANDONED`
   event whose `value` gives the reason (section 7.1); `guidance_status` shows
   `INFEASIBLE` or `FAILED` in that cycle. The vehicle then lands vertically
@@ -569,7 +590,7 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `ASCENT`, `HOVER` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event) |
 | `ASCENT`, `HOVER` | `DIVERT` | `LAND_AT` accepted (section 8.1) |
 | `DIVERT` | `TERMINAL_DESCENT` | the vehicle reaches the terminal gate above the target pad (gate thresholds belong to fsw) |
-| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event); the first full plan infeasible or failed, the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is |
+| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is |
 | `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
 | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort: `IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`, `NAV_INVALID` |
 | `LANDED` | `IDLE` | settled for fsw's `landed_settle_s` |
@@ -578,7 +599,8 @@ Events that cause **no** transition, so that every case is decided:
 
 * `PROPELLANT_LOW` in `DESCENT`, `TERMINAL_DESCENT` or `ABORT`: the vehicle is
   already landing; the fault is raised and nothing else changes.
-  `TERMINAL_DESCENT` keeps descending onto the target pad.
+  `TERMINAL_DESCENT` keeps descending onto the target pad (fsw evaluates the
+  stage-1 requirement there, from the current height).
 * `nav_status` `DEGRADED` in `ASCENT`, `HOVER`, `DESCENT`, `TERMINAL_DESCENT`
   or `ABORT`: flight continues on the drifting estimate (nav.md section 7.3).
   Only `DIVERT`, which has the furthest to fly on it, gives up the target.

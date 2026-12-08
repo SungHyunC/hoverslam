@@ -107,8 +107,8 @@ void PdgPlanner::start_request(const PdgInput& input, double t0_s, bool tf_ok) n
     return;
   }
   const double alpha = 1.0 / (limits_.isp_s * limits_.g0_mps2);
-  hi_cap_ = std::min(settings_.tf_max_s,
-                     0.98 * (input.mass_kg - 1.0) / (alpha * limits_.thrust_max_n));
+  hi_cap_ =
+      std::min(settings_.tf_max_s, 0.98 * (input.mass_kg - 1.0) / (alpha * limits_.thrust_max_n));
   // A first plan (cone from the first node) must start inside the cone: climbing into it
   // takes a long, high and expensive trajectory, so it is refused as a matter of policy.
   if (input.glide_slope_from_s <= 0.0 &&
@@ -139,9 +139,8 @@ void PdgPlanner::request(const PdgInput& input, double t0_s, double fixed_tf_s) 
 
 void PdgPlanner::request_window(const PdgInput& input, double t0_s, double tf_lo_s, double tf_hi_s,
                                 int evaluations, double anchor_tf_s) noexcept {
-  const bool tf_ok =
-      std::isfinite(tf_lo_s) && std::isfinite(tf_hi_s) && tf_lo_s > 0.0 && tf_hi_s >= tf_lo_s &&
-      std::isfinite(anchor_tf_s) && anchor_tf_s >= 0.0;
+  const bool tf_ok = std::isfinite(tf_lo_s) && std::isfinite(tf_hi_s) && tf_lo_s > 0.0 &&
+                     tf_hi_s >= tf_lo_s && std::isfinite(anchor_tf_s) && anchor_tf_s >= 0.0;
   start_request(input, t0_s, tf_ok);
   const int total = std::clamp(evaluations, 1, settings_.golden_evaluations);
   const bool anchored = anchor_tf_s > 0.0 && total >= 2;
@@ -339,8 +338,8 @@ bool PdgPlanner::next_probe() noexcept {
   }
   const int count = std::min(probes_, static_cast<int>(kProbeOffsetsS.size()));
   while (probe_index_ < count) {
-    const double tf = search_min_tf_ +
-                      element(kProbeOffsetsS, static_cast<std::size_t>(probe_index_++));
+    const double tf =
+        search_min_tf_ + element(kProbeOffsetsS, static_cast<std::size_t>(probe_index_++));
     if (tf <= hi_cap_) {
       stage_ = Stage::kProbe;
       tf_eval_ = tf;

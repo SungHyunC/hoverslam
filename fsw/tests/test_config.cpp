@@ -303,13 +303,12 @@ TEST(FswConfig, DivertCrossChecks) {
   };
   // Tilt order: plan < tracker < ATTITUDE_LIMIT (faults.max_tilt_rad 0.35); planner work per
   // cycle within half the cycle budget at kPlannerUnitBoundUs (12 units).
-  for (const Bad& b : {Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.36",
-                           "ATTITUDE_LIMIT"},
-                       Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.17",
-                           "plan_max_tilt_rad"},
-                       Bad{"first_plan_units_per_cycle = 12", "first_plan_units_per_cycle = 13",
-                           "units_per_cycle"},
-                       Bad{"units_per_cycle = 4 ", "units_per_cycle = 40 ", "units_per_cycle"}}) {
+  for (const Bad& b :
+       {Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.36", "ATTITUDE_LIMIT"},
+        Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.17", "plan_max_tilt_rad"},
+        Bad{"first_plan_units_per_cycle = 12", "first_plan_units_per_cycle = 13",
+            "units_per_cycle"},
+        Bad{"units_per_cycle = 4 ", "units_per_cycle = 40 ", "units_per_cycle"}}) {
     FswConfig c;
     const std::string text = std::regex_replace(base, std::regex(b.from), b.to);
     ASSERT_NE(text, base) << b.from;

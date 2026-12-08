@@ -7,15 +7,16 @@
 // builds. GuidanceSearchSurvey.* (disabled) runs the larger grids behind the numbers in the
 // docs: run it with --gtest_also_run_disabled_tests.
 
-#include <gtest/gtest.h>
-
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <vector>
 
+#include <gtest/gtest.h>
+
 #include "hoverslam/config.hpp"
 #include "hoverslam/flight_computer.hpp"
+#include "hoverslam/guidance/divert.hpp"
 #include "hoverslam/guidance/land_at.hpp"
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
@@ -95,16 +96,15 @@ struct Case {
 };
 
 struct Tally {
-  int cases = 0;       ///< Starts inside the cone.
-  int scan_valid = 0;  ///< Of which the scan found a valid plan for.
-  int refused = 0;     ///< Of those, the planner refused.
+  int cases = 0;                  ///< Starts inside the cone.
+  int scan_valid = 0;             ///< Of which the scan found a valid plan for.
+  int refused = 0;                ///< Of those, the planner refused.
   double worst_excess_pct = 0.0;  ///< Planner propellant above the scan's best, %.
 };
 
 Tally compare(const guidance::LandAtConfig& c, const std::vector<Case>& cases, double step,
               bool print) {
-  auto planner =
-      std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
+  auto planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
   Tally t;
   for (const Case& k : cases) {
     const PdgInput in = start_at(c, k.distance, k.base_height, k.v, k.mass);
@@ -121,17 +121,17 @@ Tally compare(const guidance::LandAtConfig& c, const std::vector<Case>& cases, d
       if (!p.feasible) {
         ++t.refused;
       } else {
-        t.worst_excess_pct =
-            std::max(t.worst_excess_pct, 100.0 * (p.trajectory.propellant_kg - s.best_kg) /
-                                             s.best_kg);
+        t.worst_excess_pct = std::max(t.worst_excess_pct,
+                                      100.0 * (p.trajectory.propellant_kg - s.best_kg) / s.best_kg);
       }
     }
     if (print || (s.valid > 0 && !p.feasible)) {
-      std::printf("  d %5.1f h %5.1f v (%5.1f %5.1f %5.1f) m %6.1f: scan %3d valid (first tf "
-                  "%5.2f, %5.1f kg), planner %s reasons 0x%02x tf %5.2f %5.1f kg, %d solves\n",
-                  k.distance, k.base_height, k.v.x, k.v.y, k.v.z, k.mass, s.valid, s.first_tf,
-                  s.best_kg, p.feasible ? "valid " : "REFUSE", p.reasons, p.trajectory.tf_s,
-                  p.trajectory.propellant_kg, p.solves);
+      std::printf(
+          "  d %5.1f h %5.1f v (%5.1f %5.1f %5.1f) m %6.1f: scan %3d valid (first tf "
+          "%5.2f, %5.1f kg), planner %s reasons 0x%02x tf %5.2f %5.1f kg, %d solves\n",
+          k.distance, k.base_height, k.v.x, k.v.y, k.v.z, k.mass, s.valid, s.first_tf, s.best_kg,
+          p.feasible ? "valid " : "REFUSE", p.reasons, p.trajectory.tf_s,
+          p.trajectory.propellant_kg, p.solves);
     }
   }
   return t;
@@ -148,19 +148,20 @@ std::vector<Case> small_grid() {
       }
     }
   }
-  cases.push_back({40.0, 25.0, Vec3{-4.0, -3.0, 0.0}, 1100.0});   // already moving to it
-  cases.push_back({30.0, 20.0, Vec3{2.4, 1.8, -1.0}, 1100.0});    // moving away, sinking
-  cases.push_back({20.0, 15.0, Vec3{0.0, 3.0, 0.5}, 1000.0});     // crossing, climbing
-  cases.push_back({5.0, 10.0, Vec3{-1.0, 0.0, -1.5}, 1000.0});    // near and low
+  cases.push_back({40.0, 25.0, Vec3{-4.0, -3.0, 0.0}, 1100.0});  // already moving to it
+  cases.push_back({30.0, 20.0, Vec3{2.4, 1.8, -1.0}, 1100.0});   // moving away, sinking
+  cases.push_back({20.0, 15.0, Vec3{0.0, 3.0, 0.5}, 1000.0});    // crossing, climbing
+  cases.push_back({5.0, 10.0, Vec3{-1.0, 0.0, -1.5}, 1000.0});   // near and low
   return cases;
 }
 
 TEST(GuidanceSearch, FindsAValidPlanWheneverAScanOfTheTimeOfFlightDoes) {
   const guidance::LandAtConfig c = flight_config();
   const Tally t = compare(c, small_grid(), 0.5, false);
-  std::printf("[search] %d starts inside the cone, %d with a valid plan in the scan, %d refused "
-              "by the planner; worst propellant above the scan's best %.2f %%\n",
-              t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
+  std::printf(
+      "[search] %d starts inside the cone, %d with a valid plan in the scan, %d refused "
+      "by the planner; worst propellant above the scan's best %.2f %%\n",
+      t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
   EXPECT_GE(t.scan_valid, 10);
   EXPECT_EQ(t.refused, 0);
   // A 0.5 s scan is coarse; the search is not worse than it by more than a little.
@@ -169,8 +170,7 @@ TEST(GuidanceSearch, FindsAValidPlanWheneverAScanOfTheTimeOfFlightDoes) {
 
 TEST(GuidanceSearch, AStartBelowTheConeIsRefusedWithoutASolve) {
   const guidance::LandAtConfig c = flight_config();
-  auto planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights,
-                                              c.divert.search);
+  auto planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
   // A 20 m hover 80 m from the pad: 2 m below the 10 deg cone over the gate.
   const PdgInput in = start_at(c, 80.0, 20.0, Vec3{}, 1150.0);
   ASSERT_GT(guidance::glide_slope_deficit_m(c.divert.limits, in.position_m, in.target_position_m),
@@ -195,6 +195,69 @@ TEST(GuidanceSearch, AStartBelowTheConeIsRefusedWithoutASolve) {
   EXPECT_EQ(run(*planner).reasons, guidance::kPdgGlideSlope);
 }
 
+/// Flies a divert open loop (the estimate follows the plan exactly) and, at the first
+/// re-plan, reports the vehicle `drop_m` below the glide-slope cone. Returns the re-plans
+/// accepted and rejected.
+struct ReplanOutcome {
+  int accepted = 0;
+  int rejected = 0;
+  double deficit_m = 0.0;  ///< How far the re-plan start was below the cone.
+};
+
+ReplanOutcome replan_below_the_cone(double recovery_s, double drop_m) {
+  guidance::LandAtConfig c = flight_config();
+  c.divert.replan_glide_recovery_s = recovery_s;
+  auto divert = std::make_unique<guidance::DivertGuidance>(c.divert);
+  const Vec3 gate = gate_of(c);
+  const Vec3 hold = kPad + Vec3{-40.0, -30.0, 23.0};  // the 20 m hover over LP-1
+  divert->begin(hold, 1150.0, gate, Vec3{}, 0.0);
+  ReplanOutcome out;
+  Vec3 pos = hold;
+  Vec3 vel{};
+  double mass = 1150.0;
+  const double g0 = c.divert.limits.g0_mps2;
+  for (double t = 0.0; t < 6.0 && out.accepted + out.rejected == 0; t += 0.01) {
+    Vec3 reported = pos;
+    if (divert->has_plan() && divert->replans() == 0) {
+      // The re-plan starts from this estimate carried along the plan over the look-ahead:
+      // report a height that puts that start drop_m below the cone.
+      const guidance::PdgPlan& plan = divert->active_plan();
+      const double tau = t - plan.t0_s;
+      const Vec3 start =
+          pos + (plan.trajectory.sample(tau + divert->replan_lookahead_s(), g0).position_m -
+                 plan.trajectory.sample(tau, g0).position_m);
+      const double r = std::hypot(start.x - gate.x, start.y - gate.y);
+      reported.z += gate.z + (std::tan(c.divert.limits.glide_slope_rad) * r) - drop_m - start.z;
+      out.deficit_m =
+          guidance::glide_slope_deficit_m(c.divert.limits, start + (reported - pos), gate);
+    }
+    const guidance::DivertStatus st = divert->update(t, reported, vel, mass);
+    if (st.plan_started && divert->replans() > 0) {
+      ++out.accepted;
+    }
+    out.rejected += st.replan_rejected ? 1 : 0;
+    if (divert->has_plan()) {
+      pos = st.reference.position_m;
+      vel = st.reference.velocity_mps;
+      mass = st.reference.mass_kg;
+    }
+  }
+  return out;
+}
+
+TEST(GuidanceDivert, AReplanStartingBelowTheConeRecoversInsideIt) {
+  // 0.3 m below the cone: the re-plan exempts its first second from the cone and is flown.
+  const ReplanOutcome with = replan_below_the_cone(1.0, 0.3);
+  EXPECT_GT(with.deficit_m, 0.05);
+  EXPECT_EQ(with.accepted, 1);
+  EXPECT_EQ(with.rejected, 0);
+  // Without the recovery interval the same re-plan is refused as a below-cone start, and the
+  // active plan is kept.
+  const ReplanOutcome without = replan_below_the_cone(0.0, 0.3);
+  EXPECT_EQ(without.accepted, 0);
+  EXPECT_EQ(without.rejected, 1);
+}
+
 TEST(GuidanceSearch, ThePlanStaysBelowTheLaunchCeiling) {
   guidance::LandAtConfig c = flight_config();
   EXPECT_NEAR(c.divert.limits.max_position_z_m, 53.0, 1e-9);  // 50 m base + 3 m CoM
@@ -209,8 +272,8 @@ TEST(GuidanceSearch, ThePlanStaysBelowTheLaunchCeiling) {
   };
   PdgInput in = start_at(c, 60.0, 20.0, Vec3{}, 1150.0);
   in.glide_slope_from_s = 1.0;
-  auto free_planner = std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights,
-                                                   c.divert.search);
+  auto free_planner =
+      std::make_unique<PdgPlanner>(c.divert.limits, c.divert.weights, c.divert.search);
   free_planner->request(in, 0.0);
   const PdgPlan& free_plan = run(*free_planner);
   ASSERT_TRUE(free_plan.feasible) << static_cast<int>(free_plan.reasons);
@@ -243,9 +306,10 @@ TEST(GuidanceSearchSurvey, DISABLED_RestStartsAgainstAScan) {
     const guidance::LandAtConfig c = flight_config(tmin);
     for (const double mass : {1180.0, 1050.0, 950.0, 920.0, 900.0}) {
       const Tally t = compare(c, rest_grid(mass), 0.2, false);
-      std::printf("[survey] throttle_min %.2f mass %6.1f: %3d inside the cone, %3d with a "
-                  "valid plan in the scan, %d refused by the planner, worst excess %.2f %%\n",
-                  tmin, mass, t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
+      std::printf(
+          "[survey] throttle_min %.2f mass %6.1f: %3d inside the cone, %3d with a "
+          "valid plan in the scan, %d refused by the planner, worst excess %.2f %%\n",
+          tmin, mass, t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
     }
   }
 }
@@ -264,9 +328,10 @@ TEST(GuidanceSearchSurvey, DISABLED_MovingStartsAgainstAScan) {
     }
   }
   const Tally t = compare(c, cases, 0.2, false);
-  std::printf("[survey] moving: %d inside the cone, %d with a valid plan in the scan, %d "
-              "refused by the planner, worst excess %.2f %%\n",
-              t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
+  std::printf(
+      "[survey] moving: %d inside the cone, %d with a valid plan in the scan, %d "
+      "refused by the planner, worst excess %.2f %%\n",
+      t.cases, t.scan_valid, t.refused, t.worst_excess_pct);
 }
 
 }  // namespace

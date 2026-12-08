@@ -32,8 +32,19 @@ subject to  r̈ = T/m + g
             r_z − t_z ≥ tan γ ||r_xy − t_xy||         glide slope over the target
             ||d/dt (T/m)_xy|| ≤ j_max                 thrust-direction rate
             T_xy = 0 on the last interval             upright at the target
-            m(tf) ≥ m_dry + m_reserve
+            r_z ≤ z_max                               ceiling (LAUNCH's highest target)
+            m(tf) ≥ m_min
 ```
+
+m_min is not only dry + reserve: the plan ends at the gate, and the terminal descent from the
+gate still has to be paid for. Fsw sets m_min to the stage-1 PROPELLANT_LOW requirement
+evaluated at the gate, m_min = (m_dry + m_reserve) / (1 − t_term / Isp) with
+t_term = gate height / descent speed + 6 s = 8/2 + 6 = 10 s, which is 840 / 0.96 = **875 kg**
+for this vehicle (hover flow m / Isp at the final mass). The ceiling z_max is the highest
+point LAUNCH may reach, 50 m plus the CoM height (53 m CoM), or the start or target height
+if either is higher; without it the fuel-optimal path from a low hover lofts well above the
+pad (`GuidanceSearch.ThePlanStaysBelowTheLaunchCeiling`: a 34.8 m apex free, 24.0 m under a
+24 m ceiling).
 
 The thrust bounds come from `config/vehicle.toml` (`max_thrust_n` times `throttle_min`
 and `throttle_max`); fsw flies with a narrower band so that the tracker keeps throttle
@@ -74,27 +85,30 @@ velocity and log-mass at every node are affine in the controls, so the only vari
 | u_k (3 each), intervals 0..N−2 | 57 |
 | σ_k, intervals 0..N−1 (the last interval is vertical: u = (0, 0, σ)) | 20 |
 | e_r, e_v: terminal position and velocity miss (L1, componentwise) | 6 |
-| s_g: glide-slope violation, s_m: final-mass shortfall | 2 |
-| **n** | **85** |
+| s_g: glide-slope violation, s_c: ceiling violation, s_m: final-mass shortfall | 3 |
+| **n** | **86** |
 
 | Constraint rows | Rows | Cones |
 |---|---|---|
 | Terminal miss ±(r_N − t) ≤ e_r, ±(v_N − t_v) ≤ e_v | 12 | |
-| s_g ≥ 0, s_m ≥ 0, z_N + s_m ≥ ln m_min | 3 | |
+| s_g ≥ 0, s_c ≥ 0, s_m ≥ 0, z_N + s_m ≥ ln m_min | 4 | |
+| Ceiling r_z,k − s_c ≤ z_max at nodes 1..N | 20 | |
 | Upper thrust bound (linear), per interval | 20 | |
 | Tilt cos θ σ_k ≤ u_z,k, intervals 0..N−2 | 19 | |
 | ‖u_k‖ ≤ σ_k | 76 | 19 of dim 4 |
 | Lower thrust bound (rotated cone) | 60 | 20 of dim 3 |
-| Glide slope at nodes 1..N−1 (with s_g) | 57 | 19 of dim 3 |
+| Glide slope at nodes 1..N−1 (with s_g; a node before `glide_slope_from_s` gets a trivially met cone) | 57 | 19 of dim 3 |
 | Rate limit ‖u_xy,k − u_xy,k−1‖ ≤ j dt, from the current thrust into interval 0 and down to the vertical last interval | 60 | 20 of dim 3 |
-| **m** | **307** (54 linear) | **78** |
+| **m** | **328** (75 linear) | **78** |
 
 The objective is dt Σ σ_k plus the slack penalties (50 per metre, 50 per m/s, 50 per
-metre of glide slope, 10⁴ per unit of log mass). With the slacks the problem is always
-strictly feasible, which the interior-point method relies on; the penalties exceed the
-multipliers of the hard constraints, so a feasible problem has zero slack at the optimum
-(exact penalty). A solution with non-zero slack is how infeasibility is detected and
-classified:
+metre of glide slope or ceiling, 10⁴ per unit of log mass). With the slacks the problem is
+always strictly feasible, which the interior-point method relies on. The penalties are
+meant to exceed the multipliers of the hard constraints, but that is not guaranteed for
+every problem, so the slacks are not exactly zero at a feasible optimum: across the
+reference cases and the closed-loop flights the terminal-position slack of feasible plans
+is 1e-5 to 2.7e-2 m, inside the 0.05 m tolerance below. A slack above its tolerance is how
+infeasibility is detected and classified:
 
 | Reason bit | Meaning | Detected by |
 |---|---|---|
@@ -104,6 +118,7 @@ classified:
 | `kPdgInvalidInput` | non-finite or out-of-range input or limits | before solving |
 | `kPdgSolverFailure` | no solve of the search converged | solver status |
 | `kPdgConstraintCheck` | the propagated trajectory breaks a true constraint | `check_pdg_trajectory` |
+| `kPdgCeiling` | the path cannot stay below the ceiling | s_c > 0.05 m |
 
 Every result, feasible or not, is finite and bounded: an infeasible plan carries the best
 slack-minimizing trajectory for diagnosis, never NaN (`GuidancePdg.InfeasibleTargets…`,
@@ -135,21 +150,49 @@ data. Tests: `GuidanceSocp.*` (LP, SOCP, mixed, invalid input, iteration limit).
 
 ## Time of flight and the work bound
 
-For a fixed tf the problem is convex; tf itself is chosen by a golden-section search over
-the propellant (penalized cost) of the solves. The bracket comes from an analytic estimate:
-per channel (along-track, cross-track, vertical) the minimum time of a double integrator
-with the available acceleration, t_est the largest. The search runs over
-[0.7 t_est, 1.5 t_est + 2 s], clamped to [2, 60] s, with 10 evaluations. The reference tool
-scans every case on a 0.1 s grid and finds one local minimum in each, so golden section
-applies.
+For a fixed tf the problem is convex; tf itself is chosen by a golden-section search. The
+bracket comes from an analytic estimate: per channel (along-track, cross-track, vertical) the
+minimum time of a double integrator with the available acceleration, t_est the largest. The
+search runs over [0.7 t_est, 1.5 t_est + 2 s], clamped to [2, 60] s and to the longest
+flight the propellant allows, with 10 evaluations. The reference tool scans every case on a
+0.1 s grid and finds one local minimum in each, so golden section applies.
 
-A solve whose propagated thrust leaves the true bounds by more than 2 N
-(1e-4 of T_max) is a lossy relaxation and is discarded (cost +∞).
+Each converged solve is classified: **valid** when the relaxation is lossless (propagated
+thrust within 2 N, 1e-4 of T_max, of the true bounds), every slack is within its tolerance
+and the true-constraint check passes; otherwise it carries the reason bits above.
 
-Work bound: 10 evaluations × (1 + 40) units = **410 units per plan**. The random set
-(300 problems) needs at most 249, the reference cases at most 301.
+* The golden search follows the **penalised cost of every converged solve**, valid or not,
+  so the slack penalties steer it out of an infeasible region instead of treating it as a
+  wall of +∞.
+* Only a valid solve can become the plan: the cheapest valid one of the search wins.
+* Next to the short end of the feasible tf range the relaxation is lossy over a band of tf,
+  and the search can end with no valid solve although a longer flight has one. The planner
+  then **probes upward** from the least-cost solve, at +0.25, +0.5, +1, +2 and +4 s (within
+  the bracket's cap), and takes the first valid probe.
+* With no valid solve at all, the plan is infeasible with the reasons of the least-cost
+  solve.
+
+`GuidanceSearch.FindsAValidPlanWheneverAScanOfTheTimeOfFlightDoes` checks this against a
+brute-force scan: for each start (rest and moving, inside the cone, near the short end of the
+range included) it scans tf on a 0.5 s grid with the same classification; whenever the scan
+finds a valid tf, the planner must return a valid plan, and its propellant may exceed the
+scan's best by at most 2 %. In the committed set the scan finds a valid plan for 10 of 10
+starts and the planner for all 10 (worst excess 0.55 %). The disabled survey
+`GuidanceSearchSurvey.DISABLED_MovingStartsAgainstAScan` (0.2 s scan) runs 90 moving starts (two
+masses, 10–50 m out, 10–35 m high, five velocities): 70 are inside the cone, the scan finds
+a valid plan for all 70, the planner for 68, worst excess 13.3 %. The two it misses sink at
+3 m/s 10 m above the gate and 10 m out; the scan's only valid flights there are 14–21 s
+long, beyond what the search and its probes reach.
+
+Work bound: (10 evaluations + 5 probes) × (1 + 40) units = **615 units per plan**. The
+random set (300 problems) needs at most 249 without probes, the reference cases at most 301.
 
 ### Time budget
+
+The numbers in this section are **measurements on one development host** (WSL2 on a
+16-core x86-64 desktop, g++ 13.3, RelWithDebInfo), not bounds; on the flight processor the
+unit time has to be measured again. What is bounded is the work: units per cycle and units
+per plan.
 
 The fsw cycle is 10 ms; a stage-1 cycle takes about 30 µs. The planner runs inside the
 cycle with a fixed number of units per cycle, so it never adds more than that many units'
@@ -160,7 +203,7 @@ times every unit of 116 complete plans (the 16 reference cases and 100 random on
 unit sequence is deterministic, so it runs three times and keeps each unit's fastest time,
 which removes preemption by the host OS; the raw maximum is printed too.
 
-| WSL2, g++ 13.3, RelWithDebInfo | Mean | p99 | Max |
+| Measured on the development host | Mean | p99 | Max |
 |---|---|---|---|
 | One unit (a problem build or one interior-point iteration) | 155 µs | 174 µs | 205 µs |
 | Added to a cycle while a plan is in progress (4 units) | 613 µs | 653 µs | 685 µs |
@@ -168,23 +211,28 @@ which removes preemption by the host OS; the raw maximum is printed too.
 
 The raw unit maximum, with preemption, was 2.3 ms in this run and up to 4.7 ms in others;
 that is the host, not the code (the same unit's fastest of three runs is never above
-0.25 ms). The test asserts the per-cycle maximum stays under 5 ms in release builds.
+0.25 ms). The test asserts the per-cycle maximum stays under 5 ms in release builds; it is
+a regression check on this host, not a bound.
 
 Planning latency follows from the work bound, not from how fast a given solve converges:
-the first plan starts ⌈410/12⌉ + 1 = 36 cycles (**0.36 s**) after the divert begins (with
-4 units per cycle it was 104 cycles, 1.04 s), and a re-plan (4 solves, 164 units) starts
-42 cycles (0.42 s) after it is requested. The latency is fixed, so the plan start time is
-known in advance and the state at that time can be predicted.
+the first plan starts ⌈615/12⌉ + 1 = 53 cycles (**0.53 s**) after the divert begins, and a
+re-plan (4 solves, no probes, 164 units) starts 42 cycles (0.42 s) after it is requested.
+The latency is fixed, so the plan start time is known in advance and the state at that time
+can be predicted.
 
-12 units at the worst measured unit time (0.29 ms in the latest run of the timing test:
-mean 178 µs, p99 253 µs) add at most 3.5 ms to a cycle, for 0.36 s. That leaves more than
-6 ms of the 10 ms cycle for the rest of the GNC step, the stage-2 navigation filter
-included. Measured in the SIL flights (below; whole fsw cycle, SensorFrame in to
-ActuatorCommand out): p99 ≤ 0.8–1.1 ms, maximum 3.0–3.8 ms per run with one 9.2 ms host
-outlier in ten runs, no overrun. The 4-unit re-plan cycles stay under 1.1 ms.
+**Room for the navigation filter.** The config check (`check_fsw_against_vehicle`) requires
+`first_plan_units_per_cycle` × 400 µs ≤ half the cycle budget, so at most 12 units at a
+stated unit time of 400 µs (above the worst fastest-of-three unit measured here, 0.29 ms):
+the planner takes at most 4.8 ms of the 10 ms cycle, and the other half is left for the
+stage-1 step (about 30 µs) and the stage-2 navigation filter. On a processor with a slower
+unit, the unit count per cycle has to come down and the first-plan latency goes up with it.
+Measured in the SIL flights (below; whole fsw cycle, SensorFrame in to ActuatorCommand out),
+the slowest cycle of each run is reported with its MET, mode and planner units in the exit
+summary (`CycleStats`), so a slow cycle can be told apart: a first-plan cycle (DIVERT,
+12 units) or a host stall (any mode, few units).
 
-The budget is met with a large margin, so the E-guidance fallback the design allowed for
-was not needed and was not built.
+On this host the budget is met with a large margin, so the E-guidance fallback the design
+allowed for was not needed and was not built.
 If a slower processor needed one, the place for it is `DivertGuidance`: fly a closed-form
 law while the first plan is computed.
 
@@ -193,10 +241,11 @@ law while the first plan is computed.
 `DivertGuidance` runs a divert:
 
 1. **Hold.** On `begin()` the vehicle holds its current point while the first plan is
-   computed (0.36 s), and that plan starts from the hold point at rest, at the fixed latency,
-   with the mass reduced by the hover propellant over the latency. The hover is held until
-   the plan is ready: in the closed-loop flights the vehicle moves less than 0.03 m
-   meanwhile (`LandAt.*`, "hold drift").
+   computed (0.53 s), and that plan starts from the hold point at rest, at the fixed latency,
+   with the mass reduced by the hover propellant over the latency and with the hover's
+   horizontal thrust as the rate limit's starting point (the thrust that holds the point
+   against the wind). The hover is held until the plan is ready: in the closed-loop flights
+   the vehicle moves less than 0.03 m meanwhile (`LandAt.*`, "hold drift").
 2. **Track.** The reference is the active plan sampled at the current time. Its horizontal
    thrust feedforward is sampled **0.7 s ahead** (`thrust_lead_s`): the attitude loop needs
    about that long to turn the vehicle, and without the lead the vehicle lagged the plan by
@@ -205,10 +254,29 @@ law while the first plan is computed.
 3. **Re-plan.** Every 2 s, while more than 3 s are left, a re-plan starts from the state
    predicted at its start time (today's estimate carried along the active plan over the
    latency) with the active plan's thrust as the rate limit's starting point. It searches tf
-   in [T, T + 2 s], T the active plan's time left, with 4 solves: a vehicle that lags its plan
-   cannot always arrive on the original schedule, and a fixed-tf re-plan was rejected as
-   unreachable in most flights. An infeasible re-plan is reported and the active plan is
-   kept.
+   in [T, T + 2 s], T the active plan's time left, with 4 solves, and keeps the best valid
+   one: a vehicle that lags its plan cannot always arrive on the original schedule, and a
+   fixed-tf re-plan was rejected as unreachable in most flights. An infeasible re-plan is
+   reported and the active plan is kept. The predicted gate arrival therefore only moves
+   later: over the closed-loop flights below it moves **+1.17 s over 4 re-plans** (`LandAt.*`,
+   "gate arrival moved").
+
+   *Evaluating tf = T itself* (`replan_solve_at_time_left`: the first solve at T, the
+   search over the rest) and a window reaching below T ([T − 0.5, T + 1.5 s],
+   `replan_tf_back_s`) were both flown and both are worse, so neither is the default. Solving
+   at T: propellant LAND_AT to touchdown 92.8–99.6 kg against 89.6–94.1 kg, the divert 1 s
+   longer, the arrival at the gate at 0.53 m/s against 0.09 m/s; an earlier tf asks a lagging
+   vehicle to catch up harder, and the tracker cannot. The window below T was worse again
+   (1.39 m gate miss).
+
+   *Below the cone.* A re-plan can start slightly below the glide-slope cone: the vehicle
+   lags its plan, or wind pushes it down. Refusing that re-plan would keep a plan the vehicle
+   is already off, so a re-plan whose start is below the cone (by more than the 0.05 m
+   tolerance) exempts the nodes of its first **1 s** (`replan_glide_recovery_s`) from the cone
+   and must be back inside it after that
+   (`GuidanceDivert.AReplanStartingBelowTheConeRecoversInsideIt`). Re-plans that start inside
+   the cone keep the cone from the first node: applying the exemption to every re-plan
+   degraded tracking (0.82 m gate miss, 0.18 m/s arrival).
 4. **Arrive.** Past the end of the plan, the reference is the plan's terminal point.
 
 ## Tracker
@@ -234,18 +302,35 @@ loop's bandwidth.
 
 | Setting | Key | Value | Why |
 |---|---|---|---|
-| Plan thrust band | `plan_throttle_min`, `plan_throttle_max` | 0.45 – 0.85 of max thrust | throttle margin for the tracker (engine range 0.40 – 1.00) |
+| Plan thrust band | `plan_throttle_min`, `plan_throttle_max` | 0.42 – 0.85 of max thrust | throttle margin for the tracker: 0.02 (400 N, 0.4 m/s² at 1000 kg) below the plan and 0.15 above it, inside the engine's 0.40 – 1.00 |
 | Plan tilt | `plan_max_tilt_rad` | 10° | the tracker may tilt to 16°; at 12° the margin was too small to correct the lag (below) |
 | Tracker tilt | `tracker_max_tilt_rad` | 16° | below the 20° ATTITUDE_LIMIT fault |
 | Glide slope | `glide_slope_rad` | 10° | |
 | Thrust-direction rate | `max_lateral_jerk_mps3` | 2 m/s³ | the attitude loop's turn rate (below) |
 | Horizontal thrust lead | `thrust_lead_s` | 0.7 s | the attitude loop's lag (below) |
 | Planner work | `units_per_cycle` | 4 units per cycle | re-plans; 0.7 ms mean added per cycle |
-| First-plan work | `first_plan_units_per_cycle` | 12 units per cycle | 0.36 s latency; at most 3.5 ms added per cycle while the hover is held |
+| First-plan work | `first_plan_units_per_cycle` | 12 units per cycle | 0.53 s latency; at most 12 × 400 µs = 4.8 ms per cycle at the stated unit time, half the cycle |
 | Re-plan period | `replan_period_s` | 2 s | |
 | Gate | `gate_height_m`, `gate_radius_m`, `gate_speed_mps` | 8 m above the pad; within 1 m and 0.5 m/s | DIVERT → TERMINAL_DESCENT |
 | Gate timeout | `gate_timeout_s` | 10 s after the plan ends | else DIVERT_ABANDONED (4) |
 | Launch-pad margin | `launch_pad_margin_m` | 1 m beyond the landing zone | LAUNCH position check (ICD §8.1) |
+| Re-plan window | `replan_tf_back_s`, `replan_tf_window_s` | [T − 0, T + 2 s] | re-plans arrive no earlier than the active plan (Divert manager, above) |
+| Re-plan first solve at T | `replan_solve_at_time_left` | false | flown and rejected (above) |
+| Re-plan cone recovery | `replan_glide_recovery_s` | 1 s | only for a re-plan starting below the cone |
+
+The configuration is checked against the vehicle at startup and refused otherwise
+(`check_fsw_against_vehicle`, `FswConfig.DivertCrossChecks`, `FswConfig.ThePlanThrustBandMustFitTheEngine`):
+the plan's throttle band inside the engine's, `plan_max_tilt_rad` < `tracker_max_tilt_rad` <
+the 0.35 rad (20°) ATTITUDE_LIMIT fault, and `first_plan_units_per_cycle` and
+`units_per_cycle` × 400 µs within half the cycle budget.
+
+**Why 0.42.** The lowest plan thrust sets how light a vehicle can still descend: a plan
+can only accelerate downward while T_min cos θ < m g. At 0.45 (9000 N) that stops at
+903 kg, close to the 875 kg final-mass floor, so a divert from a light vehicle had almost
+no descent authority and rest starts at 950 kg were refused. At 0.42 (8400 N) the limit is
+843 kg, below the floor. The tracker keeps 0.02 of throttle below the plan; the tracking
+ablations (`GuidanceTracking.*`) and every closed-loop flight below pass with it, and no
+flight saturated the throttle at the bottom.
 
 ## Tracking: why each workaround is there
 
@@ -257,17 +342,17 @@ shipped configuration (`fsw/tests/test_guidance_tracking.cpp`):
 
 | Configuration | Max tracking error | Arrival speed at the gate | Hold error after arrival | Max tilt |
 |---|---|---|---|---|
-| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.23 / 1.16 m | 0.09 / 0.09 m/s | 0.75 / 0.83 m | 14.5° / 13.6° |
-| No rate limit | 3.08 / 2.95 m | 0.54 / 0.49 m/s | 1.17 / 1.36 m | 15.9° / 15.9° |
-| No thrust lead | 1.30 / 1.30 m | 0.47 / 0.48 m/s | 1.41 / 1.52 m | 15.0° / 14.9° |
-| Plan tilt 12° | 1.59 / 1.54 m | 0.30 / 0.26 m/s | 0.85 / 1.03 m | 15.2° / 14.7° |
-| Plan tilt 16° (no margin) | 2.64 / 2.57 m | 0.52 / 0.52 m/s | 1.26 / 1.07 m | 17.8° / 17.2° |
+| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.25 / 1.15 m | 0.11 / 0.07 m/s | 0.72 / 0.80 m | 14.5° / 13.6° |
+| No rate limit | 3.13 / 2.97 m | 0.53 / 0.49 m/s | 1.05 / 1.36 m | 15.9° / 15.9° |
+| No thrust lead | 1.32 / 1.30 m | 0.49 / 0.49 m/s | 1.43 / 1.56 m | 15.1° / 14.9° |
+| Plan tilt 12° | 1.61 / 1.53 m | 0.27 / 0.27 m/s | 0.84 / 0.84 m | 15.3° / 14.7° |
+| Plan tilt 16° (no margin) | 2.66 / 2.55 m | 0.50 / 0.52 m/s | 1.31 / 1.10 m | 17.7° / 17.3° |
 
 * **Thrust-direction rate limit, 2 m/s³** (`WithoutTheJerkLimitThePlanCannotBeFollowed`):
   without it the optimum swings the thrust faster than the vehicle can turn; the tracking
   error more than doubles and the vehicle reaches the gate at the gate's capture speed.
 * **0.7 s horizontal thrust lead** (`WithoutTheThrustLeadTheVehicleOvershootsTheGate`):
-  without it the braking tilt comes late; the arrival speed is five times higher and the
+  without it the braking tilt comes late; the arrival speed is four to seven times higher and the
   vehicle overshoots the gate by twice as much.
 * **10° plan tilt under a 16° tracker tilt** (`ThePlanNeedsTiltMarginBelowTheTracker`): with
   less margin the tracker has no tilt left to correct the lag; at 16° the vehicle tilts past
@@ -280,38 +365,69 @@ TERMINAL_DESCENT. Mode rules and telemetry are in docs/icd.md §7–§9 and docs
 
 ### Accepting LAND_AT
 
-The command is acked or nacked in the cycle it arrives, but the first plan takes 0.36 s, so
-the acceptance check (`check_target`) uses **necessary conditions only**: bounds that every
-feasible trajectory satisfies, so it never refuses a target the full plan could reach.
-A target it passes may still be infeasible; DIVERT then ends in DIVERT_ABANDONED (below).
-With the plan's limits (thrust T_min…T_max, tilt θ, final mass m_min = dry + reserve) and
-the current CoM state r0, v0, m0, target r_g = pad + (0, 0, gate height + CoM height), v_g = 0:
+The command is acked or nacked in the cycle it arrives, but the first plan takes 0.53 s, so
+the acceptance check (`check_target`) uses **necessary conditions only** (bounds that every
+feasible trajectory satisfies, so it never refuses a target the full plan could reach), plus
+one policy rule that the planner applies identically. A target it passes may still be
+infeasible; DIVERT then ends in DIVERT_ABANDONED (below). With the plan's limits (thrust
+T_min…T_max, tilt θ, final mass m_min = 875 kg, above) and the current CoM state r0, v0, m0,
+target r_g = pad + (0, 0, gate height + CoM height), v_g = 0:
 
 1. **Input.** Finite, in range (the planner's own input check): else `kPdgInvalidInput`.
    m0 ≤ m_min: `kPdgPropellant`.
-2. **Time of flight.** Horizontally the thrust acceleration is at most
+2. **Glide slope (policy).** A first plan must start inside the glide-slope cone over the gate:
+   r0,z − r_g,z ≥ tan γ ‖r0,xy − r_g,xy‖ − 0.05 m. A start below it is refused with
+   `kPdgGlideSlope`, here and by the planner (which refuses it without a solve,
+   `GuidanceSearch.AStartBelowTheConeIsRefusedWithoutASolve`). Before, the start node was
+   exempt from the cone and such a start was found infeasible only after the hold, or not
+   at all; refusing it at the ack is consistent and tells the operator why (`LandAt.AStartBelowTheGlideConeIsRefusedAtTheAck`). The rule is
+   for the first plan only; re-plans below the cone recover (Divert manager).
+3. **Time of flight.** Horizontally the thrust acceleration is at most
    A_h = T_max sin θ / m_min, so covering the horizontal distance D with the current
    horizontal speed v_h (counted as if it pointed at the target) takes at least
    t_h = (√(v_h² + 2 A_h D) − v_h) / A_h. Vertically the same with
    A_up = T_max / m_min − g upward and A_dn = g − T_min cos θ / m0 downward (no bound when
    it is not positive). t_min = max(t_h, t_v) above the search's longest time of flight
    (60 s): `kPdgUnreachable`.
-3. **Propellant.** Over any tf ≥ t_min, ∫‖u‖ dt ≥ ∫u_z dt = (v_g,z − v0,z) + g tf, and
+4. **Thrust floor.** If T_min cos θ ≥ m0 g, no thrust the plan may use accelerates the
+   vehicle downward, and the mass only falls; it can then descend only as far as its sink
+   rate carries it under a braking T_min cos θ / m0 − g. A target lower than that:
+   `kPdgUnreachable`. With 0.42 this only bites below 843 kg, under the floor.
+5. **Propellant.** Over any tf ≥ t_min, ∫‖u‖ dt ≥ ∫u_z dt = (v_g,z − v0,z) + g tf, and
    ‖u‖ ≥ T_min / m0 since m ≤ m0. With L the larger of the two at t_min, the final mass
    is at most m0 exp(−L / (Isp g0)); below m_min: `kPdgPropellant`.
 
 Every bound only gets looser from the current state to the state the plan actually starts
 from (at rest after the hold, lighter by the hover propellant), so the check stays
-necessary for that plan too. The glide slope is not checked: the start point is exempt from
-the cone, and a sound bound for it would need the whole trajectory. That is the case the
-fast check passes and the plan refuses: a pad 100 m away from a 20 m hover is below the
-gate's 10° cone (`LandAt.PlanInfeasibleAfterTheFastCheckAbandonsAndDescendsWhereItIs`).
+necessary for that plan too. A target that passes and that the plan then refuses ends in
+DIVERT_ABANDONED (1): `LandAt.PlanInfeasibleAfterTheFastCheckAbandonsAndDescendsWhereItIs`
+flies one with 160 kg of propellant, enough for the bound in 5 and not for the plan.
 The nack's `value` carries the reason bits.
+
+**Lowest mass at which a divert can start.** `GuidanceSearchSurvey.DISABLED_RestStartsAgainstAScan`
+plans from rest at 99 points (2–45 m above the pad, 0–70 m from it; 64 are inside the cone)
+at five masses, and scans tf on a 0.2 s grid as the reference:
+
+| Start mass | Plan throttle min 0.45: valid in the scan / planned | 0.42 (shipped): valid in the scan / planned | Worst excess over the scan (0.42) |
+|---|---|---|---|
+| 1180 kg | 64 / 64 | 64 / 64 | 0.8 % |
+| 1050 kg | 64 / 64 | 64 / 64 | 1.3 % |
+| 950 kg | 28 / 26 | **64 / 64** | 5.8 % |
+| 920 kg | 0 / 0 | 53 / 50 | 8.2 % |
+| 900 kg | 0 / 0 | 7 / 7 | 4.0 % |
+
+With 0.42 a divert from rest can start anywhere inside the cone down to **950 kg** (150 kg of
+propellant, 110 kg above the reserve); between 950 and 920 kg most starts still plan; below
+about 900 kg few do; at or below the 875 kg floor `check_target` refuses with
+`kPdgPropellant`. A full vehicle (1200 kg) is about 1135 kg at LAND_AT after the climb to 20 m. The
+three starts the planner misses at 920 kg (45 m high, 0–10 m out) have valid flights only in
+a 0.2–0.4 s band around 12.2 s, between two of the upward probes; the planner then reports
+`kPdgConstraintCheck` and DIVERT ends in DIVERT_ABANDONED, never in an unsafe plan.
 
 ### DIVERT
 
-1. Hold the hover while the first plan is computed (12 units per cycle, 0.36 s); status
-   NONE, no plan id.
+1. Hold the hover while the first plan is computed (12 units per cycle, 0.53 s); status
+   NONE, no plan id. `time_to_go_s` counts down to the plan's start plus its flight.
 2. Fly the plan to the gate, 8 m above the pad at rest, re-planning every 2 s (above). The
    attitude controller's tilt limit is the tracker's 16° in DIVERT and TERMINAL_DESCENT.
 3. Gate captured (plan ended, within 1 m horizontally of the gate, slower than 0.5 m/s):
@@ -321,15 +437,28 @@ The nack's `value` carries the reason bits.
    the flight computer), 4 the gate is not captured within 10 s of the plan's end. A
    rejected re-plan is not an abandon: the active plan is kept. DESCENT starts from the
    measured state, so the vehicle stops and lands where it is.
+5. **PROPELLANT_LOW** ends DIVERT in DESCENT (icd.md §9). In DIVERT it is evaluated against
+   what the divert still needs: reserve + the active plan's propellant left (from its mass
+   profile at the current time) + hover flow × (gate height / descent speed + 4 s). The plan's
+   own floor keeps 6 s of hover flow for the terminal descent, so the check leaves 2 s
+   (about 8 kg) for burning more than the plan between re-plans; past that, the plan can no
+   longer be flown to the gate with the reserve intact. During the hold, before a plan
+   exists, it is the stage-1 requirement from the current height with a 4 s margin.
+   `LandAt.PropellantLowInDivertEndsItInDescent` flies an engine 25 % weak with 300 kg of
+   propellant: the fault monitor raises PROPELLANT_LOW in DIVERT with 69.5 kg left, the
+   flight computer goes to DESCENT, and the vehicle lands 0.5 m from TP-1.
 
 ### TERMINAL_DESCENT
 
 The reference descends vertically over the pad centre with the stage-1 DESCENT profile
 (rate 0.5/s × height, at most 2 m/s, 0.5 m/s for the last metre, 1 m/s² rate limit) from the
 height and sink rate at the gate. The same tracker follows it, so the horizontal error at
-the gate (0.7–0.9 m in the flights below) is nulled on the way down, and its wind
+the gate (0.5–1.0 m in the flights below) is nulled on the way down, and its wind
 integrator, carried over from DIVERT, keeps the vehicle over the pad. Integrators stop
 below 0.2 m base height. Touchdown is assessed as in DESCENT, HARD_IMPACT included.
+PROPELLANT_LOW is still evaluated (stage-1 requirement, 6 s margin) and raised, but it
+changes nothing: the vehicle is already descending onto the pad, and DESCENT from here would
+land it off the pad (`LandAt.PropellantLowInTerminalDescentChangesNothing`).
 
 ### Telemetry
 
@@ -338,7 +467,8 @@ SUBOPTIMAL when accepted near-converged, INFEASIBLE, or FAILED for a solver fail
 invalid input), NONE while the first plan is computed and outside the two modes.
 `guidance_plan_id` increments with every plan adopted. `time_to_go_s` is the plan's time
 left plus the terminal descent from the gate (11.6 s from 8 m), or the profile's time left
-in TERMINAL_DESCENT. The predicted touchdown is the plan's end point over the pad.
+in TERMINAL_DESCENT. During the hold it is the time to the first plan's start (begin +
+latency − now) plus the terminal descent, then, once the plan is computed, also its flight. The predicted touchdown is the plan's end point over the pad.
 `GuidancePlan` carries nodes 0, 2, …, 20 of the plan as base-centre positions and the
 touchdown point on the pad at the end, 12 points; times are from the plan's start.
 
@@ -403,9 +533,9 @@ controller, `DivertGuidance` and `PlanTracker`:
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) |
 |---|---|---|---|---|---|---|---|
-| Noise-free | 11.13 s / 49.9 kg | 54.9 kg | 0.78 m / 0.05 m | 0.08 m/s | 14.5° | 0.78 m | 4 (0) |
-| Sensor noise, 3.6 m/s wind | 11.14 s / 49.9 kg | 55.0 kg | 0.74 m / 0.06 m | 0.09 m/s | 14.5° | 0.75 m | 4 (0) |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.05 s / 49.5 kg | 55.6 kg | 0.73 m / 0.11 m | 0.21 m/s | 13.4° | 0.76 m | 4 (0) |
+| Noise-free | 11.13 s / 49.8 kg | 54.8 kg | 0.78 m / 0.05 m | 0.07 m/s | 14.5° | 0.78 m | 4 (0) |
+| Sensor noise, 3.6 m/s wind | 11.14 s / 49.8 kg | 54.8 kg | 0.71 m / 0.07 m | 0.11 m/s | 14.5° | 0.72 m | 4 (0) |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.05 s / 49.4 kg | 55.5 kg | 0.67 m / 0.07 m | 0.10 m/s | 13.4° | 0.67 m | 4 (0) |
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
@@ -416,25 +546,25 @@ complete flight computer on the test plant, ARM, LAUNCH to 20 m, 3 s of HOVER, L
 (50 m away at E 40, N 30) until IDLE on the pad. Truth miss is the base centre to the pad
 centre at touchdown.
 
-| Flight | Miss | Gate miss | Touchdown down / lateral | Propellant (LAND_AT to touchdown) | First plan | Hover drift meanwhile | LAND_AT to touchdown | Max tilt |
-|---|---|---|---|---|---|---|---|---|
-| Noise-free | 0.05 m | 0.79 m | 0.51 / 0.10 m/s | 90.2 kg | 0.35 s | 0.00 m | 20.6 s | 13.8° |
-| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.06 m | 0.86 m | 0.51 / 0.17 m/s | 91.7 kg | 0.35 s | 0.02 m | 20.6 s | 13.5° |
-| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.15 m | 0.80 m | 0.53 / 0.06 m/s | 89.1 kg | 0.35 s | 0.01 m | 20.7 s | 14.0° |
-| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.11 m | 0.81 m | 0.50 / 0.14 m/s | 91.6 kg | 0.35 s | 0.00 m | 20.5 s | 13.7° |
-| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.05 m | 0.70 m | 0.54 / 0.11 m/s | 89.0 kg | 0.35 s | 0.01 m | 20.7 s | 14.0° |
-| TP-1 back to LP-1, noise-free | 0.05 m | 0.75 m | 0.51 / 0.07 m/s | 80.1 kg | 0.35 s | 0.00 m | 21.0 s | 15.6° |
+| Flight | Miss | Gate miss | Touchdown down / lateral | Propellant (LAND_AT to touchdown) | First plan | Hover drift meanwhile | LAND_AT to touchdown | Max tilt | Gate arrival moved (re-plans) |
+|---|---|---|---|---|---|---|---|---|---|
+| Noise-free | 0.02 m | 0.56 m | 0.51 / 0.05 m/s | 91.0 kg | 0.52 s | 0.00 m | 20.8 s | 14.5° | +1.17 s (4) |
+| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.06 m | 0.70 m | 0.51 / 0.14 m/s | 92.1 kg | 0.53 s | 0.03 m | 20.7 s | 14.3° | +1.17 s (4) |
+| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.11 m | 0.68 m | 0.53 / 0.07 m/s | 89.5 kg | 0.52 s | 0.01 m | 20.8 s | 14.6° | +1.17 s (4) |
+| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.12 m | 0.57 m | 0.50 / 0.10 m/s | 92.1 kg | 0.52 s | 0.00 m | 20.6 s | 14.4° | +1.17 s (4) |
+| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.01 m | 0.52 m | 0.54 / 0.10 m/s | 90.1 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
+| TP-1 back to LP-1, noise-free | 0.04 m | 1.03 m | 0.52 / 0.13 m/s | 80.0 kg | 0.52 s | 0.00 m | 21.0 s | 14.2° | +1.17 s (4) |
 
 The tests require a landing on the pad without HARD_IMPACT through DIVERT and
 TERMINAL_DESCENT, miss < 1 m each and median < 0.3 m, touchdown within the `vehicle.toml`
-limits, tilt < 17°, the first plan within 0.5 s and less than 0.3 m of drift meanwhile.
+limits, tilt < 17°, the first plan within 0.6 s and less than 0.3 m of drift meanwhile.
 
 **GNSS position bias.** A constant GNSS bias is invisible to the filter (docs/nav.md §7.4).
 Guidance puts the *estimate* on the pad, so the vehicle lands off the pad by the bias. Two
 numbers are therefore reported: the **guidance-relative miss** (truth base position plus the
 GNSS bias, minus the pad: guidance's own error) and the **truth miss** (from the pad
 centre), which navigation limits. `LandAt.GnssBiasMovesTheTouchdownAndNothingElse` flies
-four biases of 0.6–0.7 m: truth miss 0.65–0.91 m, guidance-relative miss 0.03–0.20 m. It
+four biases of 0.6–0.7 m: truth miss 0.64–0.87 m, guidance-relative miss 0.03–0.18 m. It
 bounds the guidance-relative miss at 0.3 m per flight and 0.2 m median, and the truth miss
 at 1.2 m. A pad-survey correction of the GNSS fixes belongs to navigation and is not part
 of guidance.
@@ -474,11 +604,16 @@ job) give numbers identical to main's.
 
 * **Discretization.** 20 intervals; the last is vertical. Constraints hold at the nodes
   (glide slope) or over each interval (thrust, tilt), not between nodes for the glide slope.
-* **Fixed latency.** The first plan starts 0.36 s after the divert begins, whatever the
+* **Fixed latency.** The first plan starts 0.53 s after the divert begins, whatever the
   problem; the vehicle hovers meanwhile.
-* **Necessary-only acceptance.** LAND_AT is acked on necessary conditions; a target below
-  the glide-slope cone is found infeasible only by the full plan, and ends in
-  DIVERT_ABANDONED.
+* **Necessary-only acceptance.** LAND_AT is acked on necessary conditions and the
+  below-cone rule; a target that passes can still be found infeasible by the full plan, and
+  then ends in DIVERT_ABANDONED.
+* **Below-cone starts are refused.** A first plan from below the 10° cone over the gate is
+  not attempted, even where a steep climb could reach the gate: from a 20 m hover the cone
+  limits LAND_AT to pads within about 68 m.
+* **Re-plans arrive later.** A re-plan's time of flight is never shorter than the active
+  plan's time left, so the predicted arrival only moves later (+1.17 s over a divert, above).
 * **GNSS bias.** The landing is as accurate as the position estimate: a constant GNSS
   offset moves the touchdown by the offset. The truth miss in the SIL is the dispersion's
   0.3 m per axis, not guidance.
@@ -486,6 +621,7 @@ job) give numbers identical to main's.
   flies longer: the flown propellant is 10–12 % above the first plan in the closed-loop tests.
 * **The lead and gains are tuned** to this vehicle's attitude loop (inertia, gimbal limits
   and rates). A different vehicle needs them re-tuned.
-* **Timing is measured on a non-real-time host** (WSL2); the bound per cycle is in units, and
-  the unit time on the flight processor has to be measured there.
+* **Timing is measured on a non-real-time host** (WSL2 on a 16-core desktop); the bound per
+  cycle is in units, and the unit time on the flight processor has to be measured there.
+  The configuration assumes 400 µs per unit.
 * **No altitude-dependent terrain.** The glide slope is a cone over the target point only.

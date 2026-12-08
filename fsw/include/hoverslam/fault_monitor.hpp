@@ -36,11 +36,11 @@ inline constexpr std::uint32_t kCommandBlockingFaultMask =
 /// Everything the monitors look at in one cycle.
 struct FaultInputs {
   double dt_s = 0.01;
-  bool airborne = false;              ///< Flight mode is ASCENT, HOVER, DESCENT or ABORT.
+  bool airborne = false;          ///< Flight mode is ASCENT, HOVER, DESCENT or ABORT.
   bool propellant_check = false;  ///< The propellant check applies (ASCENT, HOVER, DIVERT,
                                   ///< TERMINAL_DESCENT).
-  bool imu_ok = true;                 ///< IMU valid and finite.
-  bool new_gnss_fix = false;          ///< A new valid fix arrived this cycle.
+  bool imu_ok = true;             ///< IMU valid and finite.
+  bool new_gnss_fix = false;      ///< A new valid fix arrived this cycle.
   bool altimeter_valid = true;
   double height_m = 0.0;  ///< Estimated base height.
   double tilt_rad = 0.0;  ///< Estimated tilt from vertical.

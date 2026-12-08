@@ -199,7 +199,7 @@ pub enum NackReason {
     NotImplemented = 6,
     /// LAND_AT: pad_id is not a pad of config/site.toml.
     UnknownPad = 7,
-    /// LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
+    /// LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
     TargetUnreachable = 8,
     /// LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]).
     NavNotReady = 9,

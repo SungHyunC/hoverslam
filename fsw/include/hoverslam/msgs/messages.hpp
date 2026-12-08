@@ -115,7 +115,7 @@ enum class NackReason : std::uint8_t {
   kUnknownOpcode = 5,  ///< opcode is not a CommandOpcode this fsw knows (the event echoes the raw value).
   kNotImplemented = 6,  ///< The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed).
   kUnknownPad = 7,  ///< LAND_AT: pad_id is not a pad of config/site.toml.
-  kTargetUnreachable = 8,  ///< LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
+  kTargetUnreachable = 8,  ///< LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
   kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]).
   kFaultActive = 10,  ///< LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
 };

@@ -278,7 +278,7 @@ Why a command was rejected. Encoded as `u8`.
 | 5 | `UNKNOWN_OPCODE` | `UnknownOpcode` | opcode is not a CommandOpcode this fsw knows (the event echoes the raw value). |
 | 6 | `NOT_IMPLEMENTED` | `NotImplemented` | The opcode is defined but this fsw build does not execute it (no opcode since stage 2; LAND_AT before guidance existed). |
 | 7 | `UNKNOWN_PAD` | `UnknownPad` | LAND_AT: pad_id is not a pad of config/site.toml. |
-| 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: the pad fails guidance's necessary checks (range, time of flight, propellant; docs/icd.md section 8.1); value: the PdgReason bits. |
+| 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits. |
 | 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]). |
 | 10 | `FAULT_ACTIVE` | `FaultActive` | LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults. |
 

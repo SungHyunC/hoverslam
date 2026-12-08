@@ -75,8 +75,7 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   lim.min_final_mass_kg =
       (v.dry_mass_kg + v.propellant_reserve_kg) / (1.0 - (terminal_s / v.isp_s));
   // The plan stays below the highest point LAUNCH may reach.
-  lim.max_position_z_m =
-      static_cast<double>(kMaxTargetAltitudeM) + v.com_height_above_base_m;
+  lim.max_position_z_m = static_cast<double>(kMaxTargetAltitudeM) + v.com_height_above_base_m;
   lim.max_tilt_rad = c.divert.plan_max_tilt_rad;
   lim.glide_slope_rad = c.divert.glide_slope_rad;
   lim.max_lateral_jerk_mps3 = c.divert.max_lateral_jerk_mps3;

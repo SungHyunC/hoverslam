@@ -164,9 +164,9 @@ void DivertGuidance::schedule_replan(double now_s, const Vec3& position_m, const
   in.mass_kg = mass_kg - (a.mass_kg - b.mass_kg);
   // The new plan continues the thrust direction of the active one (rate limit).
   in.thrust_accel_mps2 = b.thrust_accel_mps2;
-  const bool below_cone = glide_slope_deficit_m(config_.limits, in.position_m,
-                                                in.target_position_m) >
-                          config_.search.glide_slope_tol_m;
+  const bool below_cone =
+      glide_slope_deficit_m(config_.limits, in.position_m, in.target_position_m) >
+      config_.search.glide_slope_tol_m;
   in.glide_slope_from_s = below_cone ? config_.replan_glide_recovery_s : 0.0;
   const double tf_left = t.tf_s - tau_start;
   const double lo = std::max(tf_left - config_.replan_tf_back_s, kMinReplanTfS);

@@ -119,17 +119,9 @@ class PdgPlanner {
   /// PdgReason bits of a solved trajectory (0: a valid plan); `v` gets its violations.
   [[nodiscard]] std::uint8_t classify(const PdgTrajectory& t, PdgViolations& v) const noexcept;
 
-  PdgLimits limits_;
-  PdgWeights weights_;
-  PdgSearchSettings settings_;
-  SocpSettings socp_;
-  PdgSolver solver_;
-
-  Phase phase_ = Phase::kIdle;
-  PdgInput input_;
+  // Members are ordered by size (doubles, then the large structs, then ints and bytes) to
+  // keep padding small.
   double t0_s_ = 0.0;
-  bool fixed_ = false;
-  bool input_ok_ = false;
   // Golden-section state.
   double a_ = 0.0;
   double b_ = 0.0;
@@ -137,33 +129,44 @@ class PdgPlanner {
   double d_ = 0.0;
   double fc_ = 0.0;
   double fd_ = 0.0;
-  int evals_ = 0;          ///< Solves done for the request in progress.
-  int golden_evals_ = 0;   ///< Of which in the golden-section search.
-  int max_evals_ = 0;      ///< Golden-section solves of the request in progress.
-  Stage stage_ = Stage::kGolden;
   double anchor_tf_ = 0.0;
-  int probes_ = 0;         ///< Upward probes allowed for this request.
-  int probe_index_ = 0;
-  double hi_cap_ = 0.0;    ///< Longest time of flight the mass allows.
-  bool below_cone_ = false;
+  double hi_cap_ = 0.0;           ///< Longest time of flight the mass allows.
   double search_min_cost_ = 0.0;  ///< Least penalised cost of any converged solve.
   double search_min_tf_ = 0.0;
   double tf_eval_ = 0.0;  ///< Time of flight being solved.
-  bool eval_is_c_ = true;
   // Best solve so far.
   double best_cost_ = 0.0;
   double best_tf_ = 0.0;
-  PdgTrajectory best_;     ///< Trajectory of the best solve.
-  PdgTrajectory scratch_;  ///< Trajectory of the solve just finished.
-  bool best_converged_ = false;
   double fallback_cost_ = 0.0;
+
+  PdgLimits limits_;
+  PdgWeights weights_;
+  PdgSearchSettings settings_;
+  SocpSettings socp_;
+  PdgInput input_;
+  PdgTrajectory best_;      ///< Trajectory of the best solve.
+  PdgTrajectory scratch_;   ///< Trajectory of the solve just finished.
   PdgTrajectory fallback_;  ///< Least-cost invalid solve (only to say why nothing is valid).
+  PdgPlan plan_;
+  PdgSolver solver_;
+
+  int evals_ = 0;         ///< Solves done for the request in progress.
+  int golden_evals_ = 0;  ///< Of which in the golden-section search.
+  int max_evals_ = 0;     ///< Golden-section solves of the request in progress.
+  int probes_ = 0;        ///< Upward probes allowed for this request.
+  int probe_index_ = 0;
   int iterations_ = 0;
   int units_ = 0;
   int last_units_ = 0;
   std::uint32_t next_id_ = 1;
 
-  PdgPlan plan_;
+  Phase phase_ = Phase::kIdle;
+  Stage stage_ = Stage::kGolden;
+  bool fixed_ = false;
+  bool input_ok_ = false;
+  bool below_cone_ = false;
+  bool eval_is_c_ = true;
+  bool best_converged_ = false;
 };
 
 }  // namespace hoverslam::guidance

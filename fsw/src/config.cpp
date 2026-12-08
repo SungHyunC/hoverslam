@@ -387,8 +387,7 @@ std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
       fsw.divert.plan_throttle_max > vehicle.throttle_max) {
     return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
            "throttle range [" +
-           std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) +
-           "]";
+           std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) + "]";
   }
   return std::nullopt;
 }

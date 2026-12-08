@@ -181,9 +181,8 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
     double to_gate = st.time_to_go_s;
     if (!divert_.has_plan()) {
       const PdgPlan* pending = divert_.pending_plan();
-      to_gate = pending != nullptr
-                    ? std::max(pending->t0_s - now_s, 0.0) + pending->trajectory.tf_s
-                    : std::max(divert_.first_plan_start_s() - now_s, 0.0);
+      to_gate = pending != nullptr ? std::max(pending->t0_s - now_s, 0.0) + pending->trajectory.tf_s
+                                   : std::max(divert_.first_plan_start_s() - now_s, 0.0);
     }
     time_to_go_s_ = to_gate + terminal_duration_s_;
     if (st.phase == DivertPhase::kArrived) {

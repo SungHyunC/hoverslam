@@ -17,7 +17,9 @@ using msgs::Severity;
 /// Clear time for faults whose condition is instantaneous.
 constexpr double kDefaultClearS = 0.5;
 
-[[nodiscard]] constexpr std::uint32_t bit(FaultCode code) noexcept { return fault_bit(code); }
+[[nodiscard]] constexpr std::uint32_t bit(FaultCode code) noexcept {
+  return fault_bit(code);
+}
 
 }  // namespace
 

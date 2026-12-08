@@ -78,12 +78,15 @@ class TouchdownDetector {
 /// centre still above `height_m`, is in contact too (the caller passes tilt 0 when the tilt is
 /// not observable). The footprint is the vehicle.toml circle; the four legs on it put the real
 /// lowest foot up to r sin(tilt) (1 - cos 45 deg) higher (7.7 cm at 10 deg), so this contact
-/// comes early, the conservative side.
+/// comes early. For the contact that is the conservative side, but the horizontal speed is
+/// then frozen early too: in the sweep two landings tilted 7-8 deg latch about 0.2 s before
+/// the first foot touches (docs/sil.md; issue #20).
 ///
 /// * horizontal speed: the largest estimated horizontal speed over the contact cycle and the
 ///   `kLookbackCycles` before it, frozen while the vehicle stays on its feet. The descent is
-///   arrested 2-5 cycles after the first foot touches (sweep: 160 landings); the look-back
-///   reaches back to that foot fall without reaching up into the approach, where gusts may
+///   arrested 1-4 cycles after the first foot touches (sweep on the filter: 158 of 160
+///   landings; the other two latch early, see above); the look-back reaches back to that foot
+///   fall without reaching up into the approach, where gusts may
 ///   push the speed over the limit before guidance brakes it (docs/sil.md, wind sweep). What
 ///   the vehicle does on its legs afterwards (rocking, pivoting about a planted foot) is not
 ///   an approach speed; tilt at confirmation and the GNSS tip-over check judge it.

@@ -519,8 +519,8 @@ TEST(ImpactMonitor, OneLegPivotAfterContactPasses) {
 }
 
 TEST(ImpactMonitor, OneLegPivotJustOverTheArrestSpeedLatchesLate) {
-  // The class B landings in the sweep latch on the first leg with only 0.011 and 0.025 m/s of
-  // margin on |vz| (docs/sil.md). Pinned here: if |vz| stays at 0.26 m/s while the vehicle
+  // One-leg landings in the sweep latch with as little as 0.002 m/s of margin on |vz|
+  // (docs/sil.md). Pinned here: if |vz| stays at 0.26 m/s while the vehicle
   // pivots, contact latches only when the pivot slows below 0.25 m/s, with the CoM's swing in
   // the window, and the horizontal speed judged is the swing's.
   const TouchdownConfig c;
@@ -551,7 +551,7 @@ TEST(ImpactMonitor, LateralAtContactCounts) {
 
 TEST(ImpactMonitor, LookBackReachesTheFirstFootFall) {
   // The speed of the last kLookbackCycles cycles before contact counts (the descent is
-  // arrested 2-5 cycles after the first foot touches); earlier ones do not.
+  // arrested 1-4 cycles after the first foot touches); earlier ones do not.
   const TouchdownConfig c;
   for (int back = 1; back <= ImpactMonitor::kLookbackCycles + 2; ++back) {
     ImpactMonitor m(c, kFootRadiusM);

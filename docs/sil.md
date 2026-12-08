@@ -316,99 +316,90 @@ divert, with the distance to the pad and the drift off LP-1 at the LAND_AT time)
 the pad centre by more than 1 m, touchdown too fast, tipped over, fsw ABORT.
 `--report-only` re-renders from existing campaigns.
 
-**Results** (fsw judging the touchdown at contact with a 5-cycle look-back and the gate
-accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is the CI gate's criteria
-above, without its regression bounds; the first look-back, 3 cycles on e3d2225, gave the
-same verdicts run by run):
+**Results** on the stage-2 filter (fsw flies the 19-state EKF since #13), fsw judging the
+touchdown at contact with a 5-cycle look-back and the gate failing any HARD_IMPACT or
+IMPACT_* event and accepting LANDED > IDLE; seeds 1-10 per point, 170 runs; "landed" is
+the CI gate's criteria above, without its regression bounds:
 
 | Mean wind (= W20) | Headwind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max | Crosswind: landed | truth / guidance-relative miss, median (max) | touchdown lateral max |
 |---|---|---|---|---|---|---|
-| 0 m/s | 10/10 | 0.32 (0.78) / 0.13 (0.20) m | 0.17 m/s | 10/10 | (the same runs) | |
-| 5 m/s | 10/10 | 0.32 (0.78) / 0.13 (0.21) m | 0.17 m/s | 10/10 | 0.32 (0.77) / 0.15 (0.21) m | 0.17 m/s |
-| 10 m/s | 10/10 | 0.34 (0.82) / 0.11 (0.24) m | 0.19 m/s | 10/10 | 0.32 (0.75) / 0.15 (0.24) m | 0.15 m/s |
-| 15 m/s | 10/10 | 0.38 (0.84) / 0.18 (0.34) m | 0.21 m/s | 10/10 | 0.35 (0.70) / 0.19 (0.36) m | 0.16 m/s |
-| 20 m/s | 10/10 | 0.42 (0.88) / 0.24 (0.45) m | 0.23 m/s | 10/10 | 0.39 (0.73) / 0.26 (0.45) m | 0.22 m/s |
-| 25 m/s | 10/10 | 0.26 (0.96) / 0.35 (0.57) m | 0.42 m/s | 10/10 | 0.38 (0.86) / 0.40 (0.62) m | 0.36 m/s |
-| 30 m/s | 10/10 | 0.32 (0.57) / 0.38 (0.91) m | 0.46 m/s | 8/10 | 0.53 (1.11) / 0.53 (0.77) m | 0.51 m/s |
-| 35 m/s | 8/10 | 0.53 (1.64) / 0.56 (1.75) m | 0.53 m/s | 6/10 | 0.88 (1.24) / 0.71 (1.17) m | 0.51 m/s |
-| 40 m/s | 4/10 | 1.16 (55.7) / 1.38 (55.3) m | 0.59 m/s | 5/10 | 0.57 (1.17) / 0.66 (1.40) m | 0.79 m/s |
+| 0 m/s | 10/10 | 0.09 (0.16) / 0.49 (0.75) m | 0.08 m/s | 10/10 | (the same runs) | |
+| 5 m/s | 10/10 | 0.08 (0.15) / 0.49 (0.74) m | 0.07 m/s | 10/10 | 0.09 (0.17) / 0.49 (0.77) m | 0.10 m/s |
+| 10 m/s | 10/10 | 0.10 (0.17) / 0.48 (0.71) m | 0.07 m/s | 10/10 | 0.10 (0.21) / 0.49 (0.83) m | 0.07 m/s |
+| 15 m/s | 10/10 | 0.14 (0.23) / 0.44 (0.70) m | 0.11 m/s | 10/10 | 0.17 (0.28) / 0.52 (0.89) m | 0.09 m/s |
+| 20 m/s | 10/10 | 0.21 (0.32) / 0.37 (0.76) m | 0.18 m/s | 10/10 | 0.25 (0.39) / 0.52 (0.99) m | 0.14 m/s |
+| 25 m/s | 10/10 | 0.31 (0.48) / 0.40 (0.93) m | 0.25 m/s | 10/10 | 0.38 (0.56) / 0.59 (1.10) m | 0.19 m/s |
+| 30 m/s | 10/10 | 0.46 (0.75) / 0.48 (1.18) m | 0.29 m/s | 10/10 | 0.61 (0.79) / 0.71 (1.26) m | 0.30 m/s |
+| 35 m/s | 7/10 | 0.69 (1.05) / 0.62 (1.49) m | 0.47 m/s | 7/10 | 0.61 (1.07) / 1.00 (1.57) m | 0.55 m/s |
+| 40 m/s | 2/10 | 0.75 (1.39) / 0.73 (1.84) m | 0.90 m/s | 4/10 | 0.59 (1.39) / 0.86 (1.72) m | 0.79 m/s |
 
-Misses are over every run with a touchdown, landed or not. The flights are the same as in
-the sweep before the touchdown fix (on 3aefc69: the same misses and touchdown speeds); only
-the verdicts changed. That sweep had headwind 35/40 m/s at 3/10 and 1/10 and crosswind
-25-40 m/s at 9, 8, 3 and 2 of 10, because 15 runs the simulator passed failed the gate: 9
-on fsw's own HARD_IMPACT and 6 ending in IDLE. Both were artifacts, and neither happens
-now:
+Misses are over every run with a touchdown, landed or not. No run sends HARD_IMPACT or an
+IMPACT_* event, and no run enters ABORT. Every failure is the simulator's verdict:
 
-* **The 9 HARD_IMPACTs** (25-40 m/s) all came from fsw's **lateral** criterion, not the
-  sink rate (the sink rate peaked at 0.50-0.54 m/s, a quarter of the 2.0 m/s limit). fsw
-  judged the largest estimated horizontal speed over the whole last metre, and that went
-  over 0.5 m/s in two ways the simulator's touchdown limits do not count:
-  * 7 runs: a gust pushed the vehicle sideways above 0.5 m/s (0.53-0.68 m/s estimated)
-    higher in the last metre, and guidance braked it before the feet touched;
-  * 2 runs (head-40 and cross-40 seed 1): the vehicle touched down tilted 7-9° on its
-    downwind leg with the base centre still 0.16-0.22 m up, then pivoted about that foot;
-    the CoM's sideways swing after contact was counted as approach speed.
+* **a miss over 1 m** (1.02-1.39 m): headwind 35 m/s seeds 1, 5, 7 and 40 m/s seeds 1, 7,
+  8; crosswind 35 m/s seeds 7, 8 and 40 m/s seeds 7, 8;
+* **a touchdown over the 0.5 m/s lateral limit** (0.50-0.90 m/s at first contact):
+  headwind 40 m/s seeds 4, 5, 6, 9, 10; crosswind 35 m/s seed 5 and 40 m/s seeds 4, 5, 6,
+  10. That ends the run before fsw confirms the touchdown, so fsw is still in
+  TERMINAL_DESCENT.
 
-  fsw now judges the horizontal speed **at contact** (docs/icd.md 7.1): the largest of
-  its estimate over the contact cycle and the 5 cycles before it (50 ms; the descent is
-  arrested 2-5 cycles after the first foot falls in the 160 sweep runs that reach
-  contact). fsw's own values at the contact cycle in these 9 runs, traced at 100 Hz:
+On the stage-1 estimator (before #13) the same sweep landed headwind 10/10 up to 30 m/s,
+8/10 at 35 and 4/10 at 40, and crosswind 10/10 up to 25 m/s, 8/10 at 30, 6/10 at 35 and
+5/10 at 40. The filter's GNSS-bias estimate brings the truth miss down (median 0.09 m
+calm, against 0.32 m) and the guidance-relative miss up, since guidance now aims at the
+pad as the filter sees it; at 40 m/s headwind no LAND_AT is refused any more (three were
+before). The largest airborne tilt reaches 16.3°, the tracker's 16° limit in DIVERT and
+TERMINAL_DESCENT, so at 35-40 m/s the vehicle runs out of lateral authority against the
+wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height in a 35 m/s wind).
 
-  | Run | Base height | Tilt | vz | Horizontal at contact | Sink (zone max) |
-  |---|---|---|---|---|---|
-  | cross-25 s4 | 0.018 m | 1.3° | −0.246 m/s | 0.148 m/s | 0.52 m/s |
-  | cross-35 s5 | 0.063 m | 1.7° | −0.237 m/s | **0.468 m/s** | 0.53 m/s |
-  | cross-35 s6 | 0.027 m | 2.5° | −0.224 m/s | 0.209 m/s | 0.51 m/s |
-  | cross-40 s1 (class B) | 0.211 m | 8.5° | **−0.239 m/s** | 0.235 m/s | 0.53 m/s |
-  | cross-40 s10 | 0.051 m | 2.9° | −0.246 m/s | 0.248 m/s | 0.53 m/s |
-  | head-35 s5 | 0.069 m | 2.7° | −0.218 m/s | 0.316 m/s | 0.52 m/s |
-  | head-35 s7 | 0.064 m | 3.7° | −0.199 m/s | 0.223 m/s | 0.52 m/s |
-  | head-35 s9 | 0.032 m | 0.8° | −0.211 m/s | 0.359 m/s | 0.50 m/s |
-  | head-40 s1 (class B) | 0.160 m | 6.6° | **−0.225 m/s** | 0.408 m/s | 0.54 m/s |
+**Touchdown assessment, measured on the filter** (a trace build of the same code: the 170
+truth logs are byte-identical to the sweep's). The descent is arrested, and fsw latches
+contact, 1-4 cycles after the first foot touches in 158 of the 160 runs that reach
+contact (1: 1 run, 2: 29, 3: 63, 4: 65), so the 5-cycle window reaches back to the first
+foot fall. No contact was released before touchdown, and no run changed estimate source
+in the zone. The estimated horizontal speed at contact is 0.02-0.46 m/s; the largest among
+the runs the simulator passed is headwind 35 m/s seed 10 at 0.461 m/s, 0.039 below the
+limit, and none is over 0.5 m/s. The sink rate peaks at 0.50-0.58 m/s.
 
-  All 9 are in limits (0.15-0.47 m/s against 0.5), and no sweep run trips with the
-  5-cycle window. The thinnest margin is cross-35 s5: 0.468 m/s, 0.032 below the limit
-  (its truth at first contact is 0.432 m/s; with the 3-cycle window its 50 Hz telemetry
-  showed 0.38 m/s). The truth at first contact in the 9 runs is 0.08-0.43 m/s, which the
-  simulator passed.
+* **The two class B runs (landing tilted on the downwind leg, see History) latch early.**
+  Headwind 40 and crosswind 40 m/s seed 1 touch
+  down tilted 8.2° and 6.8° with the base centre 0.19 and 0.16 m up, as on the stage-1
+  estimator, but fsw latches contact 22 and 21 cycles (0.2 s) *before* the first foot
+  touches, at |vz| 0.19 m/s: the footprint circle puts the lowest foot up to
+  r sin θ (1 − cos 45°) lower than the four legs do (docs/icd.md 7.1), about 6 cm here.
+  The speed at contact is then the estimate 0.2 s before the real contact: 0.399 and
+  0.225 m/s, against a truth of 0.453 and 0.193 m/s at first contact. Both are in limits,
+  but the frozen value does not see the last 0.2 s of the approach; judging the foot
+  heights from the four leg positions and the attitude would remove that (issue #20).
+* **The class B |vz| margin.** On the stage-1 estimator the two pivots latched with |vz|
+  0.011 and 0.025 m/s under `touchdown.speed_mps`. On the filter they latch with 0.059
+  and 0.061 m/s to spare, but other one-leg landings (base over 0.12 m at the latch) latch
+  with as little as 0.002 m/s (headwind 40 m/s seed 7), 0.003 (crosswind 40 m/s seed 8)
+  and 0.007 (headwind 35 m/s seed 5). That margin is not the pivot's: |vz| falls through
+  0.25 m/s as the descent is arrested, and any landing latches on the first cycle under it
+  (the smallest margins overall are 0.000 m/s, on upright landings). With |vz| held a
+  little over 0.25 m/s during a pivot, contact comes when the base settles and the swing
+  is judged: `ImpactMonitor.OneLegPivotJustOverTheArrestSpeedLatchesLate` pins that case.
+* **The former false alarms.** The nine runs that sent HARD_IMPACT before the touchdown
+  was judged at contact (on the stage-1 estimator, see below) fly differently on the
+  filter. Seven reach contact, with fsw's speed at contact 0.07-0.41 m/s: crosswind 25 m/s
+  seed 4 0.084, crosswind 35 m/s seed 6 0.285, crosswind 40 m/s seed 1 0.399, headwind
+  35 m/s seeds 5, 7, 9 0.237, 0.072, 0.410, headwind 40 m/s seed 1 0.225. Crosswind 35 m/s
+  seed 5 and 40 m/s seed 10 now touch down over the simulator's lateral limit (0.55 and
+  0.52 m/s) before the descent is arrested. On the stage-1 estimator the nine read
+  0.15-0.47 m/s at contact.
 
-  **The class B margin is thin.** The two pivots are caught as contact only because the
-  estimated |vz| is under `touchdown.speed_mps` (0.25 m/s) on the cycle fsw latches, by
-  0.011 m/s (cross-40 s1) and 0.025 m/s (head-40 s1). With |vz| a little over 0.25 m/s
-  during the pivot, contact comes later, when the base settles, and the swing would be
-  judged: `ImpactMonitor.OneLegPivotJustOverTheArrestSpeedLatchesLate` pins that case.
-  The figures come from the current estimator; a new estimator (the EKF) must
-  re-measure them.
-* **The 6 LANDED → IDLE runs** (35-40 m/s): fsw leaves LANDED for IDLE on a 5 s timer
-  (`landed_settle_s`), and in these winds the simulator, which ends a run when the vehicle
-  has settled (under 0.05 m/s and 0.02 rad/s), had not ended them by then. The landing was
-  within limits; the gate now accepts IDLE after LANDED (above).
-
-Where and why it stops landing:
-
-* **Up to 20 m/s nothing changes** that the seeds can tell apart: the truth miss stays
-  at the GNSS bias (median 0.32-0.42 m) and the guidance-relative miss at 0.11-0.26 m.
-* **From 20 m/s the tracking error grows**: the guidance-relative miss reaches a median
-  0.35-0.40 m at 25 m/s (max 0.57 / 0.62 m) and the touchdown lateral speed approaches
-  the 0.5 m/s limit (0.42-0.46 m/s headwind at 25-30 m/s). The truth miss does not grow as
-  fast because the guidance error is independent of the GNSS bias and sometimes cancels
-  it. Propellant from LAND_AT to touchdown rises from 91 kg to 115 kg (headwind, 30 m/s).
-* **The edge is 30-35 m/s, the crosswind first.** Every failure is the simulator's
-  verdict: a touchdown over the 0.5 m/s lateral limit (0.50-0.79 m/s at first contact;
-  crosswind 30 m/s seed 5, 35 m/s seeds 4 and 10, 40 m/s seeds 4-7; headwind 35 and
-  40 m/s seed 10, and headwind 40 m/s seed 2 at 0.55 m/s after a refused LAND_AT, below)
-  or a miss over 1 m (1.10-2.38 m). The largest airborne tilt reaches
-  16-17°, the tracker's 16° limit in DIVERT and TERMINAL_DESCENT, so the vehicle runs out
-  of lateral authority against the wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height
-  in a 35 m/s wind). A touchdown too fast sideways ends the run before fsw confirms the
-  touchdown, so fsw is still in TERMINAL_DESCENT; no run enters ABORT.
-* **At 40 m/s headwind the divert often never starts**: during the climb and the hover
-  the stage-1 position hold is blown 18-26 m downwind of LP-1, which puts TP-1 68-76 m
-  away, outside the glide-slope cone over the gate (about 68 m from a 20 m hover), so fsw
-  refuses LAND_AT (seeds 2, 3, 6) and the vehicle lands where it is, 54-56 m from TP-1.
-  The crosswind does not push the vehicle away from TP-1, so it keeps diverting at
-  40 m/s, and 5 of 10 meet the gate.
+History: the sweep before the touchdown was judged at contact (stage-1 estimator, 3aefc69)
+had headwind 35/40 m/s at 3/10 and 1/10 and crosswind 25-40 m/s at 9, 8, 3 and 2 of 10,
+because 15 runs the simulator passed failed the gate: 9 on fsw's own HARD_IMPACT and 6
+ending in IDLE. The 9 HARD_IMPACTs all came from fsw's lateral criterion, which then
+judged the largest estimated horizontal speed over the whole last metre: in 7 runs a gust
+pushed the vehicle over 0.5 m/s higher in the last metre and guidance braked it before
+the feet touched; in 2 (class B) the vehicle touched down tilted on its downwind leg and
+pivoted about it, and the CoM's swing was counted as approach speed. In the 6 others fsw
+left LANDED for IDLE on its 5 s timer (`landed_settle_s`) before the simulator, which ends
+a run when the vehicle has settled, had ended them; the gate now accepts IDLE after
+LANDED (above).
 
 The full table, the failed runs one by one and the plot are in `out/wind-sweep/` after
 `tools/sil/wind_sweep.py --speeds 0,5,10,15,20,25,30,35,40 --seeds 1-10 --jobs 8`.

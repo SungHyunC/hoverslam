@@ -502,16 +502,21 @@ the lowest foot (base height − 1.5 m × sin tilt; tilt 0 while the IMU is inva
 feet. The contact is released when the lowest foot rises more than 0.10 m above 0.15 m or
 the base leaves the 1 m zone: an estimate glitch that looked arrested and low for a cycle
 or two, or a bounce, then does not hide the real contact (`ClosedLoop.GlitchAtHalfAMetre…`,
-`ClosedLoop.GlitchThenEngineOut…`, `ClosedLoop.BounceLikeArrest…`). Any of these checks
-trips it:
+`ClosedLoop.GlitchThenEngineOut…`, `ClosedLoop.BounceLikeArrest…`). No contact is taken
+on a cycle on which the estimate source changed (filter to backup or back: NAV_INVALID, a
+non-finite filter estimate, the ABORT latch), because the source step is such a glitch
+(`ClosedLoop.NoContactIsLatchedOnASourceSwitch`). The closed-loop tests put errors into the
+estimate with the test hook `FlightComputer::inject_estimate_error`
+(`NavEstimator::inject_error`), which adds them to the selected source's output. Any of
+these checks trips it:
 
 * the peak estimated sink rate below 1 m base height this descent (never frozen) exceeds
   `max_touchdown_speed_mps`; it is also checked as soon as the base is below 0.15 m, so a
   fall is caught on impact. That path does not evaluate the other criteria and emits only
   `IMPACT_SINK_RATE`
 * the estimated horizontal speed at contact (the largest over the contact cycle and the 5
-  cycles before it: in the wind sweep the descent is arrested 2-5 cycles after the first
-  foot touches) exceeds `max_touchdown_lateral_mps`. A gust that pushes the vehicle over
+  cycles before it: in the wind sweep on the filter the descent is arrested 1-4 cycles after
+  the first foot touches, docs/sil.md) exceeds `max_touchdown_lateral_mps`. A gust that pushes the vehicle over
   the limit higher up but is braked before the feet touch passes, and so does a vehicle
   rocking or pivoting about a planted foot after contact; until this change the maximum
   over the whole last metre was judged, and the wind sweep's nine HARD_IMPACTs at
@@ -523,7 +528,8 @@ trips it:
   the averaged GNSS vertical noise, and it means the vehicle lies over by more than about 60°.
   Before touchdown confirmation it emits only `IMPACT_TIP_OVER`.
 
-The estimates are those of the source the cycle flies on (Estimation).
+The estimates, and the tilt, are those of the source the cycle flies on, after the source
+selection (Estimation).
 
 ## Estimation
 

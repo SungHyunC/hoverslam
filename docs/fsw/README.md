@@ -269,31 +269,34 @@ controller's learned angle bias β̂ = −trim to the backup every cycle
 the torque it stands for, r_z T β̂ / I, computed with the model's own torque function at the
 measured gimbal angle and thrust. The study (`ClosedLoop.DISABLED_ImuLossCoMOffsetStudy` and
 `LandAt.DISABLED_ImuLossCoMOffsetStudy`, test plant, 19-state filter, the offset along body
-x, seeds 1–3, the IMU lost for good) before and after the seed; landed means LANDED without
+x, seeds 1–3, the IMU lost for good) before and after the seed (before: the same build with the
+seed disabled); landed means LANDED without
 HARD_IMPACT, the speeds are the truth at touchdown and the distance is from the pad centre:
 
 | IMU lost | Offset | Landed before → after | Touchdown down / lateral, before | After | Off the pad, before | After |
 |---|---|---|---|---|---|---|
 | 2 s into HOVER | 0 mm | 3/3 → 3/3 | 0.51–0.53 / 0.05–0.14 m/s | 0.51–0.53 / 0.05–0.14 m/s | 0.17–0.22 m | 0.18–0.22 m |
-| | 5 mm | 1/3 → 3/3 | 0.51–0.53 / 0.06–0.31 m/s | 0.51–0.53 / 0.03–0.13 m/s | 2.82–3.05 m | 0.09–0.41 m |
+| | 5 mm | 3/3 → 3/3 | 0.51–0.53 / 0.06–0.31 m/s | 0.51–0.53 / 0.03–0.13 m/s | 2.82–3.05 m | 0.09–0.41 m |
 | | 10 mm | 0/3 → 3/3 | 0.52–0.54 / 3.01–3.57 m/s | 0.51–0.53 / 0.02–0.12 m/s | 17.4–20.9 m | 0.23–0.64 m |
 | | 15 mm | 0/3 → 3/3 | 0.42–0.49 / 11.1–13.0 m/s | 0.51–0.53 / 0.03–0.12 m/s | 49–56 m | 0.42–0.88 m |
-| | 20 mm | 0/3 → 2/3 | 1.0–2.9 / 23–27 m/s, tilted 32–57° | 0.51–0.53 / 0.03–0.11 m/s | 55–56 m | 0.60–1.13 m |
+| | 20 mm | 0/3 → 3/3 | 1.0–2.9 / 23–27 m/s, tilted 32–57° | 0.51–0.53 / 0.03–0.11 m/s | 55–56 m | 0.60–1.13 m |
 | 3 s into DESCENT | 0 mm | 3/3 → 3/3 | 0.50–0.53 / 0.06–0.15 m/s | 0.50–0.53 / 0.06–0.14 m/s | 0.06–0.12 m | 0.05–0.12 m |
-| | 5 mm | 0/3 → 3/3 | 0.52–0.55 / 0.19–0.50 m/s | 0.50–0.53 / 0.12–0.19 m/s | 3.08–3.77 m | 0.06–0.17 m |
+| | 5 mm | 2/3 → 3/3 | 0.52–0.55 / 0.19–0.50 m/s | 0.50–0.53 / 0.12–0.19 m/s | 3.08–3.77 m | 0.06–0.17 m |
 | | 10 mm | 0/3 → 3/3 | 0.50–0.54 / 3.91–4.76 m/s | 0.50–0.53 / 0.20–0.25 m/s | 15.1–15.5 m | 0.21–0.28 m |
 | | 15 mm | 0/3 → 3/3 | 0.42–0.51 / 9.0–9.9 m/s | 0.50–0.53 / 0.26–0.32 m/s | 29.1–29.6 m | 0.36–0.41 m |
-| | 20 mm | 0/3 → 1/3 | 0.34–0.39 / 14.5–15.0 m/s | 0.50–0.53 / 0.32–0.39 m/s | 38.0–39.6 m | 0.51–0.56 m |
+| | 20 mm | 0/3 → 3/3 | 0.34–0.39 / 14.5–15.0 m/s | 0.50–0.53 / 0.32–0.39 m/s | 38.0–39.6 m | 0.51–0.56 m |
 | LAND_AT to TP-1, wind (2, 1) m/s, 3 s into TERMINAL_DESCENT | 0 mm | 3/3 → 3/3 | 0.52–0.53 / 0.14–0.33 m/s | 0.52–0.53 / 0.15–0.34 m/s | 0.11–0.30 m | 0.11–0.32 m |
 | | 5 mm | 0/3 → 3/3 | 0.51–0.53 / 0.80–0.95 m/s | 0.52–0.53 / 0.17–0.35 m/s | 1.46–1.69 m | 0.12–0.37 m |
 | | 10 mm | 0/3 → 3/3 | 0.51–0.52 / 1.52–1.69 m/s | 0.52–0.53 / 0.19–0.35 m/s | 2.92–3.17 m | 0.15–0.43 m |
 | | 15 mm | 0/3 → 3/3 | 0.52–0.54 / 2.77–2.89 m/s | 0.52–0.53 / 0.22–0.37 m/s | 4.53–4.81 m | 0.20–0.49 m |
 | | 20 mm | 0/3 → 3/3 | 0.55–0.58 / 4.10–4.20 m/s | 0.52–0.53 / 0.24–0.39 m/s | 6.06–6.47 m | 0.25–0.55 m |
 
-Every flight before the seed that did not land raised HARD_IMPACT. After it, the three
-flights that did not land are at 20 mm (the dispersion's 2σ): their true touchdown is within
-the limits (0.50–0.53 m/s down, at most 0.35 m/s lateral), but the backup's estimate of the horizontal speed in the touchdown
-zone, which fsw judges the touchdown by, read 0.51–0.60 m/s, so fsw raised HARD_IMPACT.
+Every flight before the seed that did not land raised HARD_IMPACT; the 5 mm flights that
+landed did so 2.8–3.8 m off the pad. After it, all 45 land, at most 1.13 m off the pad, up to
+20 mm (the dispersion's 2σ). While fsw judged the peak horizontal speed over the whole last
+metre, rather than at contact (Touchdown assessment), 3 of the 20 mm flights, with the same
+true touchdown, were judged hard: the backup's estimate read 0.51–0.60 m/s above the contact,
+against at most 0.39 m/s true at touchdown.
 `ClosedLoop.ImuLossWithA10mmCoMOffsetLandsOnThePad` flies the 10 mm HOVER and DESCENT rows in
 CI.
 
@@ -304,10 +307,10 @@ constraint they break, and closed-loop diverts on the test plant arriving within
 first plan, and 4 (0.69 ms measured) during a re-plan. See
 [guidance.md](guidance.md).
 
-**Tests**: 296 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Tests**: 315 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test); the two `GuidanceSearchSurvey` grids
 and the three studies (`GuidanceTracking.DISABLED_ReplanPerturbationStudy` and the two
-`DISABLED_ImuLossCoMOffsetStudy`) are disabled, and the other 291 pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
+`DISABLED_ImuLossCoMOffsetStudy`) are disabled, and the other 310 pass in Debug, RelWithDebInfo and ASan + UBSan builds (locally with
 g++ 13.3; CI uses g++ 15). clang-tidy 21.1.8 (the CI version) reports nothing with the
 repository's `.clang-tidy`.
 
@@ -488,12 +491,12 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   outcome occurs. A
   redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
   IMU loss mid-divert is a hard landing.
-* **IMU loss with a lateral CoM offset of 20 mm can end in HARD_IMPACT.** With the IMU-free
-  model seeded from the trim, a loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands up
-  to 15 mm (seeds 1–3, every phase), and at 20 mm in 6 of 9 flights (see "IMU loss with a
-  lateral CoM offset" above). The 3 others touch down inside the limits, but the backup's
-  estimated horizontal speed in the touchdown zone reads 0.51–0.60 m/s, so fsw judges them
-  hard. A thrust misalignment the trim has absorbed is handled the same way, since the seed
+* **IMU loss with a lateral CoM offset is shown up to 20 mm only.** With the IMU-free model
+  seeded from the trim, a loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands in all 45
+  flights up to 20 mm (seeds 1–3, see "IMU loss with a lateral CoM offset" above), but the
+  margin shrinks with the offset: at 20 mm the true lateral touchdown speed reaches 0.39 m/s
+  and the landing 1.13 m off the pad, and the backup's lateral speed estimate reads up to
+  0.60 m/s above the contact. A thrust misalignment the trim has absorbed is handled the same way, since the seed
   is the trim's angle, not an offset.
 * **The trim is not in telemetry.** The ground cannot yet see the learned β̂; a
   `TelemetryState` field or an info event at HOVER start needs a msggen change (follow-up).

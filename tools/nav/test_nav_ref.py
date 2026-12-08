@@ -70,6 +70,26 @@ class Jacobians(unittest.TestCase):
         _, hm = ref.h_gnss_velocity(p, x, w)
         self.assert_close(hm, numeric_jacobian(lambda s: ref.h_gnss_velocity(p, s, w)[0], x))
 
+    def test_zupt(self):
+        p, x = params(), sample_state()
+        w = [0.3, -0.2, 0.1]
+        _, hm = ref.h_zupt(p, x, w)
+        self.assert_close(hm, numeric_jacobian(lambda s: ref.h_zupt(p, s, w)[0], x))
+
+    def test_zupt_is_the_velocity_of_the_base_center(self):
+        """A vehicle rocking about its resting base center predicts zero (section 5.4)."""
+        p = params()
+        q = gen.quat_from_rpy(0.02, -0.01, 0.3)
+        w_true = [0.004, -0.003, 0.002]
+        bg = [1e-5, -2e-5, 3e-5]
+        arm = [0.0, 0.0, p.com_height_above_base_m]  # the CoM above the base
+        v = ref.matvec(ref.rot(q), ref.cross(w_true, arm))
+        x = ref.State(p=[0.0, 0.0, 3.0], v=v, q=q, ba=[0.0] * 3, bg=bg)
+        h, _ = ref.h_zupt(p, x, [w_true[i] + bg[i] for i in range(3)])
+        for e in h:
+            self.assertAlmostEqual(e, 0.0, delta=1e-15)
+        self.assertGreater(ref.norm3(v), 0.01)
+
     def test_altimeter(self):
         p, x = params(), sample_state()
         _, hm, _ = ref.h_altimeter(p, x)

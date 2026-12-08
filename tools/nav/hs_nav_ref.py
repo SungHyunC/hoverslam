@@ -590,19 +590,28 @@ def h_gnss_position(p: Params, x: State):
     return h, hm
 
 
-def h_gnss_velocity(p: Params, x: State, w_meas):
+def h_point_velocity(x: State, w_meas, arm):
+    """Velocity of the body point `arm` (body frame, from the CoM): h = v + R (w x arm).
+
+    `w_meas` is the fused epoch's angular rate (after the hold rule); the
+    estimated gyro bias is removed here (sections 5.2 and 5.4).
+    """
     r = rot(x.q)
-    ra = p.gnss_antenna_body_m
     w = [w_meas[i] - x.bg[i] for i in range(3)]
-    wxr = cross(w, ra)
+    wxr = cross(w, arm)
     rw = matvec(r, wxr)
     h = [x.v[i] + rw[i] for i in range(3)]
     hm = zeros(3, N)
     for i in range(3):
         hm[i][V_ + i] = 1.0
     set_block(hm, 0, TH, [[-e for e in row] for row in matmul(r, skew(wxr))])
-    set_block(hm, 0, BG, matmul(r, skew(ra)))
+    set_block(hm, 0, BG, matmul(r, skew(arm)))
     return h, hm
+
+
+def h_gnss_velocity(p: Params, x: State, w_meas):
+    """The antenna velocity (section 5.2)."""
+    return h_point_velocity(x, w_meas, p.gnss_antenna_body_m)
 
 
 def h_altimeter(p: Params, x: State):
@@ -620,12 +629,14 @@ def h_altimeter(p: Params, x: State):
     return h, hm, c
 
 
-def h_zupt(x: State):
-    """Zero-velocity pseudo-measurement (section 5.4)."""
-    hm = zeros(3, N)
-    for i in range(3):
-        hm[i][V_ + i] = 1.0
-    return list(x.v), hm
+def base_arm(p: Params) -> list:
+    """r_b: the base center relative to the CoM, body frame (section 5.4)."""
+    return [0.0, 0.0, -p.com_height_above_base_m]
+
+
+def h_zupt(p: Params, x: State, w_meas):
+    """Zero-velocity pseudo-measurement: the velocity of the base center (section 5.4)."""
+    return h_point_velocity(x, w_meas, base_arm(p))
 
 
 def base_height_m(p: Params, x: State) -> float:
@@ -967,7 +978,7 @@ class NavFilter:
             and base_height_m(p, self.x) <= p.zupt_max_base_height_m
             and norm3(self.x.v) <= p.zupt_max_speed_mps
         ):
-            h, hm = h_zupt(self.x)
+            h, hm = h_zupt(p, self.x, e.imu_w)
             r = [p.zupt_sigma_mps * p.zupt_sigma_mps] * 3
             self.x, self.cov, ok = update(
                 self.x, self.cov, [0.0, 0.0, 0.0], h, hm, r, p.zupt_chi2, self.trace

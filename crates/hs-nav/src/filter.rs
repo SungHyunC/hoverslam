@@ -298,22 +298,22 @@ fn h_gnss_position(params: &Params, x: &State) -> (Vec3, Mat<3, N>) {
     (h, hm)
 }
 
-/// GNSS velocity (section 5.2): `h` and `H`, with `w_meas` the fused
-/// epoch's angular rate (after the hold rule).
-fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+/// Velocity of the body point `arm` (body frame, relative to the CoM):
+/// `h = v + R (ω × arm)` and `H`, with `ω = w_meas − b_g` and `w_meas` the
+/// fused epoch's angular rate (after the hold rule). Sections 5.2 and 5.4.
+fn h_point_velocity(x: &State, w_meas: &Vec3, arm: &Vec3) -> (Vec3, Mat<3, N>) {
     let r = quat::rot(&x.q);
-    let ra = params.gnss_antenna_body_m;
     let w = [
         w_meas[0] - x.bg[0],
         w_meas[1] - x.bg[1],
         w_meas[2] - x.bg[2],
     ];
-    let wxr = cross(&w, &ra);
+    let wxr = cross(&w, arm);
     let rw = matvec(&r, &wxr);
     let h = [x.v[0] + rw[0], x.v[1] + rw[1], x.v[2] + rw[2]];
     let mut hm = [[0.0; N]; 3];
     let a = mul(&r, &skew(&wxr));
-    let b = mul(&r, &skew(&ra));
+    let b = mul(&r, &skew(arm));
     for i in 0..3 {
         hm[i][V + i] = 1.0;
         for j in 0..3 {
@@ -322,6 +322,21 @@ fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N
         }
     }
     (h, hm)
+}
+
+/// GNSS velocity (section 5.2): the antenna velocity.
+fn h_gnss_velocity(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+    h_point_velocity(x, w_meas, &params.gnss_antenna_body_m)
+}
+
+/// `r_b`: the base center relative to the CoM, body frame (section 5.4).
+fn base_arm(params: &Params) -> Vec3 {
+    [0.0, 0.0, -params.com_height_above_base_m]
+}
+
+/// ZUPT (section 5.4): the velocity of the base center.
+fn h_zupt(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
+    h_point_velocity(x, w_meas, &base_arm(params))
 }
 
 /// Laser altimeter (section 5.3): `h`, `H` and `c = R₃₃`.
@@ -865,7 +880,7 @@ impl NavFilter {
             self.fuse_altimeter(range);
         }
         if e.zupt {
-            self.fuse_zupt();
+            self.fuse_zupt(&e.imu_w);
         }
     }
 
@@ -1011,19 +1026,16 @@ impl NavFilter {
         }
     }
 
-    /// The zero-velocity update (section 5.4), or its skip.
-    fn fuse_zupt(&mut self) {
+    /// The zero-velocity update (section 5.4), or its skip; `w_meas` is the
+    /// fused epoch's angular rate.
+    fn fuse_zupt(&mut self, w_meas: &Vec3) {
         let p = &self.params;
         if !(base_height_m(p, &self.x) <= p.zupt_max_base_height_m
             && norm3(&self.x.v) <= p.zupt_max_speed_mps)
         {
             return; // not on the ground, or not slow: skipped
         }
-        let mut hm = [[0.0; N]; 3];
-        for i in 0..3 {
-            hm[i][V + i] = 1.0;
-        }
-        let h = self.x.v;
+        let (h, hm) = h_zupt(p, &self.x, w_meas);
         let r = [p.zupt_sigma_mps * p.zupt_sigma_mps; 3];
         let gate = p.zupt_chi2;
         if update(&mut self.x, &mut self.cov, &[0.0; 3], &h, &hm, &r, gate) {

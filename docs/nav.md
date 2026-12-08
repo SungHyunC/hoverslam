@@ -376,9 +376,9 @@ against finite differences.
 
 ### 5.4 Zero-velocity update (ZUPT)
 
-On the ground the vehicle is at rest, and a zero-velocity pseudo-measurement
-keeps the velocity, tilt and accelerometer bias from drifting on the pad
-before launch and after touchdown.
+On the ground the vehicle stands still on its landing gear, and a
+zero-velocity pseudo-measurement keeps the velocity, tilt and accelerometer
+bias from drifting on the pad before launch and after touchdown.
 
 **Stationary sample** (section 4.2, step 2): a usable IMU sample with
 `|‖f̄‖ − g0| ≤ zupt.max_specific_force_error_mps2` and
@@ -401,10 +401,22 @@ estimate near the ground, ZUPTs can be accepted in flight, for example in a
 calm hover. Then:
 
 * `z = (0, 0, 0)`
-* `h = v`
-* `H[δv] = I₃`
+* `h = v + R (ω × r_b)`, the velocity of the base center, with
+  `r_b = (0, 0, −com_height_above_base_m)` the base center relative to the
+  CoM in body axes and `ω = ω̄_e − b_g` as in section 5.2
+* `H[δv] = I₃`, `H[δθ] = −(R [ω × r_b]×)`, `H[δb_g] = R [r_b]×`
 * `r = σ_z·σ_z` on each axis, `σ_z = zupt.sigma_mps`
 * gate: `gating.zupt_chi2`
+
+The point at rest is the base center, not the CoM. A vehicle rocking on its
+landing gear after touchdown passes the stationary test with body rates up to
+`zupt.max_rate_radps`, while its CoM, `com_height_above_base_m` above the
+base, moves at up to `max_rate_radps × com_height_above_base_m` (3 cm/s with
+the repository's values, 3 `σ_z`). A ZUPT on the CoM velocity would hold the
+CoM at rest against the IMU, and the velocity error after touchdown would grow
+to several sigma; at the base center the model holds while the vehicle rocks.
+At rest, `ω` is the gyro noise (about 1e−3 rad/s per frame), which adds about
+3 mm/s to `h` per horizontal axis, inside `σ_z`.
 
 A rejected ZUPT means the IMU looked stationary while the estimate disagrees
 with rest by more than the gate allows; the filter then relies on GNSS
@@ -1029,7 +1041,8 @@ Events, by frame `n` (`met_us = n × T`); "fused" is `L` = 7 frames later:
 |---|---|---|
 | 0, 20 | IMU invalid | `UNINITIALIZED` at 0, `ALIGNING` from 1; alignment restarts at 20 and completes at 120 (`NOMINAL`) |
 | 120–200 | on the pad, unknown yaw 0.01 rad | ZUPTs accepted |
-| 140 | one-frame 5 m/s² east IMU spike | the stationary run restarts; the velocity error it leaves makes the ZUPTs fused at 157–207 fail their gate |
+| 122–139 | rocking about the base center: body rate `0.005 sin(2π (t − 1.21 s) / 0.18 s)` rad/s about body (0.8, −0.6, 0) | the CoM moves at up to 15 mm/s while the base center rests; the ZUPTs (section 5.4) are accepted |
+| 140 | one-frame 8 m/s² east IMU spike | the stationary run restarts; the velocity error it leaves makes the ZUPTs fused at 157–207 fail their gate |
 | 130 | altimeter range 150 m | skipped (above `max_range_m`) |
 | 200 | lift-off: constant acceleration and body rate | ZUPT ends (height and speed checks) |
 | 230 | GNSS velocity +1 m/s | velocity rejected (fused at 237) |

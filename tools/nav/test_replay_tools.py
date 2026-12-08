@@ -561,13 +561,21 @@ class CrosscheckEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
         pairs = self.pairs(summary, "vector-head")
         self.assertEqual(set(pairs), {("rust", "python"), ("cpp", "python"), ("cpp", "rust")})
-        self.assertTrue(all(p["verdict"] == "AGREE" for p in pairs.values()))
+        self.assertTrue(all(p["verdict"] == "AGREE" and p["bit_identical"] for p in pairs.values()))
+        (head,) = [c for c in summary["cases"] if c["name"] == "vector-head"]
+        self.assertEqual(head["replays"]["cpp"]["implementation"], navfiles.FSW_CPP)
         refused = [c for c in summary["cases"] if c["expect"] == "refuse"]
         self.assertEqual(len(refused), 5)
         for c in refused:
             self.assertEqual(c["replays"]["cpp"]["outcome"], "refused", c["name"])
+        # The cross-check runs an --impl tool without --stats, so the C++ tool's frame count shows
+        # in its records: the same bytes as Rust's and Python's, which read FRAMES - 1 frames.
         (tail,) = [c for c in summary["cases"] if c["name"] == "conformance/read/truncated-tail"]
-        self.assertEqual(tail["replays"]["cpp"]["stats"]["frames"], conformance_logs.FRAMES - 1)
+        self.assertEqual(tail["replays"]["cpp"]["outcome"], "read")
+        self.assertEqual(tail["replays"]["rust"]["stats"]["frames"], conformance_logs.FRAMES - 1)
+        tail_pairs = {(p["candidate"], p["reference"]): p for p in tail["pairs"]}
+        for ref in ("python", "rust"):
+            self.assertTrue(tail_pairs[("cpp", ref)]["bit_identical"], ref)
 
 
 if __name__ == "__main__":

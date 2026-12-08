@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generates interface/nav/reference_vector.json (docs/nav.md section 11.1).
 
-A synthetic 6.8 s scenario exercises every path of the navigation filter
+A synthetic 10.5 s scenario exercises every path of the navigation filter
 (the event list is in docs/nav.md section 11.1): every NavStatus, alignment with
 a restart, ZUPTs on the pad, late, off-grid and replaced measurements, every
 gate rejection and altimeter skip, a GNSS outage, a frame gap, a stale frame,
@@ -32,7 +32,7 @@ import hs_nav_ref as ref  # noqa: E402
 ROOT = HERE.parent.parent
 OUT = ROOT / "interface" / "nav" / "reference_vector.json"
 
-FRAMES = 680  # 6.8 s at 100 Hz (before the frame gap and the stale frame)
+FRAMES = 1050  # 10.5 s at 100 Hz (before the frame gap and the stale frame)
 PHYSICS_HZ = 1000
 DIVIDER = 10
 GNSS_PERIOD_US = 100_000
@@ -47,7 +47,8 @@ ACCEL_BIAS = [2.0e-4, -1.0e-4, 3.0e-4]
 GYRO_BIAS = [2.0e-5, -1.0e-5, 1.0e-5]
 
 # Events, by frame number n (met = n x 10 ms) or GNSS measurement time [us].
-IMU_INVALID_FRAMES = {0, 20} | set(range(610, 622))  # UNINITIALIZED; restart; hold -> INVALID
+# UNINITIALIZED; restart; a 3-frame hold over the 5th GNSS rejection; a hold -> INVALID
+IMU_INVALID_FRAMES = {0, 20} | {574, 575, 576} | set(range(870, 882))
 IMU_SPIKE_FRAME = 140  # +5 m/s^2 east for one frame on the pad: ZUPT rejections
 IMU_SPIKE_MPS2 = [5.0, 0.0, 0.0]
 ALTIMETER_DROPOUT_FRAMES = {350, 351, 352}
@@ -61,8 +62,15 @@ GNSS_LATE = {3_000_000: 80_000}  # measurement time -> latency: older than the b
 GNSS_OFF_BOUNDARY = {3_100_000: 5_000}  # time stamp moved off the frame grid: late
 GNSS_REPLACED = 3_200_000  # delivered twice (30 and 50 ms): the first is replaced
 GNSS_OUTAGE_US = (3_500_000, 4_700_000)  # fixes measured in [a, b] are not delivered
-GNSS_JUMP_FROM_US = 5_300_000  # receiver jump from here on: 5 rejections, then a reset
-GNSS_JUMP_M = [15.0, 0.0, -20.0]
+# Receiver jumps [from, to] measurement time -> offset [m] (section 7.4):
+# 5 rejections with the IMU held at the 5th (no reset); a transient jump the
+# filter resets to and the altimeter refuses; a permanent jump.
+GNSS_JUMPS = [
+    (5_300_000, 5_700_000, [15.0, 0.0, 0.0]),
+    (6_500_000, 7_000_000, [15.0, 0.0, 8.0]),
+    (9_500_000, 10**12, [15.0, 0.0, 8.0]),
+]
+ALTIMETER_FAULT = (770, 829, 8.0)  # frames [a, b]: range + 8 m with a healthy receiver
 GAP_FRAMES = {510, 511}  # never sent: the fix measured at 5.1 s is late
 STALE_AFTER_FRAME = 515  # followed by a copy of frame 514: ignored
 COVARIANCE_EVERY = 1  # every expected record carries the covariance
@@ -173,8 +181,9 @@ def synthesize(params: ref.Params) -> list[dict]:
             for i in range(3):
                 pos[i] += GNSS_POSITION_OUTLIER.get(t_us, [0.0] * 3)[i]
                 vel[i] += GNSS_VELOCITY_OUTLIER.get(t_us, [0.0] * 3)[i]
-                if t_us >= GNSS_JUMP_FROM_US:
-                    pos[i] += GNSS_JUMP_M[i]
+                for j0, j1, jump in GNSS_JUMPS:
+                    if j0 <= t_us <= j1:
+                        pos[i] += jump[i]
             if GNSS_OUTAGE_US[0] <= t_us <= GNSS_OUTAGE_US[1]:
                 pass
             elif t_us in GNSS_LATE:
@@ -210,6 +219,8 @@ def synthesize(params: ref.Params) -> list[dict]:
             mount = ref.matvec(r, params.altimeter_mount_body_m)
             rng = (p[2] + mount[2]) / r[2][2] + params.altimeter_sigma_m * noise.gauss()
             rng = max(rng, 0.0) + ALTIMETER_OUTLIER.get(n, 0.0)
+            if ALTIMETER_FAULT[0] <= n <= ALTIMETER_FAULT[1]:
+                rng += ALTIMETER_FAULT[2]
             rng = ALTIMETER_RANGE.get(n, rng)
             if n in ALTIMETER_DROPOUT_FRAMES:
                 alt = dict(alt, valid=False)
@@ -286,7 +297,7 @@ def build() -> dict:
         "spec": "docs/nav.md",
         "generator": "tools/nav/make_reference_vector.py",
         "description": (
-            "Synthetic 6.8 s pad alignment, ZUPT and lift-off exercising every path of "
+            "Synthetic 10.5 s pad alignment, ZUPT and lift-off exercising every path of "
             "docs/nav.md: see section 11.1 for the event list."
         ),
         "config_hashes": {

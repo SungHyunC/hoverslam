@@ -158,6 +158,10 @@ fn record_sensors_writes_every_frame_with_the_config_hashes() {
         config_hash(&std::fs::read(root.join("config/site.toml")).unwrap())
     );
     assert_eq!(
+        h.scenario_hash,
+        config_hash(&std::fs::read(root.join("sim/scenarios/hover.toml")).unwrap())
+    );
+    assert_eq!(
         (h.seed, h.physics_rate_hz, h.fsw_rate_divider),
         (5, 1000, 10)
     );

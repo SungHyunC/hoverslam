@@ -85,10 +85,12 @@ is in the `sil-hover` job summary and the `sil-hover-report` artifact of every C
 flight's sensor stream and runs the reference navigation filter
 ([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2)
 against the simulator's truth from alignment through touchdown: mean NEES (position,
-velocity, attitude; 9 states) 4.4 to 9.4, no frame above the 99.9 % chi-square bound,
-RMS position error 0.04 to 0.09 m, velocity 0.008 to 0.014 m/s, tilt 0.3 to 0.4 mrad,
-and the unobservable yaw within 0.057 rad of truth. A run outside the stated bounds fails
-CI.
+velocity, attitude; 9 states) 4.4 to 9.4 (7.23 over the 10 flights), no frame above the
+99.9 % chi-square bound, RMS position error 0.04 to 0.09 m, velocity 0.008 to 0.014 m/s,
+tilt 0.3 to 0.4 mrad, the unobservable yaw within 0.057 rad of truth, and over 99.7 % of
+the altimeter samples and 97 % of the GNSS fixes accepted. A run outside the stated bounds
+fails CI. Because yaw is unobservable, hs-sim refuses a scenario whose on-pad yaw differs
+from `alignment.initial_yaw_rad` in `config/nav.toml` (docs/nav.md section 7.5).
 
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
 and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover error

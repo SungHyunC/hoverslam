@@ -47,7 +47,17 @@ BOUNDS = {
     "max_abs_yaw_rad_max": 0.15,  # yaw is unobservable: 3 x alignment.yaw_sigma_rad
     "non_nominal_frames_max": 0,  # no DEGRADED or INVALID in a nominal flight
     "late_max": 0,  # every GNSS fix and altimeter sample fits the fixed lag
+    # Every sensor path is used (a filter that skips one passes the NEES and RMS bounds).
+    "altimeter_accept_ratio_min": 0.95,  # accepted / (accepted + rejected)
+    "altimeter_accepted_min": 100,
+    "zupt_accepted_min": 10,
+    "gnss_pos_accept_ratio_min": 0.95,  # accepted / new fixes in the log
 }
+# Over all runs of a campaign: the mean of the per-run mean NEES. Samples within a
+# run are strongly correlated, so a per-run lower bound tight enough to catch a
+# pessimistic covariance would be flaky; the campaign mean is not.
+POOLED_BOUNDS = {"pooled_mean_nees_min": 5.5, "pooled_mean_nees_max": 13.0}
+POOLED_MIN_RUNS = 10  # the pooled bound applies to campaigns of at least this many runs
 
 SENSOR_LOG_MAGIC = b"HSSNS\0\r\n"
 SENSOR_LOG_VERSION = 1
@@ -204,6 +214,13 @@ def check_run(run_dir: Path) -> dict:
     if n == 0:
         return {"run": str(run_dir), "pass": False, "failures": ["no truth rows at frame ticks"]}
     counts = records[-1].counts
+    fixes = 0  # new GNSS fixes in the log (section 4.3)
+    prev = 0
+    for f in frames:
+        if f["gnss_fix_count"] != prev and f["gnss_valid"]:
+            fixes += 1
+        prev = f["gnss_fix_count"]
+    alt_used = counts[ref.ALT_ACCEPTED] + counts[ref.ALT_REJECTED]
     metrics = {
         "frames": n,
         "mean_nees": nees_sum / n,
@@ -215,6 +232,11 @@ def check_run(run_dir: Path) -> dict:
         "max_abs_yaw_rad": max_yaw,
         "non_nominal_frames": non_nominal,
         "late": counts[ref.GNSS_LATE] + counts[ref.ALT_LATE],
+        "altimeter_accept_ratio": counts[ref.ALT_ACCEPTED] / alt_used if alt_used else 0.0,
+        "altimeter_accepted": counts[ref.ALT_ACCEPTED],
+        "zupt_accepted": counts[ref.ZUPT_ACCEPTED],
+        "gnss_fixes": fixes,
+        "gnss_pos_accept_ratio": counts[ref.GNSS_POS_ACCEPTED] / fixes if fixes else 0.0,
         "counts": dict(zip(
             ["gnss_pos_acc", "gnss_pos_rej", "gnss_vel_acc", "gnss_vel_rej", "alt_acc", "alt_rej",
              "gnss_late", "alt_late", "zupt_acc", "zupt_rej", "resets"], counts)),
@@ -233,6 +255,22 @@ def check_run(run_dir: Path) -> dict:
     return {"run": str(run_dir), "pass": not failures, "failures": failures, "metrics": metrics}
 
 
+def pooled_check(results: list[dict]) -> dict:
+    """POOLED_BOUNDS on the mean of the per-run mean NEES (docs/nav.md section 11.2)."""
+    means = [r["metrics"]["mean_nees"] for r in results if "metrics" in r]
+    pooled = {"runs": len(means), "applied": len(means) >= POOLED_MIN_RUNS,
+              "mean_nees": sum(means) / len(means) if means else None, "failures": []}
+    if pooled["applied"]:
+        lo = POOLED_BOUNDS["pooled_mean_nees_min"]
+        hi = POOLED_BOUNDS["pooled_mean_nees_max"]
+        if not pooled["mean_nees"] >= lo:
+            pooled["failures"].append(f"pooled mean NEES {pooled['mean_nees']:.3f} < {lo}")
+        if not pooled["mean_nees"] <= hi:
+            pooled["failures"].append(f"pooled mean NEES {pooled['mean_nees']:.3f} > {hi}")
+    pooled["pass"] = not pooled["failures"]
+    return pooled
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("runs", nargs="+", type=Path, help="SIL run directories")
@@ -245,10 +283,12 @@ def main(argv=None) -> int:
             return 2
     with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(check_run, args.runs))
+    pooled = pooled_check(results)
     if args.report:
-        args.report.write_text(json.dumps({"bounds": BOUNDS, "runs": results}, indent=2) + "\n",
-                               encoding="utf-8")
-    ok = True
+        doc = {"bounds": BOUNDS, "pooled_bounds": POOLED_BOUNDS,
+               "pooled_min_runs": POOLED_MIN_RUNS, "pooled": pooled, "runs": results}
+        args.report.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    ok = pooled["pass"]
     for res in results:
         m = res.get("metrics", {})
         line = (f"{res['run']}: {'PASS' if res['pass'] else 'FAIL'}"
@@ -256,11 +296,19 @@ def main(argv=None) -> int:
                    f">99.9% {100 * m['nees_over_999_fraction']:.2f}%  RMS p {m['rms_position_m']:.3f} m "
                    f"v {m['rms_velocity_mps']:.4f} m/s tilt {m['rms_tilt_rad']:.5f} rad "
                    f"|yaw| max {m['max_abs_yaw_rad']:.4f} rad  "
+                   f"accepted: alt {m['altimeter_accept_ratio']:.4f} "
+                   f"GNSS pos {m['gnss_pos_accept_ratio']:.4f}  "
                    f"counts {m['counts']}" if m else ""))
         print(line)
         for f in res["failures"]:
             print(f"  {f}")
         ok = ok and res["pass"]
+    if pooled["mean_nees"] is not None:
+        state = ("PASS" if pooled["pass"] else "FAIL") if pooled["applied"] else (
+            f"not applied (fewer than {POOLED_MIN_RUNS} runs)")
+        print(f"pooled over {pooled['runs']} runs: mean NEES {pooled['mean_nees']:.3f}: {state}")
+        for f in pooled["failures"]:
+            print(f"  {f}")
     return 0 if ok else 1
 
 

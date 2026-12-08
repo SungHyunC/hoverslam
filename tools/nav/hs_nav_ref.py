@@ -248,6 +248,7 @@ class Params:
     zupt_max_speed_mps: float
     zupt_sigma_mps: float
     gnss_reject_limit: int
+    altimeter_reject_limit: int
     confirm_fixes: int
     max_imu_hold_frames: int
     reset_attitude_sigma_rad: float
@@ -282,7 +283,8 @@ NAV_KEYS = {
         "sigma_mps": "float",
     },
     "recovery": {
-        "gnss_reject_limit": "int", "confirm_fixes": "int", "max_imu_hold_frames": "int",
+        "gnss_reject_limit": "int", "altimeter_reject_limit": "int", "confirm_fixes": "int",
+        "max_imu_hold_frames": "int",
         "reset_attitude_sigma_rad": "float",
     },
 }
@@ -366,7 +368,7 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
               "max_speed_mps", "sigma_mps"):
         pos("zupt", k)
     r = nav["recovery"]
-    for k in ("gnss_reject_limit", "confirm_fixes", "max_imu_hold_frames"):
+    for k in ("gnss_reject_limit", "altimeter_reject_limit", "confirm_fixes", "max_imu_hold_frames"):
         if r[k] < 1:
             fail(f"recovery.{k} must be >= 1")
     pos("recovery", "reset_attitude_sigma_rad")
@@ -420,6 +422,7 @@ def params_from_config(vehicle: dict, site: dict, nav: dict) -> Params:
         zupt_max_speed_mps=float(z["max_speed_mps"]),
         zupt_sigma_mps=float(z["sigma_mps"]),
         gnss_reject_limit=int(rc["gnss_reject_limit"]),
+        altimeter_reject_limit=int(rc["altimeter_reject_limit"]),
         confirm_fixes=int(rc["confirm_fixes"]),
         max_imu_hold_frames=int(rc["max_imu_hold_frames"]),
         reset_attitude_sigma_rad=float(rc["reset_attitude_sigma_rad"]),
@@ -693,7 +696,8 @@ class NavFilter:
     # Divergence and recovery (section 7.4).
     invalid: bool = False
     confirm: int | None = None
-    reject_run: int = 0
+    reject_run: int = 0  # consecutive GNSS position rejections
+    alt_reject_run: int = 0  # consecutive altimeter rejections while valid
     # Decisions (name, value, limit) for the boundary check of the generator; None: off.
     trace: list | None = None
 
@@ -787,6 +791,14 @@ class NavFilter:
                         self.counts[ALT_LATE] += 1  # the replaced sample
                     target.altimeter = z
 
+    # -- section 7.4: divergence --
+
+    def _invalidate(self) -> None:
+        """The filter becomes invalid and waits for a GNSS reset (section 7.4)."""
+        self.invalid = True
+        self.confirm = None
+        self.alt_reject_run = 0
+
     # -- section 7.4: GNSS reset --
 
     def _gnss_reset(self, e: Epoch) -> None:
@@ -818,14 +830,19 @@ class NavFilter:
         self.invalid = True
         self.confirm = 0
         self.reject_run = 0
+        self.alt_reject_run = 0
 
     # -- section 4.4: fusing the oldest epoch --
+
+    def _can_reset(self, e: Epoch) -> bool:
+        """A GNSS reset needs a usable IMU at e and at every newer epoch (section 7.4)."""
+        return not e.held and all(not b.held for b in self.buffer)
 
     def _fuse_gnss(self, e: Epoch) -> None:
         p = self.params
         if self.invalid and self.confirm is None:
-            # Waiting for a reset: needs a usable IMU at e and at every newer epoch.
-            if not e.held and all(not b.held for b in self.buffer):
+            # Waiting for a reset.
+            if self._can_reset(e):
                 self._gnss_reset(e)
             return
         h, hm = h_gnss_position(p, self.x)
@@ -851,7 +868,10 @@ class NavFilter:
                 self.reject_run = 0
                 return
             if self.reject_run >= p.gnss_reject_limit:
-                self._gnss_reset(e)
+                if self._can_reset(e):
+                    self._gnss_reset(e)
+                else:
+                    self._invalidate()  # a held IMU: the next usable fix resets
                 return
         h, hm = h_gnss_velocity(p, self.x, e.imu_w)
         r = [p.gnss_velocity_sigma_mps * p.gnss_velocity_sigma_mps] * 3
@@ -871,13 +891,23 @@ class NavFilter:
         if e.altimeter is not None:
             h, hm, c = h_altimeter(p, self.x)
             self._decide("altimeter tilt", c, math.cos(p.altimeter_max_tilt_rad))
-            self._decide("altimeter h", h, 0.0)
-            if c >= math.cos(p.altimeter_max_tilt_rad) and h > 0.0:
+            # No h > 0 condition: an in-range return with h <= 0 is a gross
+            # disagreement for the gate and the recovery logic (section 5.3).
+            if c >= math.cos(p.altimeter_max_tilt_rad):
                 r = [p.altimeter_sigma_m * p.altimeter_sigma_m]
                 self.x, self.cov, ok = update(
                     self.x, self.cov, [e.altimeter], [h], hm, r, p.altimeter_chi2, self.trace
                 )
                 self.counts[ALT_ACCEPTED if ok else ALT_REJECTED] += 1
+                if ok:
+                    self.alt_reject_run = 0
+                elif self.confirm is not None:
+                    # The altimeter disagrees with the reset: not confirmed.
+                    self.confirm = None
+                elif not self.invalid:
+                    self.alt_reject_run += 1
+                    if self.alt_reject_run >= p.altimeter_reject_limit:
+                        self._invalidate()  # no reset: the next fix decides
         if e.zupt:
             self._decide("zupt height", base_height_m(p, self.x), p.zupt_max_base_height_m)
             self._decide("zupt speed", norm3(self.x.v), p.zupt_max_speed_mps)
@@ -936,8 +966,7 @@ class NavFilter:
             while len(self.buffer) > self.params.lag_frames:
                 self._fuse_oldest()
             if self.imu_hold >= self.params.max_imu_hold_frames:
-                self.invalid = True
-                self.confirm = None
+                self._invalidate()
             # Integer microseconds: the comparison is exact (section 7.3).
             outage_us = frame["met_us"] - self.last_pos_time_us
             if self.invalid:

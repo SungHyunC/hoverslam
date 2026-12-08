@@ -164,7 +164,7 @@ variants = [
   { name = "ALIGNING", value = 1, doc = "Averaging IMU samples on the pad; the state is not meaningful yet." },
   { name = "NOMINAL", value = 2, doc = "Filter running with recent GNSS position updates accepted." },
   { name = "DEGRADED", value = 3, doc = "Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter." },
-  { name = "INVALID", value = 4, doc = "The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4)." },
+  { name = "INVALID", value = 4, doc = "The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, recovery.gnss_reject_limit consecutive GNSS position rejections, or recovery.altimeter_reject_limit consecutive altimeter rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes with no altimeter rejection in between (docs/nav.md section 7.4)." },
 ]
 
 [[enum]]

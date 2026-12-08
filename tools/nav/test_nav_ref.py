@@ -186,6 +186,7 @@ class Pieces(unittest.TestCase):
         bad("zupt", "window_frames", None)
         bad("zupt", "extra", 1)
         bad("recovery", "confirm_fixes", 0)
+        bad("recovery", "altimeter_reject_limit", 0)
         bad("altimeter", "max_tilt_rad", 1.6)
         bad("nav", "schema_version", 2)
         ok = {k: dict(v) for k, v in base.items()}
@@ -302,42 +303,75 @@ class ReferenceVector(unittest.TestCase):
         final = exp[-1]["counts"]
         for name in ("GNSS_POS_ACCEPTED", "GNSS_VEL_ACCEPTED", "ALT_ACCEPTED", "ZUPT_ACCEPTED"):
             self.assertGreater(final[getattr(ref, name)], 10, name)
-        # The five jump fixes and the position outlier; the velocity outlier.
-        self.assertEqual(final[ref.GNSS_POS_REJECTED], 6)
+        # The position outlier and 3 x 5 jump fixes.
+        self.assertEqual(final[ref.GNSS_POS_REJECTED], 16)
         # The velocity outlier, and the fix measured as the tilt manoeuvre starts
         # (its lever-arm velocity uses a body rate the epoch's IMU mean lacks).
         self.assertEqual(final[ref.GNSS_VEL_REJECTED], 2)
-        self.assertEqual(final[ref.ALT_REJECTED], 1, "the altimeter outlier")
+        # The outlier; every sample against a reset to a jumped fix; the altimeter fault.
+        self.assertEqual(final[ref.ALT_REJECTED], 134)
         self.assertEqual(final[ref.GNSS_LATE], 4, "late, off-grid, replaced, in the frame gap")
         self.assertEqual(final[ref.ALT_LATE], 2, "late and replaced")
         self.assertGreater(final[ref.ZUPT_REJECTED], 0, "after the IMU spike")
-        self.assertEqual(final[ref.NAV_RESETS], 2, "GNSS jump; IMU hold")
+        self.assertEqual(final[ref.NAV_RESETS], 16)
         # Frame gap and the stale frame (ignored: repeats the previous output).
         mets = [f["met_us"] for f in frames]
         self.assertTrue(any(b - a > 10_000 for a, b in zip(mets, mets[1:])))
         stale = next(i for i in range(1, len(mets)) if mets[i] <= mets[i - 1])
         for k in ("nav_status", "fused_met_us", "state", "counts", "covariance"):
             self.assertEqual(exp[stale][k], exp[stale - 1][k], k)
-        # Altimeter skips that are not counted: after the jump reset, h <= 0.
-        reset = next(i for i, e in enumerate(exp) if e["counts"][ref.NAV_RESETS] == 1)
-        self.assertEqual(exp[reset + 40]["counts"][ref.ALT_ACCEPTED],
-                         exp[reset]["counts"][ref.ALT_ACCEPTED])
+        self._check_recovery(exp)
         # Velocity tracks the synthetic truth after liftoff.
         state = exp[-1]["state"]
         t = (exp[-1]["met_us"] * 1e-6) - gen.LIFTOFF_S
         for i in range(3):
             self.assertAlmostEqual(state[3 + i], gen.ACCEL_WORLD[i] * t, delta=0.3)
 
+    def _check_recovery(self, exp):
+        """The section 7.4 events of the vector, by frame (section 11.1)."""
+        by_frame = {e["met_us"] // 10_000: e for e in exp}
+
+        def at(n):
+            e = by_frame[n]
+            return e["nav_status"], e["counts"][ref.NAV_RESETS]
+
+        # 5th rejection with a held IMU epoch in the buffer: INVALID, no reset;
+        # the next usable fix resets.
+        self.assertEqual(at(576), (ref.NOMINAL, 0))
+        self.assertEqual(at(577), (ref.INVALID, 0))
+        self.assertEqual(at(587), (ref.INVALID, 1))
+        self.assertEqual(at(617), (ref.NOMINAL, 1))
+        # Transient jump: reset to the bad fix, the altimeter drops the
+        # confirmation, the next (bad) fix resets again, the good one is confirmed.
+        self.assertEqual(at(697), (ref.INVALID, 2))
+        self.assertEqual(at(707), (ref.INVALID, 3))
+        self.assertEqual(at(717), (ref.INVALID, 4))
+        self.assertEqual(at(746), (ref.INVALID, 4))
+        self.assertEqual(at(747), (ref.NOMINAL, 4))
+        # Altimeter fault with a healthy receiver: the 20th consecutive rejection
+        # makes the filter INVALID without a reset; the next fix resets.
+        self.assertEqual(at(795), (ref.NOMINAL, 4))
+        self.assertEqual(at(796), (ref.INVALID, 4))
+        self.assertEqual(at(797), (ref.INVALID, 5))
+        self.assertEqual(at(867), (ref.NOMINAL, 9))
+        # IMU hold: the fix fused at 887 is used up without a reset.
+        self.assertEqual(at(887), (ref.INVALID, 9))
+        self.assertEqual(at(897), (ref.INVALID, 10))
+        # Permanent jump: INVALID to the end, a reset at every fix.
+        self.assertEqual(at(997), (ref.INVALID, 11))
+        self.assertTrue(all(e["nav_status"] == ref.INVALID for e in exp
+                            if e["met_us"] >= 9_970_000))
+
     def test_altimeter_skip_paths_change_the_output(self):
-        """Dropping the h <= 0 or the tilt check would fuse samples the vector skips."""
+        """Dropping the tilt check would fuse samples the vector skips."""
         p = ref.Params.from_dict(self.doc["params"])
         exp = self.doc["expected"]
-        for patch in ("tilt", "h"):
+        for patch in ("tilt",):
             orig = ref.h_altimeter
 
             def patched(pp, x, orig=orig, patch=patch):
                 h, hm, c = orig(pp, x)
-                return (abs(h) if patch == "h" else h), hm, (1.0 if patch == "tilt" else c)
+                return h, hm, 1.0
 
             ref.h_altimeter = patched
             try:

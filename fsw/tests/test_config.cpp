@@ -202,6 +202,7 @@ TEST(NavConfig, LoadsSharedFileAndMatchesDefaults) {
   EXPECT_EQ(n.zupt.window_frames, defaults.zupt.window_frames);
   EXPECT_DOUBLE_EQ(n.zupt.max_speed_mps, defaults.zupt.max_speed_mps);
   EXPECT_EQ(n.recovery.confirm_fixes, defaults.recovery.confirm_fixes);
+  EXPECT_EQ(n.recovery.altimeter_reject_limit, defaults.recovery.altimeter_reject_limit);
   EXPECT_DOUBLE_EQ(n.recovery.reset_attitude_sigma_rad, defaults.recovery.reset_attitude_sigma_rad);
   EXPECT_DOUBLE_EQ(n.alignment.position_sigma_m.z, 0.05);
 }
@@ -222,6 +223,8 @@ TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
   rejects("lag_frames = 7 ", "lag_frames = 7.0 ", "must be an integer");
   rejects(R"(\[zupt\])", "[zupt]\nextra = 1", "unknown key 'zupt.extra'");
   rejects("confirm_fixes = 3 ", "", "'recovery.confirm_fixes' is missing");
+  rejects("altimeter_reject_limit = 20 ", "altimeter_reject_limit = 0 ", "out of range");
+  rejects("altimeter_reject_limit = 20 ", "", "'recovery.altimeter_reject_limit' is missing");
   rejects("sigma_mps = 0.01 ", "sigma_mps = 0.0 ", "out of range");
   rejects("tilt_sigma_rad = 5.0e-4", "tilt_sigma_rad = 0.0", "out of range");
   rejects("max_tilt_rad = 0.5235987755982988", "max_tilt_rad = 1.6", "out of range");

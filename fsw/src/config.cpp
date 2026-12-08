@@ -556,6 +556,7 @@ void read_nav(Section& root, NavConfig& n) {
   Section r = root.sub("recovery");
   const int int_max = std::numeric_limits<int>::max();
   r.integer("gnss_reject_limit", n.recovery.gnss_reject_limit, 1, int_max);
+  r.integer("altimeter_reject_limit", n.recovery.altimeter_reject_limit, 1, int_max);
   r.integer("confirm_fixes", n.recovery.confirm_fixes, 1, int_max);
   r.integer("max_imu_hold_frames", n.recovery.max_imu_hold_frames, 1, int_max);
   r.number("reset_attitude_sigma_rad", n.recovery.reset_attitude_sigma_rad, kTiny);

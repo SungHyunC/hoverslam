@@ -65,6 +65,7 @@ sigma_mps = 0.01                    # [m/s] 1-sigma of the zero-velocity pseudo-
 [recovery]
 # Divergence detection and recovery (docs/nav.md section 7.4).
 gnss_reject_limit = 5               # [-] consecutive GNSS position rejections that trigger a GNSS reset
+altimeter_reject_limit = 20         # [-] consecutive altimeter rejections that make the filter INVALID (10 SIL seeds: longest run 1)
 confirm_fixes = 3                   # [-] accepted GNSS positions after a reset that confirm it
 max_imu_hold_frames = 10            # [-] consecutive frames without a usable IMU sample before INVALID (fsw IMU_INVALID persistence)
 reset_attitude_sigma_rad = 0.05     # [rad] attitude 1-sigma floor applied by a GNSS reset

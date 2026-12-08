@@ -76,8 +76,6 @@ pub struct Loads {
     pub normal_force_n: f64,
 }
 
-/// Fixed physical parameters of the plant, precomputed from the vehicle
-/// file and the scenario's contact model.
 /// Ideal IMU means over one integration step (see [`Plant::rk4_step_imu`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepImu {
@@ -87,6 +85,8 @@ pub struct StepImu {
     pub rate: Vec3,
 }
 
+/// Fixed physical parameters of the plant, precomputed from the vehicle
+/// file and the scenario's contact model.
 #[derive(Debug, Clone)]
 pub struct Plant {
     g0: f64,

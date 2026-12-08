@@ -127,6 +127,7 @@ pub struct Zupt {
 #[allow(missing_docs)]
 pub struct Recovery {
     pub gnss_reject_limit: u32,
+    pub altimeter_reject_limit: u32,
     pub confirm_fixes: u32,
     pub max_imu_hold_frames: u32,
     pub reset_attitude_sigma_rad: f64,
@@ -257,6 +258,10 @@ impl NavConfig {
             r.gnss_reject_limit >= 1,
             "recovery.gnss_reject_limit must be >= 1"
         );
+        ensure!(
+            r.altimeter_reject_limit >= 1,
+            "recovery.altimeter_reject_limit must be >= 1"
+        );
         ensure!(r.confirm_fixes >= 1, "recovery.confirm_fixes must be >= 1");
         ensure!(
             r.max_imu_hold_frames >= 1,
@@ -289,6 +294,7 @@ mod tests {
         assert_eq!(n.alignment.tilt_sigma_rad, 5e-4);
         assert_eq!(n.zupt.window_frames, 10);
         assert_eq!(n.recovery.gnss_reject_limit, 5);
+        assert_eq!(n.recovery.altimeter_reject_limit, 20);
     }
 
     #[test]
@@ -328,6 +334,10 @@ mod tests {
             ("zupt_chi2 = 16.266236196238129", "zupt_chi2 = -1.0"),
             ("initial_yaw_rad = 0.0 ", "initial_yaw_rad = 4.0 "),
             ("gnss_reject_limit = 5 ", "gnss_reject_limit = 0 "),
+            (
+                "altimeter_reject_limit = 20 ",
+                "altimeter_reject_limit = 0 ",
+            ),
         ] {
             let text = BASE.replace(from, to);
             assert_ne!(text, BASE, "{from}");

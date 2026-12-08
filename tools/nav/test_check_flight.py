@@ -35,6 +35,16 @@ class CheckFlightTest(unittest.TestCase):
         err = [1.0] * 9
         self.assertAlmostEqual(cf.nees(err, cov), sum(1.0 / (i + 1) for i in range(9)), places=12)
 
+    def test_pooled_bound_applies_to_full_campaigns_only(self):
+        def runs(means):
+            return [{"metrics": {"mean_nees": m}} for m in means]
+
+        self.assertTrue(cf.pooled_check(runs([7.2] * 10))["pass"])
+        low = cf.pooled_check(runs([4.2] * 10))  # e.g. Q x 100: pessimistic
+        self.assertFalse(low["pass"])
+        self.assertTrue(cf.pooled_check(runs([4.2] * 3))["pass"])  # too few runs to judge
+        self.assertFalse(cf.pooled_check(runs([14.0] * 10))["pass"])
+
     def test_sensor_frame_layout_matches_the_reference_filter(self):
         apid, fields = cf.sensor_frame_layout()
         self.assertEqual(apid, 0x020)

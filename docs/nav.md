@@ -284,6 +284,12 @@ whose `met_us` **equals** `τ`:
 A late GNSS fix touches neither the position nor the velocity counters, nor
 the divergence detection of section 7.4.
 
+A receiver whose measurement epochs are not on the frame grid is therefore
+not supported in stage 2: every one of its fixes would be late. Flight
+hardware needs either a receiver time-aligned to the frame clock or a change
+to this specification (propagating to `τ` between epochs), made in every
+implementation at once, never as a local fix in one of them.
+
 ### 4.4 Fusing the oldest epoch
 
 Remove the oldest epoch `e` from the buffer, then, in this order:
@@ -355,9 +361,12 @@ the tilt) and `ρ` the third row of `R` as a vector (`ρ = Rᵀ e_z`):
 precomputed `1 / c`.
 
 **Validity at fusion time.** The update is **skipped** (not counted) unless
-`c ≥ cos(altimeter.max_tilt_rad)` (nav.toml) and `h > 0`, both evaluated at
-the state the update would linearize at. The ground is the plane z = 0
-everywhere; pads are on it (icd.md section 11).
+`c ≥ cos(altimeter.max_tilt_rad)` (nav.toml), evaluated at the state the
+update would linearize at. A predicted range `h ≤ 0` is not a skip: the
+sample is in range (section 4.3), so an estimate at or below the ground
+disagrees with it, and the gate and the divergence logic of section 7.4
+decide. The ground is the plane z = 0 everywhere; pads are on it (icd.md
+section 11).
 
 Derivation of `H[δθ]`: with `R_true = R (I + [δθ]×)`, the numerator gains
 `−(ρ × r_m)·δθ` and `c` gains `−(ρ × e_z)·δθ`; to first order
@@ -465,8 +474,8 @@ order, start at 0 at boot and never reset:
 A **rejection** means the filter had the measurement and did not believe it;
 **late** means it came at a time the filter could not use; a **skip** means
 there was nothing to use, and is not counted: section 4.3 (invalid, not new,
-before initialization, non-finite, out of range), section 5.3 (too tilted,
-predicted range not positive), section 5.4 (not on the ground or not slow)
+before initialization, non-finite, out of range), section 5.3 (too tilted),
+section 5.4 (not on the ground or not slow)
 and section 7.4 (GNSS while waiting for a reset).
 
 ## 7. Initialization, status and divergence
@@ -534,11 +543,12 @@ each status is in icd.md section 9.1.
 
 ### 7.4 Divergence detection and recovery
 
-The filter keeps three variables, all cleared at initialization: `invalid`
-(bool), `confirm` (none, or a count) and `reject_run` (a count).
+The filter keeps four variables, all cleared at initialization: `invalid`
+(bool), `confirm` (none, or a count), `reject_run` and `alt_reject_run`
+(counts).
 
-**Detection.** The filter becomes invalid (`invalid ← true`,
-`confirm ← none`) when either:
+**Detection.** The filter **becomes invalid** (`invalid ← true`,
+`confirm ← none`, `alt_reject_run ← 0`) when any of these happens:
 
 * the hold count reaches `recovery.max_imu_hold_frames` (section 4.2, step
   7): the attitude has been propagated on a stale rate for that long. The
@@ -546,11 +556,20 @@ The filter keeps three variables, all cleared at initialization: `invalid`
   usability test, counted over the same frames), so both fire in the same
   frame;
 * `recovery.gnss_reject_limit` consecutive GNSS positions are rejected by the
-  gate (below): the estimate and the receiver disagree persistently.
+  gate (below): the estimate and the receiver disagree persistently. The
+  filter resets from that fix, or, if the IMU is held at its epoch or a newer
+  one, becomes invalid without a reset;
+* `recovery.altimeter_reject_limit` consecutive altimeter updates are rejected
+  while the filter is valid (below): the estimate and the altimeter disagree
+  persistently. There is no reset; the next usable fix decides.
 
-Late fixes, skips and velocity rejections do not count toward `reject_run`.
-An estimate that diverges without GNSS (for example during an outage) is not
-detected: it is `DEGRADED` and its covariance grows.
+Late fixes, skips and velocity rejections do not count toward `reject_run`;
+late samples and skips do not count toward `alt_reject_run`. An estimate that
+diverges without GNSS (for example during an outage) is otherwise not
+detected: it is `DEGRADED` and its covariance grows. The altimeter keeps the
+vertical channel bounded during an outage only while its samples are
+accepted; their rejections are then the only symptom, and the altimeter rule
+turns a persistent run of them into `INVALID`.
 
 **GNSS fusion with recovery.** Section 4.4, step 2, is, for an epoch `e`
 holding a fix `(τ, z_p, z_v)`:
@@ -572,14 +591,35 @@ else:
         confirm = none;  reject_run = 0
         return                                  # invalid stays true: wait for the next reset
     if reject_run ≥ recovery.gnss_reject_limit:
-        GNSS reset from e
+        if e is not held and no epoch left in the buffer is held:
+            GNSS reset from e
+        else:
+            become invalid                      # the next usable fix resets (first branch)
         return
 velocity update (section 5.2), counted as accepted or rejected
 ```
 
 A reset needs a usable IMU sample at its own epoch and at every newer epoch,
 so that the attitude the reset trusts is not propagated on a held rate; while
-the IMU is out, fixes are used up without a reset.
+the IMU is out, fixes are used up without a reset. Both branches that reset
+apply this check.
+
+**Altimeter with recovery.** Section 4.4, step 3, after an altimeter update
+that is not skipped (in range, section 4.3; tilt, section 5.3):
+
+```
+if accepted:
+    alt_reject_run = 0
+else if confirm is not none:                    # the altimeter refuses the reset
+    confirm = none                              # invalid stays true: the next usable fix resets
+else if not invalid:
+    alt_reject_run += 1
+    if alt_reject_run ≥ recovery.altimeter_reject_limit:
+        become invalid                          # no reset
+```
+
+A rejection while invalid and waiting for a reset is counted but changes
+nothing else.
 
 **GNSS reset** from `e`, at the fused state after step 1 of section 4.4,
 with `R = R(q)`, `ω = ω̄_e − b_g` and `r_a` as in section 5.2:
@@ -592,19 +632,42 @@ with `R = R(q)`, `ω = ω̄_e − b_g` and `r_a` as in section 5.2:
 4. For `i` = 6–8: if `P_ii < σ_r·σ_r`, `P_ii ← σ_r·σ_r`, with
    `σ_r = recovery.reset_attitude_sigma_rad`. Off-diagonal elements unchanged.
 5. `nav_resets += 1`, `t_pos ← τ`, `invalid ← true`, `confirm ← 0`,
-   `reject_run ← 0`.
+   `reject_run ← 0`, `alt_reject_run ← 0`.
 
 The fix that triggered the reset is not also fused (its position and
 velocity are now the state), and the next update of section 4.4 linearizes at
 the reset state and covariance. After a reset the filter stays `INVALID` until
-`recovery.confirm_fixes` consecutive later positions pass the gate; a
-rejection before that drops the confirmation, and the next usable fix resets
-again. The attitude floor of step 4 keeps the gate from rejecting the
+`recovery.confirm_fixes` consecutive later positions pass the gate with no
+altimeter rejection in between; a GNSS or altimeter rejection before that
+drops the confirmation, and the next usable fix resets again. A receiver that
+stays offset is therefore never confirmed while the altimeter sees the
+ground: the filter stays `INVALID` and resets at every fix (and fsw sends
+`NAV_RESET` each time). The attitude floor of step 4 keeps the gate from rejecting the
 confirming fixes when the attitude was the cause of the divergence. fsw sends
 INFO `NAV_RESET` when `nav_resets` increments (icd.md section 7.1).
 
-The reference vector (section 11.1) exercises both detections, a confirmed
-reset after each, and a fix used up while the IMU is held.
+**Trade-offs.**
+
+* The altimeter rule cannot tell which sensor is wrong. An altimeter fault
+  with a healthy receiver also ends in `INVALID`, after
+  `altimeter_reject_limit` samples, and stays there until the altimeter
+  agrees again (every reset is refused by it), so fsw flies the IMU-loss
+  descent (icd.md section 9.1). Telling a bad altimeter from a bad receiver
+  is fault-isolation work for stage 3.
+* `altimeter_reject_limit` = 20 (200 ms): over the 10 `sil-hover` seeds every
+  altimeter rejection is isolated (the longest run is 1), so 20 leaves a wide
+  margin for wind, turbulence and dispersions, which the precision-landing
+  campaign checks again.
+* On the ground the altimeter reads below `altimeter.min_range_m`, so its
+  samples are skipped (section 4.3) and it cannot refuse a reset. A receiver
+  offset that persists after touchdown is confirmed from GNSS alone. In
+  flight the vehicle has aborted on `INVALID` by then; on the pad,
+  `LAUNCH` needs `NOMINAL` (icd.md section 8.1) and does not detect such an
+  offset.
+
+The reference vector (section 11.1) exercises every detection, a reset
+deferred by a held IMU, a reset refused by the altimeter, a confirmed reset
+after each, and a fix used up while the IMU is held.
 
 ### 7.5 Observability
 
@@ -734,6 +797,7 @@ hard-code any value below.
 | `zupt.max_speed_mps` | 5.4 | 0.1 |
 | `zupt.sigma_mps` | 5.4 | 0.01 |
 | `recovery.gnss_reject_limit` | 7.4 | 5 |
+| `recovery.altimeter_reject_limit` | 7.4 | 20 |
 | `recovery.confirm_fixes` | 7.4 | 3 |
 | `recovery.max_imu_hold_frames` | 7.4 | 10 |
 | `recovery.reset_attitude_sigma_rad` | 7.4 | 0.05 |
@@ -772,7 +836,8 @@ refuses to run (exit code 2) if one fails:
 5. `altimeter.min_range_m` is finite and ≥ 0; `altimeter.max_tilt_rad` is in
    (0, π/2).
 6. `zupt.window_frames`, `recovery.gnss_reject_limit`,
-   `recovery.confirm_fixes` and `recovery.max_imu_hold_frames` are ≥ 1.
+   `recovery.altimeter_reject_limit`, `recovery.confirm_fixes` and
+   `recovery.max_imu_hold_frames` are ≥ 1.
 
 hs-sim additionally checks the scenario against nav.toml (section 4.1: the
 GNSS latency; section 7.5: the initial yaw) and refuses a scenario that does
@@ -860,7 +925,7 @@ stage-2 deliverables of the navigation work, not part of this baseline.
 [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json)
 is the conformance test for any implementation. It is generated by
 [`tools/nav/make_reference_vector.py`](../tools/nav/make_reference_vector.py)
-from a synthetic 6.8 s scenario and the Python reference filter, and checked by
+from a synthetic 10.5 s scenario and the Python reference filter, and checked by
 `python3 -m unittest discover -s tools/nav` in CI. Its inputs are synthesized
 from an analytic trajectory at 1 kHz with a fixed xorshift noise generator, so
 they regenerate within 1e−12 on any platform; IMU biases and noise are
@@ -888,11 +953,15 @@ Events, by frame `n` (`met_us = n × T`); "fused" is `L` = 7 frames later:
 | 350–470 (fixes) | GNSS outage | `DEGRADED` at 441, `NOMINAL` again at 487 |
 | 510, 511 | frames never sent (frame gap) | a 20 ms propagation; the fix measured at 510 has no epoch: `gnss_late` at 515 |
 | after 515 | a copy of frame 514 | ignored (section 4.2) |
-| 530 on (fixes) | GNSS jump of (15, 0, −20) m | 5 position rejections (537–577), GNSS reset at 577 (`INVALID`), confirmed by 3 fixes (`NOMINAL` at 607) |
-| 610–621 | IMU invalid | held epochs; `INVALID` at 619 (hold count 10); the fix fused at 627 is used up without a reset (held epoch); reset at 637, confirmed at 667 |
+| 530–570 (fixes) | GNSS jump of (15, 0, 0) m | 5 position rejections (537–577) |
+| 574–576 | IMU invalid (3 frames) | held epochs in the buffer at the 5th rejection: `INVALID` at 577 without a reset; the next fix resets (587), confirmed at 617 (`NOMINAL`) |
+| 650–700 (fixes) | GNSS jump of (15, 0, 8) m, altimeter in range | 5 position rejections (657–697) and a reset to the jumped fix at 697 (`INVALID`); the altimeter rejects it in the same epoch, dropping the confirmation; the next (jumped) fix resets again (707) and is refused again; the first good fix resets at 717, confirmed at 747 (`NOMINAL`) |
+| 770–829 | altimeter +8 m, receiver healthy | 20 consecutive rejections (777–796): `INVALID` at 796 without a reset; every reset (797–827) is refused by the altimeter; the reset at 837, after the fault, is confirmed at 867 |
+| 870–881 | IMU invalid | held epochs; `INVALID` at 879 (hold count 10); the fix fused at 887 is used up without a reset (held epoch); reset at 897, confirmed at 927 |
+| 950 on (fixes) | GNSS jump of (15, 0, 8) m to the end | 5 position rejections (957–997), then a reset at every fix (997, 1007, …), each refused by the altimeter: `INVALID` to the end |
 
 Every `NavStatus` value, every counter and every skip path occurs; the final
-counts are `[31, 6, 34, 2, 262, 1, 4, 2, 19, 51, 2]`. The unit tests check
+counts are `[45, 16, 56, 2, 602, 134, 4, 2, 19, 51, 16]`. The unit tests check
 that each of these paths is exercised.
 
 ```json
@@ -919,7 +988,7 @@ that each of these paths is exercised.
   not with the repository's configuration files (which may change later).
   `config_hashes` records the files they were taken from.
 * `frames` hold the `SensorFrame` fields the filter reads, under their wire
-  names, in arrival order (679 frames: the gap and the stale copy included).
+  names, in arrival order (1049 frames: the gap and the stale copy included).
   Floats are written with Python's shortest round-trip repr, so they parse to
   the exact doubles the reference used.
 * `expected` has one record per frame, each with the full covariance.
@@ -953,10 +1022,27 @@ section 2. A run fails if any bound is exceeded:
 | largest yaw error | ≤ 0.15 rad (3 × `yaw_sigma_rad`, section 7.5) | 0.057 rad |
 | frames not `NOMINAL` | 0 | 0 |
 | late measurements (`gnss_late` + `altimeter_late`) | 0 | 0 |
+| altimeter updates accepted / (accepted + rejected) | ≥ 0.95 | 0.998 |
+| altimeter updates accepted | ≥ 100 | about 3 280 |
+| ZUPTs accepted | ≥ 10 | 318 |
+| GNSS positions accepted / new fixes in the log | ≥ 0.95 | 0.972 (the fixes before initialization are skipped) |
+
+The counter bounds fail a filter that skips a sensor path, which the NEES and
+RMS bounds cannot see on this profile. The campaign also fails if the
+**pooled mean NEES**, the mean of the 10 per-run means, is outside
+[5.5, 13] (7.23 for the 10 seeds). Samples within a run are strongly
+correlated, so the per-run means spread widely (4.4–9.4) and a per-run lower
+bound tight enough to catch a pessimistic covariance would be flaky; the
+pooled mean is not, and it fails a covariance inflated by a too-large `Q` or
+GNSS sigma. The pooled bound applies to campaigns of at least 10 runs.
 
 The NEES bounds test that the covariance is neither optimistic (the upper
-bound) nor grossly pessimistic (the lower bound) for the 9 navigation states.
-The report (`nav_check.json`) is uploaded with the SIL artifacts.
+bounds) nor pessimistic (the lower bounds) for the 9 navigation states. The
+flight check does not test the Jacobians: on a hover, the terms of `F` and
+`H` that lever-arm rotation, tilt and the bias couplings excite are below the
+noise, and only the agreement on the reference vector (section 8.3) covers
+them. The report (`nav_check.json`, with the pooled value) is uploaded with
+the SIL artifacts.
 
 ## 12. Out of scope
 

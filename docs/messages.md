@@ -361,7 +361,7 @@ Navigation filter state (docs/nav.md section 7.3). Encoded as `u8`.
 | 1 | `ALIGNING` | `Aligning` | Averaging IMU samples on the pad; the state is not meaningful yet. |
 | 2 | `NOMINAL` | `Nominal` | Filter running with recent GNSS position updates accepted. |
 | 3 | `DEGRADED` | `Degraded` | Filter running, but no GNSS position accepted for fusion.gnss_outage_degraded_s; the estimate drifts on the IMU and altimeter. |
-| 4 | `INVALID` | `Invalid` | The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, or recovery.gnss_reject_limit consecutive GNSS position rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes (docs/nav.md section 7.4). |
+| 4 | `INVALID` | `Invalid` | The estimate must not be used: from a divergence detection (IMU unusable for recovery.max_imu_hold_frames frames, recovery.gnss_reject_limit consecutive GNSS position rejections, or recovery.altimeter_reject_limit consecutive altimeter rejections) until a GNSS reset is confirmed by recovery.confirm_fixes accepted fixes with no altimeter rejection in between (docs/nav.md section 7.4). |
 
 ### GuidanceStatus
 

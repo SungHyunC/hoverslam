@@ -250,6 +250,7 @@ struct NavConfig {
   } zupt;
   struct Recovery {
     int gnss_reject_limit = 5;
+    int altimeter_reject_limit = 20;
     int confirm_fixes = 3;
     int max_imu_hold_frames = 10;
     double reset_attitude_sigma_rad = 0.05;

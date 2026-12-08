@@ -6,6 +6,28 @@
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
+/// Euclidean norm of (x, y): `sqrt(x² + y²)`, instead of `f64::hypot`.
+///
+/// Why: IEEE 754 requires `sqrt`, `+` and `*` to be correctly rounded, so this result is the
+/// same bits on every host. `hypot` is a libm function with no such requirement, and its last
+/// bit changed between glibc 2.39 and 2.43, which made the same flight differ between the
+/// development host and CI (docs/sil.md, Determinism). fsw has the same helper
+/// (`fsw/include/hoverslam/linalg.hpp`).
+///
+/// What is given up: `hypot` scales its arguments, so it neither overflows when x² does
+/// (|x| above about 1e154) nor loses precision when x² underflows (|x| below about 1e-154).
+/// Every use here is a physical distance, speed or force of a vehicle on a pad: at most about
+/// 1e6, at least zero, and a value near 1e-154 is zero for any purpose here, so the sum of
+/// squares neither overflows nor matters when it underflows.
+pub fn hypot2(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+/// Euclidean norm of (x, y, z): `sqrt(x² + y² + z²)`; see [`hypot2`].
+pub fn hypot3(x: f64, y: f64, z: f64) -> f64 {
+    (x * x + y * y + z * z).sqrt()
+}
+
 /// A 3-vector of `f64`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {
@@ -58,7 +80,7 @@ impl Vec3 {
 
     /// Euclidean norm.
     pub fn norm(self) -> f64 {
-        self.dot(self).sqrt()
+        hypot3(self.x, self.y, self.z)
     }
 
     /// Component-wise product.
@@ -68,7 +90,7 @@ impl Vec3 {
 
     /// Horizontal (x, y) norm.
     pub fn horizontal_norm(self) -> f64 {
-        self.x.hypot(self.y)
+        hypot2(self.x, self.y)
     }
 
     /// True if every component is finite.

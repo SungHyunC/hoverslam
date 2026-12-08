@@ -22,7 +22,7 @@
 
 use crate::config::VehicleConfig;
 use crate::engine::thrust_direction;
-use crate::math::{Quat, Vec3};
+use crate::math::{hypot2, Quat, Vec3};
 use crate::scenario::Contact;
 
 /// Rigid-body state.
@@ -223,7 +223,7 @@ impl Plant {
             }
             let mut fx = -self.c_friction * v_tip.x;
             let mut fy = -self.c_friction * v_tip.y;
-            let ft = fx.hypot(fy);
+            let ft = hypot2(fx, fy);
             let cap = self.mu * normal;
             if ft > cap {
                 fx *= cap / ft;

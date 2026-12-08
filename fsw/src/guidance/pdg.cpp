@@ -125,7 +125,7 @@ void equilibrate(PdgSolver& s, std::size_t linear_rows, std::span<const std::siz
 double glide_slope_deficit_m(const PdgLimits& limits, const Vec3& position_m,
                              const Vec3& target_m) noexcept {
   const Vec3 d = position_m - target_m;
-  return (std::tan(limits.glide_slope_rad) * std::hypot(d.x, d.y)) - d.z;
+  return (std::tan(limits.glide_slope_rad) * hypot2(d.x, d.y)) - d.z;
 }
 
 double pdg_ceiling_m(const PdgLimits& limits, const PdgInput& input) noexcept {
@@ -392,14 +392,14 @@ PdgViolations check_pdg_trajectory(const PdgLimits& limits, const PdgInput& inpu
   for (std::size_t k = 1; k <= kN; ++k) {
     const Vec3 d = element(traj.position_m, k) - input.target_position_m;
     if (cone_applies(input, k, traj.dt_s)) {
-      v.glide_slope_m = std::max(v.glide_slope_m, (tan_gs * std::hypot(d.x, d.y)) - d.z);
+      v.glide_slope_m = std::max(v.glide_slope_m, (tan_gs * hypot2(d.x, d.y)) - d.z);
     }
     v.ceiling_m = std::max(v.ceiling_m, element(traj.position_m, k).z - ceiling);
   }
   for (std::size_t k = 0; k < kN; ++k) {
     const Vec3 prev = k == 0 ? input.thrust_accel_mps2 : element(traj.thrust_accel_mps2, k - 1);
     const Vec3& u = element(traj.thrust_accel_mps2, k);
-    const double rate = std::hypot(u.x - prev.x, u.y - prev.y) / traj.dt_s;
+    const double rate = hypot2(u.x - prev.x, u.y - prev.y) / traj.dt_s;
     v.lateral_jerk_mps3 = std::max(v.lateral_jerk_mps3, rate - limits.max_lateral_jerk_mps3);
   }
   v.terminal_position_m = norm(element(traj.position_m, kN) - input.target_position_m);

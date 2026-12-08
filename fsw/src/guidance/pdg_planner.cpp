@@ -64,7 +64,7 @@ std::array<double, 2> PdgPlanner::bracket(const PdgInput& input) const noexcept 
   const double a_h = std::max(g0 * std::tan(limits_.max_tilt_rad), 0.1);
   const double a_up = std::max((limits_.thrust_max_n / m0) - g0, kMinBracketAccel);
   const double a_dn = std::max(g0 - (limits_.thrust_min_n / m0), kMinBracketAccel);
-  const double dh = std::hypot(d.x, d.y);
+  const double dh = hypot2(d.x, d.y);
   const Vec3 along = dh > 1e-6 ? Vec3{d.x / dh, d.y / dh, 0.0} : Vec3{1.0, 0.0, 0.0};
   const Vec3 across{-along.y, along.x, 0.0};
   const double t_along = min_time_double_integrator(dh, dot(dv, along), a_h);

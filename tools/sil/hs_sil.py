@@ -428,6 +428,13 @@ def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]
 MODE_DIVERT, MODE_TERMINAL_DESCENT = 8, 9
 
 
+def hypot2(x: float, y: float) -> float:
+    """sqrt(x² + y²): correctly rounded on every host and Python version, like the simulator's
+    and fsw's hypot2 (docs/sil.md, Determinism). math.hypot's last bit depends on the Python
+    version's own algorithm."""
+    return math.sqrt(x * x + y * y)
+
+
 def guidance_miss(summary: dict[str, Any]) -> float | None:
     """|touchdown + GNSS horizontal bias - pad|: the miss guidance controls (docs/fsw/guidance.md).
 
@@ -443,7 +450,7 @@ def guidance_miss(summary: dict[str, Any]) -> float | None:
     bias = gnss_bias(summary)
     if td is None or pad is None or bias is None:
         return None
-    return math.hypot(td[0] + bias[0] - pad[0], td[1] + bias[1] - pad[1])
+    return hypot2(td[0] + bias[0] - pad[0], td[1] + bias[1] - pad[1])
 
 
 def gnss_bias(summary: dict[str, Any]) -> list[float] | None:
@@ -616,7 +623,7 @@ def evaluate(
                 "landing_miss_m": landing.get("miss_distance_m"),
                 "guidance_miss_m": guidance_miss(summary),
                 "gnss_bias_known": bias is not None,
-                "gnss_bias_horizontal_m": None if bias is None else math.hypot(bias[0], bias[1]),
+                "gnss_bias_horizontal_m": None if bias is None else hypot2(bias[0], bias[1]),
                 "touchdown_position_m": landing.get("touchdown_position_m"),
                 "landing_scored": landing.get("scored"),
                 "landing_score_ok": landing.get("ok"),

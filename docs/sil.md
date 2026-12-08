@@ -42,53 +42,76 @@ trip and retransmissions, the speed factor and the wall time). On that idle host
 longest fsw cycle is the first full divert plan, 2.2-3.3 ms of the 10 ms budget; re-plans
 take at most 2.5 ms.
 
-**Across hosts it is not bit-identical.** CI runs on the `ubuntu-26.04` image (glibc 2.43,
-GCC 15.2), pinned for every job in `ci.yml`; the development host is Ubuntu 24.04
-(glibc 2.39, GCC 13.3) on an AMD Ryzen 7 7800X3D. In the first CI run, 10 of the 14 calm
-and headwind runs compared were not bit-identical to the development host; 9 of them
-differed by less than 1 mm and 1 mm/s, but `precision_landing` seed 6 (before the gimbal
-trim) landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-relative
-0.199 m against 0.253 m, touchdown 0.24 s earlier. Where that comes from:
+**Across hosts it is bit-identical.** CI and the development host fly every SIL
+campaign CI runs to the same bytes (code of #22, 2026-12-09):
 
-* **The difference is the glibc version, and `hypot` is the only libm function that
-  differs.** A fingerprint of every libm function the
-  simulator and fsw call (sin, cos, sin_cos, tan, acos, atan2, ln, log1p, exp,
-  pow/powf, hypot and sqrt; 2²¹ inputs per domain, through Rust std and C++ `<cmath>`)
-  is bit-identical between CI and the development host for every function but `hypot`,
-  in both languages. On CI's own runner (AMD EPYC 9V74), `hypot` under an
-  `ubuntu:24.04` container (glibc 2.39) gives the development host's hash, and under the
-  runner's glibc 2.43 it does not.
-* **The proof:** the 18 `sil-precision` CI runs (calm seeds 1-10, headwind and crosswind
-  seeds 1-3 and 6), flown on that runner inside `ubuntu:24.04` (glibc 2.39), are
-  byte-identical to the development host's: every `truth.csv` and every truth miss
-  (code of e3d2225, 2026-12-08). The same seeds on the same runner with glibc 2.43
-  (`main`'s CI) land differently in 16 of 18 runs, 15 of them by less than 0.22 mm and
-  calm seed 2 by 59 mm (0.097 m against 0.156 m). The CPU, the toolchain (rustc 1.100.1
-  on both; hs-fsw built by GCC 15.2 or 13.3) and libm's ifunc dispatch (both hosts take
-  the FMA variants) are not the cause.
-* `hypot` enters the flight in the simulator's leg-friction cap
-  ([`sim/src/dynamics.rs`](../sim/src/dynamics.rs), at liftoff and touchdown) and
-  `Vec3::horizontal_norm` ([`sim/src/math.rs`](../sim/src/math.rs)), and in fsw's
-  horizontal position controller, divert planner, tracker and touchdown assessment. The
-  first difference is 1 ULP in the IMU specific force at pos_z ≈ 3.0 m, the CoM height
-  on the pad: liftoff, where the leg-friction `hypot` acts (frames 249-282 of seeds 2,
-  6, 7 are identical before it). A discrete re-plan amplifies it: fsw adopted 41 plans
-  locally against 40 on CI for calm seed 6 before the gimbal trim, which turned the ULP
-  into 22 mm and 0.24 s (0.816 m truth miss on CI, 0.838 m locally).
-* The #15 review's earlier conclusions are wrong for `hypot`: its "glibc version ruled
-  out" (a development-host run against the 26.04 libm reproduced the local numbers) and
-  its "not libm" (its fingerprint covered only `powf` and `exp`, which do agree). Making
-  the simulator and fsw independent of the glibc version (a correctly rounded
-  `sqrt(x * x + y * y)` instead of `hypot`) is a separate change (integration part B);
-  once `hypot` is replaced, CI and the development host should fly bit-identically, which
-  closes the argument.
+| Campaign | `truth.csv` | Sensor log (`.hssens`) | `summary.json`, `report.json` | Other |
+|---|---|---|---|---|
+| `sil-hover` | 10/10 | 10/10 | 10/10 and 1/1 | `nav_check.json` 1/1 |
+| `sil-dispersed` (hover, hold30) | 13/13 | 13/13 | 13/13 and 2/2 | `nav_check.json`, `nav_drift.json` 1/1 |
+| `sil-precision` | 18/18 | 18/18 | 18/18 and 3/3 | `events.csv` 18/18 |
+| `sil-faults` | 21/21 | 21/21 (frames fsw received) | 21/21 | see below |
+
+The JSON files are compared outside the fields that measure the host, not the flight:
+fsw's cycle times and overruns, the link's round trips, retransmissions and hello count,
+the speed factor and the wall time, the host's CPU count, and the output paths and
+ports. In `sil-faults`, the fault relay's `relay.json` (and the `nav_invalid_*_met_s` that `sil_faults.py`
+reads from it) can differ by one frame (0.01 s): the relay stamps each fsw event with
+the MET of the last sensor frame it relayed, and telemetry is not part of the lockstep,
+so which frame it has relayed when the event arrives is a race. The events themselves,
+the fault window and the flight are identical.
+
+The hosts compared:
+
+| | CI | Development host |
+|---|---|---|
+| OS | `ubuntu-26.04` runner image, pinned for every job in `ci.yml` | Ubuntu 24.04 (WSL 2) |
+| glibc | 2.43 | 2.39 |
+| C++ compiler (hs-fsw) | GCC 15.2 | GCC 13.3 |
+| Rust (hs-sim, nav) | rustc 1.100.1 | rustc 1.100.1 |
+| CPU | AMD EPYC 7763 in this run (the runner's CPU varies; earlier runs had an EPYC 9V74) | AMD Ryzen 7 7800X3D |
+
+**Why it was not bit-identical before.** The last bit of `hypot` changed between glibc
+2.39 and 2.43; every other libm function the simulator and fsw call (sin, cos, sin_cos,
+tan, acos, atan2, ln, log1p, exp, pow/powf and sqrt; 2²¹ inputs per domain, through
+Rust std and C++ `<cmath>`) fingerprints bit-identically on both. The first difference
+was 1 ULP in the IMU specific force at liftoff, from the simulator's leg-friction cap,
+and a discrete re-plan amplified it: calm seed 6 adopted 41 plans locally against 40 on
+CI before the gimbal trim, 0.838 m truth miss against 0.816 m. The simulator and fsw now
+compute `sqrt(x * x + y * y [+ z * z])` (`hypot2`/`hypot3` in
+[`sim/src/math.rs`](../sim/src/math.rs) and
+[`fsw/include/hoverslam/linalg.hpp`](../fsw/include/hoverslam/linalg.hpp)): `sqrt`, `+`
+and `*` are correctly rounded under IEEE 754, so the result does not depend on libm. What is
+given up is `hypot`'s protection against overflow and underflow (above about 1e154 and
+below about 1e-154), which no distance, speed or force in a flight comes near. The gate
+in `tools/sil/hs_sil.py` uses the same expression, since CPython's `math.hypot` has its
+own algorithm per Python version. The navigation filters (C++, Rust and the Python
+reference) never called `hypot`.
+
+**What can still break the identity:**
+
+* **The compiler and its version.** GCC 13.3 and 15.2 give the same hs-fsw results today,
+  but another compiler may evaluate floating-point expressions differently. Rust is not
+  pinned (`rust-toolchain.toml` follows `stable`, and so does CI), so the two hosts can
+  run different rustc versions after a release; compare `rustc --version` first.
+* **The flags.** fsw builds with `-ffp-contract=off`, so no `a * b + c` becomes an FMA,
+  and Rust never contracts. `-ffast-math`, `-ffp-contract=fast`, `-march=native` or a
+  different optimisation level for either language can change results.
+* **The CPU features and libm.** sin, cos, exp, pow and the others are not correctly
+  rounded; glibc picks an implementation per CPU at load time (ifunc: both hosts take
+  the FMA variants) and may change one in a new version, as it did `hypot`. A CPU
+  without FMA, or a glibc that changes one of those functions, can differ. The host
+  fingerprint below shows it.
+* **The Python version** for the tools' own numbers (`tools/sil`, `tools/nav`): not the
+  flight, but reported values computed with library functions other than sqrt.
 
 So the bounds keep a margin over the spread of a large campaign, not over one host's
 value for the CI seeds (the worst cases come from 50-100 seeds). Perturbing a seed, for
 example by 1-100 ULP in `L_uv`, redraws its guidance error but not its GNSS bias draw;
-450 such perturbations of the 18 CI runs all stayed inside the bounds. A given runner
-image still gives repeatable numbers for given code, so the bounds catch regressions, not
-noise; bump the image only in a PR that re-flies the bounds campaigns.
+450 such perturbations of the 18 CI runs all stayed inside the bounds. A runner image
+gives repeatable numbers for given code, so the bounds catch regressions, not noise;
+bump the image only in a PR that compares its flights with the development host's (or
+re-flies the bounds campaigns).
 
 **Host fingerprint.** [`scripts/host-fingerprint.sh`](../scripts/host-fingerprint.sh)
 prints the CPU (`lscpu`), the glibc version and the CPU features its dispatch enabled
@@ -98,8 +121,10 @@ bit patterns of `d.powf(1.2)`, `d.powf(0.4)`, `exp(-dt v / L)` and
 `dryden_low_altitude` over heights 3.000-30.000 m in 1 mm steps, through the simulator's
 own code, plus dense sweeps of `powf` and `exp` over the same ranges. `sil-precision`
 runs it and uploads the full listing (`libm-fingerprint.txt`); run it locally and compare
-the hashes. It does not cover `hypot`, the one function that differs (see above): equal hashes
-there do not mean equal flights across glibc versions.
+the hashes. Equal hashes are necessary, not sufficient: the fingerprint covers the
+functions on the wind model's path, not every libm call. To check a host, fly the CI
+campaigns and compare `truth.csv` and the sensor logs with CI's (every SIL job uploads
+them as `truth-*` and `sensor-logs-*` artifacts).
 
 For each precision run the runner also reports, beyond `summary.json`:
 

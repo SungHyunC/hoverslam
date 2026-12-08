@@ -32,9 +32,9 @@ of about 22, one with 109 overruns and one with 21, gave bit-identical misses, t
 speeds and propellant. **Across hosts it is not bit-identical**: the CI runner and the
 development host (both Ubuntu 24.04, different x86 CPUs) differ in the last bits of most
 seeds, presumably from the math library's CPU-dependent code paths, and the closed loop
-can amplify that. In the first CI run, 13 of the 18 CI runs matched the development host
-to 4 decimals and 5 differed only in the 4th decimal or beyond, but `precision_landing`
-seed 6 landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-relative
+can amplify that. In the first CI run, 10 of the 14 calm and headwind runs compared were
+not bit-identical to the development host; 9 of them differed by less than 1 mm and
+1 mm/s, but `precision_landing` seed 6 landed visibly differently: truth miss 0.816 m against 0.838 m, guidance-relative
 0.199 m against 0.253 m, touchdown 0.24 s earlier. So the bounds must keep a margin over
 the spread of a large campaign, not over one host's value for the CI seeds; the margins
 below do (the worst cases come from 50-100 seeds, and the seed-6 shift is well inside

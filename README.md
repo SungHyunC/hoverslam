@@ -81,6 +81,50 @@ load (an earlier local run had one 1.1 ms maximum from WSL scheduling; the fsw b
 10 ms). The 10 seeds take about 2.5 s of wall time: each 39 s flight runs at about 110x real time in lockstep. The per-seed table
 is in the `sil-hover` job summary and the `sil-hover-report` artifact of every CI run.
 
+**Dispersed hover, seeds 1 to 20** (`scripts/sil.sh --seeds 1-20 --scenario
+sim/scenarios/hover_dispersed.toml`: the same mission in Dryden turbulence with every
+per-seed dispersion, including a lateral CoM offset of 10 mm 1σ per axis). The attitude
+loop has a gimbal trim (an offset-torque observer, [docs/fsw/README.md](docs/fsw/README.md)
+"Gimbal trim"). Before it, a CoM offset left a steady attitude error, so the thrust pointed
+about 2.3 times the needed gimbal angle off vertical and the hover drifted off the pad:
+
+| Metric (truth) | Without trim (`2d43dc9`) | With trim |
+|---|---|---|
+| Runs passed | 20 of 20 | 20 of 20 |
+| Touchdown distance from LP-1, min / median / max | 0.11 / 0.57 / 1.12 m | 0.05 / 0.14 / 0.45 m |
+| Touchdown vertical speed, max | 0.52 m/s | 0.52 m/s |
+| Touchdown lateral speed, max | 0.07 m/s | 0.07 m/s |
+| Touchdown tilt, max | 0.66° | 0.58° |
+| Largest tilt while airborne, median / max | 0.98 / 1.61° | 1.28 / 2.19° |
+
+The largest airborne tilt is worse, by design: with the trim the engine points the thrust
+vertically, so the body leans by the trim angle (CoM offset / 2.5 m lever arm, up to
+0.7° for the 3σ 30 mm offset) on top of the gust response. The residual miss is the
+thrust misalignment (0.1° 1σ, indistinguishable from a CoM offset to fsw) and wind.
+The first five rows are `report.md`; the airborne tilt is the largest `tilt_rad` in each
+run's `sim/truth.csv` above 0.3 m altitude. On the nominal hover above (seeds 1 to 10,
+no CoM offset) every flight metric is identical with and without the trim.
+
+**Stage-2 precision landing** (LAUNCH from LP-1, LAND_AT TP-1 50 m away, in turbulence
+with every dispersion): `scripts/sil.sh --seeds 1-20 --scenario
+sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml`.
+The crosswind campaign is the same scenario with `[wind] steady_mps = [-3.6, 4.8, 0.0]`
+(6 m/s across the divert), `gust_sigma_mps = [1.5, 1.5, 0.0]` and `w20_mps = 15.4`,
+seeds 1 to 10. Truth miss is the base centre at touchdown to the TP-1 centre (`report.md`);
+guidance-relative miss adds the seed's GNSS bias (`summary.json` `dispersions`), the part
+guidance controls ([docs/fsw/guidance.md](docs/fsw/guidance.md)).
+
+| Campaign | Landed on TP-1 | Truth miss median / max | Guidance-relative median / max | Touchdown down / lateral (max) | Propellant LAND_AT → touchdown |
+|---|---|---|---|---|---|
+| precision_landing, seeds 1–20, without trim | 20/20 | 0.28 / 0.85 m | 0.13 / 0.27 m | 0.53 / 0.21 m/s | 90.5–95.5 kg |
+| precision_landing, seeds 1–20, with trim | 20/20 | 0.27 / 0.84 m | 0.12 / 0.21 m | 0.53 / 0.17 m/s | 90.6–95.7 kg |
+| 6 m/s crosswind, seeds 1–10, without trim | 10/10 | 0.33 / 0.85 m | 0.12 / 0.25 m | 0.54 / 0.17 m/s | 90.5–95.4 kg |
+| 6 m/s crosswind, seeds 1–10, with trim | 10/10 | 0.34 / 0.77 m | 0.14 / 0.25 m | 0.53 / 0.17 m/s | 90.5–92.5 kg |
+
+The truth miss is set by the GNSS bias (0.3 m 1σ per axis), which no controller can see;
+the trim changes it within noise. The crosswind guidance-relative median rose 0.02 m,
+within the seed-to-seed spread of 10 runs.
+
 **Stage-2 navigation filter, on the same 10 flights.** The job also records each
 flight's sensor stream and runs the reference navigation filter
 ([`tools/nav/check_flight.py`](tools/nav/check_flight.py), docs/nav.md section 11.2)
@@ -121,7 +165,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 
 | Component | Tests | Command |
 |---|---|---|
-| Flight software (C++) | 174 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
+| Flight software (C++) | 254 CTest cases, in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 78 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |

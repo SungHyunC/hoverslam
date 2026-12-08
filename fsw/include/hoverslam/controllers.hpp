@@ -4,8 +4,9 @@
 //
 //   HorizontalController: position/velocity error -> lateral acceleration (tilt) command
 //   VerticalController:   altitude PID + gravity/mass feedforward -> thrust and throttle
-//   AttitudeController:   PD on thrust-axis error with rate damping -> gimbal angles,
-//                         saturated to the gimbal limit and rate limit
+//   AttitudeController:   PD on thrust-axis error with rate damping plus a gimbal trim from
+//                         an offset-torque observer -> gimbal angles, saturated to the
+//                         gimbal limit and rate limit
 
 #include <array>
 
@@ -68,13 +69,41 @@ struct AttitudeOutput {
   bool saturated = false;              ///< Angle or rate limit active on either axis.
 };
 
-/// Points the thrust axis (body +z) along a desired world direction. Roll is not controlled
-/// (a single gimbaled engine has no roll authority).
+/// Points the thrust along a desired world direction. Roll is not controlled (a single
+/// gimbaled engine has no roll authority).
+///
+/// Gimbal trim: a constant offset torque (a lateral CoM offset, thrust misalignment) needs
+/// a steady gimbal angle, which a PD loop only holds with a steady attitude error. A
+/// second-order observer per axis estimates the torque from the measured body rate and the
+/// gimbal torque commanded (rz T delta); the trim is the gimbal angle that cancels it, and
+/// the body is aimed that far the other way, so the thrust (the body axis turned by the
+/// gimbal) points along the desired direction. Tracking lag does not enter the estimate (it
+/// is not a torque the model misses). The observer runs only while set_trim_integration(true)
+/// (airborne, thrusting, attitude observable) and holds its estimate otherwise; the trim is
+/// clamped to trim_limit_rad and cleared by reset_trim() (ARM, engine off).
 class AttitudeController {
  public:
   AttitudeController(const AttitudeConfig& config, const VehicleConfig& vehicle) noexcept;
 
+  /// Restarts the gimbal rate limit from the centred gimbal. Keeps the trim.
   void reset() noexcept { previous_ = {0.0, 0.0}; }
+  /// Clears the trim, the torque estimate and the rate-limit state.
+  void reset_trim() noexcept {
+    reset();
+    trim_ = {0.0, 0.0};
+    torque_est_nm_ = {0.0, 0.0};
+    rate_est_radps_ = {0.0, 0.0};
+    observing_ = false;
+  }
+  /// Whether the next update()s run the torque observer (held, and the trim still applied,
+  /// when false).
+  void set_trim_integration(bool on) noexcept { integrate_trim_ = on; }
+  /// Gimbal trim about body x and y, rad.
+  [[nodiscard]] const std::array<double, 2>& trim_rad() const noexcept { return trim_; }
+  /// Estimated offset torque about body x and y, N m.
+  [[nodiscard]] const std::array<double, 2>& offset_torque_nm() const noexcept {
+    return torque_est_nm_;
+  }
 
   /// Limits the tilt of `direction` from vertical to `max_tilt_rad`.
   [[nodiscard]] static Vec3 limit_tilt(const Vec3& direction, double max_tilt_rad) noexcept;
@@ -95,6 +124,11 @@ class AttitudeController {
   double gimbal_rate_limit_radps_;
   double lever_z_m_;  ///< Gimbal pivot z in body axes (negative: below the CoM).
   std::array<double, 2> previous_{};
+  std::array<double, 2> trim_{};            ///< Gimbal trim, rad.
+  std::array<double, 2> torque_est_nm_{};   ///< Offset-torque estimate, body x and y.
+  std::array<double, 2> rate_est_radps_{};  ///< Observer's body rate, x and y.
+  bool observing_ = false;                  ///< The observer ran last cycle.
+  bool integrate_trim_ = false;
 };
 
 }  // namespace hoverslam

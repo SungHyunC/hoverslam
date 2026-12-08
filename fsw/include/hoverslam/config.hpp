@@ -117,6 +117,10 @@ struct AttitudeConfig {
   double kd_per_s = 4.5;           ///< Angular acceleration per rad/s of rate error.
   double max_tilt_cmd_rad = 0.15;  ///< Largest tilt the outer loop may request.
   double min_thrust_n = 2000.0;    ///< Thrust floor used to compute the gimbal authority.
+  /// Bandwidth of the offset-torque observer behind the gimbal trim, rad/s (critically
+  /// damped; docs/fsw/README.md, "Gimbal trim"). 0 disables the trim.
+  double trim_observer_radps = 1.0;
+  double trim_limit_rad = 0.05;  ///< Clamp on the trim per gimbal axis.
 };
 
 /// Vertical controller ([vertical]): PID on altitude with gravity and mass feedforward.

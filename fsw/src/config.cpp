@@ -290,6 +290,8 @@ void read_fsw(Section& root, FswConfig& c) {
   att.number("kd_per_s", c.attitude.kd_per_s, 0.0);
   att.number("max_tilt_cmd_rad", c.attitude.max_tilt_cmd_rad, 0.0, 0.5);
   att.number("min_thrust_n", c.attitude.min_thrust_n, 1.0);
+  att.number("trim_observer_radps", c.attitude.trim_observer_radps, 0.0, 5.0);
+  att.number("trim_limit_rad", c.attitude.trim_limit_rad, 0.0, 0.2);
   att.finish();
 
   Section vert = root.sub("vertical");

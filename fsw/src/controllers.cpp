@@ -126,20 +126,64 @@ AttitudeOutput AttitudeController::update(const Vec3& thrust_dir_world, const Qu
   const double angle = std::atan2(sin_angle, desired_body.z);
   out.tilt_error_body = sin_angle > 1e-12 ? axis * (angle / sin_angle) : Vec3{};
 
+  // Offset-torque observer, per axis: rate_est' = (rz T delta + torque_est) / I + l1 (w -
+  // rate_est), torque_est' = l2 I (w - rate_est), with the gimbal angle commanded last cycle
+  // and the thrust estimate. Error poles s^2 + l1 s + l2: critically damped at the
+  // configured bandwidth. While it is off the estimate is held and the rate estimate follows
+  // the measurement, so it restarts without a jump.
+  const double thrust_auth = std::max(thrust_n, config_.min_thrust_n);
+  const std::array<double, 2> rate{body_rate.x, body_rate.y};
+  const std::array<double, 2> inertia_xy{inertia.x, inertia.y};
+  const double wo = config_.trim_observer_radps;
+  if (integrate_trim_ && wo > 0.0) {
+    if (!observing_) {
+      rate_est_radps_ = rate;
+      observing_ = true;
+    }
+    const double l1 = 2.0 * wo;
+    const double l2 = wo * wo;
+    for (std::size_t i = 0; i < 2; ++i) {
+      const double residual = element(rate, i) - element(rate_est_radps_, i);
+      const double gimbal_torque = lever_z_m_ * thrust_auth * element(previous_, i);
+      element(rate_est_radps_, i) +=
+          (((gimbal_torque + element(torque_est_nm_, i)) / element(inertia_xy, i)) +
+           (l1 * residual)) *
+          dt;
+      // Bounded at what the clamped trim can cancel, so a torque beyond it (or a model
+      // error) cannot run the estimate away.
+      element(torque_est_nm_, i) =
+          clamp_abs(element(torque_est_nm_, i) + (l2 * element(inertia_xy, i) * residual * dt),
+                    std::abs(lever_z_m_) * thrust_auth * config_.trim_limit_rad);
+    }
+  } else {
+    observing_ = false;
+  }
+  // The trim cancels the estimated torque: rz T trim = -torque_est.
+  for (std::size_t i = 0; i < 2; ++i) {
+    element(trim_, i) = std::abs(lever_z_m_ * thrust_auth) > 1e-6
+                            ? clamp_abs(-element(torque_est_nm_, i) / (lever_z_m_ * thrust_auth),
+                                        config_.trim_limit_rad)
+                            : 0.0;
+  }
+  // The thrust is the body axis turned by the gimbal angle (a rotation vector (dx, dy) in
+  // body axes, small angles); at equilibrium the gimbal holds the trim, so the body is aimed
+  // at the desired axis turned back by it: e' = e - trim.
+  const Vec3 aim_error{out.tilt_error_body.x - std::get<0>(trim_),
+                       out.tilt_error_body.y - std::get<1>(trim_), 0.0};
+
   // PD with rate damping -> angular acceleration -> torque.
-  const double alpha_x =
-      (config_.kp_per_s2 * out.tilt_error_body.x) - (config_.kd_per_s * body_rate.x);
-  const double alpha_y =
-      (config_.kp_per_s2 * out.tilt_error_body.y) - (config_.kd_per_s * body_rate.y);
+  const double alpha_x = (config_.kp_per_s2 * aim_error.x) - (config_.kd_per_s * body_rate.x);
+  const double alpha_y = (config_.kp_per_s2 * aim_error.y) - (config_.kd_per_s * body_rate.y);
   const double torque_x = inertia.x * alpha_x;
   const double torque_y = inertia.y * alpha_y;
 
   // Small-angle gimbal torque: tau = r × F with r = (0, 0, rz) and F ≈ T (δy, −δx, 1)
-  // gives tau_x = rz T δx and tau_y = rz T δy.
-  const double authority = lever_z_m_ * std::max(thrust_n, config_.min_thrust_n);
-  std::array<double, 2> cmd{0.0, 0.0};
+  // gives tau_x = rz T δx and tau_y = rz T δy. The trim adds to the PD's gimbal angle.
+  const double authority = lever_z_m_ * thrust_auth;
+  std::array<double, 2> cmd = trim_;
   if (std::abs(authority) > 1e-6) {
-    cmd = {torque_x / authority, torque_y / authority};
+    cmd = {std::get<0>(trim_) + (torque_x / authority),
+           std::get<1>(trim_) + (torque_y / authority)};
   }
 
   bool saturated = false;

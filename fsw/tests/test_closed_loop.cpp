@@ -283,6 +283,38 @@ CycleHook lose_imu_in_hover(double after_s) {
   };
 }
 
+// A lateral CoM offset puts a constant torque on the vehicle. Without the gimbal trim the
+// attitude loop holds it with a steady attitude error, the thrust leans by about 2.3 times
+// the trim angle and the position hold settles off the pad; with the trim the hold and the
+// touchdown are as without the torque (docs/fsw/README.md, "Gimbal trim").
+TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
+  // 23 mm and 10 mm of lateral CoM offset at hover thrust (about 11 kN), the worst SIL seed.
+  const Vec3 torque{253.0, -110.0, 0.0};
+  const auto run = [&](double observer_radps, const char* name) {
+    FswConfig c = config;
+    c.attitude.trim_observer_radps = observer_radps;
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 7;
+    options.disturbance_torque_nm = torque;
+    Plant plant(vehicle, options);
+    CascadedEstimator est(vehicle, c.estimator);
+    FlightComputer fc(vehicle, c, est, sequence, testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0);
+    print(name, r);
+    EXPECT_TRUE(r.landed) << name;
+    return r;
+  };
+  const FlightResult off = run(0.0, "offset torque, no trim");
+  const FlightResult on = run(config.attitude.trim_observer_radps, "offset torque, trim");
+  EXPECT_GT(off.touchdown_offset_m, 1.0);
+  EXPECT_LT(on.touchdown_offset_m, 0.3);
+  EXPECT_LT(on.hover_lateral_max_m, 0.5 * off.hover_lateral_max_m);
+  // The body leans by the trim angle (0.6 deg here) so that the thrust is vertical, plus the
+  // lift-off transient before the observer has converged.
+  EXPECT_LT(on.max_tilt_rad, 2.0 * M_PI / 180.0);
+}
+
 // Review finding: with the IMU gone the attitude loop used to steer on a frozen attitude and
 // rate and tumbled the vehicle (153 deg, 17 m/s impact, reported LANDED). Now the estimator
 // dead-reckons on the actuator model (measured gimbal angle and chamber pressure) with GNSS

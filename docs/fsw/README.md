@@ -78,9 +78,12 @@ lost 2 s into HOVER for good). The vehicle lands in LANDED in every case:
 | Seeds 3, 11, 42 | 0.5 to 0.8° | 0.50 to 0.54 m/s / 0.07 to 0.10 m/s | 0.1 to 0.4 m |
 | Plant inertia +25%, or −20% with a 3× slower gimbal | 0.6 to 0.7° | 0.50 to 0.53 m/s / 0.02 to 0.13 m/s | 0.1 to 0.4 m |
 | 3.6 m/s wind | 0.4° | 0.53 m/s / 0.06 m/s | 0.1 m |
-| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.5° | 0.53 m/s / 0.36 m/s | 3.6 m |
+| Unmodelled 60 N·m torque (a 5 mm CoM offset) | 3.7° | 0.53 m/s / 0.34 m/s | 3.2 m |
 
 Before this fix the vehicle tumbled (153° at a 17 m/s impact) and fsw reported LANDED.
+The torque row changed with the gimbal trim (it was 3.5°, 0.36 m/s and 3.6 m): the trim
+learned in the hover before the loss is held and applied through the degraded descent
+(the observer is frozen while the IMU is degraded); the IMU-loss path itself is unchanged.
 
 **Powered-descent guidance** (stage 2, library only so far): fuel-optimal divert plans
 within 0.54 % of an offline Clarabel reference, infeasible targets reported with the
@@ -88,7 +91,7 @@ constraint they break, and closed-loop diverts on the test plant arriving within
 0.21 m/s. Planning adds at most 4 solver units (0.69 ms measured) to a cycle. See
 [guidance.md](guidance.md).
 
-**Tests**: 191 CTest cases (GoogleTest, the allocation test binary, `--help` and
+**Tests**: 254 CTest cases (GoogleTest, the allocation test binary, `--help` and
 `--dry-run` smoke tests, and the UDP SIL smoke test). They pass in Debug, RelWithDebInfo
 and ASan + UBSan builds (locally with g++ 13.3; CI uses g++ 15). clang-tidy 23 (the CI
 version) reports nothing with `fsw/.clang-tidy`.
@@ -312,7 +315,7 @@ full error-state EKF without touching guidance or control.
 
 ```
 hold point ─▶ Horizontal PD ─▶ a_xy ─┐
-                                     ├─▶ thrust direction (g + a_z, a_xy), tilt ≤ 8.6° ─▶ Attitude PD ─▶ gimbal (δx, δy)
+                                     ├─▶ thrust direction (g + a_z, a_xy), tilt ≤ 8.6° ─▶ Attitude PD + gimbal trim ─▶ gimbal (δx, δy)
 h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z) / cos θ ─▶ throttle
 ```
 
@@ -329,7 +332,82 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
   (interpolated in mass) to get a torque, then turned into gimbal angles via the gimbal
   lever: τx = r_z T δx and τy = r_z T δy, with T estimated from chamber pressure.
   Commands are limited to the gimbal angle limit (7°) and rate limit (20°/s) from
-  `vehicle.toml`.
+  `vehicle.toml`. A gimbal trim cancels a constant offset torque (below).
+* **Gimbal trim** (`AttitudeController`, `[attitude] trim_observer_radps`,
+  `trim_limit_rad`). A lateral CoM offset c puts the thrust line beside the CoM: the
+  vehicle can only hold its attitude with the gimbal turned by about c / 2.5 m, the angle
+  that sends the thrust through the CoM. A PD loop holds that angle only with a steady
+  attitude error e = δ / K, where K = I k_p / (|r_z| T) ≈ 0.75 at hover: the body leans
+  the wrong way, and the thrust ends up about (1 + 1/K) ≈ 2.3 times the gimbal angle off
+  the commanded direction. For the worst SIL seed (c_y = −23 mm) that is 0.021 rad, a
+  0.21 m/s² side force, which the position PD (0.25 s⁻²) balances 0.8 m off the hold
+  point; the stage-1 descent then lands there.
+
+  The trim has two parts:
+  1. **Torque observer**, per gimbal axis. It predicts the body rate from the gimbal torque
+     commanded last cycle (r_z T δ, T from chamber pressure) and corrects with the gyro:
+     ω̂' = (r_z T δ + τ̂) / I + l₁ (ω − ω̂), τ̂' = l₂ I (ω − ω̂). The estimate is the
+     constant torque the model misses. Its error poles are s² + l₁ s + l₂ with
+     l₁ = 2ω_o, l₂ = ω_o², critically damped at ω_o = 1 rad/s. It settles in about 5 s,
+     inside the first half of the hover, and stays below the attitude loop's 4.7 rad/s
+     crossover.
+  2. **Trim and aim.** The trim is the gimbal angle that cancels the torque,
+     δ_t = −τ̂ / (r_z T). It is added to the PD's gimbal command. The body is also aimed
+     δ_t away from the desired thrust axis (the PD works on e − δ_t). The thrust is the
+     body axis turned by the gimbal, so at equilibrium it points along the desired
+     direction, and the body leans by the trim angle.
+
+  **Why an observer and not an integrator on the attitude error.** That integrator was
+  tried first. In a hover it works, but in DIVERT the attitude loop lags its moving target
+  by degrees for seconds. The integrator read that lag as an offset torque, and the
+  noise-free LAND_AT flight tipped past 20°. The observer sees only torque that the
+  actuator model does not explain, so tracking lag does not enter it.
+
+  **Anti-windup and gating.**
+  - The observer runs on the applied (angle- and rate-limited) command, so a saturated
+    gimbal does not wind it up.
+  - τ̂ is bounded at what the clamped trim can cancel (|δ_t| ≤ `trim_limit_rad` = 0.05 rad,
+    0.4 of the gimbal limit). The largest dispersion, 30 mm per axis, needs 0.012 rad plus
+    the 0.005 rad misalignment bound.
+  - The observer runs only while the trim can be learned: off the pad (base above
+    0.2 m), with the engine on and above `min_thrust_n`, and with the attitude observable
+    (no IMU_INVALID). Otherwise it holds its estimate, and the trim is still applied.
+  - The trim is cleared at ASCENT entry (each flight learns its own) and while the engine
+    is off.
+  - An IMU dropout centres the gimbal as before. The trim is kept, and it returns through
+    the rate limit when the samples come back.
+  - After IMU_INVALID the IMU-free attitude path is unchanged, except that the frozen trim
+    is still added. That is the right gimbal angle for the same CoM offset.
+
+  **Stability.** The loop is broken at the gimbal command. It includes the 20 ms servo lag,
+  one 10 ms cycle of delay, and the observer using the previous command. T and I cancel
+  out of the normalised PD, so the margins hold over the whole thrust and mass range.
+
+  | Plant vs fsw's model | PD only: phase / gain margin | With the trim (ω_o = 1 rad/s) | ω_o = 2 rad/s |
+  |---|---|---|---|
+  | Nominal | 66.0° / 27.3 dB | 65.7° / 27.4 dB | 64.7° / 27.5 dB |
+  | Gimbal authority −20 % (inertia +25 %) | 64.2° / 29.2 dB | 64.4° / 29.3 dB | 62.4° / 29.6 dB |
+  | Authority +25 % (inertia −20 %) | 67.1° / 25.4 dB | 66.3° / 25.4 dB | 64.5° / 25.5 dB |
+  | Inertia −20 %, gimbal 3× slower | 55.0° / 24.5 dB | 53.8° / 24.6 dB | 50.3° / 24.7 dB |
+
+  With the model right, the observer's estimate of the gimbal's own torque cancels, so it
+  barely changes the loop. With the model wrong, it costs at most 1.2° of phase at 1 rad/s,
+  and more at 2 rad/s.
+
+  **Tests** (`AttitudeTest.Trim*`, `ClosedLoop.OffsetTorqueIsTrimmedOut`):
+  - a 23 mm offset's torque leaves the thrust 0.023 rad off without the trim and 0 with it;
+  - the trim settles without overshoot;
+  - an uncancellable torque saturates the gimbal, but the estimate stays bounded and
+    unwinds once the torque is gone;
+  - the trim is frozen with the observer off, kept by `reset()` and cleared by
+    `reset_trim()`;
+  - with ω_o = 0 the loop is the plain PD.
+
+  On the test plant, a hover with that torque lands 1.06 m off the pad without the trim and
+  0.12 m off with it. Against hs-sim, `hover_dispersed` seeds 1–20 land 0.05 / 0.14 /
+  0.45 m (min / median / max) from LP-1, against 0.11 / 0.57 / 1.12 m without the trim; the
+  largest airborne tilt rises from 1.61° to 2.19° because the body now leans by the trim
+  angle (README "Results" has the full before/after tables and commands).
 * **Guidance**: ASCENT holds the reference on the pad for a 0.8 s spool-up while ignition
   completes, then climbs on a trapezoid (2.5 m/s, 1 m/s²). The discrete braking law never
   overshoots the target. DESCENT commands v_z = −clamp(0.5·h, 0.5, 2.0) m/s, rate-limited
@@ -414,7 +492,7 @@ hs-fsw prints a summary with the final mode, the timing percentiles and the link
 | Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` |
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
 | Estimation | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating |
-| Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
+| Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
 | FDIR | `FaultMonitorTest.*`, `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
 | Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceSearch.*` and `GuidanceDivert.*` (search against a scan, below-cone rules, ceiling), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
@@ -425,6 +503,7 @@ The `ClosedLoop.*` flights cover:
 - operator abort and GNSS loss
 - low propellant
 - IMU loss in hover (6 cases, including model mismatch and an unmodelled torque)
+- a constant offset torque, with and without the gimbal trim
 - short IMU dropouts
 - an engine failure that must not be reported LANDED
 - 10 minutes on the pad, and mass tracking through the burn

@@ -52,6 +52,9 @@ constexpr double kTouchdownZoneM = 1.0;
 /// vehicle is lying over by more than about 60 degrees.
 constexpr double kTipOverMarginM = 2.5;
 constexpr int kTipOverFixes = 3;
+/// LAND_AT modes: the gimbal trim integrates above this base height (the stage-1 modes use
+/// guidance's own off-pad test, the same height).
+constexpr double kTrimMinHeightM = 0.2;
 
 ModeTimings mode_timings(const FswConfig& c) noexcept {
   ModeTimings t;
@@ -401,7 +404,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
     }
     if (mode == FlightMode::kAscent) {
       vertical_.reset();
-      attitude_.reset();
+      attitude_.reset_trim();  // each flight learns its own trim
     }
     touchdown_.reset();
   }
@@ -459,10 +462,16 @@ void FlightComputer::control(double dt) noexcept {
     output_.throttle = 0.0;
     output_.gimbal_angle_cmd_rad = {0.0, 0.0};
     vertical_.reset();
-    attitude_.reset();
+    attitude_.reset_trim();
     return;
   }
   const NavState& nav = estimator_->state();
+  // The gimbal trim learns only in flight: off the pad (no ground reaction torque), with the
+  // engine thrusting and the attitude observable. Otherwise it is held (and still applied).
+  const bool airborne =
+      is_land_at_mode(output_.mode) ? height_m() > kTrimMinHeightM : guidance_out_.integrate;
+  attitude_.set_trim_integration(airborne && guidance_out_.engine_on && !imu_degraded_ &&
+                                 thrust_est_n_ >= config_.attitude.min_thrust_n);
   if (is_land_at_mode(output_.mode)) {
     // LAND_AT guidance: the tracker gives throttle and thrust direction together.
     output_.engine_on = guidance_out_.engine_on;

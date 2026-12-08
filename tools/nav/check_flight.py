@@ -32,6 +32,7 @@ import hs_nav_ref as ref  # noqa: E402
 ROOT = HERE.parent.parent
 SENSOR_LOG = Path("sim") / "sensors.hssens"
 TRUTH = Path("sim") / "truth.csv"
+SUMMARY = Path("sim") / "summary.json"
 
 # 99.9 % quantile of chi-square with 9 degrees of freedom.
 CHI2_9_999 = 27.877166455
@@ -126,7 +127,7 @@ def read_sensor_log(path: Path) -> tuple[dict, list[dict]]:
 
 
 def read_truth(path: Path) -> dict[int, dict]:
-    """truth.csv rows by tick: CoM position, velocity and attitude."""
+    """truth.csv rows by tick: CoM position, velocity, attitude and body rate."""
     out = {}
     with open(path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -134,8 +135,42 @@ def read_truth(path: Path) -> dict[int, dict]:
                 "p": [float(row[k]) for k in ("pos_x_m", "pos_y_m", "pos_z_m")],
                 "v": [float(row[k]) for k in ("vel_x_mps", "vel_y_mps", "vel_z_mps")],
                 "q": [float(row[k]) for k in ("q_w", "q_x", "q_y", "q_z")],
+                "w": [float(row[k]) for k in ("rate_x_radps", "rate_y_radps", "rate_z_radps")],
             }
     return out
+
+
+def read_com_offset(path: Path) -> list[float]:
+    """CoM offset of the run's dispersion draw, body frame [m] (summary.json
+    `dispersions.com_offset_m`); zero without dispersions or a summary."""
+    if not path.exists():
+        return [0.0, 0.0, 0.0]
+    with open(path, encoding="utf-8") as f:
+        draw = json.load(f).get("dispersions")
+    if not draw:
+        return [0.0, 0.0, 0.0]
+    return [float(e) for e in draw["com_offset_m"]]
+
+
+def nominal_com_truth(t: dict, com_offset) -> dict:
+    """Truth moved from the true CoM to the nominal CoM point.
+
+    A CoM-offset dispersion moves the CoM by `com_offset` (body frame) within
+    the structure, so every structure point, the sensors included, sits at
+    `-com_offset` from the true CoM (docs/sim/models.md). The filter knows
+    only the nominal geometry: its `p`, `v` are those of the structure point
+    where the CoM nominally is, `p_true - R c` and `v_true - R (w x c)`.
+    """
+    if not any(com_offset):
+        return t
+    r = ref.rot(t["q"])
+    dp = ref.matvec(r, com_offset)
+    dv = ref.matvec(r, ref.cross(t["w"], com_offset))
+    return {
+        **t,
+        "p": [t["p"][i] - dp[i] for i in range(3)],
+        "v": [t["v"][i] - dv[i] for i in range(3)],
+    }
 
 
 def load_params() -> ref.Params:
@@ -179,6 +214,7 @@ def nees(err, cov_upper) -> float:
 def check_run(run_dir: Path) -> dict:
     header, frames = read_sensor_log(run_dir / SENSOR_LOG)
     truth = read_truth(run_dir / TRUTH)
+    com_offset = read_com_offset(run_dir / SUMMARY)
     params = load_params()
     records = ref.run(params, frames)
     start = next((i for i, r in enumerate(records) if r.nav_status == ref.NOMINAL), None)
@@ -187,6 +223,7 @@ def check_run(run_dir: Path) -> dict:
     n = 0
     sum_p = sum_v = sum_t = 0.0
     max_yaw = 0.0
+    max_p = 0.0
     nees_sum = 0.0
     nees_max = 0.0
     over = 0
@@ -195,6 +232,7 @@ def check_run(run_dir: Path) -> dict:
         t = truth.get(rec.tick)
         if t is None:
             continue
+        t = nominal_com_truth(t, com_offset)
         if rec.nav_status != ref.NOMINAL:
             non_nominal += 1
         # The error state of docs/nav.md section 2: truth = estimate (+) dx.
@@ -204,7 +242,9 @@ def check_run(run_dir: Path) -> dict:
         ea = attitude_error(s[6:10], t["q"])
         e2 = nees(ep + ev + ea, rec.covariance)
         n += 1
-        sum_p += ep[0] ** 2 + ep[1] ** 2 + ep[2] ** 2
+        ep2 = ep[0] ** 2 + ep[1] ** 2 + ep[2] ** 2
+        sum_p += ep2
+        max_p = max(max_p, math.sqrt(ep2))
         sum_v += ev[0] ** 2 + ev[1] ** 2 + ev[2] ** 2
         sum_t += ea[0] ** 2 + ea[1] ** 2
         max_yaw = max(max_yaw, abs(ea[2]))
@@ -233,6 +273,7 @@ def check_run(run_dir: Path) -> dict:
         "max_nees": nees_max,
         "nees_over_999_fraction": over / n,
         "rms_position_m": math.sqrt(sum_p / n),
+        "max_position_error_m": max_p,  # reported, not bounded
         "rms_velocity_mps": math.sqrt(sum_v / n),
         "rms_tilt_rad": math.sqrt(sum_t / n),
         "max_abs_yaw_rad": max_yaw,
@@ -247,6 +288,7 @@ def check_run(run_dir: Path) -> dict:
             ["gnss_pos_acc", "gnss_pos_rej", "gnss_vel_acc", "gnss_vel_rej", "alt_acc", "alt_rej",
              "gnss_late", "alt_late", "zupt_acc", "zupt_rej", "resets"], counts)),
         "seed": header["seed"],
+        "com_offset_m": com_offset,
     }
     failures = []
     for key, bound in BOUNDS.items():
@@ -299,7 +341,7 @@ def main(argv=None) -> int:
         m = res.get("metrics", {})
         line = (f"{res['run']}: {'PASS' if res['pass'] else 'FAIL'}"
                 + (f"  NEES mean {m['mean_nees']:.2f} max {m['max_nees']:.1f} "
-                   f">99.9% {100 * m['nees_over_999_fraction']:.2f}%  RMS p {m['rms_position_m']:.3f} m "
+                   f">99.9% {100 * m['nees_over_999_fraction']:.2f}%  RMS p {m['rms_position_m']:.3f} m (max {m['max_position_error_m']:.3f}) "
                    f"v {m['rms_velocity_mps']:.4f} m/s tilt {m['rms_tilt_rad']:.5f} rad "
                    f"|yaw| max {m['max_abs_yaw_rad']:.4f} rad  "
                    f"accepted: alt {m['altimeter_accept_ratio']:.4f} "

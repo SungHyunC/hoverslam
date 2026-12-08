@@ -45,6 +45,47 @@ class CheckFlightTest(unittest.TestCase):
         self.assertTrue(cf.pooled_check(runs([4.2] * 3))["pass"])  # too few runs to judge
         self.assertFalse(cf.pooled_check(runs([14.0] * 10))["pass"])
 
+    def test_truth_moves_to_the_nominal_com_point(self):
+        # A CoM offset c (body) moves every structure point to -c from the true
+        # CoM. Seen from the shifted truth with the nominal lever arm, the GNSS
+        # antenna must be where the simulator puts it: p + R (r_ant - c), moving
+        # at v + R (w x (r_ant - c)).
+        c = [0.02, -0.01, 0.07]
+        r_ant = [0.0, 0.0, 2.8]
+        q = ref.qnormalize([0.95, 0.12, -0.2, 0.18])
+        w = [0.3, -0.5, 0.2]
+        t = {"p": [1.0, -2.0, 15.0], "v": [0.4, 0.1, -1.2], "q": q, "w": w}
+        nom = cf.nominal_com_truth(t, c)
+        r = ref.rot(q)
+        arm = [r_ant[i] - c[i] for i in range(3)]
+        want_p = [t["p"][i] + e for i, e in enumerate(ref.matvec(r, arm))]
+        want_v = [t["v"][i] + e for i, e in enumerate(ref.matvec(r, ref.cross(w, arm)))]
+        got_p = [nom["p"][i] + e for i, e in enumerate(ref.matvec(r, r_ant))]
+        got_v = [nom["v"][i] + e for i, e in enumerate(ref.matvec(r, ref.cross(w, r_ant)))]
+        for g, e in zip(got_p + got_v, want_p + want_v):
+            self.assertAlmostEqual(g, e, places=12)
+        self.assertEqual(nom["q"], q)
+        # Upright and still: the nominal point is c below the CoM, straight down.
+        up = cf.nominal_com_truth({"p": [0.0, 0.0, 3.0], "v": [0.0] * 3,
+                                   "q": [1.0, 0.0, 0.0, 0.0], "w": [0.0] * 3}, c)
+        self.assertEqual(up["p"], [-0.02, 0.01, 3.0 - 0.07])
+        # No offset: truth unchanged.
+        self.assertIs(cf.nominal_com_truth(t, [0.0, 0.0, 0.0]), t)
+
+    def test_com_offset_comes_from_the_summary(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "summary.json"
+            self.assertEqual(cf.read_com_offset(path), [0.0, 0.0, 0.0])  # no summary
+            path.write_text(json.dumps({"dispersions": None}), encoding="utf-8")
+            self.assertEqual(cf.read_com_offset(path), [0.0, 0.0, 0.0])  # dispersions off
+            path.write_text(json.dumps({"dispersions": {"com_offset_m": [0.01, -0.02, 0.05]}}),
+                            encoding="utf-8")
+            self.assertEqual(cf.read_com_offset(path), [0.01, -0.02, 0.05])
+
     def test_sensor_frame_layout_matches_the_reference_filter(self):
         apid, fields = cf.sensor_frame_layout()
         self.assertEqual(apid, 0x020)

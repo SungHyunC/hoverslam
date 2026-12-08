@@ -1102,7 +1102,13 @@ reads the sensor log, runs the reference filter over it and compares the
 output with the simulator truth (`sim/truth.csv`) at every frame from the
 first `NOMINAL` record (the end of alignment) through touchdown to the end
 of the run. Errors are truth minus estimate, in the error-state convention of
-section 2. A run fails if any bound is exceeded:
+section 2. The filter knows only the nominal geometry, so its `p` and `v`
+are those of the structure point where the CoM nominally is; truth.csv logs
+the true CoM. When the run's dispersion draw moves the CoM by `c` (body
+frame, `summary.json` `dispersions.com_offset_m`), the check first moves
+truth to that point: `p − R c`, `v − R (ω × c)`. The largest position error
+is reported alongside the RMS but not bounded. A run fails if any bound is
+exceeded:
 
 | Metric | Bound | 10 seeds (worst) |
 |---|---|---|

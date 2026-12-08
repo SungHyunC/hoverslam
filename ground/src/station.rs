@@ -331,7 +331,7 @@ impl Core {
         let core = Self {
             mode: cfg.mode,
             processor: Processor::with_vehicle(cfg.los_timeout, cfg.vehicle),
-            commands: CommandManager::new(cfg.policy),
+            commands: CommandManager::new(cfg.policy).with_site(&cfg.site),
             uplink: cfg.uplink,
             files: FileSink::spawn(cfg.recorder, cfg.history, QUEUE_CAPACITY),
             waiters: Vec::new(),

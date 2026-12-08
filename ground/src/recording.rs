@@ -79,8 +79,11 @@ pub struct Damage {
     pub skipped_regions: u64,
     /// Bytes in those stretches.
     pub skipped_bytes: u64,
-    /// Bytes at the end that do not form a complete record (a crash while
-    /// recording, or damage in the last record).
+    /// Bytes at the end that are the start of a record cut short (a crash
+    /// while recording): they begin with the sync marker and the record
+    /// they start runs past the end of the file. Anything else after the
+    /// last good record (a complete record with a bad CRC, several records
+    /// worth of damage) counts as a skipped region instead.
     pub tail_bytes: u64,
     /// Version 1 only: byte offset of a damaged record where reading stopped.
     pub v1_stopped_at: Option<u64>,
@@ -225,6 +228,9 @@ pub struct RecordReader<R: Read> {
     eof: bool,
     /// Start of the damaged stretch being skipped, if any.
     skipping_from: Option<u64>,
+    /// Offset of a record that starts cleanly but runs past the end of the
+    /// file, found while not skipping: the candidate crash tail.
+    truncated_at: Option<u64>,
     damage: Damage,
 }
 
@@ -264,6 +270,7 @@ impl<R: Read> RecordReader<R> {
             buf_offset: FILE_HEADER_SIZE as u64,
             eof: false,
             skipping_from: None,
+            truncated_at: None,
             damage: Damage::default(),
         })
     }
@@ -352,6 +359,9 @@ impl<R: Read> RecordReader<R> {
             if !self.fill(total)? {
                 // Not enough bytes left: a cut-short last record, or a damaged
                 // length. Keep looking for a later complete record.
+                if self.skipping_from.is_none() {
+                    self.truncated_at = Some(at);
+                }
                 self.skip_byte(at);
                 continue;
             }
@@ -381,11 +391,31 @@ impl<R: Read> RecordReader<R> {
         self.pos += 1;
     }
 
-    /// End of file: whatever was being skipped, plus what is left, is the tail.
+    /// End of file: whatever was being skipped, plus what is left, is the
+    /// tail. It is a crash tail only if it is the start of a record cut short:
+    /// it begins with the sync marker (or a prefix of it, if shorter) and,
+    /// for version 2, the record it starts runs past the end of the file.
+    /// Anything else is damage at the end and is reported as such.
     fn end(&mut self) -> Option<Record> {
         let left = (self.buf.len() - self.pos) as u64;
         let start = self.skipping_from.take().unwrap_or_else(|| self.offset());
-        self.damage.tail_bytes = self.offset() + left - start;
+        let tail = self.offset() + left - start;
+        let crash = tail == 0
+            || self.version == 1
+            || self.truncated_at == Some(start)
+            || (start == self.offset() && {
+                // Shorter than a record header: only a cut-short sync marker
+                // and header qualify.
+                let b = &self.buf[self.pos..];
+                let n = b.len().min(SYNC.len());
+                b[..n] == SYNC[..n]
+            });
+        if crash {
+            self.damage.tail_bytes = tail;
+        } else {
+            self.damage.skipped_regions += 1;
+            self.damage.skipped_bytes += tail;
+        }
         self.pos = self.buf.len();
         None
     }
@@ -596,14 +626,58 @@ mod tests {
         let (got, damage) = read(&buf);
         assert_eq!(got, sample());
         assert_eq!((damage.skipped_regions, damage.skipped_bytes), (1, 50));
+    }
 
-        // The last record's CRC is wrong: it becomes the tail.
+    /// Review of PR #10: damage at the very end used to pass as a crash tail,
+    /// losing records without a warning.
+    #[test]
+    fn damage_at_the_end_is_reported_not_taken_for_a_crash() {
+        let good = write(&sample());
+        // A complete last record with a bad CRC.
         let mut buf = good.clone();
         let last = buf.len() - 1;
         buf[last] ^= 1;
         let (got, damage) = read(&buf);
         assert_eq!(got, sample()[..2]);
-        assert_eq!(damage.tail_bytes, (good.len() - offset_of(2)) as u64);
+        assert!(damage.is_damaged());
+        assert_eq!(damage.tail_bytes, 0);
+        assert_eq!(
+            (damage.skipped_regions, damage.skipped_bytes),
+            (1, (good.len() - offset_of(2)) as u64)
+        );
+
+        // The sync markers of the last 200 records zeroed.
+        let many: Vec<Record> = (0..300u64)
+            .map(|i| Record {
+                rx: Duration::from_millis(i * 20),
+                source: Source::Telemetry,
+                bytes: vec![i as u8; 40],
+            })
+            .collect();
+        let mut buf = write(&many);
+        let size = RECORD_HEADER_SIZE + 40 + RECORD_TRAILER_SIZE;
+        let first_bad = FILE_HEADER_SIZE + 100 * size;
+        for k in 0..200 {
+            buf[first_bad + k * size..][..SYNC.len()].fill(0);
+        }
+        let (got, damage) = read(&buf);
+        assert_eq!(got, many[..100]);
+        assert!(damage.is_damaged());
+        assert_eq!((damage.skipped_regions, damage.tail_bytes), (1, 0));
+        assert_eq!(damage.skipped_bytes, (200 * size) as u64);
+
+        // Garbage after a complete file is damage too, but a cut-short record
+        // after it is still a crash tail.
+        let mut buf = good.clone();
+        buf.extend_from_slice(&[0x42; 30]);
+        let (_, damage) = read(&buf);
+        assert_eq!((damage.skipped_regions, damage.skipped_bytes), (1, 30));
+        let mut buf = good.clone();
+        buf.extend_from_slice(&good[offset_of(0)..offset_of(0) + 10]);
+        let (got, damage) = read(&buf);
+        assert_eq!(got, sample());
+        assert!(!damage.is_damaged());
+        assert_eq!(damage.tail_bytes, 10);
     }
 
     #[test]

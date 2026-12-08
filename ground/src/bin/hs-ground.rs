@@ -292,13 +292,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             pad,
             host,
         } => {
-            let req = if opcode == CommandOpcode::Launch {
+            let mut req = if opcode == CommandOpcode::Launch {
                 CommandRequest::launch(target_altitude, hover_duration)
-            } else if opcode == CommandOpcode::LandAt {
-                CommandRequest::land_at(pad)
             } else {
                 CommandRequest::simple(opcode)
             };
+            // Pass --pad for every opcode: the station refuses it where it does
+            // not apply instead of the CLI dropping it silently.
+            req.pad_id = pad;
             send_command(&host, ports.dashboard, req).await
         }
         Mode::FakeVehicle {

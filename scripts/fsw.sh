@@ -10,7 +10,14 @@ case "$config" in
   debug) args=(-DCMAKE_BUILD_TYPE=Debug) ;;
   release) args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo) ;;
   asan)
-    args=(-DCMAKE_BUILD_TYPE=Debug -DHS_SANITIZE=ON)
+    # Debug keeps the asserts. -O1, as ASan's documentation advises for speed (HS_SANITIZE
+    # adds -fno-omit-frame-pointer for the stack traces): at -O0 the tests took 16 min of the
+    # CI job's 17.6. No -Werror: optimized, GCC warns falsely under the sanitizers
+    # (-Wmaybe-uninitialized in <regex>, -Wmismatched-new-delete on the allocation test's
+    # operators), and its manual advises against -Werror with sanitizers. The debug and
+    # release builds keep -Werror.
+    args=(-DCMAKE_BUILD_TYPE=Debug -DHS_SANITIZE=ON -DHS_WERROR=OFF
+          "-DCMAKE_CXX_FLAGS_DEBUG=-g -O1")
     export ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"
     export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
     ;;

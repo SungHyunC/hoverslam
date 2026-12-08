@@ -61,7 +61,7 @@ From the repository root inside WSL (or from Windows by prefixing
 | Rust workspace | `scripts/rust.sh` | `cargo fmt --check`, `clippy -D warnings`, `cargo test` |
 | fsw debug | `scripts/fsw.sh debug` | configure, build, ctest |
 | fsw release | `scripts/fsw.sh release` | RelWithDebInfo |
-| fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` (UBSan with `float-cast-overflow`) |
+| fsw ASan + UBSan | `scripts/fsw.sh asan` | `-DHS_SANITIZE=ON` (UBSan with `float-cast-overflow`), Debug at `-O1`, without `-Werror` (the script says why) |
 | fsw clang-tidy | `scripts/clang-tidy.sh` | needs `clang-tidy` (CI installs it) |
 | SIL hover flights | `scripts/sil.sh --seeds 1-10 --jobs 4` | release hs-fsw + hs-sim in lockstep, report in `out/sil/` |
 | SIL precision landing | `scripts/sil.sh --scenario sim/scenarios/precision_landing.toml --sequence config/sequences/precision_landing.toml --bounds tools/sil/precision_bounds.toml --seeds 1-10` | the `sil-precision` campaign; wind variants, results table, wind sweep, track plot and demo GIF in [sil.md](sil.md) |
@@ -83,7 +83,7 @@ $HS_BUILD_ROOT/fsw-debug/hs-fsw --help
 
 `fsw/CMakePresets.json` provides `debug`, `release` and `asan` presets for IDEs
 (`cmake --preset asan`); they build into `fsw/build/<preset>`, which is
-gitignored.
+gitignored. The `asan` preset stays at `-O0` for the debugger.
 
 ## Web dashboard with Windows Node
 

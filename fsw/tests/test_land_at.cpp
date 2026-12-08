@@ -993,7 +993,7 @@ TEST(LandAt, NavInvalidInTerminalDescentFliesTheFallbackToTouchdown) {
   EXPECT_EQ(at_abort.guidance_plan_id, 0U);
   EXPECT_EQ(rig.fc->telemetry().target_pad_id, kTargetPad);
   // The fallback descent: on the backup from the first ABORT cycle to touchdown, holding the
-  // horizontal position where it began, over the pad (0.65 m from it at touchdown).
+  // horizontal position where it began, over the pad (0.70 m from it at touchdown).
   EXPECT_GT(abort_cycles, 0);
   EXPECT_EQ(abort_cycles_on_filter, 0);
   EXPECT_LT(std::hypot(rig.plant->position().x - abort_start.x,
@@ -1035,8 +1035,8 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // known limit (docs/fsw/README.md, Limits), and a loss in TERMINAL_DESCENT once the vehicle
   // has settled over the pad lands. Between the two, from the last second of DIVERT to about
   // 2 s into TERMINAL_DESCENT, the vehicle is still braking the divert: touchdowns there
-  // measured up to 0.66 m/s lateral, around the 0.5 m/s limit, and either outcome occurs, so no
-  // case is pinned there.
+  // measured up to 0.66 m/s lateral on the 15-state filter, around the 0.5 m/s limit, and
+  // either outcome occurs, so no case is pinned there.
   // The losses are timed from the TERMINAL_DESCENT entry of the same flight without a loss
   // (test plant, seed 3, wind (2, 1) m/s), so each case stays in its phase when the divert's
   // duration changes.

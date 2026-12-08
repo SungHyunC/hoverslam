@@ -200,14 +200,14 @@ TEST_F(ClosedLoop, HoverDemoWithSensorNoise) {
   ASSERT_TRUE(r.landed);
   EXPECT_EQ(fc.mode(), FlightMode::kIdle);
   EXPECT_NEAR(r.hover_time_s, 10.0, 0.05);
-  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.047
-  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.019
-  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.180
-  EXPECT_LT(r.est_height_err_max_m, 0.05);  // 0.023 (the stage-1 estimator: 0.011)
-  EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0035
+  EXPECT_LT(r.hover_err_max_m, 0.1);        // measured 0.051
+  EXPECT_LT(r.hover_err_rms_m, 0.04);       // 0.021
+  EXPECT_LT(r.hover_lateral_max_m, 0.5);    // 0.116
+  EXPECT_LT(r.est_height_err_max_m, 0.05);  // 0.021 (the 15-state filter: 0.023; stage 1: 0.011)
+  EXPECT_LT(r.max_tilt_rad, 0.01);          // 0.0033
   expect_soft_touchdown(r);
-  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.013
-  EXPECT_LT(r.touchdown_offset_m, 0.4);     // 0.069
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.007
+  EXPECT_LT(r.touchdown_offset_m, 0.4);     // 0.057
   EXPECT_LT(plant.touchdown_tilt(), 0.01);
   EXPECT_EQ(fc.faults().active_mask(), 0U);
   expect_no_backup_rejections(fc);
@@ -225,11 +225,11 @@ TEST_F(ClosedLoop, HoverDemoInWindHoldsPosition) {
   const FlightResult r = fly(plant, fc, 20.0, 90.0);
   print("wind 3.6 m/s", r);
   ASSERT_TRUE(r.landed);
-  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.049
-  EXPECT_LT(r.hover_lateral_max_m, 0.4);  // 0.200
+  EXPECT_LT(r.hover_err_max_m, 0.1);      // measured 0.052
+  EXPECT_LT(r.hover_lateral_max_m, 0.4);  // 0.079 (the 15-state filter: 0.200; stage 1: 0.145)
   expect_soft_touchdown(r);
-  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.016
-  EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.151
+  EXPECT_LT(r.touchdown_lateral_mps, 0.1);  // 0.020
+  EXPECT_LT(r.touchdown_offset_m, 0.3);     // 0.131
   expect_no_backup_rejections(fc);
 }
 
@@ -366,8 +366,8 @@ TEST_F(ClosedLoop, OffsetTorqueIsTrimmedOut) {
   };
   const FlightResult off = run(0.0, "offset torque, no trim");
   const FlightResult on = run(config.attitude.trim_observer_radps, "offset torque, trim");
-  // Without the trim: 0.97 m off the pad on the navigation filter (1.06 m when the stage-1
-  // estimator flew this test); with it 0.12 m on either.
+  // Without the trim: 1.00 m off the pad on the 19-state filter (0.97 m on the 15-state filter,
+  // 1.06 m when the stage-1 estimator flew this test); with it 0.11 m (0.12 m on the others).
   EXPECT_GT(off.touchdown_offset_m, 0.8);
   EXPECT_LT(on.touchdown_offset_m, 0.3);
   EXPECT_LT(on.hover_lateral_max_m, 0.5 * off.hover_lateral_max_m);

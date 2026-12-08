@@ -450,7 +450,8 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   15-state filter, whose TERMINAL_DESCENT began 12.8 s after LAND_AT: 47.55, 17.29, 1.77,
   0.29 and 0.08 m). From the
   last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
-  divert: touchdowns there measured up to 0.66 m/s lateral, and either outcome occurs. A
+  divert: touchdowns there measured up to 0.66 m/s lateral on the 15-state filter, and either
+  outcome occurs. A
   redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
   IMU loss mid-divert is a hard landing.
 * **IMU loss with a lateral CoM offset of 10 mm or more does not land.** At 5–7 mm a loss

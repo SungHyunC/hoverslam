@@ -79,8 +79,8 @@ DivertRun fly_divert(const PlantOptions& options, const Vec3& pad_xy,
   // The gimbal trim is off: these flights measure the divert guidance and tracker, and which
   // re-plan sequence a flight takes is sensitive to differences far below anything the trim
   // learns without a CoM offset (on the stage-1 estimator a 0.003 mrad trim at the handoff
-  // moved the diagonal flight's propellant from 55.5 to 57.5 kg; on the filter the trim moves
-  // it from 58.7 to 55.6 kg). The trim through a divert is covered by
+  // moved the diagonal flight's propellant from 55.5 to 57.5 kg; on the 15-state filter the
+  // trim moved it from 58.7 to 55.6 kg). The trim through a divert is covered by
   // LandAt.TrimStaysAtTheCoMOffsetAngleThroughTheDivert and the SIL campaigns.
   FswConfig config = testing::repo_fsw_config();
   config.attitude.trim_observer_radps = 0.0;
@@ -299,14 +299,15 @@ TEST(GuidanceTracking, DiagonalDivertWithThrustAndIspDispersion) {
   const DivertRun r = fly_divert(o, Vec3{-35.0, 35.0, 0.0}, v);
   print("diagonal, thrust -3%, Isp -2%, wind", r);
   // Bounded at 0.6 m/s and +20 % instead of 0.5 m/s and +15 %: the arrival-time search of a
-  // re-plan is sensitive to its start state. The first three re-plans each move the arrival
-  // 0.29 s later. At the fourth, 4.5 s before the gate, the start state differs from the one
-  // the stage-1 estimator flew by 0.15 m and 0.19 m/s horizontally (5 cm and 0.02 m/s
-  // vertically), and the search settles on an arrival 1.06 s later instead of 0.29 s: a plan
-  // that brakes, coasts at the throttle floor and brakes again. The vehicle reaches the gate
-  // at 0.56 m/s with 58.7 kg flown against the first plan's 49.3 kg (the stage-1 estimator:
-  // 0.24 m/s, 55.6 kg). The bound returns to 0.5 m/s and +15 % once re-plans are made less
-  // sensitive; that is guidance work.
+  // re-plan is sensitive to its start state. On the 15-state filter the first three re-plans
+  // each moved the arrival 0.29 s later. At the fourth, 4.5 s before the gate, the start state
+  // differed from the one the stage-1 estimator flew by 0.15 m and 0.19 m/s horizontally (5 cm
+  // and 0.02 m/s vertically), and the search settled on an arrival 1.06 s later instead of
+  // 0.29 s: a plan that brakes, coasts at the throttle floor and brakes again. The vehicle
+  // reached the gate at 0.56 m/s with 58.7 kg flown against the first plan's 49.3 kg. On the
+  // 19-state filter, as on the stage-1 estimator, it arrives at 0.24 m/s with 55.6 kg flown.
+  // The search is as sensitive as before; the bound returns to 0.5 m/s and +15 % once re-plans
+  // are made less sensitive, which is guidance work.
   expect_good_divert(r, 0.6, 1.20);
 }
 

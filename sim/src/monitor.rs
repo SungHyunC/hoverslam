@@ -36,7 +36,10 @@ pub struct Touchdown {
     pub lateral_speed_mps: f64,
     /// Tilt from vertical [rad].
     pub tilt_rad: f64,
-    /// Horizontal distance of the base center from the pad center [m].
+    /// Base-center horizontal position at contact, world [m].
+    pub position_m: [f64; 2],
+    /// Horizontal distance of the base center from the target pad center [m]
+    /// (the launch pad unless the mission lands elsewhere).
     pub position_error_m: f64,
     /// Vertical speed within `[landing] max_touchdown_speed_mps`.
     pub vertical_ok: bool,
@@ -115,8 +118,8 @@ pub struct Observation {
     pub tilt: f64,
     /// Base-center height above the pad [m].
     pub altitude: f64,
-    /// Base-center horizontal distance from the pad center [m].
-    pub base_offset: f64,
+    /// Base-center horizontal position, world [m].
+    pub base_xy: [f64; 2],
     /// Nose-tip height [m].
     pub nose_z: f64,
     /// Leg contact loads.
@@ -217,6 +220,8 @@ pub struct Monitor {
     duration_ticks: u64,
     target_altitude: f64,
     hover_settle_s: f64,
+    /// Target pad center, world x and y [m].
+    target_pad: [f64; 2],
     /// Ground phase.
     pub phase: GroundPhase,
     airborne_ticks: u32,
@@ -250,6 +255,10 @@ impl Monitor {
             duration_ticks: s.duration_ticks(),
             target_altitude: s.mission.target_altitude_m,
             hover_settle_s: s.pass.hover_settle_s,
+            target_pad: [
+                s.mission.target_pad_position_m[0],
+                s.mission.target_pad_position_m[1],
+            ],
             phase: GroundPhase::OnPad,
             airborne_ticks: 0,
             settled_ticks: 0,
@@ -259,6 +268,12 @@ impl Monitor {
             touchdown_count: 0,
             stats: FlightStats::default(),
         }
+    }
+
+    /// Touchdown limits of `[landing]` in `vehicle.toml`: vertical speed
+    /// [m/s], lateral speed [m/s] and tilt [rad].
+    pub fn touchdown_limits(&self) -> (f64, f64, f64) {
+        (self.max_vertical, self.max_lateral, self.max_tilt)
     }
 
     fn lost(loss: LossKind, detail: String) -> Option<PhysicsEnd> {
@@ -398,7 +413,9 @@ impl Monitor {
             vertical_speed_mps: vertical,
             lateral_speed_mps: lateral,
             tilt_rad: tilt,
-            position_error_m: o.base_offset,
+            position_m: o.base_xy,
+            position_error_m: (o.base_xy[0] - self.target_pad[0])
+                .hypot(o.base_xy[1] - self.target_pad[1]),
             vertical_ok: vertical <= self.max_vertical,
             lateral_ok: lateral <= self.max_lateral,
             tilt_ok: tilt <= self.max_tilt,

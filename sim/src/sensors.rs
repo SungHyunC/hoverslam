@@ -3,9 +3,9 @@
 //!
 //! | Sensor | Model |
 //! |---|---|
-//! | IMU | Truth specific force and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N / sqrt(T)` (noise density `N`, averaging time `T`), a turn-on bias `~ N(0, bias instability)` and a bias random walk. Mounted at the CoM. |
+//! | IMU | Truth specific force and body rate, averaged over the 10 ticks before the frame (ICD §6.2), plus white noise `σ = N / sqrt(T)` (noise density `N`, averaging time `T`), a turn-on bias `~ N(0, bias instability)` and a bias random walk. Mounted at its structural point `r` (the nominal CoM): `r = 0` nominally, `−c` with a CoM-offset dispersion `c`, adding `ω̇ × r + ω × (ω × r)` to the specific force ([`crate::dynamics::Plant::rk4_step_imu`]). |
 //! | GNSS | Antenna position and velocity (lever arm included) sampled at `rate_hz`, plus white noise, delivered `latency_s` later. `gnss_fix_count` counts delivered fixes; `gnss_time_met_us` is the measurement time of the latest one. |
-//! | Altimeter | Sampled at `rate_hz` on frame ticks: slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid beyond `max_range_m`, when the beam is more than `max_incidence_rad` from vertical, or on a dropout (`dropout_probability`, own stream). Between samples the frame repeats the last one (`altimeter_count` unchanged). |
+//! | Altimeter | Sampled at `rate_hz` on frame ticks: slant range along body −z from the mount to the plane z = 0 plus white noise, clamped at 0; invalid (decided on the true range, before noise and bias) beyond `max_range_m`, when the beam is more than `max_incidence_rad` from vertical, or on a dropout (`dropout_probability`, own stream). Between samples the frame repeats the last one (`altimeter_count` unchanged). |
 //! | Chamber pressure | `p_max × T / T_max` plus white noise. |
 //! | Gimbal resolver | Actual gimbal angles plus white noise. |
 
@@ -18,6 +18,15 @@ use crate::dynamics::{Plant, State};
 use crate::math::Vec3;
 use crate::rng::{stream, Rng};
 use crate::scenario::SensorParams;
+
+/// `x + b`, leaving `x` bit-for-bit untouched when there is no bias.
+fn biased(x: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        x
+    } else {
+        x + b
+    }
+}
 
 fn noise3(rng: &mut Rng, sigma: Vec3) -> Vec3 {
     Vec3::new(
@@ -136,6 +145,8 @@ pub struct Gnss {
     first_fix_tick: u64,
     latency_ticks: u64,
     pending: VecDeque<(u64, GnssFix)>,
+    /// Constant position bias, world [m] (dispersion).
+    pub bias: Vec3,
     /// Latest delivered fix.
     pub latest: Option<GnssFix>,
     /// Number of delivered fixes.
@@ -155,6 +166,7 @@ impl Gnss {
             period_ticks: ((tick_rate / g.rate_hz).round() as u64).max(1),
             first_fix_tick: (p.gnss.first_fix_s * tick_rate).round() as u64,
             latency_ticks: (p.gnss.latency_s * tick_rate).round() as u64,
+            bias: Vec3::ZERO,
             pending: VecDeque::new(),
             latest: None,
             fix_count: 0,
@@ -168,12 +180,15 @@ impl Gnss {
 
     /// Takes a measurement of the true state at `tick` (call only at epochs).
     pub fn measure(&mut self, tick: u64, s: &State) {
-        let fix = GnssFix {
+        let mut fix = GnssFix {
             tick,
             position: Plant::point_world(s, self.antenna) + noise3(&mut self.rng, self.pos_sigma),
             velocity: Plant::point_velocity(s, self.antenna)
                 + noise3(&mut self.rng, Vec3::new(1.0, 1.0, 1.0) * self.vel_sigma),
         };
+        if self.bias != Vec3::ZERO {
+            fix.position += self.bias;
+        }
         self.pending.push_back((tick + self.latency_ticks, fix));
     }
 
@@ -216,6 +231,8 @@ pub struct Altimeter {
     pub latest: Option<AltimeterSample>,
     /// Number of samples taken.
     pub count: u32,
+    /// Constant range bias [m] (dispersion).
+    pub bias: f64,
 }
 
 impl Altimeter {
@@ -233,6 +250,7 @@ impl Altimeter {
             period_ticks: ((f64::from(rate_hz) / a.rate_hz).round() as u64).max(1),
             latest: None,
             count: 0,
+            bias: 0.0,
         }
     }
 
@@ -258,7 +276,9 @@ impl Altimeter {
         let dropout =
             self.dropout_probability > 0.0 && self.dropout_rng.uniform() < self.dropout_probability;
         match self.true_range(s) {
-            Some(r) if r <= self.max_range && !dropout => ((r + noise).max(0.0), true),
+            Some(r) if r <= self.max_range && !dropout => {
+                (biased(r + noise, self.bias).max(0.0), true)
+            }
             Some(_) | None => (self.max_range, false),
         }
     }
@@ -309,6 +329,8 @@ pub struct Sensors {
     resolver: NoisyChannel,
     chamber_pressure_max: f64,
     max_thrust: f64,
+    chamber_bias: f64,
+    resolver_bias: [f64; 2],
 }
 
 impl Sensors {
@@ -336,7 +358,17 @@ impl Sensors {
             ),
             chamber_pressure_max: v.engine.chamber_pressure_max_pa,
             max_thrust: v.engine.max_thrust_n,
+            chamber_bias: 0.0,
+            resolver_bias: [0.0; 2],
         }
+    }
+
+    /// Applies the sensor-bias part of a dispersion draw.
+    pub fn apply_dispersion(&mut self, d: &crate::dispersion::Draw) {
+        self.gnss.bias = Vec3::from_array(d.gnss_position_bias_m);
+        self.altimeter.bias = d.altimeter_bias_m;
+        self.chamber_bias = d.chamber_pressure_bias_pa;
+        self.resolver_bias = d.gimbal_resolver_bias_rad;
     }
 
     /// Builds the `SensorFrame` for the state at `tick`.
@@ -367,10 +399,10 @@ impl Sensors {
             altimeter_valid: alt.valid,
             altimeter_count: self.altimeter.count,
             altimeter_time_met_us: crate::met_us(alt.tick),
-            engine_chamber_pressure_pa: self.chamber.sample(pc_true),
+            engine_chamber_pressure_pa: biased(self.chamber.sample(pc_true), self.chamber_bias),
             gimbal_angle_meas_rad: [
-                self.resolver.sample(gimbal[0]),
-                self.resolver.sample(gimbal[1]),
+                biased(self.resolver.sample(gimbal[0]), self.resolver_bias[0]),
+                biased(self.resolver.sample(gimbal[1]), self.resolver_bias[1]),
             ],
         }
     }

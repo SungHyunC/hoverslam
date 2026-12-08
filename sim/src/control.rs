@@ -4,7 +4,8 @@
 //! * [`BuiltinController`]: a simple truth-feedback hover controller flying
 //!   the scenario's `[mission]` with the same mode sequence fsw uses
 //!   (IDLE, ARMED, ASCENT, HOVER, DESCENT, LANDED). It exists to exercise
-//!   the simulator end to end; it is deliberately not the flight software's
+//!   the simulator end to end. With a `LAND_AT` in the mission it also flies
+//!   the stage-2 divert (DIVERT, TERMINAL_DESCENT) to the target pad; it is deliberately not the flight software's
 //!   GNC (it reads truth, not sensors).
 //! * [`ScriptedProfile`]: an open-loop, piecewise-constant actuator profile.
 //!
@@ -70,6 +71,19 @@ struct Gains {
     zeta_att: f64,
     /// Largest commanded tilt [rad].
     max_tilt: f64,
+    /// DIVERT: horizontal distance to velocity command [1/s].
+    k_divert: f64,
+    /// DIVERT: horizontal velocity error to acceleration [1/s].
+    k_divert_v: f64,
+    /// DIVERT and TERMINAL_DESCENT: horizontal position integral gain
+    /// [1/s^3] (trims out the steady wind force).
+    ki_xy: f64,
+    /// Distance from the target pad inside which the integrator runs [m].
+    trim_radius: f64,
+    /// Largest integrator acceleration [m/s^2].
+    max_trim: f64,
+    /// Horizontal speed below which the terminal gate counts as reached [m/s].
+    gate_speed: f64,
 }
 
 const GAINS: Gains = Gains {
@@ -80,6 +94,12 @@ const GAINS: Gains = Gains {
     wn_att: 4.0,
     zeta_att: 0.9,
     max_tilt: 0.12,
+    k_divert: 0.5,
+    k_divert_v: 1.2,
+    ki_xy: 0.05,
+    trim_radius: 3.0,
+    max_trim: 0.5,
+    gate_speed: 0.2,
 };
 
 /// Built-in truth-feedback hover controller.
@@ -98,6 +118,8 @@ pub struct BuiltinController {
     mode: FlightMode,
     hover_start_s: f64,
     vz_integral: f64,
+    /// Horizontal position-error integral (DIVERT, TERMINAL_DESCENT) [m s].
+    xy_integral: Vec3,
 }
 
 impl BuiltinController {
@@ -117,6 +139,7 @@ impl BuiltinController {
             mode: FlightMode::Idle,
             hover_start_s: 0.0,
             vz_integral: 0.0,
+            xy_integral: Vec3::ZERO,
         }
     }
 
@@ -133,7 +156,12 @@ impl BuiltinController {
     fn advance_mode(&mut self, t: &Truth) {
         let met = t.met_s();
         let m = &self.mission;
+        let land_at = m.has_land_at() && met >= m.land_at_met_s;
         self.mode = match self.mode {
+            // LAND_AT ends the climb or the hover where it is (ICD section 9).
+            FlightMode::Ascent | FlightMode::Hover if land_at => FlightMode::Divert,
+            FlightMode::Divert if self.at_terminal_gate(t) => FlightMode::TerminalDescent,
+            FlightMode::TerminalDescent if t.legs_in_contact > 0 => FlightMode::Landed,
             FlightMode::Boot | FlightMode::Idle if met >= m.arm_met_s => FlightMode::Armed,
             FlightMode::Armed if met >= m.launch_met_s => FlightMode::Ascent,
             FlightMode::Ascent if t.altitude_m >= m.target_altitude_m - 0.3 => {
@@ -149,13 +177,24 @@ impl BuiltinController {
         };
     }
 
+    /// Target pad center minus the CoM, horizontal [m].
+    fn to_pad(&self, t: &Truth) -> Vec3 {
+        let p = self.mission.target_pad_position_m;
+        Vec3::new(p[0] - t.state.pos.x, p[1] - t.state.pos.y, 0.0)
+    }
+
+    fn at_terminal_gate(&self, t: &Truth) -> bool {
+        self.to_pad(t).norm() <= self.mission.terminal_gate_radius_m
+            && t.state.vel.horizontal_norm() <= GAINS.gate_speed
+    }
+
     fn vertical_velocity_ref(&self, t: &Truth) -> f64 {
         let m = &self.mission;
         match self.mode {
-            FlightMode::Ascent | FlightMode::Hover => (GAINS.k_alt
+            FlightMode::Ascent | FlightMode::Hover | FlightMode::Divert => (GAINS.k_alt
                 * (m.target_altitude_m - t.altitude_m))
                 .clamp(-m.descent_rate_mps, m.climb_rate_mps),
-            FlightMode::Descent => {
+            FlightMode::Descent | FlightMode::TerminalDescent => {
                 if t.altitude_m > m.final_descent_height_m {
                     // Blend smoothly into the final descent rate.
                     let above = t.altitude_m - m.final_descent_height_m;
@@ -176,22 +215,53 @@ impl BuiltinController {
         // Vertical: velocity loop, acceleration command. The integrator only
         // runs in HOVER (reset on entry) so the climb cannot wind it up.
         let vz_err = self.vertical_velocity_ref(t) - s.vel.z;
-        if self.mode == FlightMode::Hover {
+        if matches!(self.mode, FlightMode::Hover | FlightMode::Divert) {
             self.vz_integral = (self.vz_integral + vz_err * dt).clamp(-1.0, 1.0);
         }
         let az = GAINS.k_vz * vz_err + GAINS.ki_vz * self.vz_integral;
 
-        // Horizontal: PD to the pad center, only once off the ground.
+        // Horizontal, only once off the ground: PD to the launch pad center;
+        // after LAND_AT a speed-limited approach to the target pad (DIVERT),
+        // then PD over it (TERMINAL_DESCENT), both with a slow integrator
+        // that trims out the steady wind.
         let (kp, kd) = (GAINS.wn_xy * GAINS.wn_xy, 2.0 * GAINS.wn_xy);
+        let lim = self.g0 * GAINS.max_tilt.tan();
         let a_xy = if on_ground {
             Vec3::ZERO
         } else {
-            let a = Vec3::new(
-                -kp * s.pos.x - kd * s.vel.x,
-                -kp * s.pos.y - kd * s.vel.y,
-                0.0,
-            );
-            let lim = self.g0 * GAINS.max_tilt.tan();
+            let a = match self.mode {
+                FlightMode::Divert | FlightMode::TerminalDescent => {
+                    let d = self.to_pad(t);
+                    // Integrate only close to the pad (no wind-up over the
+                    // divert) and bound the trim.
+                    if d.norm() < GAINS.trim_radius {
+                        self.xy_integral += d * dt;
+                    }
+                    let mut trim = self.xy_integral * GAINS.ki_xy;
+                    if trim.norm() > GAINS.max_trim {
+                        self.xy_integral = self.xy_integral * (GAINS.max_trim / trim.norm());
+                        trim = self.xy_integral * GAINS.ki_xy;
+                    }
+                    let v_h = Vec3::new(s.vel.x, s.vel.y, 0.0);
+                    if self.mode == FlightMode::Divert {
+                        // Speed limit, and slow enough to brake at half the
+                        // tilt-limited acceleration.
+                        let dist = d.norm();
+                        let speed = (GAINS.k_divert * dist)
+                            .min((lim * dist).sqrt())
+                            .min(self.mission.divert_speed_mps);
+                        let v_ref = if dist > 0.0 { d * (speed / dist) } else { d };
+                        (v_ref - v_h) * GAINS.k_divert_v + trim
+                    } else {
+                        d * kp - v_h * kd + trim
+                    }
+                }
+                _ => Vec3::new(
+                    -kp * s.pos.x - kd * s.vel.x,
+                    -kp * s.pos.y - kd * s.vel.y,
+                    0.0,
+                ),
+            };
             let n = a.norm();
             if n > lim {
                 a * (lim / n)
@@ -216,7 +286,9 @@ impl BuiltinController {
         let torque = self.inertia(s.mass).hadamard(alpha);
         // Small-angle gimbal: τx = −L T δx, τy = −L T δy.
         let lt = self.gimbal_arm * t.thrust_n.max(0.25 * self.max_thrust);
-        let gimbal = if on_ground && self.mode != FlightMode::Descent {
+        let gimbal = if on_ground
+            && !matches!(self.mode, FlightMode::Descent | FlightMode::TerminalDescent)
+        {
             [0.0, 0.0]
         } else {
             [
@@ -242,7 +314,11 @@ impl FlightComputer for BuiltinController {
     ) -> Result<ActuatorCommand, CycleError> {
         self.advance_mode(truth);
         let cmd = match self.mode {
-            FlightMode::Ascent | FlightMode::Hover | FlightMode::Descent => self.fly(truth),
+            FlightMode::Ascent
+            | FlightMode::Hover
+            | FlightMode::Descent
+            | FlightMode::Divert
+            | FlightMode::TerminalDescent => self.fly(truth),
             mode => ActuatorCommand {
                 mode,
                 ..Default::default()

@@ -74,8 +74,13 @@ struct Cli {
     /// Override the scenario's simulated duration limit [s].
     #[arg(long)]
     duration_s: Option<f64>,
-    /// Base UDP port; the other ports are fixed offsets from it (docs/icd.md).
-    #[arg(long, default_value_t = hs_sim::DEFAULT_PORT_BASE)]
+    /// Base UDP port; the other ports are fixed offsets from it, up to +180
+    /// (docs/icd.md), so it must be at most 65355.
+    #[arg(
+        long,
+        default_value_t = hs_sim::DEFAULT_PORT_BASE,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(hs_sim::MAX_PORT_BASE))
+    )]
     port_base: u16,
     /// Output directory for truth.csv and summary.json
     /// (default: out/sim/<scenario>-seed<seed>).
@@ -107,12 +112,13 @@ fn setup(cli: &Cli) -> Result<Setup> {
     let vehicle = VehicleConfig::load(&cli.vehicle)?;
     let vehicle_bytes = std::fs::read(&cli.vehicle)
         .with_context(|| format!("reading vehicle file {}", cli.vehicle.display()))?;
-    // Loaded and checked so a bad site file fails here as in fsw and ground;
-    // the pads themselves are used by the stage-2 scoring.
-    let _site = hs_site::SiteConfig::load(&cli.site)?;
+    // Checked as in fsw and ground; the mission lands on one of its pads.
+    let site = hs_site::SiteConfig::load(&cli.site)?;
     let site_bytes = std::fs::read(&cli.site)
         .with_context(|| format!("reading site file {}", cli.site.display()))?;
-    let mut scenario = Scenario::load(&cli.scenario)?;
+    let mut scenario = Scenario::load(&cli.scenario)?
+        .with_site(site)
+        .with_context(|| format!("in scenario {}", cli.scenario.display()))?;
     let scenario_bytes = std::fs::read(&cli.scenario)
         .with_context(|| format!("reading scenario file {}", cli.scenario.display()))?;
     let nav = hs_navcfg::NavConfig::load(&cli.nav)?;
@@ -185,11 +191,12 @@ fn print_summary(s: &Summary) {
         || "no touchdown".to_owned(),
         |t| {
             format!(
-                "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad",
+                "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad {}",
                 t.vertical_speed_mps,
                 t.lateral_speed_mps,
                 t.tilt_rad.to_degrees(),
-                t.position_error_m
+                t.position_error_m,
+                s.landing.target_pad_name
             )
         },
     );
@@ -203,10 +210,12 @@ fn print_summary(s: &Summary) {
         )
     };
     eprintln!(
-        "hs-sim: {} after {:.2} s simulated in {:.3} s wall ({:.0}x real time)\n\
+        "hs-sim: {} ({}, {}) after {:.2} s simulated in {:.3} s wall ({:.0}x real time)\n\
          hs-sim: max altitude {:.2} m, {hover}, propellant used {:.1} kg\n\
          hs-sim: {td}\nhs-sim: {}",
         serde_json::to_string(&s.end).unwrap_or_default(),
+        s.mode,
+        s.controller,
         s.sim_time_s,
         s.wall_time_s,
         s.speed_factor,
@@ -227,7 +236,10 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
-        // A second Ctrl-C while shutting down falls through to the default handler.
+        // The handler replaces SIGINT handling for the whole process: every
+        // Ctrl-C only sets the flag. The handshake polls it every hello
+        // interval (100 ms), the run loop every fsw cycle; the run then ends
+        // as OPERATOR (exit 0) after the bounded SimShutdown exchange.
         let _ = ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed));
     }
 
@@ -258,6 +270,7 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
     } else {
         let mut cfg = LinkConfig::new(cli.port_base, su.pacing, su.seed);
         cfg.handshake_timeout = Duration::from_secs_f64(cli.handshake_timeout_s);
+        cfg.stop = Some(Arc::clone(&stop));
         if !cli.quiet {
             eprintln!(
                 "hs-sim: waiting for fsw on 127.0.0.1:{} (handshake timeout {:?})",
@@ -266,8 +279,15 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         }
         match LockstepLink::connect(cfg) {
             Ok(l) => link = Some(l),
+            Err(HandshakeError::Stopped) => {
+                if !cli.quiet {
+                    eprintln!("hs-sim: stopped by the operator before fsw answered the handshake");
+                }
+                return Ok(0);
+            }
             Err(e) => {
                 let code = match e {
+                    HandshakeError::Stopped => 0,
                     HandshakeError::Timeout(_) => 3,
                     HandshakeError::Mismatch(_) => 5,
                     HandshakeError::Io(_) => 1,

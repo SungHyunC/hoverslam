@@ -2,8 +2,15 @@
 //!
 //! The simulator implements its own generator (xoshiro256++ seeded through
 //! SplitMix64) rather than depending on an external crate, so the random
-//! stream for a given seed can never change under a dependency upgrade: a
-//! seed recorded in a CI log reproduces the same run years later.
+//! u64 stream for a given seed can never change under a dependency upgrade.
+//!
+//! Bit-identical replay of a whole run is narrower than that: Gaussian
+//! deviates use `f64::ln` and the physics uses `sin_cos`, `exp`, `acos` and
+//! `atan2`, which come from the platform math library (glibc libm on Linux).
+//! A recorded seed reproduces the run bit for bit on the same target and
+//! toolchain family (CI: x86_64 Linux, glibc); on another OS, architecture or
+//! libm the last bits can differ and the trajectory then diverges slowly.
+//! `tests/golden.rs` pins seed 1 of the hover scenario on the CI target.
 //!
 //! Each consumer (wind, IMU, GNSS, ...) gets its own independent stream,
 //! derived from the run seed and a fixed stream id. Adding a new consumer or
@@ -26,6 +33,11 @@ pub mod stream {
     /// Altimeter dropouts (separate from its noise, so a dropout probability of
     /// 0 leaves every other draw unchanged).
     pub const ALTIMETER_DROPOUT: u64 = 7;
+    /// Dryden turbulence.
+    pub const TURBULENCE: u64 = 8;
+    /// Per-run dispersions: each dispersed quantity draws from its own
+    /// stream `DISPERSION_BASE + index` (see `crate::dispersion`).
+    pub const DISPERSION_BASE: u64 = 0x100;
 }
 
 /// SplitMix64 step, used to expand a seed into generator state.
@@ -122,7 +134,7 @@ mod tests {
 
     #[test]
     fn known_first_value_is_stable() {
-        // Guards the "seed reproduces the run forever" promise: if this
+        // Guards the "u64 stream of a seed never changes" promise: if this
         // changes, every recorded seed changes meaning.
         let mut r = Rng::new(1, 0);
         let first = r.next_u64();

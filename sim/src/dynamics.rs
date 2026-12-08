@@ -79,7 +79,8 @@ pub struct Loads {
 /// Ideal IMU means over one integration step (see [`Plant::rk4_step_imu`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepImu {
-    /// Mean specific force `a − g` at the CoM, body axes [m/s²].
+    /// Mean specific force `a − g` at the IMU mount (the CoM unless a
+    /// CoM-offset dispersion moved it), body axes [m/s²].
     pub specific_force: Vec3,
     /// Mean body angular rate, body axes [rad/s].
     pub rate: Vec3,
@@ -108,6 +109,15 @@ pub struct Plant {
     pub nose_body: Vec3,
     /// Height of the CoM above the leg contact plane.
     pub com_height: f64,
+    /// Body point of the base center (the landing-gear plane on the vehicle axis).
+    pub base_body: Vec3,
+    /// Fixed thrust-axis misalignment about body x and y, added to the
+    /// gimbal angles in the thrust direction [rad] (dispersion).
+    thrust_misalignment: [f64; 2],
+    /// IMU position relative to the CoM, body frame [m]: zero nominally,
+    /// `-c` with a CoM-offset dispersion `c` (the IMU stays at its
+    /// structural mount, the nominal CoM point, like every other sensor).
+    imu_offset: Vec3,
 }
 
 impl Plant {
@@ -142,7 +152,25 @@ impl Plant {
             mu: contact.friction_coefficient,
             nose_body: Vec3::new(0.0, 0.0, v.geometry.length_m - h),
             com_height: h,
+            base_body: Vec3::new(0.0, 0.0, -h),
+            thrust_misalignment: [0.0; 2],
+            imu_offset: Vec3::ZERO,
         }
+    }
+
+    /// Applies the CoM-offset lateral part and thrust misalignment of a
+    /// dispersion draw. The vehicle passed to [`Plant::new`] must already
+    /// carry the axial offset and mass changes
+    /// ([`crate::dispersion::Draw::apply_to_vehicle`]).
+    pub fn apply_dispersion(&mut self, d: &crate::dispersion::Draw) {
+        let lateral = Vec3::new(d.com_offset_m[0], d.com_offset_m[1], 0.0);
+        for leg in &mut self.legs {
+            *leg -= lateral;
+        }
+        self.nose_body -= lateral;
+        self.base_body -= lateral;
+        self.thrust_misalignment = d.thrust_misalignment_rad;
+        self.imu_offset = -Vec3::from_array(d.com_offset_m);
     }
 
     /// Standard gravity [m/s^2].
@@ -214,7 +242,13 @@ impl Plant {
     pub fn loads(&self, s: &State, u: &Inputs) -> Loads {
         let mut l = self.leg_forces(s);
         if u.thrust_n != 0.0 {
-            let f_body = thrust_direction(u.gimbal) * u.thrust_n;
+            let m = self.thrust_misalignment;
+            let dir = if m == [0.0; 2] {
+                thrust_direction(u.gimbal)
+            } else {
+                thrust_direction([u.gimbal[0] + m[0], u.gimbal[1] + m[1]])
+            };
+            let f_body = dir * u.thrust_n;
             l.force_world += s.q.rotate(f_body);
             l.torque_body += self.gimbal_point.cross(f_body);
         }
@@ -293,7 +327,20 @@ impl Plant {
         let st4 = s2(&k3, 1.0);
         let k4 = self.deriv(&st4, u);
         let g = Vec3::Z * self.g0;
-        let sf = |st: &State, k: &Deriv| st.q.normalized().rotate_inv(k.dvel + g);
+        // Specific force at the IMU mount r: the CoM value plus the lever-arm
+        // terms ω̇ × r + ω × (ω × r), each RK4 stage with its own ω and ω̇, so
+        // the interval mean stays exact. Skipped for r = 0 (bit-identical
+        // nominal runs).
+        let r = self.imu_offset;
+        let lever = r != Vec3::ZERO;
+        let sf = |st: &State, k: &Deriv| {
+            let f = st.q.normalized().rotate_inv(k.dvel + g);
+            if lever {
+                f + k.domega.cross(r) + st.omega.cross(st.omega.cross(r))
+            } else {
+                f
+            }
+        };
         let imu = StepImu {
             specific_force: (sf(s, &k1) + (sf(&st2, &k2) + sf(&st3, &k3)) * 2.0 + sf(&st4, &k4))
                 * (1.0 / 6.0),
@@ -315,6 +362,11 @@ impl Plant {
         next.q = next.q.normalized();
         next.mass = next.mass.max(self.dry_mass);
         (next, imu)
+    }
+
+    /// IMU position relative to the CoM, body frame [m].
+    pub fn imu_offset(&self) -> Vec3 {
+        self.imu_offset
     }
 
     /// World position of a body-frame point.

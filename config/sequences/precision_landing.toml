@@ -1,0 +1,28 @@
+# Deterministic command sequence for the stage-2 precision landing
+# (docs/icd.md, section 7): climb to 20 m above the launch pad, then divert to
+# the target pad TP-1 (config/site.toml) and land on it.
+#
+# Loaded by fsw with `hs-fsw --sequence config/sequences/precision_landing.toml`
+# against `hs-sim --scenario sim/scenarios/precision_landing.toml`, whose
+# [mission] land_at_met_s and target_pad_id match the LAND_AT below.
+# Until fsw implements the divert it nacks LAND_AT with NOT_IMPLEMENTED,
+# which changes nothing (icd.md section 9): the vehicle hovers for
+# hover_duration_s and lands back on the launch pad.
+
+[[command]]
+met_us = 1_000_000          # [us] T+1 s
+cmd_seq = 1
+opcode = "ARM"
+
+[[command]]
+met_us = 2_000_000          # [us] T+2 s
+cmd_seq = 2
+opcode = "LAUNCH"
+target_altitude_m = 20.0    # [m] above the pad
+hover_duration_s = 30.0     # [s] LAND_AT ends the hover first
+
+[[command]]
+met_us = 14_000_000         # [us] T+14 s, in HOVER
+cmd_seq = 3
+opcode = "LAND_AT"
+pad_id = 2                  # TP-1

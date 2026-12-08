@@ -55,6 +55,8 @@ pub struct Engine {
     gimbal_limit: f64,
     gimbal_rate_limit: f64,
     gimbal_tau_s: f64,
+    /// Actual thrust per unit of nominal thrust (1 + thrust-bias dispersion).
+    thrust_scale: f64,
     /// Run state.
     pub phase: EnginePhase,
     ignition_elapsed_s: f64,
@@ -99,6 +101,7 @@ impl Engine {
             gimbal_limit: e.gimbal_limit_rad,
             gimbal_rate_limit: e.gimbal_rate_limit_radps,
             gimbal_tau_s: e.gimbal_time_constant_s,
+            thrust_scale: 1.0,
             phase: EnginePhase::Off,
             ignition_elapsed_s: 0.0,
             throttle: 0.0,
@@ -119,6 +122,11 @@ impl Engine {
             gimbal: [0.0; 2],
         };
         e
+    }
+
+    /// Scales the actual thrust by `scale` (thrust-bias dispersion).
+    pub fn set_thrust_scale(&mut self, scale: f64) {
+        self.thrust_scale = scale;
     }
 
     /// Latches a new command (clamped and counted). It acts from the next tick on.
@@ -219,7 +227,11 @@ impl Engine {
 
     /// Actual thrust [N].
     pub fn thrust_n(&self) -> f64 {
-        self.throttle * self.max_thrust_n
+        if self.thrust_scale == 1.0 {
+            self.throttle * self.max_thrust_n
+        } else {
+            self.throttle * self.max_thrust_n * self.thrust_scale
+        }
     }
 
     /// True while the held command asks for the engine to run.

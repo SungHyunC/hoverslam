@@ -52,6 +52,39 @@ fn standalone_hover_writes_csv_and_summary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every bundled scenario passes the binary's checks against the site and
+/// nav files (on-pad yaw, GNSS latency); the precision landing is scored
+/// against TP-1.
+#[test]
+fn bundled_scenarios_run_and_precision_landing_is_scored() {
+    for name in ["hover", "hover_dispersed", "precision_landing"] {
+        let dir = out_dir(&format!("bundled-{name}"));
+        let status = hs_sim()
+            .args(["--seed", "2", "--standalone"])
+            .arg("--scenario")
+            .arg(format!("sim/scenarios/{name}.toml"))
+            .arg("--out-dir")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{name}");
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["pass"]["pass"], true, "{name}");
+        let landing = &summary["landing"];
+        let (pad, scored) = if name == "precision_landing" {
+            ("TP-1", true)
+        } else {
+            ("LP-1", false)
+        };
+        assert_eq!(landing["target_pad_name"], pad, "{name}");
+        assert_eq!(landing["scored"], scored, "{name}");
+        assert!(landing["miss_distance_m"].as_f64().unwrap() < 3.0, "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn missing_fsw_exits_with_handshake_timeout() {
     let dir = out_dir("nofsw");
@@ -208,4 +241,52 @@ fn bad_site_file_is_a_usage_error() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
     let _ = std::fs::remove_file(&bad);
+}
+
+#[test]
+fn port_base_beyond_the_icd_range_is_a_usage_error() {
+    let dir = out_dir("portbase");
+    for p in ["65356", "65500", "0"] {
+        let status = hs_sim()
+            .args(["--port-base", p, "--handshake-timeout-s", "0.2"])
+            .arg("--out-dir")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "--port-base {p}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl-C (SIGINT) during the handshake stops at once with exit 0, not
+/// after the handshake timeout with exit 3.
+#[cfg(unix)]
+#[test]
+fn sigint_during_handshake_exits_promptly() {
+    use std::time::{Duration, Instant};
+    let dir = out_dir("sigint");
+    let mut child = hs_sim()
+        .args([
+            "--port-base",
+            "53200",
+            "--handshake-timeout-s",
+            "20",
+            "--pacing",
+            "afap",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let t0 = Instant::now();
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
 }

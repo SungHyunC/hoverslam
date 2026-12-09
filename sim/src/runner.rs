@@ -504,6 +504,10 @@ pub struct Summary {
     pub landing: LandingScore,
     /// Dispersion draw of this run (`null` when `[dispersions]` is off).
     pub dispersions: Option<Draw>,
+    /// The scenario's sensor faults with their onsets (absent when the
+    /// scenario has none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<crate::faults::FaultRecord>,
     /// Pass/fail.
     pub pass: PassFlags,
 }
@@ -622,6 +626,7 @@ pub fn summarize(
         fsw,
         landing,
         dispersions: sim.dispersion().copied(),
+        faults: sim.faults().records(),
         pass: PassFlags {
             vehicle_intact: intact,
             touchdown_ok,

@@ -1,0 +1,16 @@
+# S7: Receiver B offset ramped to (15, 0, 8) m over 20 s.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: DIVERT, 1 s after its entry.
+# docs/fdir.md section 6: about 4.4 s; the mission continues.
+
+[[faults]]
+id = "S7"
+sensor = "gnss"
+unit = "B"
+kind = "ramp"
+quantity = "position"
+magnitude = [15.0, 0.0, 8.0]
+ramp_s = 20.0
+after = "DIVERT"
+onset_s = 1.0

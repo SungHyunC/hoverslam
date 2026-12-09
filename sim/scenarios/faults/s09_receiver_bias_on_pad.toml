@@ -1,0 +1,13 @@
+# S9: Receiver B biased 4 m east from power-on.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: on the pad, from MET 0.
+# docs/fdir.md section 6: the calibration on the pad isolates it (CALIBRATION); LAUNCH refused (SENSORS_NOT_READY).
+
+[[faults]]
+id = "S9"
+sensor = "gnss"
+unit = "B"
+kind = "bias"
+quantity = "position"
+magnitude = [4.0, 0.0, 0.0]

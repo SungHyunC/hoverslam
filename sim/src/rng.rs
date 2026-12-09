@@ -38,6 +38,25 @@ pub mod stream {
     /// Per-run dispersions: each dispersed quantity draws from its own
     /// stream `DISPERSION_BASE + index` (see `crate::dispersion`).
     pub const DISPERSION_BASE: u64 = 0x100;
+    /// Redundant units B and C of a sensor kind: see [`unit`].
+    pub const UNIT_BASE: u64 = 0x200;
+    /// Sensor faults: fault `i` of the scenario's `[[faults]]` table draws
+    /// from `FAULT_BASE + i` (noise growth, intermittent dropout; see
+    /// `crate::faults`).
+    pub const FAULT_BASE: u64 = 0x300;
+
+    /// The stream of unit `unit` (0 = A, 1 = B, 2 = C) of a per-unit sensor
+    /// stream (`IMU`, `GNSS`, `ALTIMETER`, `ALTIMETER_DROPOUT`). Unit A keeps
+    /// the stage-2 stream itself, so its samples do not change; units B and C
+    /// draw from `UNIT_BASE + 4 stream + unit`, apart from every other stream.
+    #[must_use]
+    pub const fn unit(stream: u64, unit: usize) -> u64 {
+        if unit == 0 {
+            stream
+        } else {
+            UNIT_BASE + 4 * stream + unit as u64
+        }
+    }
 }
 
 /// SplitMix64 step, used to expand a seed into generator state.
@@ -130,6 +149,34 @@ mod tests {
         let (vx, vy, vz) = (x.next_u64(), y.next_u64(), z.next_u64());
         assert_ne!(vx, vy);
         assert_ne!(vx, vz);
+    }
+
+    #[test]
+    fn unit_streams_keep_unit_a_and_collide_with_nothing() {
+        use super::stream::*;
+        let base = [
+            WIND,
+            IMU,
+            GNSS,
+            ALTIMETER,
+            CHAMBER_PRESSURE,
+            GIMBAL_RESOLVER,
+            ALTIMETER_DROPOUT,
+            TURBULENCE,
+        ];
+        let mut ids: Vec<u64> = base.to_vec();
+        for s in [IMU, GNSS, ALTIMETER, ALTIMETER_DROPOUT] {
+            assert_eq!(unit(s, 0), s);
+            ids.extend([unit(s, 1), unit(s, 2)]);
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "{ids:?}");
+        // Below the fault streams, above the dispersion streams.
+        assert!(ids
+            .iter()
+            .all(|&i| i < DISPERSION_BASE || (UNIT_BASE..FAULT_BASE).contains(&i)));
     }
 
     #[test]

@@ -1,0 +1,16 @@
+# S1: One gyro sample of 1e300 rad/s on IMU C.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: HOVER, 0.5 s after its entry (MET about 13.5 s), one frame.
+# docs/fdir.md section 6: implausible, excluded in its frame and not isolated; no effect on either estimator.
+
+[[faults]]
+id = "S1"
+sensor = "imu"
+unit = "C"
+kind = "value"
+quantity = "gyro"
+value = 1e300
+after = "HOVER"
+onset_s = 0.5
+duration_s = 0.01

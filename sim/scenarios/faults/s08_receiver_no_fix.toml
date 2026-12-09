@@ -1,0 +1,13 @@
+# S8: Receiver A without fix from onset (an outage of one).
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: DIVERT, 3 s after its entry.
+# docs/fdir.md section 6: no sample; GNSS fuses two, the receiver unusable after one window (0.5 s); the mission continues.
+
+[[faults]]
+id = "S8"
+sensor = "gnss"
+unit = "A"
+kind = "dropout"
+after = "DIVERT"
+onset_s = 3.0

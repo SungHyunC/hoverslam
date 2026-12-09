@@ -148,7 +148,14 @@ impl Simulation {
             initial_mass: mass,
             engine: Engine::new(vehicle),
             wind: Wind::new(&scenario.wind, seed, DT, state.pos.z),
-            sensors: Sensors::new(vehicle, &scenario.sensors, seed, PHYSICS_RATE_HZ, frame_dt),
+            sensors: Sensors::new(
+                vehicle,
+                &scenario.sensors,
+                &scenario.faults,
+                seed,
+                PHYSICS_RATE_HZ,
+                frame_dt,
+            ),
             inputs: Inputs::default(),
             loads: Loads::default(),
             pending: VecDeque::new(),
@@ -166,11 +173,30 @@ impl Simulation {
         sim.inputs.wind = sim.wind.velocity();
         sim.loads = sim.plant.loads(&sim.state, &sim.inputs);
         let sf = sim.plant.specific_force_body(&sim.state, &sim.inputs);
-        sim.sensors.imu.prime(sf, sim.state.omega);
-        if sim.sensors.gnss.is_epoch(0) {
-            sim.sensors.gnss.measure(0, &sim.state);
+        sim.sensors.prime_imu(sf, sim.state.omega);
+        sim.observe_faults();
+        if sim.sensors.is_gnss_epoch(0) {
+            sim.sensors.measure_gnss(0, &sim.state);
         }
         sim
+    }
+
+    /// The run's sensor faults: their onsets and state (summary.json `faults`).
+    pub fn faults(&self) -> &crate::faults::Faults {
+        &self.sensors.faults
+    }
+
+    /// Lets the faults see the events of the current tick (mode, liftoff,
+    /// base height), before any sensor samples it.
+    fn observe_faults(&mut self) {
+        let base = Plant::point_world(&self.state, self.plant.base_body);
+        self.sensors.observe(
+            self.tick,
+            self.mode,
+            self.monitor.stats.liftoff_met_s,
+            base.z,
+            self.state.vel.z,
+        );
     }
 
     /// The dispersion draw of this run (`None` when dispersions are off).
@@ -298,15 +324,19 @@ impl Simulation {
         self.loads = self.plant.loads(&self.state, &self.inputs);
         // The IMU sees the step's mean, not the end-of-step value, so a
         // frame's sample is the exact mean over its 10 ms (ICD §6.2).
-        self.sensors.imu.accumulate(imu.specific_force, imu.rate);
-        if self.sensors.gnss.is_epoch(self.tick) {
-            self.sensors.gnss.measure(self.tick, &self.state);
-        }
+        self.sensors.accumulate_imu(imu.specific_force, imu.rate);
         self.wind.step(self.state.pos.z, self.state.vel);
 
         if self.end.is_none() {
             let obs = self.observation();
             self.end = self.monitor.observe(&obs);
+        }
+        // The faults arm on this tick's events before the receivers measure
+        // it (the measurement reads only the state and its own streams, so
+        // its place in the step changes no value).
+        self.observe_faults();
+        if self.sensors.is_gnss_epoch(self.tick) {
+            self.sensors.measure_gnss(self.tick, &self.state);
         }
         self.end.as_ref()
     }

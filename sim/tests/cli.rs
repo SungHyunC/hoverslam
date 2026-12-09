@@ -290,3 +290,57 @@ fn sigint_during_handshake_exits_promptly() {
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--faults` appends a fault table to the scenario: the run records the
+/// fault in summary.json; a table the scenario cannot take is refused.
+#[test]
+fn faults_option_appends_a_table() {
+    let dir = out_dir("faults");
+    let status = hs_sim()
+        .args([
+            "--scenario",
+            "sim/scenarios/precision_landing.toml",
+            "--faults",
+            "sim/scenarios/faults/s08_receiver_no_fix.toml",
+            "--seed",
+            "2",
+            "--standalone",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+    let f = &summary["faults"][0];
+    assert_eq!(f["id"], "S8");
+    assert_eq!(f["sensor"], "gnss");
+    assert!(f["onset_met_s"].as_f64().unwrap() > 0.0, "{f}");
+
+    let bad = dir.join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[[faults]]\nsensor = \"leg\"\nunit = 7\nkind = \"open\"\n",
+    )
+    .unwrap();
+    let out = hs_sim()
+        .args([
+            "--scenario",
+            "sim/scenarios/hover.toml",
+            "--standalone",
+            "--faults",
+        ])
+        .arg(&bad)
+        .arg("--out-dir")
+        .arg(dir.join("bad"))
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("leg 7"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

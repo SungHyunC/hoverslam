@@ -1,0 +1,14 @@
+# S2: IMU A returns 1e300 from onset on.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: ASCENT, 3 s after its entry.
+# docs/fdir.md section 6: implausible, isolated after 3 frames (30 ms); the mission continues.
+
+[[faults]]
+id = "S2"
+sensor = "imu"
+unit = "A"
+kind = "value"
+value = 1e300
+after = "ASCENT"
+onset_s = 3.0

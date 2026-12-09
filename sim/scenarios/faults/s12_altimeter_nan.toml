@@ -1,0 +1,14 @@
+# S12: Altimeter C returns NaN.
+#
+# Mission: hover (sim/scenarios/hover_dispersed.toml; fsw sequence: config/sequences/hover_demo.toml).
+# Onset: DESCENT, 2 s after its entry.
+# docs/fdir.md section 6: implausible, isolated after 3 samples; the mission continues.
+
+[[faults]]
+id = "S12"
+sensor = "altimeter"
+unit = "C"
+kind = "value"
+value = nan
+after = "DESCENT"
+onset_s = 2.0

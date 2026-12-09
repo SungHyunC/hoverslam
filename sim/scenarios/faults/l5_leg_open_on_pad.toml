@@ -1,0 +1,11 @@
+# L5: Leg 3 reads open on the pad.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: on the pad, from MET 0.
+# docs/fdir.md section 6: OPEN_ON_PAD before LAUNCH: LAUNCH refused.
+
+[[faults]]
+id = "L5"
+sensor = "leg"
+unit = 3
+kind = "open"

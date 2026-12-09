@@ -46,7 +46,7 @@ fn params_without_bias_walk() -> SensorParams {
 fn imu_white_noise_matches_noise_density() {
     let v = VehicleConfig::baseline();
     let p = params_without_bias_walk();
-    let mut imu = Imu::new(&v, &p, 5, 0.01);
+    let mut imu = Imu::new(&v, &p, 5, 0.01, 0);
     let bias_a = imu.accel_bias;
     let bias_g = imu.gyro_bias;
     let truth_sf = Vec3::new(0.1, -0.2, 9.8);
@@ -84,7 +84,7 @@ fn imu_turn_on_bias_spread_matches_bias_instability() {
     let p = params_without_bias_walk();
     let mut b = Stats::new();
     for seed in 0..4000 {
-        let imu = Imu::new(&v, &p, seed, 0.01);
+        let imu = Imu::new(&v, &p, seed, 0.01, 0);
         b.add(imu.accel_bias.y);
     }
     let sigma = v.sensors.imu.accel_bias_instability_mps2;
@@ -103,7 +103,7 @@ fn imu_bias_random_walk_grows_with_sqrt_time() {
     p.imu.gyro_bias_random_walk_radps_rts = 1e-3;
     let mut end = Stats::new();
     for seed in 0..1000 {
-        let mut imu = Imu::new(&v, &p, seed, 0.01);
+        let mut imu = Imu::new(&v, &p, seed, 0.01, 0);
         let b0 = imu.gyro_bias.x;
         for _ in 0..100 {
             imu.accumulate(Vec3::ZERO, Vec3::ZERO);
@@ -129,8 +129,8 @@ fn hover_state(z: f64) -> State {
 fn gnss_noise_rate_and_latency() {
     let v = VehicleConfig::baseline();
     let mut p = SensorParams::default();
-    p.gnss.latency_s = 0.05;
-    let mut gnss = Gnss::new(&v, &p, 9, 1000);
+    p.gnss.latency_s = Some(0.05);
+    let mut gnss = Gnss::new(&v, &p, 9, 1000, 0);
     let s = hover_state(10.0);
     let antenna_z = 10.0 + v.sensors.gnss.antenna_body_m[0][2];
     let (mut ex, mut ez, mut evx) = (Stats::new(), Stats::new(), Stats::new());
@@ -177,7 +177,7 @@ fn gnss_noise_rate_and_latency() {
 fn altimeter_noise_range_limit_and_slant_geometry() {
     let v = VehicleConfig::baseline();
     let p = SensorParams::default();
-    let mut alt = Altimeter::new(&v, &p, 3, 1000);
+    let mut alt = Altimeter::new(&v, &p, 3, 1000, 0);
     let mount = v.sensors.altimeter.mount_body_m[0][2];
     let s = hover_state(20.0);
     let mut e = Stats::new();
@@ -299,7 +299,7 @@ fn altimeter_rate_and_dropouts_follow_the_vehicle_file() {
     v.sensors.altimeter.dropout_probability = 0.25;
     let p = SensorParams::default();
     let s = hover_state(20.0);
-    let mut alt = Altimeter::new(&v, &p, 9, 1000);
+    let mut alt = Altimeter::new(&v, &p, 9, 1000, 0);
     let mut dropouts = 0u32;
     // Frames every 10 ticks; a 20 Hz sensor samples every 50 ticks.
     for frame in 0..20_000u64 {
@@ -316,8 +316,8 @@ fn altimeter_rate_and_dropouts_follow_the_vehicle_file() {
 
     // Dropouts come from their own stream: the noise of the samples that
     // return is the same as without dropouts.
-    let mut clean = Altimeter::new(&VehicleConfig::baseline(), &p, 9, 1000);
-    let mut lossy = Altimeter::new(&v, &p, 9, 1000);
+    let mut clean = Altimeter::new(&VehicleConfig::baseline(), &p, 9, 1000, 0);
+    let mut lossy = Altimeter::new(&v, &p, 9, 1000, 0);
     for _ in 0..1000 {
         let (a, _) = clean.sample(&s);
         let (b, ok) = lossy.sample(&s);

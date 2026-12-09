@@ -4,6 +4,7 @@
 //! hs-sim --scenario sim/scenarios/hover.toml --seed 7 --standalone      # no fsw
 //! hs-sim --scenario sim/scenarios/hover.toml --pacing afap               # with hs-fsw
 //! hs-sim --pacing afap --record-sensors out/run.hssens                   # plus a sensor replay log
+//! hs-sim --scenario sim/scenarios/precision_landing.toml //!        --faults sim/scenarios/faults/s05_receiver_offset.toml             # plus a fault table
 //! ```
 //!
 //! Exit codes follow docs/icd.md section 6.6.
@@ -71,6 +72,10 @@ struct Cli {
     /// (docs/nav.md section 10.1).
     #[arg(long, value_name = "PATH")]
     record_sensors: Option<PathBuf>,
+    /// Append the `[[faults]]` of this file to the scenario's fault table
+    /// (repeatable; docs/sim/models.md, "Sensor faults").
+    #[arg(long, value_name = "PATH")]
+    faults: Vec<PathBuf>,
     /// Re-seed the sensor noise only (`[sensors] noise_salt`; 0 changes
     /// nothing): dispersions and wind stay as the seed draws them.
     #[arg(long, value_name = "SALT")]
@@ -123,10 +128,29 @@ fn setup(cli: &Cli) -> Result<Setup> {
     let mut scenario = Scenario::load(&cli.scenario)?
         .with_site(site)
         .with_context(|| format!("in scenario {}", cli.scenario.display()))?;
-    let scenario_bytes = std::fs::read(&cli.scenario)
+    let mut scenario_bytes = std::fs::read(&cli.scenario)
         .with_context(|| format!("reading scenario file {}", cli.scenario.display()))?;
+    for path in &cli.faults {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading fault table {}", path.display()))?;
+        let table: hs_sim::faults::FaultTable =
+            toml::from_str(&text).with_context(|| format!("in fault table {}", path.display()))?;
+        scenario.faults.extend(table.faults);
+        // The run's configuration includes the faults (sensor log header).
+        scenario_bytes.extend_from_slice(
+            b"
+",
+        );
+        scenario_bytes.extend_from_slice(text.as_bytes());
+    }
+    if !cli.faults.is_empty() {
+        scenario.validate().context("--faults")?;
+    }
+    scenario
+        .check_vehicle(&vehicle)
+        .with_context(|| format!("scenario {} vs the vehicle file", cli.scenario.display()))?;
     let nav = hs_navcfg::NavConfig::load(&cli.nav)?;
-    check_scenario_against_nav(&scenario, &nav).with_context(|| {
+    check_scenario_against_nav(&scenario, &vehicle, &nav).with_context(|| {
         format!(
             "scenario {} vs nav file {}",
             cli.scenario.display(),
@@ -170,15 +194,21 @@ fn setup(cli: &Cli) -> Result<Setup> {
 /// The sim-side checks of docs/nav.md section 9.2: the navigation filter is
 /// only built for GNSS fixes that fit in its fixed lag, and it takes its
 /// heading from `alignment.initial_yaw_rad` (yaw is unobservable on the pad).
-fn check_scenario_against_nav(scenario: &Scenario, nav: &hs_navcfg::NavConfig) -> Result<()> {
-    let latency_us = hs_navcfg::seconds_to_us(scenario.sensors.gnss.latency_s);
+fn check_scenario_against_nav(
+    scenario: &Scenario,
+    vehicle: &VehicleConfig,
+    nav: &hs_navcfg::NavConfig,
+) -> Result<()> {
     let max_us = hs_navcfg::seconds_to_us(nav.fusion.max_gnss_latency_s);
-    anyhow::ensure!(
-        latency_us <= max_us,
-        "sensors.gnss.latency_s = {} s exceeds the nav filter's fusion.max_gnss_latency_s = {} s",
-        scenario.sensors.gnss.latency_s,
-        nav.fusion.max_gnss_latency_s
-    );
+    for unit in 0..hs_sim::config::SENSOR_UNITS {
+        let latency = hs_sim::sensors::gnss_latency_s(vehicle, &scenario.sensors, unit);
+        anyhow::ensure!(
+            hs_navcfg::seconds_to_us(latency) <= max_us,
+            "the GNSS latency of receiver {} ({latency} s, sensors.gnss.latency_s) exceeds the nav              filter's fusion.max_gnss_latency_s = {} s",
+            ["A", "B", "C"][unit],
+            nav.fusion.max_gnss_latency_s
+        );
+    }
     if scenario.initial.on_pad {
         let yaw = hs_sim::scenario::initial_yaw_rad(&scenario.initial);
         let want = nav.alignment.initial_yaw_rad;

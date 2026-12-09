@@ -1,0 +1,72 @@
+# media
+
+The media that explains hoverslam: a 2.5-minute captioned overview video, and the charts and
+stills for a slide deck. Everything is made from real SIL flights flown here, the real ground
+station dashboard, and the records of the stage-3 weekly Monte Carlo run
+([run 48340606695](https://github.com/SungHyunC/hoverslam/actions/runs/48340606695)), at
+main `8233d1c`. Nothing is drawn by hand: every number on screen is a key in `data.json`, with
+its source.
+
+## Regenerate
+
+On Linux (WSL 2 Ubuntu 24.04 was used), with the repository's own prerequisites
+([docs/dev-setup.md](../docs/dev-setup.md): CMake, Ninja, a C++20 compiler, Rust, Python 3.12):
+
+```sh
+gh run download 48340606695 -D ~/hoverslam-run
+media/make_all.sh --run-dir ~/hoverslam-run
+```
+
+Most of the time goes to the 200 flights of the twin step (the common-drift campaign and each
+flight's fault-free twin). Options:
+`--port-base P` (default 30000; uses P to P+1599), `--jobs N` (1-4, default 4),
+`--skip-setup`, `--skip-build`. Tools and builds go to `$MEDIA_CACHE` (default
+`~/.cache/hoverslam/media`), outputs to `media/out/` (ignored by git).
+
+| Step | Script | Makes |
+|---|---|---|
+| Pinned tools | `setup.sh` | Python venv (`requirements.txt`), Node.js, Playwright's Chromium |
+| Builds | `build.sh` | hs-fsw (+ the fault relay, the nav replay), hs-sim, hs-ground, hs-voter, the dashboard |
+| Flights | `fly.py` | crosswind seed 1, S7 seed 1, X1 seed 1 (+ simplex seed 1), each also flown in real time and recorded by `hs-ground live` |
+| Twin flights | `scripts/drift-twins.sh` | FDIR-10's second clause, for the common-drift chart |
+| Renders | `render.py` | `clips/render-*.mp4`, `stills/render-*.png` |
+| Captures | `capture.py` | `clips/gs-*.mp4`, `stills/gs-*.png`: the dashboard in headless Chromium, on `hs-ground replay` of the recordings |
+| Numbers | `data.py` | `data.json`: every number, with its source, cross-checked against the README |
+| Charts | `charts.py` | `charts/*.svg`, `charts/*.png` |
+| Stills | `stills.py` | the architecture diagram, title, close and "what testing caught" cards |
+| Video | `video.py` | `hoverslam-overview.mp4`, `hoverslam-overview.vtt`, `storyboard.md` |
+
+## Pinned versions
+
+| Tool | Version |
+|---|---|
+| Python packages | numpy 2.1.3, matplotlib 3.9.2, Pillow 11.0.0, Playwright 1.49.1, imageio-ffmpeg 0.5.1 |
+| ffmpeg | 4.2.2 static, from imageio-ffmpeg 0.5.1 (libx264) |
+| Chromium | Playwright 1.49.1's headless shell (Chromium 131) |
+| Node.js | v24.11.1 (for the dashboard build, `npm ci` against ground/web's lockfile) |
+| Font | DejaVu Sans, as shipped in matplotlib 3.9.2 |
+| Rust, C++ | the repository's own (`rust-toolchain.toml`, `Cargo.lock`, CMake) |
+
+## Outputs
+
+```
+out/
+  hoverslam-overview.mp4   1920x1080, 30 fps, H.264 yuv420p, faststart, no audio, captions burned in
+  hoverslam-overview.vtt   the same captions, same timing
+  storyboard.md            scenes, timings, captions, and each caption number's source
+  data.json                every number used, with its source
+  charts/                  7 charts, SVG + 1920x1080 PNG
+  stills/                  renders, dashboard screenshots, architecture, cards (1920x1080 PNG)
+  clips/                   the clips the video uses (each under 10 MB)
+```
+
+Flights are shown at 2x real time (renders) and 4x (dashboard replays); each says so on
+screen. Renders show the simulator's truth; the fault views add the ground station's own
+telemetry export (`hs-ground export-csv`) of the same flight, flown in real time. Lockstep
+makes the two pacings fly the same flight: `fly.py` checks each real-time truth is
+byte-identical to the as-fast-as-possible one.
+
+Colours are the dataviz palette's dark categorical slots (blue `#338ced`, orange `#e76624`,
+aqua `#00a888`) on `#16191e`, checked for colour-vision deficiency; series also differ by
+label, position or line weight. Captions are at most 2 lines of 42 characters, white on the
+plain background below the picture, inside the bottom safe area.

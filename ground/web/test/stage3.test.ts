@@ -109,6 +109,14 @@ function voter(): VoterMsg {
 /** The text of the HTML, tags removed. */
 const text = (html: string) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
 
+/** The text of each body row of the first table, in order. */
+const bodyRows = (html: string) =>
+  (html.split("<tbody>")[1] ?? "")
+    .split("</tbody>")[0]
+    .split("</tr>")
+    .filter((r) => r.includes("<tr"))
+    .map((r) => text(r).trim());
+
 test("tones for every defined name, and UNKNOWN(n)", () => {
   assert.equal(unitTone("OK"), "ok");
   assert.equal(unitTone("SUSPECT"), "warn");
@@ -137,8 +145,13 @@ test("Sensors view: set status, unit health, isolation, statistic, excluded, cal
   // Receiver B's pair is over its threshold.
   assert.match(html, /class="s3-stat hot">1.30</);
   assert.match(t, / 57 /);
-  // Calibration offsets on the GNSS rows only.
-  assert.match(t, /-0.31 \/ 0.17 \/ -0.44/);
+  // Each receiver's row carries its own calibration offsets; other kinds none.
+  const rows = bodyRows(html);
+  assert.equal(rows.length, 9);
+  assert.match(rows[3], /^GNSS receiver DUPLEX A OK .* 0\.12 \/ -0\.08 \/ 0\.21$/);
+  assert.match(rows[4], /^B OK .* -0\.31 \/ 0\.17 \/ -0\.44$/);
+  assert.match(rows[5], /^C ISOLATED CROSS_COMPARE .* 0\.19 \/ -0\.09 \/ 0\.23$/);
+  for (const i of [0, 1, 2, 6, 7, 8]) assert.doesNotMatch(rows[i], /\//, `row ${i}`);
   assert.match(t, /legs \(debounced closed, qualified\) 3 of 4/);
   assert.match(html, /s3-leg t-bad" title="leg 3: open, disqualified"/);
   assert.match(html, /s3-leg t-ok" title="leg 0: closed"/);
@@ -187,6 +200,10 @@ test("Navigation block: b_p and b_h with sigmas, monitors, trim", () => {
   assert.match(t, /altimeter bias b_h 0.012 ± 0.004 m/);
   assert.match(t, /monitors GNSS_BIAS \(0x1\)/);
   assert.match(t, /gimbal trim x \/ y 1.20 \/ -0.70 mrad/);
+  // A NaN trim arrives as JSON null: "-", not 0.00.
+  const nan = health();
+  nan.gimbal_trim_rad = [null as unknown as number, 0.001];
+  assert.match(text(navBiasHtml(nan)), /gimbal trim x \/ y - \/ 1.00 mrad/);
   const h = health();
   h.monitor_flags = 0;
   h.monitors = [];
@@ -202,7 +219,9 @@ test("Voter view: per channel state, reason, tick, counters; vote summary", () =
   assert.match(html, /t-warn">DUPLEX_AGREE</);
   assert.match(html, /t-bad">ISOLATED</);
   assert.match(html, /t-bad">EXITED</);
-  assert.match(t, /9000 \(9.00 s\)/);
+  // The isolation tick as sent: no tick rate assumed (docs/icd.md section 5).
+  assert.match(t, / 9000 /);
+  assert.doesNotMatch(t, /9.00 s/);
   assert.match(t, /votes 1207/);
   assert.match(t, /relaying A/);
   assert.match(t, /host overruns 0/);

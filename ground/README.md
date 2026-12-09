@@ -197,7 +197,9 @@ the content-hashed files under `assets/` are `immutable`.
   debounced closed count of the qualified legs (`[geometry] leg_count` of
   the vehicle file; a leg fsw flags beyond it is still shown). With
   management off (stage-2 fsw, `management.enabled = false`) a note says so;
-  legs, biases and trim stay live. A sample older than 1 s is marked stale.
+  legs, biases and trim stay live. A sample more than 1 s older than the
+  station clock (the newest telemetry or the 4 Hz statistics, so also
+  during LOS) is marked stale.
 
   ![SIL hover on the pad after landing: Sensors view with management off and the four legs' raw contact](../docs/img/dashboard-stage3-sil-sensors.jpg)
 
@@ -211,7 +213,8 @@ the content-hashed files under `assets/` are `immutable`.
 
   ![SIL hover after landing: Navigation filter panel with the biases, monitors and gimbal trim](../docs/img/dashboard-stage3-sil-navigation.jpg)
 * **Voter** (triplex only; hidden until a `VoterStatus` arrives): per
-  channel the state, reason and isolation tick; miscompares, omissions,
+  channel the state, reason and isolation tick (the tick as sent: the
+  ground assumes no tick rate); miscompares, omissions,
   retransmissions and rejoins; lag, maximum answer time, last stamp acked,
   loop overruns and maximum planner wait (answer time over 100 ms and
   planner wait over 1 s, the FDIR-18 bounds, are marked); the relayed
@@ -220,8 +223,10 @@ the content-hashed files under `assets/` are `immutable`.
   ![Fake vehicle (--stage3 --triplex): receiver C isolated by cross-comparison, channel B isolated (EXITED), the vote DUPLEX_AGREE, and the decoded events](../docs/img/dashboard-stage3-fake-voter.jpg)
 
   `SensorHealth` and `VoterStatus` are snapshots: the station keeps the
-  newest of each and sends it on connect instead of a backlog. Changes of
-  the set status, isolations and channel states are also logged.
+  newest of each and sends it on connect instead of a backlog, and drops
+  both when fsw restarts (MET back by more than 1 s), so a simplex run
+  after a triplex one shows no Voter view. Changes of the set status,
+  isolations and channel states are also logged.
 * **Link**: AOS/LOS counts, time since the last packet, loss %, rejected
   datagrams by reason (CRC, size, header, enum/bool, unknown or misrouted
   APID), decode warnings (accepted packets with `UNKNOWN(n)` enum values), lost events (`event_id` gaps) and events fsw dropped onboard, and per
@@ -297,11 +302,15 @@ current state and the predicted touchdown. Unknown pads are nacked
 (`NAV_INVALID` raised and cleared, `NAV_RESET`, ABORT if airborne). Without
 `--stage2` it behaves as before: no truth, sigmas 0, no plans. `--stage3`
 adds `SensorHealth` with measurement management on: every set `TRIPLEX`,
-test statistics below threshold with occasional exclusions, the receivers
-calibrated 20 fixes after boot (`GNSS_CALIBRATED`), legs that close below
-1 cm and count after a 5-cycle debounce (`LEG_CONTACT`).
-`--sensor-fault-at s` steps receiver C off: `SUSPECT` for 3 epochs, then
-isolated (`CROSS_COMPARE`, `SENSOR_ISOLATED`, GNSS `DUPLEX`). `--triplex`
+test statistics below threshold with occasional exclusions (per pair, each
+unit showing the largest pair it belongs to, as `SensorHealth` defines
+them), the receivers calibrated 20 fixes after boot (`GNSS_CALIBRATED`),
+legs that close below 6 cm and count after a 5-cycle debounce
+(`LEG_CONTACT`, before LANDED as in fsw).
+`--sensor-fault-at s` steps receiver C off: the A-C and B-C statistics
+climb past 1, so all three receivers read above 1 while C is `SUSPECT` for
+3 epochs; then C is isolated (`CROSS_COMPARE`, `SENSOR_ISOLATED`, GNSS
+`DUPLEX`) and only A-B is compared. `--triplex`
 adds `VoterStatus` at 10 Hz and on every channel change; with
 `--channel-fault-at s` channel B crashes and is isolated (`EXITED`,
 `CHANNEL_ISOLATED`, vote `DUPLEX_AGREE`). Its
@@ -330,6 +339,13 @@ and every recording of it read "FAKE VEHICLE".
   and C, then the relayed channel, the vote, the counts, pacing, the loop
   overrun mask and host overruns). Enum columns hold names, `UNKNOWN(n)`
   for undefined values.
+  Compatibility: the text of a `CMD_NACK` event (log, dashboard,
+  `events.csv` `text`) now ends with the decoded value for
+  `TARGET_UNREACHABLE`, `NAV_NOT_READY`, `FAULT_ACTIVE` and
+  `SENSORS_NOT_READY`, also when a stage-2 recording is exported, e.g.
+  `...: FAULT_ACTIVE: active: NAV_INVALID`. Nothing in the repository
+  parses that text; scripts that do should read `nack_reason` and `value`.
+  INFO, fault and mode-change text is unchanged.
 
 * Protocol 3 (stage 2): `state.csv` gains 29 columns after `events_dropped`
   (`nav_status`, the navigation sigmas and bias estimates, the six
@@ -358,7 +374,7 @@ and every recording of it read "FAKE VEHICLE".
 
 ## Tests
 
-`cargo test -p hs-ground` (131 tests, about 8 s):
+`cargo test -p hs-ground` (133 tests, about 8 s):
 
 | Area | Tests |
 |---|---|
@@ -372,10 +388,10 @@ and every recording of it read "FAKE VEHICLE".
 | End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), DNS rebinding (`Host: evil.test:48580` with a matching `Origin` gets 403 on `/api/command`, `/api/nav-ack`, `/api/status`, static files and `/ws`, and nothing is uplinked), `Cache-Control` on `index.html`, the SPA fallback and hashed assets, a NAV_INVALID episode still in `hello` after a reconnect more than 120 s later and after an fsw restart, cleared only by a same-origin `POST /api/nav-ack` (which writes a `nav_ack` history line), Ctrl-C-equivalent shutdown flushing every received record to the recording; a WebSocket client that lags behind a burst still receives the final state of a command. |
 | Navigation error | Error zero when estimate equals truth; pairing in either arrival order; interpolation across a lost truth sample (and none across a long gap); attitude error sign and axes (nav − truth, body frame); sigmas of 0 become null in the JSON and empty in `nav_error.csv`; bounded buffers; base-center position under tilt. |
 | Stage-2 fake | A LAND_AT divert lands within 1 m of pad 2 (40, 30) through `DIVERT` and `TERMINAL_DESCENT`; plans have increasing ids and end on the pad; every state pairs with truth and ≥ 98 % of the nine error components fall inside ±3σ; unknown pads are nacked `UNKNOWN_PAD`; an injected INVALID raises and clears `NAV_INVALID`, emits `NAV_RESET`, aborts when airborne and recovers; without `--stage2` nothing new is sent. |
-| Stage 3 | `SensorHealth` and `VoterStatus` views from a 40 s fake stream (sensor fault at 6 s, channel fault at 9 s): set status, isolation with reason and excluded count, calibration, legs debounced on the pad and open in flight, biases and trim, channel isolation with tick, vote and counts; deterministic processing and both CSV files; undefined enum values in each message (set status, health, isolation reason, channel state, channel fault, relayed channel, vote, pacing) shown as `UNKNOWN(n)` and counted as decode warnings, not rejections; the golden packets produce views. Every stage-3 event value and nack value is decoded; stage-2 event text is unchanged. |
+| Stage 3 | `SensorHealth` and `VoterStatus` views from a 40 s fake stream (sensor fault at 6 s, channel fault at 9 s): set status, isolation with reason and excluded count, calibration, legs debounced on the pad and open in flight, biases and trim, channel isolation with tick, vote and counts; deterministic processing and both CSV files; undefined enum values in each message (set status, health, isolation reason, channel state, channel fault, relayed channel, vote, pacing) shown as `UNKNOWN(n)` and counted as decode warnings, not rejections; the golden packets produce views. Every column of `sensor_health.csv` and `voter.csv` read back by its header name from a packet with a distinct value in every field. The fake's statistics follow the pair definition (all three receivers above 1 while C is suspect, A and B equal and C 0 once it is isolated) and `LEG_CONTACT` precedes LANDED. A fsw restart drops the station's `SensorHealth` and `VoterStatus` snapshots. Every stage-3 event value and nack value is decoded (a non-finite `NAV_NOT_READY` value reads undecodable); stage-2 INFO and fault event text is unchanged, and `CMD_NACK` text gains the decoded value where its reason carries one. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
 
-The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points, report whether a redraw is needed and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (a consistent Gauss-Markov filter never flagged in 20 min and a 0.7x optimistic one flagged most of the time; "no data" before 10 s and "no sigma" for stage-1 fsw; yaw never judged; INVALID samples not counted and leaving INVALID starts over; a worse verdict only after 2.5 s; the 30 s window; 10 s counter deltas across an fsw restart); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them; and `src/stage3.ts`: the Sensors view (set status, health, isolation, the statistic bar with the threshold at 1, excluded count, calibration, legs, the management-off note), the Navigation bias, monitor and trim block, and the Voter view (per-channel fields, vote summary, answer time and planner wait over the FDIR-18 bounds marked), each with undefined enum values shown as received in a neutral tone, and HTML escaping.
+The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points, report whether a redraw is needed and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (a consistent Gauss-Markov filter never flagged in 20 min and a 0.7x optimistic one flagged most of the time; "no data" before 10 s and "no sigma" for stage-1 fsw; yaw never judged; INVALID samples not counted and leaving INVALID starts over; a worse verdict only after 2.5 s; the 30 s window; 10 s counter deltas across an fsw restart); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them; and `src/stage3.ts`: the Sensors view (set status, health, isolation, the statistic bar with the threshold at 1, excluded count, each receiver's calibration on its own row, legs, the management-off note), the Navigation bias, monitor and trim block (a NaN trim shows "-"), and the Voter view (per-channel fields, vote summary, answer time and planner wait over the FDIR-18 bounds marked), each with undefined enum values shown as received in a neutral tone, and HTML escaping.
 
 ## Measured (WSL 2, Ubuntu 24.04, release build, loopback)
 

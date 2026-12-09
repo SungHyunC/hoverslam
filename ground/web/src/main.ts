@@ -129,6 +129,16 @@ $("timeline-legend").innerHTML = Object.entries(MODE_COLORS)
 const map = new DivertMap($("map") as HTMLCanvasElement, $("map-legend"));
 const nav = new NavPanel();
 const stage3 = new Stage3Panel();
+/** Station clock from the latest stats (4 Hz, also during LOS), s. */
+let stationRx: number | null = null;
+
+/** Newest receive time known: the stage-3 panels' staleness is measured
+ * against it, so a lost link makes them stale too. */
+function nowRx(): number | null {
+  const s = lastState?.rx_s ?? null;
+  if (s == null) return stationRx;
+  return stationRx == null ? s : Math.max(s, stationRx);
+}
 let pads: PadInfo[] = [];
 const attCanvas = $("att-indicator") as HTMLCanvasElement;
 drawAttitude(attCanvas, 0, 0, [0, 0]);
@@ -154,6 +164,7 @@ function resetData(): void {
   clearCharts();
   metClock.clear();
   lastState = null;
+  stationRx = null;
   commands.clear();
   seenEvents.clear();
   ($("events").querySelector("tbody") as HTMLElement).innerHTML = "";
@@ -269,6 +280,8 @@ function linkBadge(state: LinkState): void {
 
 function onStats(s: StatsMsg): void {
   linkBadge(s.telemetry.state);
+  stationRx = s.rx_s;
+  stage3.frame(nowRx());
   const r = s.rejected;
   const rejected = r.wrong_size + r.bad_header + r.unknown_apid + r.bad_crc + r.bad_value + r.unexpected_apid;
   const since = s.telemetry.since_last_s;
@@ -529,7 +542,7 @@ function frame(): void {
     renderState();
     timeline.draw();
     nav.frame(range);
-    stage3.frame(lastState?.rx_s ?? null);
+    stage3.frame(nowRx());
   }
   map.draw();
   requestAnimationFrame(frame);

@@ -99,7 +99,20 @@ fn sensor_health_stream() {
     let gnss_c = |v: &SensorHealthView| v.kinds[1].units[2].clone();
     let suspect = h.iter().find(|v| gnss_c(v).health == "SUSPECT").unwrap();
     assert!(suspect.header.met_s >= SENSOR_FAULT_S);
-    assert!(gnss_c(suspect).test_statistic > 1.0);
+    // A unit's statistic is the largest pair it belongs to: with C off, A-C
+    // and B-C fail, so A and B read above 1 too.
+    let gnss = |v: &SensorHealthView| -> Vec<f32> {
+        v.kinds[1].units.iter().map(|u| u.test_statistic).collect()
+    };
+    assert!(
+        gnss(suspect).iter().all(|&s| s > 1.0),
+        "{:?}",
+        gnss(suspect)
+    );
+    assert!(h
+        .iter()
+        .filter(|v| gnss_c(v).health == "SUSPECT")
+        .all(|v| gnss(v).iter().all(|&s| s > 1.0)));
     let iso = h.iter().find(|v| gnss_c(v).health == "ISOLATED").unwrap();
     assert!(
         iso.header.met_s - SENSOR_FAULT_S < 0.6,
@@ -111,6 +124,17 @@ fn sensor_health_stream() {
     let last = h.last().unwrap();
     assert_eq!(gnss_c(last).health, "ISOLATED", "latched");
     assert!(gnss_c(last).excluded > 300, "{}", gnss_c(last).excluded);
+    // Isolated, C is no longer compared: A and B share the A-B statistic.
+    let s = gnss(last);
+    assert!(s[0] == s[1] && s[0] < 1.0 && s[2] == 0.0, "{s:?}");
+    // Before the fault nothing is above its threshold.
+    assert!(h
+        .iter()
+        .filter(|v| v.header.met_s < SENSOR_FAULT_S)
+        .all(|v| v
+            .kinds
+            .iter()
+            .all(|k| k.units.iter().all(|u| u.test_statistic < 1.0))));
 
     // In the air the legs read open.
     let air = h.iter().find(|v| v.header.met_s > 6.0).unwrap();
@@ -131,6 +155,16 @@ fn sensor_health_stream() {
         .find(|e| e.code.as_deref() == Some("LEG_CONTACT"))
         .expect("LEG_CONTACT after the descent");
     assert_eq!(contact.detail.as_deref(), Some("4 legs closed"));
+    // At the first debounced contact, before LANDED (docs/icd.md 7.1).
+    let landed = ev
+        .iter()
+        .position(|e| e.text.ends_with("-> LANDED"))
+        .expect("LANDED");
+    let contact_at = ev
+        .iter()
+        .position(|e| e.code.as_deref() == Some("LEG_CONTACT"))
+        .unwrap();
+    assert!(contact_at < landed, "LEG_CONTACT after LANDED");
 }
 
 #[test]
@@ -353,4 +387,242 @@ fn golden_stage3_packets_produce_views() {
             "{name}"
         );
     }
+}
+
+/// The one data row of a CSV file, keyed by its header names.
+fn csv_row(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    assert!(lines.next().is_none(), "one row expected");
+    assert_eq!(header.len(), row.len(), "header and row widths");
+    let map: std::collections::HashMap<_, _> = header
+        .iter()
+        .zip(&row)
+        .map(|(h, r)| ((*h).to_owned(), (*r).to_owned()))
+        .collect();
+    assert_eq!(map.len(), header.len(), "duplicate column names");
+    map
+}
+
+/// Every column of `sensor_health.csv` and `voter.csv` holds the field its
+/// header names: each field gets its own value and is read back by name, so
+/// a swap in the row or in the header fails.
+#[test]
+fn stage3_csv_columns_match_their_headers() {
+    let mut n = 0u32;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut h = SensorHealth {
+        management_enabled: true,
+        gnss_calibrated: true,
+        leg_contact: [true, false, true, true, false, false, true, false],
+        leg_disqualified: [false, true, true, false, true, false, false, true],
+        ..Default::default()
+    };
+    let mut e = 0u8;
+    let mut enum_value = || {
+        e += 1;
+        100 + e
+    };
+    for s in &mut h.set_status {
+        *s = Open::Unknown(enum_value());
+    }
+    for k in [
+        &mut h.imu_health,
+        &mut h.gnss_health,
+        &mut h.altimeter_health,
+    ] {
+        for x in k.iter_mut() {
+            *x = Open::Unknown(enum_value());
+        }
+    }
+    for k in [
+        &mut h.imu_isolation,
+        &mut h.gnss_isolation,
+        &mut h.altimeter_isolation,
+    ] {
+        for x in k.iter_mut() {
+            *x = Open::Unknown(enum_value());
+        }
+    }
+    for k in [
+        &mut h.imu_test_statistic,
+        &mut h.gnss_test_statistic,
+        &mut h.altimeter_test_statistic,
+    ] {
+        for x in k.iter_mut() {
+            *x = next() as f32 + 0.5;
+        }
+    }
+    for k in [
+        &mut h.imu_excluded,
+        &mut h.gnss_excluded,
+        &mut h.altimeter_excluded,
+    ] {
+        for x in k.iter_mut() {
+            *x = next();
+        }
+    }
+    for x in &mut h.gnss_calibration_m {
+        *x = next() as f32 + 0.25;
+    }
+    h.legs_closed = next() as u8;
+    h.monitor_flags = next();
+    for x in &mut h.gnss_bias_est_m {
+        *x = next() as f32 + 0.125;
+    }
+    for x in &mut h.gnss_bias_sigma_m {
+        *x = next() as f32 + 0.375;
+    }
+    h.altimeter_bias_est_m = next() as f32 + 0.625;
+    h.altimeter_bias_sigma_m = next() as f32 + 0.875;
+    h.gimbal_trim_rad = [next() as f32 + 0.5, next() as f32 + 0.5];
+
+    let mut v = VoterStatus::default();
+    for c in 0..3 {
+        v.channel_state[c] = Open::Unknown(enum_value());
+        v.channel_fault[c] = Open::Unknown(enum_value());
+        v.isolated_tick[c] = u64::from(next()) + 1_000_000;
+        v.miscompares[c] = next();
+        v.omissions[c] = next();
+        v.retransmissions[c] = next();
+        v.rejoins[c] = next();
+        v.lag_frames[c] = next();
+        v.answer_time_max_us[c] = next();
+        v.last_stamp_acked[c] = next();
+        v.loop_overruns[c] = next();
+        v.planner_wait_max_us[c] = next();
+    }
+    v.telemetry_channel = Open::Unknown(enum_value());
+    v.last_vote = Open::Unknown(enum_value());
+    v.votes = next();
+    v.no_majority_votes = next();
+    v.pacing = Open::Unknown(enum_value());
+    v.loop_overrun_mask = next() as u8;
+    v.host_overruns = next();
+
+    let meta = |seq: u16| PacketMeta {
+        seq_count: seq,
+        tick: 30 + u64::from(seq) * 100,
+        met_us: 30_000,
+    };
+    let records = vec![
+        Record {
+            rx: Duration::ZERO,
+            source: Source::Telemetry,
+            bytes: h.encode(&meta(0)).to_vec(),
+        },
+        Record {
+            rx: Duration::from_millis(1),
+            source: Source::Telemetry,
+            bytes: v.encode(&meta(1)).to_vec(),
+        },
+    ];
+    let dir = temp_path("stage3-columns");
+    let s = hs_ground::csv::export(&records, &dir, &Default::default()).unwrap();
+    assert_eq!((s.sensor_health, s.voter, s.rejected), (1, 1, 0));
+
+    let r = csv_row(&dir.join("sensor_health.csv"));
+    let at = |name: &str| r.get(name).unwrap_or_else(|| panic!("no column {name}"));
+    assert_eq!(at("management_enabled"), "1");
+    let kinds = ["imu", "gnss", "alt"];
+    let units = ["a", "b", "c"];
+    let health_k = [h.imu_health, h.gnss_health, h.altimeter_health];
+    let iso = [h.imu_isolation, h.gnss_isolation, h.altimeter_isolation];
+    let stat = [
+        h.imu_test_statistic,
+        h.gnss_test_statistic,
+        h.altimeter_test_statistic,
+    ];
+    let excl = [h.imu_excluded, h.gnss_excluded, h.altimeter_excluded];
+    for (k, kind) in kinds.iter().enumerate() {
+        assert_eq!(at(&format!("{kind}_set")), &h.set_status[k].to_string());
+        for (u, unit) in units.iter().enumerate() {
+            let col = |f: &str| format!("{kind}_{unit}_{f}");
+            assert_eq!(at(&col("health")), &health_k[k][u].to_string());
+            assert_eq!(at(&col("isolation")), &iso[k][u].to_string());
+            assert_eq!(at(&col("stat")), &stat[k][u].to_string());
+            assert_eq!(at(&col("excluded")), &excl[k][u].to_string());
+        }
+    }
+    assert_eq!(at("gnss_calibrated"), "1");
+    for (u, unit) in units.iter().enumerate() {
+        for (a, axis) in ["e", "n", "u"].iter().enumerate() {
+            assert_eq!(
+                at(&format!("gnss_cal_{unit}_{axis}_m")),
+                &h.gnss_calibration_m[3 * u + a].to_string()
+            );
+        }
+    }
+    for l in 0..8 {
+        assert_eq!(
+            at(&format!("leg{l}_contact")),
+            &u8::from(h.leg_contact[l]).to_string()
+        );
+        assert_eq!(
+            at(&format!("leg{l}_disqualified")),
+            &u8::from(h.leg_disqualified[l]).to_string()
+        );
+    }
+    assert_eq!(at("legs_closed"), &h.legs_closed.to_string());
+    assert_eq!(at("monitor_flags"), &h.monitor_flags.to_string());
+    for (i, axis) in ["e", "n", "u"].iter().enumerate() {
+        assert_eq!(
+            at(&format!("gnss_bias_{axis}_m")),
+            &h.gnss_bias_est_m[i].to_string()
+        );
+        assert_eq!(
+            at(&format!("gnss_bias_sigma_{axis}_m")),
+            &h.gnss_bias_sigma_m[i].to_string()
+        );
+    }
+    assert_eq!(at("alt_bias_m"), &h.altimeter_bias_est_m.to_string());
+    assert_eq!(
+        at("alt_bias_sigma_m"),
+        &h.altimeter_bias_sigma_m.to_string()
+    );
+    assert_eq!(at("gimbal_trim_x_rad"), &h.gimbal_trim_rad[0].to_string());
+    assert_eq!(at("gimbal_trim_y_rad"), &h.gimbal_trim_rad[1].to_string());
+
+    let r = csv_row(&dir.join("voter.csv"));
+    let at = |name: &str| r.get(name).unwrap_or_else(|| panic!("no column {name}"));
+    for (c, ch) in ["a", "b", "c"].iter().enumerate() {
+        let col = |f: &str| format!("{ch}_{f}");
+        assert_eq!(at(&col("state")), &v.channel_state[c].to_string());
+        assert_eq!(at(&col("fault")), &v.channel_fault[c].to_string());
+        assert_eq!(at(&col("isolated_tick")), &v.isolated_tick[c].to_string());
+        assert_eq!(at(&col("miscompares")), &v.miscompares[c].to_string());
+        assert_eq!(at(&col("omissions")), &v.omissions[c].to_string());
+        assert_eq!(
+            at(&col("retransmissions")),
+            &v.retransmissions[c].to_string()
+        );
+        assert_eq!(at(&col("rejoins")), &v.rejoins[c].to_string());
+        assert_eq!(at(&col("lag_frames")), &v.lag_frames[c].to_string());
+        assert_eq!(
+            at(&col("answer_time_max_us")),
+            &v.answer_time_max_us[c].to_string()
+        );
+        assert_eq!(
+            at(&col("last_stamp_acked")),
+            &v.last_stamp_acked[c].to_string()
+        );
+        assert_eq!(at(&col("loop_overruns")), &v.loop_overruns[c].to_string());
+        assert_eq!(
+            at(&col("planner_wait_max_us")),
+            &v.planner_wait_max_us[c].to_string()
+        );
+    }
+    assert_eq!(at("telemetry_channel"), &v.telemetry_channel.to_string());
+    assert_eq!(at("last_vote"), &v.last_vote.to_string());
+    assert_eq!(at("votes"), &v.votes.to_string());
+    assert_eq!(at("no_majority_votes"), &v.no_majority_votes.to_string());
+    assert_eq!(at("pacing"), &v.pacing.to_string());
+    assert_eq!(at("loop_overrun_mask"), &v.loop_overrun_mask.to_string());
+    assert_eq!(at("host_overruns"), &v.host_overruns.to_string());
+    std::fs::remove_dir_all(&dir).ok();
 }

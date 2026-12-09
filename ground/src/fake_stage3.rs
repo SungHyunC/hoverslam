@@ -13,9 +13,14 @@
 //!   (`GNSS_CALIBRATED`);
 //! * the legs read closed on the ground, debounced over 5 cycles; the first
 //!   debounced contact of a descent sends `LEG_CONTACT`;
-//! * `--sensor-fault-at s`: receiver C steps off; its test statistic climbs
-//!   past 1, it is SUSPECT for 3 epochs and then ISOLATED (CROSS_COMPARE),
-//!   GNSS goes DUPLEX and `SENSOR_ISOLATED` is sent;
+//! * test statistics per pair (A-B, A-C, B-C); a unit shows the largest of
+//!   the pairs it belongs to, as `SensorHealth` defines it, and an isolated
+//!   unit is no longer compared (0);
+//! * `--sensor-fault-at s`: receiver C steps off; the A-C and B-C statistics
+//!   climb past 1, so all three receivers read above 1 while C, the unit
+//!   common to both failing pairs, is SUSPECT for 3 epochs; then C is
+//!   ISOLATED (CROSS_COMPARE), only A-B is compared, GNSS goes DUPLEX and
+//!   `SENSOR_ISOLATED` is sent;
 //! * `--channel-fault-at s` (with `--triplex`): channel B crashes; the voter
 //!   isolates it (EXITED), the vote goes DUPLEX_AGREE and every live replica
 //!   raises `CHANNEL_ISOLATED`.
@@ -38,8 +43,21 @@ const CALIBRATION_FIXES: u32 = 20;
 const DEBOUNCE_CYCLES: u32 = 5;
 /// Epochs a unit stays SUSPECT before isolation (GNSS persistence).
 const PERSISTENCE: u32 = 3;
-/// Base altitude below which the legs read closed, m.
-const CONTACT_HEIGHT_M: f64 = 0.01;
+/// Base altitude below which the legs read closed, m. Above the fake's
+/// LANDED height (0.02 m) by more than a debounce of descent (5 cycles at
+/// up to 0.5 m/s), so `LEG_CONTACT` comes before LANDED, as in fsw.
+const CONTACT_HEIGHT_M: f64 = 0.06;
+
+/// Per-unit statistics from the pair statistics `[A-B, A-C, B-C]`: each
+/// unit's largest pair; with C isolated only A-B is compared.
+fn unit_statistics(pairs: [f32; 3], c_isolated: bool) -> [f32; 3] {
+    let [ab, ac, bc] = pairs;
+    if c_isolated {
+        [ab, ab, 0.0]
+    } else {
+        [ab.max(ac), ab.max(bc), ac.max(bc)]
+    }
+}
 
 /// Stage-3 options.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -151,8 +169,7 @@ impl FakeVehicle {
         if !on_ground && airborne_mode {
             s3.airborne = true;
         }
-        // The fake lands in one cycle (LANDED before the debounce ends), so
-        // any first debounced contact after flight counts.
+        // The first debounced contact after flight.
         if s3.legs_closed > 0 && s3.airborne {
             s3.airborne = false;
             self.event(TelemetryEvent {
@@ -180,13 +197,16 @@ impl FakeVehicle {
                 });
             }
             let faulty = s3.cfg.sensor_fault_at_s.is_some_and(|t| met_s >= t);
-            for s in &mut s3.stat[1] {
+            let mut pairs = [0f32; 3];
+            for s in &mut pairs {
                 *s = (0.08 + 0.25 * self.rng.unit()) as f32;
             }
             if faulty && !s3.gnss_isolated {
                 s3.gnss_suspect += 1;
                 let s = 1.1 + 0.4 * s3.gnss_suspect as f32;
-                s3.stat[1] = [s3.stat[1][0], s, s];
+                // A-C and B-C fail; A-B stays nominal.
+                pairs[1] = s;
+                pairs[2] = s - 0.05;
                 if s3.gnss_suspect > PERSISTENCE {
                     s3.gnss_isolated = true;
                     let reason = u32::from(IsolationReason::CrossCompare.to_repr());
@@ -199,18 +219,20 @@ impl FakeVehicle {
                     });
                 }
             }
+            s3.stat[1] = unit_statistics(pairs, s3.gnss_isolated);
             if s3.gnss_isolated {
                 s3.excluded[1][2] += 1;
-                s3.stat[1][2] = 0.0;
             } else if self.rng.unit() < 0.01 {
                 s3.excluded[1][(self.rng.unit() * 3.0) as usize % 3] += 1;
             }
         }
         if cycle % 10 == 3 {
             for k in [0usize, 2] {
-                for s in &mut s3.stat[k] {
+                let mut pairs = [0f32; 3];
+                for s in &mut pairs {
                     *s = (0.05 + 0.3 * self.rng.unit()) as f32;
                 }
+                s3.stat[k] = unit_statistics(pairs, false);
             }
             if self.rng.unit() < 0.05 {
                 s3.excluded[2][(self.rng.unit() * 3.0) as usize % 3] += 1;

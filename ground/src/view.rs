@@ -583,7 +583,9 @@ pub fn nack_detail(reason: Open<NackReason>, value: f32) -> Option<String> {
             }
             _ => format!("reasons not given (value {value})"),
         }),
-        NackReason::NavNotReady => Some(if value > 0.0 && value.is_finite() {
+        NackReason::NavNotReady => Some(if !value.is_finite() || value < 0.0 {
+            format!("undecodable value {value}")
+        } else if value > 0.0 {
             format!("position estimate {value:.2} m from the nearest pad")
         } else {
             "navigation not NOMINAL".to_owned()
@@ -1409,6 +1411,17 @@ mod tests {
                 Some("position estimate 12.25 m from the nearest pad"),
             ),
             (
+                NackReason::NavNotReady,
+                f32::NAN,
+                Some("undecodable value NaN"),
+            ),
+            (
+                NackReason::NavNotReady,
+                f32::INFINITY,
+                Some("undecodable value inf"),
+            ),
+            (NackReason::NavNotReady, -2.0, Some("undecodable value -2")),
+            (
                 NackReason::SensorsNotReady,
                 1.0,
                 Some("a sensor kind is not TRIPLEX"),
@@ -1516,6 +1529,10 @@ mod tests {
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["kinds"][1]["units"][2]["isolation"], "CROSS_COMPARE");
         assert_eq!(json["gnss_bias_m"][2], 1.0);
+        // Each estimate with its own sigma, not swapped.
+        assert_eq!(v.gnss_bias_m, [0.5, -0.25, 1.0]);
+        assert_eq!(v.gnss_bias_sigma_m, [0.3, 0.3, 0.6]);
+        assert_eq!((v.altimeter_bias_m, v.altimeter_bias_sigma_m), (0.02, 0.01));
         assert_eq!(json["unknown_enum_values"], 0);
 
         // A leg flag past leg_count is shown, marked as not a leg.

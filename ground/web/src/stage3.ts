@@ -13,8 +13,6 @@ export type Tone = "ok" | "warn" | "bad" | "muted" | "unknown";
 export const ANSWER_TIME_LIMIT_US = 100_000;
 /** FDIR-18: its planner wait stays below 1 s. */
 export const PLANNER_WAIT_LIMIT_US = 1_000_000;
-/** Simulation ticks per second (1 kHz physics). */
-const TICKS_PER_S = 1000;
 
 const UNIT_TONES: Record<string, Tone> = {
   NOT_MANAGED: "muted",
@@ -67,9 +65,9 @@ function num(v: number, digits: number): string {
   return Number.isFinite(v) ? v.toFixed(digits) : "-";
 }
 
-/** A tick as MET seconds. */
-export function tickSeconds(tick: number): string {
-  return `${(tick / TICKS_PER_S).toFixed(2)} s`;
+/** A rad value in mrad; "-" when not finite (JSON null for NaN). */
+export function mrad(v: number | null, digits: number): string {
+  return v != null && Number.isFinite(v) ? (v * 1000).toFixed(digits) : "-";
 }
 
 /** Microseconds for display: "850 µs", "12.3 ms", "1.20 s". */
@@ -176,7 +174,7 @@ export function navBiasHtml(h: SensorHealthMsg): string {
     ["GNSS bias b_p U", pm(bp[2], sp[2], 2, "m")],
     ["altimeter bias b_h", pm(h.altimeter_bias_m, h.altimeter_bias_sigma_m, 3, "m")],
     ["monitors", `${monitors}${h.monitor_flags ? ` <span class="muted">(0x${h.monitor_flags.toString(16)})</span>` : ""}`],
-    ["gimbal trim x / y", `${num(h.gimbal_trim_rad[0] * 1000, 2)} / ${num(h.gimbal_trim_rad[1] * 1000, 2)} mrad`],
+    ["gimbal trim x / y", `${mrad(h.gimbal_trim_rad[0], 2)} / ${mrad(h.gimbal_trim_rad[1], 2)} mrad`],
   ];
   return rows.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("");
 }
@@ -192,7 +190,9 @@ function channelRow(c: VoterChannel, relaying: boolean): string {
     `<tr><td><b>${esc(c.channel)}</b>${relaying ? ' <span class="muted" title="relayed downlink">⇢ tm</span>' : ""}</td>` +
     `<td>${badge(c.state, channelTone(c.state))}</td>` +
     `<td>${c.fault === "NONE" ? '<span class="muted">-</span>' : badge(c.fault, c.fault.startsWith("UNKNOWN") ? "unknown" : "bad")}</td>` +
-    `<td class="num">${c.isolated_tick ? `${c.isolated_tick} (${tickSeconds(c.isolated_tick)})` : '<span class="muted">-</span>'}</td>` +
+    // The tick alone: MET carries the time so the ground never needs the
+    // tick rate (docs/icd.md section 5).
+    `<td class="num">${c.isolated_tick ? String(c.isolated_tick) : '<span class="muted">-</span>'}</td>` +
     counter(c.miscompares, true) +
     counter(c.omissions, true) +
     counter(c.retransmissions, false) +

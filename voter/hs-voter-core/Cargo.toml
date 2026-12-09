@@ -1,0 +1,14 @@
+[package]
+name = "hs-voter-core"
+description = "Triplex voter logic: vote, deadlines, isolation, stamps, telemetry relay (no_std, no allocation, no clock)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hs-msgs.workspace = true
+
+[lints]
+workspace = true

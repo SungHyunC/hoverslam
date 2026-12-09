@@ -3,7 +3,7 @@
 
 The measurement-management reference vector: synthetic flights of three IMUs, three receivers
 and three altimeters, run through mm_ref.ManagedNavFilter with the repository's configuration
-and management.enabled = true. Four cases (CASES below) together take every branch of
+and management.enabled = true. Five cases (CASES below) together take every branch of
 section 12:
 
 * main: the GNSS calibration; IMU C one non-finite sample (excluded, not latched); IMU B one
@@ -26,6 +26,13 @@ section 12:
   declines while B is not beyond the gate (DUPLEX_DISAGREE, no fused fix, the filter DEGRADED);
   then A -1.6 m and B +2.0 m: B is beyond the gate but A is not close enough, so it still
   declines.
+* duplex: IMU C implausible, plausible, implausible (the implausible run resets); a common
+  +-1.7 m east jitter on every receiver (the GNSS NIS monitor flags it); receiver C out for
+  1 s while receiver B steps 5 m (two of three take part and miscompare: nothing fused), then
+  B isolated by cross-comparison when C returns; receiver A 0.9 m east and 0.84 m north with
+  a +-3 m spike pattern of zero window mean (one fix far from the filter, the window mean
+  near) and receiver C a 5.5 m step: the tie-break isolates C with A's window-mean d^2 at
+  3.99 against the limit 4.07, which S = R alone would exceed.
 
 It stores each case's SensorFrames (every wire field), parameters, the management record of
 every frame (SensorHealth and the fused frame given to the filter) and the filter's record
@@ -110,6 +117,19 @@ CASES = {
     },
 }
 
+CASES["duplex"] = {
+    "frames": 1350, "liftoff_s": 4.0, "roll_rad": 0.0, "nav": {},
+    "faults": {
+        "imu_c_implausible_list": [450, 451, 453, 454],  # implausible, plausible, implausible
+        "gnss_common_jitter_s": [5.0, 7.0], "gnss_common_jitter_m": 1.7,  # every receiver, +-east
+        "gnss_c_dropout_s": [7.4, 8.4],  # receiver C delivers nothing
+        "gnss_b_step_s": 7.5, "gnss_b_step_m": 5.0,  # east: A and B miscompare with C out
+        "gnss_a_pattern_s": 9.5, "gnss_a_offset_m": 0.9, "gnss_a_north_m": 0.84, "gnss_a_spike_m": 3.0,
+        "gnss_c_step_s": 10.5, "gnss_c_step_m": 5.5,
+    },
+}
+A_SPIKES = (1.0, 0.0, -1.0, 1.0, -1.0)  # period 5, zero sum, a spike in every 3 in a row
+
 # (case, decision name): decisions allowed on their boundary because every operand is exact.
 EXACT_BOUNDARIES = {("main", "3:pair mean")}
 
@@ -177,6 +197,15 @@ def gnss_fix(params, mgmt, case, u: int, tm: int):
         pos[0] += f.get("gnss_b_ramp_mps", 3.0) * (ts - f["gnss_b_ramp_s"])
     if ts >= f.get("gnss_ab_steps_s", 1e9):
         pos[0] += (-1.6, 2.0, 0.0)[u]
+    if between(ts, f.get("gnss_common_jitter_s")):
+        pos[0] += f["gnss_common_jitter_m"] * (1.0 if k % 2 else -1.0)
+    if u == 1 and ts >= f.get("gnss_b_step_s", 1e9):
+        pos[0] += f["gnss_b_step_m"]
+    if u == 0 and ts >= f.get("gnss_a_pattern_s", 1e9):
+        pos[0] += f["gnss_a_offset_m"] + f["gnss_a_spike_m"] * A_SPIKES[k % 5]
+        pos[1] += f["gnss_a_north_m"]
+    if u == 2 and ts >= f.get("gnss_c_step_s", 1e9):
+        pos[0] += f["gnss_c_step_m"]
     if u == 0 and k == f.get("gnss_a_implausible_fix"):
         pos[0] = 1e300
     t = tm
@@ -218,6 +247,8 @@ def frames(params: ref.Params, mgmt: mm_ref.MgmtParams, case: dict) -> list[dict
                 wb[0] += 1.1 * th_g
             if u == 2 and n == f_.get("imu_c_gyro_nonfinite_frame"):
                 wb[0] = 1e300
+            if u == 2 and n in f_.get("imu_c_implausible_list", ()):
+                fb[0] = 1e300
             if u == 2 and between(n, f_.get("imu_c_implausible_frames")):
                 fb[0] = 1e300
             mu = ref.transpose(ref.rot(ref.qexp(mgmt.imu_misalignment_rad[u])))
@@ -247,6 +278,8 @@ def frames(params: ref.Params, mgmt: mm_ref.MgmtParams, case: dict) -> list[dict
                         tm = cand
                 if tm is None:
                     continue
+            if u == 2 and between(tm * 1e-6, f_.get("gnss_c_dropout_s")):
+                continue
             fix = gnss_fix(params, mgmt, case, u, tm)
             if u == 2 and gnss_count[u] == 0 and f_.get("gnss_c_first_fix_future"):
                 fix = (met + FRAME_US, fix[1], fix[2])

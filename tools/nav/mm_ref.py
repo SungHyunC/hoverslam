@@ -550,6 +550,7 @@ class ManagedNavFilter:
         self.flags = 0
         self.frame_imu = None  # this frame's fused IMU sample (for the state at tau)
         self.state_cache: dict = {}
+        self.last_fused: dict | None = None  # the latest fused frame (an ignored frame repeats it)
 
     # -- helpers --
 
@@ -708,6 +709,9 @@ class ManagedNavFilter:
         n = float(self.cal_n)
         self.calibration = [[self.cal_sum[u][i] / n for i in range(3)] for u in range(UNITS)]
         self.calibrated = True
+        # GNSS_CALIBRATED first, then a SENSOR_ISOLATED per receiver beyond the limit, in unit
+        # order (section 12.5).
+        events.append(("GNSS_CALIBRATED", max(abs(e) for c in self.calibration for e in c)))
         for u in range(UNITS):
             for i in range(3):
                 self._decide("calibration offset", abs(self.calibration[u][i]), m.calibration_limit_m[i])
@@ -717,7 +721,6 @@ class ManagedNavFilter:
         for u in values:
             for i in range(3):
                 values[u][i] -= self.calibration[u][i]
-        events.append(("GNSS_CALIBRATED", max(abs(e) for c in self.calibration for e in c)))
         self.calibration_changed = True
 
     def _gnss_residuals(self, tau: int, values: dict):
@@ -828,8 +831,9 @@ class ManagedNavFilter:
         if not self.on:
             return self.nav.step(navfiles.unit_view(frame)), None
         if self.nav.prev_met_us is not None and frame["met_us"] <= self.nav.prev_met_us:
-            # Ignored (section 4.2): management changes nothing either.
-            fused = self._fused_frame(frame, None)
+            # Ignored (section 4.2): management changes nothing either, and its record repeats
+            # the previous one, the fused frame included (section 12.1).
+            fused = dict(self.last_fused, tick=frame["tick"], met_us=frame["met_us"])
             return self.nav.step(fused), self._record([], fused)
         events: list = []
         self.state_cache = {}
@@ -856,6 +860,7 @@ class ManagedNavFilter:
             if k.live() != live or (kind == KIND_GNSS and self.calibration_changed):
                 self._inflate(kind)
         fused = self._fused_frame(frame, imu)
+        self.last_fused = fused
         record = self.nav.step(fused)
         self._monitors(events)
         return record, self._record(events, fused)

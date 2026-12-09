@@ -23,13 +23,24 @@
 //! }
 //! ```
 //!
+//! [`management`] is the measurement management of section 12 in front of
+//! the filter: [`ManagedNavFilter`] checks, compares, isolates and fuses the
+//! three units of each sensor kind and steps the filter on the fused frame
+//! (with `management.enabled = false`, on unit A).
+//!
 //! [`compare`] applies the agreement test of section 8.3 to two outputs; the
 //! replay and comparison tools (`tools/nav-replay`) and the reference-vector
 //! test (`tests/reference_vector.rs`) use it.
 
+// The management unit tests share tests/common/mm_vector.rs, which names the
+// crate `hs_nav` as the integration tests do.
+#[cfg(test)]
+extern crate self as hs_nav;
+
 pub mod compare;
 mod filter;
 pub mod linalg;
+pub mod management;
 pub mod quat;
 
 use serde::Deserialize;
@@ -38,6 +49,7 @@ pub use filter::{
     count, interval_s, Cov, Frame, NavFilter, ParamError, State, MAX_ALIGNMENT_FRAMES,
     MAX_LAG_FRAMES, N,
 };
+pub use management::{ManagedNavFilter, MgmtParams, MgmtRecord, UnitsFrame, VehicleUnitValues};
 
 /// Every value the filter reads (docs/nav.md section 9.1), under the names of
 /// the Python reference's `Params` (and of the reference vector's `params`).

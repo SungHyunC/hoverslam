@@ -4,7 +4,14 @@
 //! ```text
 //! hs-nav-replay out/sil/seed-0001/sim/sensors.hssens out/nav/seed-0001.rust.hsnav
 //! hs-nav-replay --nav my-nav.toml --stats stats.json LOG OUTPUT
+//! hs-nav-replay --nav managed-nav.toml --management mgmt.jsonl LOG OUTPUT
 //! ```
+//!
+//! With `management.enabled = true` in the nav file the frames go through
+//! the measurement management of docs/nav.md section 12 first; the nav output
+//! is still format 2 (the filter's records), `--stats` lists the management
+//! events, and `--management PATH` writes every frame's management record as
+//! a JSON line (the keys of the Python reference's `MgmtRecord.to_json`).
 //!
 //! Exit codes: 0 written; 1 the log could not be read (a record the codec
 //! rejects, docs/nav.md section 10.1) or the output could not be written; 2
@@ -15,7 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use hs_nav_replay::{replay_file, require_file, status_name, Config};
+use hs_nav_replay::{replay_file_managed, require_file, status_name, Config};
 
 /// Runs the Rust navigation filter (docs/nav.md) over a sensor replay log
 /// and writes a nav output file (implementation 2).
@@ -38,6 +45,10 @@ struct Cli {
     /// Also write the replay's timing and final state as JSON here.
     #[arg(long, value_name = "PATH")]
     stats: Option<PathBuf>,
+    /// Also write every frame's measurement-management record as a JSON line
+    /// here (empty with management off).
+    #[arg(long, value_name = "PATH")]
+    management: Option<PathBuf>,
     /// Print only errors and warnings.
     #[arg(long, short)]
     quiet: bool,
@@ -56,7 +67,13 @@ fn main() -> ExitCode {
         eprintln!("hs-nav-replay: {e:#}");
         return ExitCode::from(2);
     }
-    let stats = match replay_file(&cli.log, &config, &cli.output, cli.stats.as_deref()) {
+    let stats = match replay_file_managed(
+        &cli.log,
+        &config,
+        &cli.output,
+        cli.stats.as_deref(),
+        cli.management.as_deref(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("hs-nav-replay: {e:#}");
@@ -67,6 +84,9 @@ fn main() -> ExitCode {
         eprintln!("hs-nav-replay: warning: {w}");
     }
     if !cli.quiet {
+        for (_, met_us, name, value) in &stats.events {
+            eprintln!("hs-nav-replay: management event at met {met_us} us: {name} {value}");
+        }
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         eprintln!(
             "hs-nav-replay: {} frames ({} ignored) -> {} in {:.3} s ({:.0} frames/s); \

@@ -714,3 +714,166 @@ fn replay_cli_refuses_or_reads_the_conformance_logs() {
     }
     assert_eq!(checked, 6);
 }
+
+// ---------------------------------------------------------------------------
+// Management on (docs/nav.md section 12)
+// ---------------------------------------------------------------------------
+
+#[path = "../../../crates/hs-nav/tests/common/mm_vector.rs"]
+mod mm_vector;
+
+/// The sensor log of a management vector case: every unit's fields.
+fn units_log(frames: &[hs_nav::UnitsFrame], header: &SensorLogHeader) -> Vec<u8> {
+    let mut w = SensorLogWriter::new(Vec::new(), header).unwrap();
+    let mut buf = vec![0u8; SensorFrame::PACKET_SIZE];
+    for (i, f) in frames.iter().enumerate() {
+        let meta = PacketMeta {
+            seq_count: u16::try_from(i % 0x4000).unwrap(),
+            tick: f.tick,
+            met_us: f.met_us,
+        };
+        let packet = SensorFrame {
+            imu_specific_force_mps2: f.imu_specific_force_mps2,
+            imu_angular_rate_radps: f.imu_angular_rate_radps,
+            imu_valid: f.imu_valid,
+            imu_count: f.imu_count,
+            gnss_position_m: f.gnss_position_m,
+            gnss_velocity_mps: f.gnss_velocity_mps,
+            gnss_valid: f.gnss_valid,
+            gnss_fix_count: f.gnss_fix_count,
+            gnss_time_met_us: f.gnss_time_met_us,
+            altimeter_range_m: f.altimeter_range_m,
+            altimeter_valid: f.altimeter_valid,
+            altimeter_count: f.altimeter_count,
+            altimeter_time_met_us: f.altimeter_time_met_us,
+            ..SensorFrame::default()
+        };
+        let n = packet.encode_into(&meta, &mut buf).unwrap();
+        w.write_packet(&buf[..n]).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+#[test]
+fn replay_cli_with_management_on_writes_the_vectors_records() {
+    // The vector's main case: the repository's configuration with management on.
+    let case = mm_vector::cases()
+        .into_iter()
+        .find(|c| c.name == "main")
+        .expect("the main case");
+    let d = scratch("replay_cli_with_management_on_writes_the_vectors_records");
+    let nav_text = std::fs::read_to_string(config_file("nav.toml")).unwrap();
+    assert_eq!(nav_text.matches("enabled = false").count(), 1);
+    let nav = write(
+        &d,
+        "nav.toml",
+        nav_text
+            .replace("enabled = false", "enabled = true")
+            .as_bytes(),
+    );
+    let (v, s) = (config_file("vehicle.toml"), config_file("site.toml"));
+    let config = Config::load(&v, &s, &nav).expect("management on loads");
+    assert!(config.mgmt.enabled);
+    let log = write(
+        &d,
+        "sensors.hssens",
+        &units_log(&case.frames, &log_header(&config)),
+    );
+    let (out, stats, management) = (
+        d.join("rust.hsnav"),
+        d.join("stats.json"),
+        d.join("management.jsonl"),
+    );
+    let flag = |f: &'static str| Path::new(f);
+    let o = run(
+        REPLAY,
+        &[
+            flag("--vehicle"),
+            &v,
+            flag("--site"),
+            &s,
+            flag("--nav"),
+            &nav,
+            flag("--stats"),
+            &stats,
+            flag("--management"),
+            &management,
+            &log,
+            &out,
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    // Every management record exactly the reference's.
+    let lines = std::fs::read_to_string(&management).unwrap();
+    let records: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), case.management.len());
+    for (k, (got, want)) in records.iter().zip(&case.management).enumerate() {
+        assert!(
+            mm_vector::same(got, want),
+            "record {k}: {got} against {want}"
+        );
+    }
+    // The events in the stats and on stderr.
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats).unwrap()).unwrap();
+    let events: Vec<(u64, String)> = report["management"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["frame"].as_u64().unwrap(),
+                e["event"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(u64, String)> = case
+        .events
+        .iter()
+        .map(|(k, n, _)| (*k as u64, n.clone()))
+        .collect();
+    assert_eq!(events, want);
+    assert!(text(&o.stderr).contains("management event at met 5120000 us: SENSOR_ISOLATED 111"));
+    assert_eq!(
+        report["management"]["final"],
+        *case.management.last().unwrap()
+    );
+    // The filter records at the frames the vector keeps.
+    let bytes = std::fs::read(&out).unwrap();
+    let mut r = NavOutputReader::new(&bytes[..]).unwrap();
+    let mut all = Vec::new();
+    while let Some(record) = r.next_record().unwrap() {
+        all.push(record);
+    }
+    assert_eq!(all.len(), case.frames.len());
+    for (k, want) in &case.nav {
+        assert!(all[*k] == *want, "filter record {k}");
+    }
+    // Management off: the same log, an empty management file, no management in the stats.
+    let o = run(
+        REPLAY,
+        &[
+            flag("--vehicle"),
+            &v,
+            flag("--site"),
+            &s,
+            flag("--nav"),
+            &config_file("nav.toml"),
+            flag("--stats"),
+            &stats,
+            flag("--management"),
+            &management,
+            flag("-q"),
+            &log,
+            &out,
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&management).unwrap(), "");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats).unwrap()).unwrap();
+    assert!(report["management"].is_null());
+}

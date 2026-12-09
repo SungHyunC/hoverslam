@@ -11,9 +11,11 @@ C++ filters against.
 
 With nav.toml management.enabled = true the frames go through the measurement
 management of section 12 (mm_ref.py) first; the nav output is still format
-version 2, the filter's records, and the --stats file lists the management
-events. The Rust and C++ replay tools refuse such a nav.toml until their
-ports land.
+version 2, the filter's records, the --stats file lists the management
+events, and --management PATH writes every frame's management record as a JSON
+line (MgmtRecord.to_json; non-finite floats as "nan", "inf", "-inf"), as
+hs-nav-replay does, for the cross-check to compare exactly. fsw's C++ replay
+tool refuses such a nav.toml until its port lands.
 
 The configuration files default to the repository's config/vehicle.toml,
 site.toml and nav.toml. Every packet is decoded as strictly as the generated
@@ -23,19 +25,21 @@ Exit code 0: written; 1: the log could not be read (a record the codec
 rejects, section 10.1) or the output could not be written; 2: usage or
 configuration error; 3: unexpected exception (a bug in this tool or the
 reference, never a refusal). After exit code 1 or 3 neither the output nor
-the --stats file exists.
+the --stats (or --management) file exists.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
 import sys
 import time
 import tomllib
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -90,6 +94,9 @@ class ReplayStats:
     step_s: float  # sum of NavFilter.step times
     last: ref.NavRecord | None
     warnings: list
+    managed: bool = False
+    events: list = field(default_factory=list)  # (frame, met_us, name, value) of every management event
+    last_management: dict | None = None  # the last frame's management record (to_json)
 
     def to_json(self) -> dict:
         last = self.last
@@ -102,11 +109,27 @@ class ReplayStats:
             "final_status": STATUS_NAMES.get(last.nav_status, str(last.nav_status)) if last else None,
             "final_counts": list(last.counts) if last else None,
             "warnings": self.warnings,
+            "management": {
+                "events": [{"frame": k, "met_us": t, "event": n, "value": json_safe(v)} for k, t, n, v in self.events],
+                "final": json_safe(self.last_management),
+            } if self.managed else None,
         }
 
 
-def replay(log: bytes, config: Config, out) -> ReplayStats:
-    """Writes the nav output of the whole sensor log `log` to the binary stream `out`."""
+def json_safe(x):
+    """x with non-finite floats as the strings "nan", "inf", "-inf" (JSON has no such numbers)."""
+    if isinstance(x, float) and not math.isfinite(x):
+        return repr(x)
+    if isinstance(x, (list, tuple)):
+        return [json_safe(e) for e in x]
+    if isinstance(x, dict):
+        return {k: json_safe(v) for k, v in x.items()}
+    return x
+
+
+def replay(log: bytes, config: Config, out, management=None) -> ReplayStats:
+    """Writes the nav output of the whole sensor log `log` to the binary stream `out`, and with
+    management on each frame's management record as a JSON line to the text stream `management`."""
     start = time.perf_counter()
     managed = config.mgmt is not None and config.mgmt.enabled
     header, frames = navfiles.read_sensor_log(log, per_unit=managed)
@@ -124,7 +147,8 @@ def replay(log: bytes, config: Config, out) -> ReplayStats:
     ).encode())
     nav = mm_ref.ManagedNavFilter(config.params, config.mgmt) if managed else ref.NavFilter(config.params)
     ignored, last_met, step_s, record = 0, None, 0.0, None
-    for frame in frames:
+    events, last_management = [], None
+    for k, frame in enumerate(frames):
         if last_met is not None and frame["met_us"] <= last_met:
             ignored += 1
         else:
@@ -132,32 +156,46 @@ def replay(log: bytes, config: Config, out) -> ReplayStats:
         t0 = time.perf_counter()
         if managed:
             record, mr = nav.step(frame)
-            warnings.extend(f"management at met {frame['met_us']} us: {name} {value:g}" for name, value in mr.events)
         else:
             record = nav.step(frame)
         step_s += time.perf_counter() - t0
+        if managed:
+            last_management = mr.to_json()
+            if management is not None:
+                management.write(json.dumps(json_safe(last_management)) + "\n")
+            events.extend((k, frame["met_us"], name, value) for name, value in mr.events)
         out.write(navfiles.encode_nav_record(record))
-    return ReplayStats(len(frames), ignored, time.perf_counter() - start, step_s, record, warnings)
+    return ReplayStats(len(frames), ignored, time.perf_counter() - start, step_s, record, warnings, managed, events,
+                       last_management)
 
 
-def replay_file(log: Path, config: Config, output: Path, stats_path: Path | None = None) -> ReplayStats:
-    """replay() from and to files, and ReplayStats.to_json() to stats_path if given.
+def replay_file(log: Path, config: Config, output: Path, stats_path: Path | None = None,
+                management_path: Path | None = None) -> ReplayStats:
+    """replay() from and to files, ReplayStats.to_json() to stats_path and the management records
+    to management_path if given.
 
-    The output is renamed into place last: on success both files exist, on
-    failure neither.
+    The output is renamed into place last: on success every file exists, on
+    failure none.
     """
     data = log.read_bytes()
     tmp = output.with_name(output.name + ".partial")
+    mtmp = management_path.with_name(management_path.name + ".partial") if management_path else None
     stats_written = False
     try:
-        with open(tmp, "wb") as f:
-            stats = replay(data, config, f)
+        with open(tmp, "wb") as f, (open(mtmp, "w", encoding="utf-8", newline="\n") if mtmp
+                                    else contextlib.nullcontext()) as m:
+            stats = replay(data, config, f, m)
+        if mtmp is not None:
+            os.replace(mtmp, management_path)
         if stats_path is not None:
             stats_path.write_text(json.dumps(stats.to_json(), indent=2) + "\n", encoding="utf-8")
             stats_written = True
         os.replace(tmp, output)
     except BaseException:
         tmp.unlink(missing_ok=True)
+        if mtmp is not None:
+            mtmp.unlink(missing_ok=True)
+            management_path.unlink(missing_ok=True)
         if stats_written:
             stats_path.unlink(missing_ok=True)
         raise
@@ -172,6 +210,8 @@ def main(argv=None) -> int:
     p.add_argument("--site", type=Path, default=ROOT / "config" / "site.toml")
     p.add_argument("--nav", type=Path, default=ROOT / "config" / "nav.toml")
     p.add_argument("--stats", type=Path, metavar="PATH", help="also write timing and final state as JSON")
+    p.add_argument("--management", type=Path, metavar="PATH",
+                   help="also write every frame's management record as a JSON line (empty with management off)")
     p.add_argument("-q", "--quiet", action="store_true", help="print only errors and warnings")
     args = p.parse_args(argv)
     try:
@@ -192,13 +232,16 @@ def run(args) -> int:
         print(f"replay_ref: sensor log {args.log} does not exist", file=sys.stderr)
         return 2
     try:
-        stats = replay_file(args.log, config, args.output, args.stats)
+        stats = replay_file(args.log, config, args.output, args.stats, args.management)
     except (OSError, navfiles.FormatError) as e:
         print(f"replay_ref: replaying {args.log}: {e}", file=sys.stderr)
         return 1
     for w in stats.warnings:
         print(f"replay_ref: warning: {w}", file=sys.stderr)
     if not args.quiet:
+        for _, met_us, name, value in stats.events:
+            shown = int(value) if math.isfinite(value) and value.is_integer() else repr(value)
+            print(f"replay_ref: management event at met {met_us} us: {name} {shown}", file=sys.stderr)
         s = stats.to_json()
         print(
             f"replay_ref: {stats.frames} frames ({stats.ignored} ignored) -> {args.output} in "

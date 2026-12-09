@@ -21,11 +21,6 @@ use serde::Deserialize;
 /// Nav file schema version this reader understands (2: the GNSS and
 /// altimeter bias keys; 3: measurement management and monitors).
 pub const SCHEMA_VERSION: u32 = 3;
-/// Whether this build implements measurement management (docs/nav.md
-/// section 12). Until hs-nav and fsw do, `management.enabled = true` is
-/// refused, so no Rust or C++ tool silently flies the stage-2 filter on a
-/// file that asks for management.
-pub const MANAGEMENT_IMPLEMENTED: bool = false;
 /// Largest comparison window and persistence count the readers accept.
 pub const MAX_MANAGEMENT_COUNT: u32 = 1000;
 /// SensorFrame period of the stage-2 configuration [us]: `fsw_rate_divider /
@@ -410,12 +405,9 @@ impl NavConfig {
     }
 
     /// The management and monitor checks of docs/nav.md section 9.2.
+    /// `management.enabled` may be either value: hs-nav implements section 12
+    /// (`hs_nav::management`).
     fn validate_management(&self) -> Result<()> {
-        ensure!(
-            !self.management.enabled || MANAGEMENT_IMPLEMENTED,
-            "management.enabled = true: measurement management (docs/nav.md section 12) \
-             is not implemented in this build"
-        );
         let i = &self.imu_management;
         count("imu_management.window_frames", i.window_frames)?;
         positive(
@@ -531,27 +523,43 @@ mod tests {
     }
 
     #[test]
-    fn management_keys_are_checked_and_enabled_is_refused() {
+    fn management_keys_are_checked_and_enabled_is_accepted() {
         let n = NavConfig::baseline();
         assert!(!n.management.enabled);
         assert_eq!(n.gnss_management.position_threshold_m, [3.0, 3.0, 6.0]);
         assert_eq!(n.monitor.nis_window, 20);
-        let e = err(&BASE.replace("enabled = false", "enabled = true"));
-        assert!(e.contains("not implemented"), "{e}");
-        for (from, to) in [
-            (
-                "window_frames = 10                  # [-] frames averaged",
-                "window_frames = 0 # ",
-            ),
-            ("threshold_m = 0.25 ", "threshold_m = -0.25 "),
-            ("isolate_fixes = 3 ", "isolate_fixes = 1001 "),
-            ("set_change_sigma_m = 0.02 ", "set_change_sigma_m = -0.02 "),
-            ("gnss_nis_limit = 8.0 ", "gnss_nis_limit = nan "),
-        ] {
-            assert!(BASE.contains(from), "{from}");
-            assert!(NavConfig::parse(&BASE.replace(from, to)).is_err(), "{to}");
+        let on = BASE.replace("enabled = false", "enabled = true");
+        assert_ne!(on, BASE);
+        let n = NavConfig::parse(&on).expect("management.enabled = true is accepted");
+        assert!(n.management.enabled);
+        assert!(NavConfig::parse(&BASE.replace("enabled = false", "enabled = 1")).is_err());
+        // Every management key is checked as strictly with management on.
+        for text in [BASE.to_string(), on] {
+            for (from, to) in [
+                (
+                    "window_frames = 10                  # [-] frames averaged",
+                    "window_frames = 0 # ",
+                ),
+                ("threshold_m = 0.25 ", "threshold_m = -0.25 "),
+                ("isolate_fixes = 3 ", "isolate_fixes = 1001 "),
+                ("set_change_sigma_m = 0.02 ", "set_change_sigma_m = -0.02 "),
+                ("gnss_nis_limit = 8.0 ", "gnss_nis_limit = nan "),
+                ("calibration_fixes = 20 ", "calibration_fixes = 0 "),
+                (
+                    "tie_break_separation = 0.25 ",
+                    "tie_break_separation = 1.5 ",
+                ),
+                (
+                    "set_change_misalignment_rad = 0.002 ",
+                    "set_change_misalignment_rad = inf ",
+                ),
+            ] {
+                assert!(text.contains(from), "{from}");
+                assert!(NavConfig::parse(&text.replace(from, to)).is_err(), "{to}");
+            }
+            assert!(NavConfig::parse(&text.replace("[monitor]", "[monitor]\nextra = 1")).is_err());
+            assert!(NavConfig::parse(&text.replace("nis_window = 20 ", "")).is_err());
         }
-        assert!(NavConfig::parse(&BASE.replace("[monitor]", "[monitor]\nextra = 1")).is_err());
     }
 
     #[test]

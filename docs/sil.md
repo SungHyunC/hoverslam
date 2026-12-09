@@ -586,10 +586,10 @@ scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml
 **The gate thresholds, from the first run** (below; the flights CI flies are the same
 flights, bit-identical; the headline next to the baseline comparison): `precision_nominal` 0.99, so the job fails from the fifth flight
 of 1000 that is not on target (996 of 1000: 99.09 %; 995: 98.95 %); `precision_relay_faults`
-0.80, so it fails below 822 safe landings of 1000. The 0.80 was set from the first run's
-869 (47 more, about 4.4 standard deviations of the binomial count); since #29 the campaign
-lands 896, 74 more (about 7.7 standard deviations, 9.7 flights at *p* = 0.896), and the
-safe-abort PR (#30) raises the threshold. A change that redraws every flight's noise, as any
+0.98, so it fails below 988 safe landings of 1000 (988: 98.06 %; 987: 97.94 %). The first
+threshold, 0.80, was set from the first run's 869; since #29 the campaign landed 896, and
+since the safe abort of #30 every one of the 1000 (99.70 %), so the threshold was raised to
+0.98: 13 flights that do not land safely fail the job. A change that redraws every flight's noise, as any
 change to the flight does, then passes the bound unless it moves the success fraction; the
 baseline comparison catches the flights it moves.
 Re-derive both after a change that moves the numbers on purpose, from a local run of the
@@ -606,7 +606,7 @@ weekly job flies and what the baselines hold. The 1000 flights took 10.9 min (no
 landed on target. Against the run on f488bf7 (#27), nominal kept every flight on target,
 and the planner handoff of #29 moved 63 relay flights to another class (18 successes lost,
 45 gained: 869 safe landings became 896), so the relay baseline was rewritten from this
-run; #30 (safe abort) will rewrite it again. An earlier CI run of the workflow (run
+run; #30 (safe abort) rewrote it again (below, "With the safe abort"). An earlier CI run of the workflow (run
 48193410711, on the code before #27) matched its local run flight by flight in 4.5 and
 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside the
 jobs' 60-minute limit.
@@ -671,6 +671,27 @@ touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; four
 Each re-flies alone with `scripts/montecarlo.sh --campaign
 tools/sil/campaigns/precision_relay_faults.toml --flights K --port-base 52000 --out
 out/montecarlo/refly-K`.
+
+### With the safe abort (#30)
+
+The crashes above are what #30 fixed: the arrest before the descent to land here, the
+tip-over judged only on agreeing sensors, and the stalled-descent touchdown (docs/fsw/README.md,
+"Abort" and "Touchdown assessment"). On #30 rebased on main at 9986d12, 4 jobs, port base
+49600, flights 1-1000 of each campaign:
+
+| Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| `precision_nominal` (success: on target) | 1-1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % | 99.70 % |
+| `precision_relay_faults` (success: on target or degraded) | 1-1000 | 139 | 861 | 0 | 0 | 0 | 100.00 % | 99.70 % |
+
+Nominal changed no flight's class. Of the relay flights, the 104 crashes became safe
+landings (101 degraded, 3 on target) and no flight was lost, so the relay baseline was
+rewritten from this run and the relay threshold raised to 0.98. Per fault kind the safe-landing
+bound is 98.72 % (altimeter offset, 233), 98.85 % (GNSS outage, 260), 98.81 % (receiver
+jump, 250) and 98.76 % (receiver ramp, 241); per phase at onset 93.56 % (HOVER, 45),
+99.48 % (DIVERT, 576) and 99.18 % (TERMINAL_DESCENT, 363). The least propellant left at
+touchdown was 242.8 kg (relay) and 251.3 kg (nominal); the worst relay touchdown, over every
+contact, 0.58 m/s down, 0.39 m/s lateral and 1.9° of tilt.
 
 ## Tools
 

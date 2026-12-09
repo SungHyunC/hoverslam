@@ -81,7 +81,8 @@ handoff is counted without that wait, every other cycle in full.
 | Overruns | 0 | 0 |
 
 On CI's shared runner (4 flights at a time) the median of the 18 runs' slowest cycles is
-CI_MAIN_MAX on main and CI_PR_MAX with the thread. The budget is 10 ms. On an idle host
+6.94 ms on main (run 48205507217) and 3.52 ms with the thread (run 48206744057); 2 of the
+18 runs had one cycle over the budget in each (afap: reported, not scored). The budget is 10 ms. On an idle host
 before the thread the filter step took 27.8 to 30.7 µs on average, p99 55 to 78 µs, at most
 210 µs; with a GNSS update 52.4 to 58.3 µs on average.
 

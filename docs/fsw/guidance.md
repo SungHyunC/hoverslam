@@ -333,27 +333,33 @@ and 10. The time from post to completion, measured (release builds):
 | Development host: 18 `sil-precision` runs one at a time, afap, load average ≈ 3 | 32–46 ms | 16–25 ms | 187 |
 | Development host: the same 18, 4 at a time, afap, load average ≈ 15 | 44–165 ms | 20–33 ms | 187 |
 | Development host: 4 real-time flights, load average ≈ 21 from other work, niceness 1 | 135–148 ms | 47–55 ms | 184 |
-| CI's runner: the 18 `sil-precision` runs, 4 at a time, afap | 23–72 ms | 12–35 ms | 187 |
+| CI's runner: the 18 `sil-precision` runs, 4 at a time, afap (run 48201149137) | 23–72 ms | 12–35 ms | 187 |
+| CI's runner: the same, another run (48206744057) | 41–127 ms | 22–62 ms | 187 |
 
 **Which margin K relies on.** The 400 µs per unit (`kPlannerUnitBoundUs`) bounds a unit's
 compute time: the per-kind medians are 193 and 179 µs here, and the unit-timing test fails if
 either kind's median passes 400 µs, also on CI's runner, where it passes. It does not bound
 the time from post to completion, which adds the thread's wake-up and preemption by the loop
-and by everything else on the host: on CI's runner the slowest first plan took 72.45 ms for
-184 units, 0.39 ms per unit, already at the 400 µs. So the first plan's K = 25 has no margin
-in the work bound itself (615 × 400 µs = 246 ms of 250 ms); what it relies on is that real
-first plans use about 180 of the 615 bounded units (30 %). At the runner's 0.39 ms per unit
-those take about 72 ms, 3.4 times under 250 ms; a plan that used its whole 615-unit bound at
-that rate would take 240 ms, at the limit. The re-plan's K = 10 adds a margin over the work
-bound (164 units need 7): with K = 7 a re-plan left 15 ms over the slowest one measured, and
-in real time on the loaded host one re-plan of 4 flights overran (a dropped re-plan, the
-active plan kept); K = 10 leaves 45 ms here and 2.8 times the runner's slowest. The longer
+and by everything else on the host. On CI's runner, where 4 flights, each a loop and a planner
+thread, share the runner's processors, the slowest first plan took 72.45 ms for 184 units in
+one run (0.39 ms per unit) and 126.54 ms for 184 units in another (0.69 ms per unit), at and
+above the 400 µs. So the K check is sound only as a check of compute: the first plan's K = 25
+has no margin in the work bound itself (615 × 400 µs = 246 ms of 250 ms). What K = 25
+relies on is the unit count: real first plans use about 180 of the 615 bounded units (30 %).
+At 0.69 ms per unit those take 127 ms, 2.0 times under 250 ms; a plan that used its whole
+bound at that rate would take 424 ms and overrun in real time. The re-plan's K = 10 adds a
+margin over the work bound (164 units need 7): with K = 7 a re-plan left 15 ms over the
+slowest one measured here, and in real time on the loaded host one re-plan of 4 flights
+overran (a dropped re-plan, the active plan kept); K = 10 leaves 45 ms here, and 1.6 to 2.8
+times the runner's slowest (62 and 35 ms). As fast as possible none of this matters (the loop
+waits); in real time on a host as shared as CI's runner an overrun is possible, and is the
+fault rule 6 defines. A flight processor needs its own unit time and K. The longer
 lookahead costs little: the state is predicted 0.10 s ahead along the active plan instead of
 0.07 s. Before any real-time triplex campaign K has to be measured again with three planner
 threads solving the same plan at once on one host, as the replicas would.
 
 The thread's stack high-water mark is 10,376 of 262,144 bytes in the development host's runs
-and 10,560 bytes on CI's runner.
+and 10,560 to 10,592 bytes on CI's runner.
 
 **Why niceness 1.** The thread runs below the loop, but under the ordinary time-sharing
 scheduler (SCHED_OTHER) niceness +1 only lowers its share: it keeps about 80 % of the loop's
@@ -378,7 +384,10 @@ the first-plan cycle in DIVERT in all 18) to 0.19–1.95 ms (median 0.27 ms; in 
 of 18, the thread's solves sharing the processor with the loop, and in ASCENT, TERMINAL_DESCENT,
 LANDED or HOVER in the others), the mean from 81–102 µs to 60–75 µs and p99 from
 0.74–0.96 ms to 101–168 µs (docs/fsw/README.md). On CI's runner the median slowest cycle
-went from CI_MAIN_MAX to CI_PR_MAX.
+went from 6.94 ms (main, run 48205507217) to 3.52 ms (run 48206744057); there the thread's
+solves and the loops of 4 flights share the runner, and 2 of the 18 runs had one cycle over
+the 10 ms budget in DIVERT (11.4 and 12.2 ms; afap, reported, not scored), as 2 of main's
+had.
 
 On this host the budget is met with a large margin, so the E-guidance fallback the design
 allowed for was not needed and was not built.

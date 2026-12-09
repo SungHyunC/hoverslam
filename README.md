@@ -308,7 +308,7 @@ DIVERT in 7 of the 18 flights, where the thread's solves share the processor wit
 and in ASCENT, TERMINAL_DESCENT, LANDED or HOVER in the others. Flown the same way with the
 planner inside the loop (main before #29), the worst cycle was the first-plan cycle after
 LAND_AT in all 18, 2.22 to 3.88 ms (median 2.71 ms). On CI's shared runner the median worst
-cycle is CI_PR_MAX, against CI_MAIN_MAX before. The cycle is timed from SensorFrame
+cycle is 3.52 ms, against 6.94 ms before (18 runs each). The cycle is timed from SensorFrame
 receipt to ActuatorCommand sent; a cycle that waited for its plan as fast as possible is
 counted without that wait. The percentiles are upper edges of 1 µs histogram bins.
 fsw allocates nothing after initialisation: the allocation tests count

@@ -103,6 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--sim", required=True)
     p.add_argument("--scenario", default="sim/scenarios/precision_landing.toml")
     p.add_argument("--sequence", default="config/sequences/precision_landing.toml")
+    p.add_argument("--managed-sequence", default="config/sequences/precision_landing_managed.toml")
     p.add_argument("--seeds", default="1-10")
     p.add_argument("--port-base", type=int, default=47000)
     p.add_argument("--out", default="out/voter-overhead")
@@ -111,7 +112,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tools = st.Tools(args.fsw, args.voter, args.sim, args.scenario, args.sequence, None)
-    managed = dataclasses.replace(tools, fsw_args=("--nav", str(sil_fdir.management_nav(out))))
+    # With management on fsw refuses LAUNCH until the GNSS calibration completes (FDIR-9): the
+    # managed sequence waits for it, as sil-fdir's flights do.
+    managed = dataclasses.replace(tools, sequence=args.managed_sequence,
+                                  fsw_args=("--nav", str(sil_fdir.management_nav(out))))
     procs = hs_sil.ProcessGroups()
     rows, ok = [], True
     for seed in seeds:

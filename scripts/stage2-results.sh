@@ -55,9 +55,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# The highest port: the ci step's fault flights (sil_faults.py) run at port_base + 8000 + 400 per
-# run, 30 runs, each pair using 380 ports; the wind sweep at port_base + 10000 + 200 per job.
-top=$(( 19980 > 10180 + 200 * jobs ? 19980 : 10180 + 200 * jobs ))
+# The highest port: the ci step's fault flights (sil_faults.py, 4 jobs) use port_base + 8000 to
+# + 9599, 400 per job; the wind sweep port_base + 10000 + 200 per job.
+top=$(( 10180 + 200 * jobs ))
 if ! [[ "$port_base" =~ ^[0-9]+$ && "$jobs" =~ ^[0-9]+$ ]] || [ "$jobs" -lt 1 ] || [ "$port_base" -lt 1024 ] \
    || [ $((port_base + top)) -gt 65355 ]; then
   echo "stage2-results: --port-base must be 1024-$((65355 - top)) and --jobs >= 1 (got $port_base, $jobs)" >&2

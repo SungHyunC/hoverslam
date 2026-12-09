@@ -373,7 +373,7 @@ TEST(ReplicaLink, StatusCarriesTheDigestAndNonFiniteHalts) {
   EXPECT_EQ(status.state_digest, state_digest(r.rig.fc, r.link.state()));
 
   msgs::ActuatorCommand bad = cmd;
-  bad.throttle = std::numeric_limits<float>::quiet_NaN();
+  bad.throttle = std::numeric_limits<decltype(bad.throttle)>::quiet_NaN();
   EXPECT_FALSE(r.link.end_cycle(bad, r.rig.fc, plant.meta(), 10, 0, 0, 0, seq));
 }
 

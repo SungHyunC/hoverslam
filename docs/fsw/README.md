@@ -66,16 +66,24 @@ average and 54.5 µs at most; the other steps take 24.4 µs and 29.0 µs (on the
 filter 25.8 and 26.8 µs, and 12.3 and 13.8 µs).
 
 **Cycle budget with the planner** (the 18 runs of the `sil-precision` CI job, one at a time,
-afap, on the development host at a load average of about 3: LAND_AT to TP-1 at 14 s;
-guidance.md, Planner thread and handoff): cycle mean 40 to 53 µs, p99 94 to 158 µs, p99.9
-140 to 326 µs and max 183 to 592 µs (median 277 µs) against the 10 ms budget, 0 overruns.
-The planner runs in its own thread, so no cycle carries planner work and the slowest cycle
-is in ASCENT, LANDED, TERMINAL_DESCENT, HOVER or ARMED, never DIVERT. Flown the same way
-before the thread (planner units inside the DIVERT cycles): mean 87 to 111 µs, p99 744 to
-1080 µs, p99.9 2.13 to 3.11 ms and max 2.25 to 4.18 ms (median 3.07 ms), the slowest cycle
-the first-plan cycle right after LAND_AT (DIVERT, 12 planner units) in all 18. On an idle
-host before the thread the filter step there took 27.8 to 30.7 µs on average, p99 55 to
-78 µs, at most 210 µs; with a GNSS update 52.4 to 58.3 µs on average.
+afap, on the development host at a load average (1 min) of 3.4 to 3.8 from other work, not
+idle: LAND_AT to TP-1 at 14 s; guidance.md, Planner thread and handoff). The planner runs in
+its own thread, so no cycle carries planner work; a cycle that waited for its plan at the
+handoff is counted without that wait, every other cycle in full.
+
+| | Before the thread (main) | Planner thread |
+|---|---|---|
+| Cycle mean | 81 to 102 µs | 60 to 75 µs |
+| p99 | 744 to 957 µs | 101 to 168 µs |
+| p99.9 | 2.08 to 3.01 ms | 137 to 347 µs |
+| Max (median of the 18) | 2.22 to 3.88 ms (2.71 ms) | 0.19 to 1.95 ms (0.27 ms) |
+| Slowest cycle in | DIVERT, the first-plan cycle (12 planner units), 18 of 18 | DIVERT 7, ASCENT 5, TERMINAL_DESCENT 3, LANDED 2, HOVER 1 |
+| Overruns | 0 | 0 |
+
+On CI's shared runner (4 flights at a time) the median of the 18 runs' slowest cycles is
+CI_MAIN_MAX on main and CI_PR_MAX with the thread. The budget is 10 ms. On an idle host
+before the thread the filter step took 27.8 to 30.7 µs on average, p99 55 to 78 µs, at most
+210 µs; with a GNSS update 52.4 to 58.3 µs on average.
 
 **Navigation filter against the reference** (docs/nav.md section 8.3):
 

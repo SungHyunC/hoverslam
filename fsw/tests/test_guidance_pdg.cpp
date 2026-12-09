@@ -244,7 +244,12 @@ TEST(GuidancePdg, WorkPerStepIsBoundedAndResultsAreDeterministic) {
     EXPECT_LE(a->last_step_units(), 4);
   }
   EXPECT_DOUBLE_EQ(a->plan().t0_s, 5.0);
-  EXPECT_EQ(a->plan().id, pa.id + 1);
+  // The abandoned request leaves no trace: the same request alone gives the same plan.
+  b->request(suite().cases.at(1).input, 5.0);
+  while (!b->step(4)) {
+  }
+  EXPECT_EQ(a->plan().units, b->plan().units);
+  EXPECT_EQ(std::memcmp(&a->plan().trajectory, &b->plan().trajectory, sizeof(PdgTrajectory)), 0);
 }
 
 namespace {

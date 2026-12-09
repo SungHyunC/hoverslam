@@ -278,14 +278,27 @@ replicas are voted by exact match can rely on them.
    threaded plan is the inline plan bit for bit
    (`PlanWorker.TheThreadGivesTheInlinePlansBitForBit`,
    `PlanWorker.ADivertFliesTheSameThreadedAndInline`), also when a request was abandoned
-   mid-solve before it (`PlanWorker.OnlyTheLastRequestIsTaken`). The planner's internal
-   `PdgPlan::id` counts completed solves and may differ after an abandoned request; nothing
-   fsw outputs uses it (the telemetry's plan id is LAND_AT's own count of adopted plans).
+   mid-solve before it (`PlanWorker.OnlyTheLastRequestIsTaken`). A plan carries no count of
+   completed solves (`PdgPlan` has no id): such a count would depend on whether an abandoned
+   request was cancelled before or after the thread finished it, in either pacing, and a
+   replica's digest of its active plan would then differ for no fault. The adopted plan is
+   the same either way (`PlanWorker.AnAdoptedPlanDoesNotDependOnWhenTheRequestBeforeWasCancelled`);
+   the plan id fsw reports is LAND_AT's own count of adopted plans, which changes only at a
+   handoff.
 5. **As fast as possible: wait.** With `SimHello` pacing `AS_FAST_AS_POSSIBLE` the take
    blocks until the result is there. The flight is then the same on every host and every
-   run, whatever the solve time. The wait is not part of the cycle's execution time (no
-   LOOP_OVERRUN), and the sim keeps retransmitting the frame for up to about 2 s meanwhile
-   (icd.md §6.3).
+   run, whatever the solve time. The wait is reported for the cycle that took the plan and
+   no other (`DivertStatus::wait_ns`, `PlanWorker.TheWaitIsReportedOnlyInTheCycleThatTakes`),
+   and the executive subtracts it from that cycle's execution time only (no LOOP_OVERRUN from
+   the wait; the cycle's own work still counts). fsw does not bound the wait; the sim keeps
+   retransmitting the frame for up to about 2 s (icd.md §6.3) and then gives up, and a
+   voter's as-fast-as-possible omission timeout (planned at about 5 s for the triplex flight
+   computer) would end it too. So a build's solve times must stay well under the smaller of
+   the two: the sanitizer builds are the slowest (a first plan takes about 0.6 s under TSan
+   here, 0.3 of the sim's 2 s; a re-plan 0.24 s). Pacing is set once, from `SimHello` (`set_wait_for_plans`). A replica that
+   replays frames to catch up with its peers must take the as-fast-as-possible wait whatever
+   the pacing, or its late plan would be an overrun its peers did not have; a replica mode
+   will have to set it per frame.
 6. **Real time: never wait.** With `REALTIME` pacing a result not there at N + K is a
    **planner overrun**: the request is abandoned (the thread stops within one unit of work),
    PLANNER_OVERRUN (fault 10, WARNING, value 1 for the first plan and 2 for a re-plan) is
@@ -293,49 +306,79 @@ replicas are voted by exact match can rely on them.
    DIVERT with DIVERT_ABANDONED reason 5 and the vehicle descends where it is (DESCENT); a
    re-plan's keeps the active plan, and the next re-plan is posted on its usual schedule
    (`LandAt.AFirstPlanNotReadyAtItsHandoffAbandonsTheDivert`,
-   `LandAt.AReplanNotReadyAtItsHandoffKeepsTheActivePlan`, `PlanWorker.OverrunsInRealTime`).
-   This is the one place where the host's speed can change an output, and it is a fault:
-   replicas that disagree there disagree because one of them overran.
+   `LandAt.AReplanNotReadyAtItsHandoffKeepsTheActivePlan`, `PlanWorker.OverrunsInRealTime`;
+   with the thread stopped mid-solve, so the cancel lands while it is busy, under TSan in CI:
+   `PlanWorker.AThreadedPlanOverrunsMidSolveInBothPhases`). An overrun is never a failed
+   solve: a first plan's is reason 5, not reason 2. This rule and the `PLANNER_OVERRUN` and
+   `DIVERT_ABANDONED` rows of docs/icd.md section 7.1 are the one definition of the fault
+   (name, value, response); other documents cite them.
+
+   This is the one place where the host's speed can change an output. Replicas voted by
+   exact match can disagree here only because one of them overran, and then they take
+   different branches. Without more design, the voter isolates the replica that overran; if
+   two of three overrun, the one on time is the minority and is isolated, so every real-time
+   overrun costs a channel. The design under way for the triplex computer avoids that by
+   making "late at N + K" one decision, stamped by the voter, so every replica takes the same
+   branch whatever its own planner did.
 7. **No wall clock in a decision.** The worker reads the clock only for statistics (solve and
    wait times).
 
-**Choosing K.** K must cover the worst plan on the flight processor, so it follows from the
-work bound and the configured unit time, not from the typical solve: K ≥ ⌈units × 400 µs /
-10 ms⌉, checked at startup (`check_fsw_against_vehicle`, `FswConfig.DivertCrossChecks`). The
-first plan's bound is 615 units (246 ms): K = 25. A re-plan's is 4 solves × 41 units = 164
-(65.6 ms): at least 7; the shipped K is 10, for the margin a shared host needs (below). The
-time from post to completion measured on the development host (x86-64, the release build):
+**Choosing K.** The startup check (`check_fsw_against_vehicle`, `FswConfig.DivertCrossChecks`)
+requires K ≥ ⌈units × 400 µs / 10 ms⌉ for the worst-case work: 615 units (246 ms) for a first
+plan, K ≥ 25; 4 solves × 41 units = 164 (65.6 ms) for a re-plan, K ≥ 7. The shipped K are 25
+and 10. The time from post to completion, measured (release builds):
 
 | Where | First plan | Re-plan | Units (most) |
 |---|---|---|---|
-| 18 `sil-precision` runs one at a time, afap, load average ≈ 3 | 32–46 ms | 16–25 ms | 187 |
-| The same 18, 4 at a time, afap, load average ≈ 15 | 44–165 ms | 20–33 ms | 187 |
-| 4 real-time flights, load average ≈ 21 from other work, niceness 1 | 135–148 ms | 47–55 ms | 184 |
+| Development host: 18 `sil-precision` runs one at a time, afap, load average ≈ 3 | 32–46 ms | 16–25 ms | 187 |
+| Development host: the same 18, 4 at a time, afap, load average ≈ 15 | 44–165 ms | 20–33 ms | 187 |
+| Development host: 4 real-time flights, load average ≈ 21 from other work, niceness 1 | 135–148 ms | 47–55 ms | 184 |
+| CI's runner: the 18 `sil-precision` runs, 4 at a time, afap | 23–72 ms | 12–35 ms | 187 |
 
-The worst first plan measured (165 ms) is 0.67 of K = 25. With K = 7 a re-plan left 15 ms
-over the slowest measured one, and in real time on the loaded host one re-plan of 4 flights
-overran (a dropped re-plan, the active plan kept); K = 10 leaves 45 ms. The longer lookahead
-costs little: the state is predicted 0.10 s ahead along the active plan instead of 0.07 s.
-The thread's stack high-water mark is 10,328 of 262,144 bytes in every run.
+**Which margin K relies on.** The 400 µs per unit (`kPlannerUnitBoundUs`) bounds a unit's
+compute time: the per-kind medians are 193 and 179 µs here, and the unit-timing test fails if
+either kind's median passes 400 µs, also on CI's runner, where it passes. It does not bound
+the time from post to completion, which adds the thread's wake-up and preemption by the loop
+and by everything else on the host: on CI's runner the slowest first plan took 72.45 ms for
+184 units, 0.39 ms per unit, already at the 400 µs. So the first plan's K = 25 has no margin
+in the work bound itself (615 × 400 µs = 246 ms of 250 ms); what it relies on is that real
+first plans use about 180 of the 615 bounded units (30 %). At the runner's 0.39 ms per unit
+those take about 72 ms, 3.4 times under 250 ms; a plan that used its whole 615-unit bound at
+that rate would take 240 ms, at the limit. The re-plan's K = 10 adds a margin over the work
+bound (164 units need 7): with K = 7 a re-plan left 15 ms over the slowest one measured, and
+in real time on the loaded host one re-plan of 4 flights overran (a dropped re-plan, the
+active plan kept); K = 10 leaves 45 ms here and 2.8 times the runner's slowest. The longer
+lookahead costs little: the state is predicted 0.10 s ahead along the active plan instead of
+0.07 s. Before any real-time triplex campaign K has to be measured again with three planner
+threads solving the same plan at once on one host, as the replicas would.
 
-**Why niceness 1.** The thread runs below the loop so that a solve never delays a cycle,
-but on a shared host it competes with every other process too. At niceness +10, with other
+The thread's stack high-water mark is 10,376 of 262,144 bytes in the development host's runs
+and 10,560 bytes on CI's runner.
+
+**Why niceness 1.** The thread runs below the loop, but under the ordinary time-sharing
+scheduler (SCHED_OTHER) niceness +1 only lowers its share: it keeps about 80 % of the loop's
+weight, so on a shared core a solve can still delay a cycle. The cycle timing below measures
+that. On a shared host the thread competes with every other process too. At niceness +10, with other
 work holding the load average near 15, all 4 real-time flights abandoned the first plan
 (PLANNER_OVERRUN, DIVERT_ABANDONED reason 5): the thread did not finish 0.25 s of work in
 0.25 s while the processes at niceness 0 ran. At +1 the same 4 flights at a load average of
 about 21 had no overrun (first plan at most 148 ms, re-plan 55 ms); at 0, no overrun either
 (44 and 22 ms). A flight computer with a real-time scheduler gives the thread a fixed
-priority below the loop instead; the niceness is the host's approximation.
+priority below the loop instead; the niceness is the host's approximation. The exit summary
+reports the niceness the thread applied; a failed `setpriority` is reported there and at
+startup, and leaves the thread at the loop's priority (the handoff does not depend on it).
 
 Before the thread the planner ran inside the loop at 12 units per cycle for the first plan
 and 4 for re-plans, with latencies of 53 cycles (0.53 s) and 42 cycles (0.42 s). The thread
 gives the first plan the whole processor between cycles instead of 12 units per cycle, so
 its latency drops to 0.25 s and the re-plans start from a state 0.10 s ahead instead of
 0.42 s; the cycle no longer carries planner work. On the 18 `sil-precision` runs flown one
-at a time (load average ≈ 3) the slowest cycle went from 2.25–4.18 ms (median 3.07 ms, the
-first-plan cycle in DIVERT in all 18) to 0.18–0.59 ms (median 0.28 ms, in ASCENT, LANDED,
-TERMINAL_DESCENT, HOVER or ARMED; none in DIVERT), the mean from 87–111 µs to 40–53 µs and
-p99 from 0.74–1.08 ms to 94–158 µs (docs/fsw/README.md).
+at a time (load average 3.4–3.8) the slowest cycle went from 2.22–3.88 ms (median 2.71 ms,
+the first-plan cycle in DIVERT in all 18) to 0.19–1.95 ms (median 0.27 ms; in DIVERT in 7
+of 18, the thread's solves sharing the processor with the loop, and in ASCENT, TERMINAL_DESCENT,
+LANDED or HOVER in the others), the mean from 81–102 µs to 60–75 µs and p99 from
+0.74–0.96 ms to 101–168 µs (docs/fsw/README.md). On CI's runner the median slowest cycle
+went from CI_MAIN_MAX to CI_PR_MAX.
 
 On this host the budget is met with a large margin, so the E-guidance fallback the design
 allowed for was not needed and was not built.

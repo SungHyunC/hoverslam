@@ -159,7 +159,8 @@ on board ([docs/fsw/guidance.md](docs/fsw/guidance.md)) and judges the touchdown
 **Every number and figure in this section comes from one command**,
 `scripts/stage2-results.sh --write-bounds --publish --jobs 4` ([docs/sil.md](docs/sil.md),
 "Stage-2 results"), with two exceptions labelled where they stand: the sensor-bias
-comparison, from #16, and the Windows CPU load in Real time, an observation. It ran on
+comparison, from #16, the Windows CPU load in Real time, an observation, and the cycle
+timing in Real time, re-measured with the planner thread (#29). It ran on
 commit 3c1bb7a (main at 13bbe59 with this PR's tools; the PR's later commits change only the
 bounds file it wrote and the docs) on the development host (AMD Ryzen 7 7800X3D, 8 cores and
 16 threads, WSL 2 on Windows 11, Ubuntu 24.04, g++ 13.3, rustc 1.100), and its timing step
@@ -289,9 +290,30 @@ the second (docs/nav.md section 10.3).
 
 ### Real time
 
-The 18 CI precision runs, flown again one at a time (`--jobs 1`) on an idle WSL host, at a WSL load average of 0.36 before and 0.69 after (1 min; 16 hardware threads; the command records it). Windows itself ran other applications at about 25 to 40 % CPU during such runs (an observation sampled by hand on earlier runs of this step, not recorded by the command). fsw's cycle p99 is 0.78 to 0.83 ms, its mean 88 to 94 µs. The worst cycle of a flight, the first divert-plan cycle after LAND_AT (docs/fsw/README.md), is 2.3 to 3.4 ms against the 10 ms budget, and no cycle overruns. The cycle is timed from SensorFrame receipt to ActuatorCommand sent; the percentiles are upper edges of 1 µs histogram bins. fsw allocates nothing after initialisation: the allocation tests count
-every `operator new` through whole flights, 0 allocations in 10,000 cycles (hover flight), 0 allocations in 5,000 cycles (LAND_AT), 0 allocations in 10,000 cycles (off-nominal), 0 allocations in 1,256 cycles (guidance). The deepest stack, measured by painting the thread stack, is 33,336 bytes on the LAND_AT flight and 33,352 bytes on the fault flight, against a 64 KiB budget. The divert plan is solved
-inside the 100 Hz cycle, spread over cycles in fixed units of work.
+The divert planner runs in its own thread, below the 100 Hz loop, created with its stack at
+initialisation ([docs/fsw/guidance.md](docs/fsw/guidance.md), "Planner thread and
+handoff"). The loop posts a plan request at cycle N and takes the plan at the fixed cycle
+N + K: K = 25 (0.25 s) for the first plan after LAND_AT, 10 (0.10 s) for a re-plan. As fast
+as possible, the loop waits at N + K, so a flight is bit-identical on every host whatever the
+solve time; the 62 CI SIL flights match the development host's byte for byte. In real time
+it never waits: a plan not ready at N + K is a planner overrun, `PLANNER_OVERRUN` (fault 10,
+a warning). A late first plan ends the divert and the vehicle lands vertically where it is
+(`DIVERT_ABANDONED` reason 5); a late re-plan is dropped and the active plan flown on.
+
+The 18 CI precision runs, flown one at a time (`--jobs 1`) on the development host at a WSL
+load average of 3.4 to 3.8 (1 min; 16 hardware threads; other work was running, so not
+idle): fsw's worst cycle is 0.19 to 1.95 ms (median 0.27 ms) against the 10 ms budget, its
+p99 0.10 to 0.17 ms and its mean 60 to 75 µs, and no cycle overruns. The worst cycle is in
+DIVERT in 7 of the 18 flights, where the thread's solves share the processor with the loop,
+and in ASCENT, TERMINAL_DESCENT, LANDED or HOVER in the others. Flown the same way with the
+planner inside the loop (main before #29), the worst cycle was the first-plan cycle after
+LAND_AT in all 18, 2.22 to 3.88 ms (median 2.71 ms). On CI's shared runner the median worst
+cycle is CI_PR_MAX, against CI_MAIN_MAX before. The cycle is timed from SensorFrame
+receipt to ActuatorCommand sent; a cycle that waited for its plan as fast as possible is
+counted without that wait. The percentiles are upper edges of 1 µs histogram bins.
+fsw allocates nothing after initialisation: the allocation tests count
+every `operator new` through whole flights, 0 allocations in 10,000 cycles (hover flight), 0 allocations in 5,000 cycles (LAND_AT), 0 allocations in 10,000 cycles (off-nominal), 0 allocations in 1,256 cycles (guidance). The deepest stack, measured by painting the thread stack, is 33,336 bytes on the LAND_AT flight and 33,352 bytes on the fault flight, against a 64 KiB budget. The planner thread's own stack peaks at 10,376 of its
+256 KiB, and it allocates nothing after initialisation either.
 
 ### Sensor faults
 
@@ -358,9 +380,13 @@ What stage 2 does not do yet, all on the stage-3 list:
   (#24).
 * **No redundancy.** One GNSS receiver and one IMU. A lost or wrong sensor is handled by
   falling back to the stage-1 estimator or to an abort, not by voting.
-* **The planner runs inside the 100 Hz loop.** Its first solve is the longest cycle of
-  the flight (Real time, above). It fits the budget with a wide margin on this host, but it
-  is not isolated from the control loop.
+* **The planner thread is not isolated from the loop.** It runs below the loop at
+  niceness +1 under Linux's time-sharing scheduler, which only lowers its share of the
+  processor: a solve still delays some DIVERT cycles (Real time, above). The handoff cycles
+  K were measured on this host and on CI's runner, not on a flight processor, and never with
+  three planner threads at once as a triplex computer would run them. In real time an
+  overrun is a fault with a defined response, but a replica that overruns would take a
+  different branch from its peers.
 
 ## Live demo and tests
 

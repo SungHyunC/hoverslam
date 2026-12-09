@@ -74,6 +74,9 @@ struct DivertStatus {
   double time_to_go_s = 0.0;     ///< Until the end of the active plan (0 without one).
   std::uint8_t reasons = 0;      ///< PdgReason bits of the last failed plan or re-plan.
   int units = 0;                 ///< Planner work units done in this update (inline only).
+  /// Wall time this update blocked at its handoff for the plan (as-fast-as-possible pacing),
+  /// ns; 0 in every cycle that took no plan.
+  std::int64_t wait_ns = 0;
   bool plan_started = false;     ///< Event: a plan became active this cycle.
   bool replan_rejected = false;  ///< Event: a re-plan was infeasible; the old plan is kept.
   bool failed = false;           ///< Event: the first plan was infeasible or overran.
@@ -133,8 +136,6 @@ class DivertGuidance {
   [[nodiscard]] const PdgPlan* last_completed() const noexcept {
     return has_completed_ ? &last_ : nullptr;
   }
-  /// Wall time the last update() blocked for its plan (as-fast-as-possible pacing), ns.
-  [[nodiscard]] std::int64_t last_wait_ns() const noexcept { return worker_.last_wait_ns(); }
 
  private:
   void schedule_replan(double now_s, const Vec3& position_m, const Vec3& velocity_mps,

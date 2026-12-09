@@ -185,7 +185,7 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
   if (!terminal) {
     const DivertStatus st = divert_.update(now_s, position_m, velocity_mps, mass_kg);
     cmd.units = st.units;
-    cmd.plan_wait_ns = divert_.last_wait_ns();
+    cmd.plan_wait_ns = st.wait_ns;  // this cycle's handoff only
     if (st.planner_overrun) {
       cmd.planner_overrun = st.failed ? 1 : 2;  // the first plan, or a re-plan
     }

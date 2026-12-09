@@ -71,6 +71,9 @@ bool PlanWorker::start_thread(std::size_t stack_bytes, int nice_increment) noexc
   }
   pthread_setname_np(thread_, "hs-planner");
   started_ = true;
+  // Wait until the thread has set its priority, so the caller can report it at init.
+  std::unique_lock<std::mutex> lock(mutex_);
+  cv_.wait(lock, [this] { return ready_; });
   return true;
 }
 
@@ -93,14 +96,25 @@ void* PlanWorker::thread_main(void* self) noexcept {
   auto* const worker = static_cast<PlanWorker*>(self);
   // A lower priority than the loop: raise this thread's niceness (Linux sets it per thread).
   // Failure leaves it at the loop's priority; the handoff does not depend on it.
+  int applied = 0;
+  int error = 0;
   if (worker->nice_ > 0) {
     errno = 0;
     const int current = getpriority(PRIO_PROCESS, static_cast<id_t>(gettid()));
-    if (errno == 0) {
-      static_cast<void>(
-          setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), current + worker->nice_));
+    if (errno == 0 &&
+        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), current + worker->nice_) == 0) {
+      applied = worker->nice_;
+    } else {
+      error = errno;  // from getpriority or setpriority
     }
   }
+  {
+    const std::scoped_lock lock(worker->mutex_);
+    worker->nice_applied_ = applied;
+    worker->nice_errno_ = error;
+    worker->ready_ = true;
+  }
+  worker->cv_.notify_all();
   worker->run();
   return nullptr;
 }
@@ -116,7 +130,7 @@ void PlanWorker::run() noexcept {
     const std::uint64_t generation = generation_;
     state_ = State::kBusy;
     lock.unlock();
-    const bool done = solve(request, generation);
+    const bool done = solve(request, generation, true);
     const std::int64_t t = now_ns();
     lock.lock();
     if (!done || generation_ != generation) {
@@ -134,16 +148,19 @@ void PlanWorker::run() noexcept {
   }
 }
 
-bool PlanWorker::solve(const PlanRequest& r, std::uint64_t generation) noexcept {
+bool PlanWorker::solve(const PlanRequest& r, std::uint64_t generation, bool pausable) noexcept {
   if (r.window) {
     planner_.request_window(r.input, r.t0_s, r.tf_lo_s, r.tf_hi_s, r.evaluations, r.anchor_tf_s);
   } else {
     planner_.request(r.input, r.t0_s);
   }
   // One unit at a time, so an abandoned request stops within one unit of work.
-  for (;;) {
+  for (int units = 1;; ++units) {
     if (planner_.step(1)) {
       return true;
+    }
+    if (pausable && units == pause_after_units_.load(std::memory_order_relaxed)) {
+      pause_here();
     }
     if (live_generation_.load(std::memory_order_acquire) != generation) {
       planner_.cancel();
@@ -178,7 +195,7 @@ bool PlanWorker::take(bool wait, PdgPlan& out) noexcept {
     const PlanRequest request = request_;
     const std::uint64_t generation = generation_;
     lock.unlock();
-    static_cast<void>(solve(request, generation));
+    static_cast<void>(solve(request, generation, false));
     lock.lock();
     result_ = planner_.plan();
     ++stats_.solved;
@@ -216,6 +233,41 @@ void PlanWorker::hold_for_test(bool held) noexcept {
     held_ = held;
   }
   cv_.notify_all();
+}
+
+void PlanWorker::pause_here() noexcept {
+  std::unique_lock<std::mutex> lock(mutex_);
+  paused_ = true;
+  cv_.notify_all();
+  cv_.wait(lock, [this] { return stop_ || !paused_; });
+}
+
+void PlanWorker::pause_after_units_for_test(int units) noexcept {
+  pause_after_units_.store(units, std::memory_order_relaxed);
+}
+
+void PlanWorker::wait_paused_for_test() noexcept {
+  std::unique_lock<std::mutex> lock(mutex_);
+  cv_.wait(lock, [this] { return paused_; });
+}
+
+void PlanWorker::release_pause_for_test() noexcept {
+  pause_after_units_.store(-1, std::memory_order_relaxed);
+  {
+    const std::scoped_lock lock(mutex_);
+    paused_ = false;
+  }
+  cv_.notify_all();
+}
+
+int PlanWorker::nice_applied() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  return nice_applied_;
+}
+
+int PlanWorker::nice_errno() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  return nice_errno_;
 }
 
 bool PlanWorker::outstanding() const noexcept {

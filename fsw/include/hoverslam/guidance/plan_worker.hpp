@@ -73,12 +73,17 @@ class PlanWorker {
 
   /// Starts the planner thread with its own `stack_bytes` stack (allocated and painted here,
   /// at init) and its niceness raised by `nice_increment` (a lower priority than the loop's).
-  /// Returns false, and the worker stays inline, if the thread cannot be created.
+  /// Returns once the thread has applied its niceness (nice_applied(), nice_errno()). Returns
+  /// false, and the worker stays inline, if the thread cannot be created.
   bool start_thread(std::size_t stack_bytes, int nice_increment) noexcept;
   /// Stops and joins the thread (the destructor does it too). A request in progress is
   /// abandoned.
   void stop_thread() noexcept;
   [[nodiscard]] bool threaded() const noexcept { return started_; }
+  /// The niceness increment the thread applied to itself (0 if none was asked for or
+  /// setpriority failed) and the errno of a failed getpriority/setpriority (0 if none).
+  [[nodiscard]] int nice_applied() const noexcept;
+  [[nodiscard]] int nice_errno() const noexcept;
 
   /// Hands a request to the planner; abandons any request still in progress.
   void post(const PlanRequest& request) noexcept;
@@ -92,14 +97,23 @@ class PlanWorker {
   [[nodiscard]] bool outstanding() const noexcept;
   /// Tests only: while held, the planner does not start a request, and take(wait = false)
   /// finds no result (inline too): a planner overrun on demand. Releasing lets it start.
+  /// On a threaded worker, take(wait = true) while held blocks until another thread
+  /// releases the hold (forever if none does).
   void hold_for_test(bool held) noexcept;
+  /// Tests only, threaded worker: the thread stops after `units` units of work of the next
+  /// request it solves (mid-solve, state busy) until release_pause_for_test(), which also
+  /// disarms the pause. wait_paused_for_test() blocks until the thread has stopped there.
+  void pause_after_units_for_test(int units) noexcept;
+  void wait_paused_for_test() noexcept;
+  void release_pause_for_test() noexcept;
 
   [[nodiscard]] const PdgLimits& limits() const noexcept { return limits_; }
   [[nodiscard]] const PdgSearchSettings& settings() const noexcept { return settings_; }
   /// Units a request can take at most: a search, or a window search with `evaluations`.
   [[nodiscard]] int max_units(const PlanRequest& r) const noexcept;
 
-  /// Blocking time of the last take() call, ns (0 if it did not block).
+  /// Blocking time of the last take() call, ns (0 if it did not block). It stays until the
+  /// next take(): a caller reports it for the cycle that took only.
   [[nodiscard]] std::int64_t last_wait_ns() const noexcept { return last_wait_ns_; }
   [[nodiscard]] PlanWorkerStats stats() const noexcept;
   [[nodiscard]] std::size_t stack_bytes() const noexcept { return stack_bytes_; }
@@ -113,7 +127,9 @@ class PlanWorker {
   static void* thread_main(void* self) noexcept;
   void run() noexcept;
   /// Solves `r` on planner_; false if abandoned (generation changed) before completing.
-  bool solve(const PlanRequest& r, std::uint64_t generation) noexcept;
+  /// `pausable`: the planner thread (the test pause applies); false inline.
+  bool solve(const PlanRequest& r, std::uint64_t generation, bool pausable) noexcept;
+  void pause_here() noexcept;
 
   PdgPlanner planner_;  ///< Only the solving thread touches it between post and completion.
   const PdgLimits limits_;             ///< Copies of the planner's (never written after
@@ -128,10 +144,16 @@ class PlanWorker {
   std::uint64_t generation_ = 0;
   bool stop_ = false;
   bool held_ = false;
+  bool paused_ = false;    ///< The thread is stopped at the test pause.
+  bool ready_ = false;     ///< The thread has applied its niceness.
+  int nice_applied_ = 0;
+  int nice_errno_ = 0;
   PlanWorkerStats stats_;
   std::int64_t posted_ns_ = 0;
   // Read by the solving thread between units, to abandon a request early.
   std::atomic<std::uint64_t> live_generation_{0};
+  // Tests only: units after which the thread pauses (negative: never).
+  std::atomic<int> pause_after_units_{-1};
 
   // Loop thread only.
   std::int64_t last_wait_ns_ = 0;

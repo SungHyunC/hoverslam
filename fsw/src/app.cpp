@@ -126,7 +126,12 @@ void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode cod
       << (static_cast<double>(ps.max_window_ns) / kNsPerMs) << " ms), units max "
       << ps.max_units << ", handoff waits " << ps.waits << " max "
       << (static_cast<double>(ps.max_wait_ns) / kNsPerMs) << " ms, stack "
-      << w.stack_high_water_bytes() << " of " << w.stack_bytes() << " bytes\n";
+      << w.stack_high_water_bytes() << " of " << w.stack_bytes() << " bytes, niceness +"
+      << w.nice_applied();
+  if (w.nice_errno() != 0) {
+    out << " (setpriority failed: errno " << w.nice_errno() << ')';
+  }
+  out << '\n';
 }
 
 }  // namespace
@@ -259,12 +264,16 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: cannot start the planner thread\n";
     return ExitCode::kError;
   }
+  if (const int e = fc->land_at().divert().worker().nice_errno(); e != 0) {
+    // The handoff does not depend on it, but the thread then competes with the loop at
+    // the loop's own priority.
+    err << "hs-fsw: planner thread niceness not applied (errno " << e << ")\n";
+  }
   const SteadyClock clock;
   const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
   out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;
 
   const ExitCode code = exec->run();  // The real-time part: no allocation from here on.
-  fc->stop_planner_thread();
 
   fc->stop_planner_thread();
   print_summary(*exec, *fc, code, out);

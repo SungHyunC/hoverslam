@@ -2,10 +2,12 @@
 // handoff"): the thread decides when a plan is done, never what it is.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -293,6 +295,192 @@ TEST(PlanWorker, OverrunsInRealTime) {
   EXPECT_EQ(d2->overruns(), 1);
   EXPECT_GE(replans_taken, 1);
   EXPECT_EQ(d2->phase(), DivertPhase::kArrived);
+}
+
+TEST(PlanWorker, AReplanStartsAtItsHandoffCycle) {
+  // Posted at cycle N, a re-plan is taken exactly at N + K and starts at MET(N) + K cycles.
+  auto divert = std::make_unique<DivertGuidance>(config());
+  const int k = divert->config().replan_handoff_cycles;
+  ASSERT_EQ(k, 10);
+  Vec3 pos{0.0, 0.0, 23.0};
+  Vec3 vel{};
+  double mass = start_mass();
+  divert->begin(pos, mass, Vec3{40.0, 10.0, 11.0}, Vec3{}, 0.0);
+  int posted_at = -1;
+  int checked = 0;
+  for (int i = 0; i < 3000 && divert->phase() != DivertPhase::kArrived; ++i) {
+    const double t = 0.01 * static_cast<double>(i);
+    const int replans = divert->replans();
+    const DivertStatus st = divert->update(t, pos, vel, mass);
+    if (posted_at >= 0) {
+      const bool due = i == posted_at + k;
+      EXPECT_EQ(st.plan_started || st.replan_rejected, due) << "cycle N + " << (i - posted_at);
+      if (due) {
+        ASSERT_TRUE(st.plan_started) << "the re-plan is feasible";
+        EXPECT_DOUBLE_EQ(divert->active_plan().t0_s, (0.01 * posted_at) + (0.01 * k));
+        EXPECT_DOUBLE_EQ(divert->active_plan().t0_s, t);
+        posted_at = -1;
+        ++checked;
+      }
+    }
+    if (divert->replans() > replans) {
+      posted_at = i;
+    }
+    pos = st.reference.position_m;
+    vel = st.reference.velocity_mps * 1.01;
+    mass = std::min(mass, st.reference.mass_kg);
+  }
+  EXPECT_GE(checked, 2);
+}
+
+TEST(PlanWorker, TheWaitIsReportedOnlyInTheCycleThatTakes) {
+  // As fast as possible, threaded: the handoff blocks for the plan, and that wait is
+  // reported in the cycle that took it and in no other (the executive subtracts it from
+  // that cycle's time).
+  auto divert = std::make_unique<DivertGuidance>(config());
+  ASSERT_TRUE(divert->start_planner_thread(kStackBytes, 10));
+  PlanWorker& w = divert->worker_for_test();
+  w.pause_after_units_for_test(1);  // the first plan is still being solved at its handoff
+  std::thread release([&w] {
+    w.wait_paused_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    w.release_pause_for_test();
+  });
+  Vec3 pos{0.0, 0.0, 23.0};
+  Vec3 vel{};
+  double mass = start_mass();
+  divert->begin(pos, mass, Vec3{40.0, 10.0, 11.0}, Vec3{}, 0.0);
+  const int k = divert->config().first_plan_handoff_cycles;
+  int waited = 0;
+  int handoffs = 0;
+  for (int i = 0; i < 3000 && divert->phase() != DivertPhase::kArrived; ++i) {
+    const double t = 0.01 * static_cast<double>(i);
+    const DivertStatus st = divert->update(t, pos, vel, mass);
+    const bool handoff = st.plan_started || st.replan_rejected;
+    handoffs += handoff ? 1 : 0;
+    if (i == k) {
+      EXPECT_TRUE(st.plan_started);
+      EXPECT_GE(st.wait_ns, 10'000'000) << "the first plan's handoff waited for the pause";
+    }
+    if (st.wait_ns > 0) {
+      ++waited;
+      EXPECT_TRUE(handoff) << "a wait reported in cycle " << i << ", which took no plan";
+    }
+    pos = st.reference.position_m;
+    vel = st.reference.velocity_mps * 1.01;
+    mass = std::min(mass, st.reference.mass_kg);
+  }
+  release.join();
+  divert->stop_planner_thread();
+  EXPECT_EQ(divert->phase(), DivertPhase::kArrived);
+  EXPECT_GE(handoffs, 3);
+  EXPECT_GE(waited, 1);
+  EXPECT_LE(waited, handoffs);
+}
+
+TEST(PlanWorker, AThreadedPlanOverrunsMidSolveInBothPhases) {
+  // Real time, threaded: the thread is stopped mid-solve (busy) at the handoff, take(false)
+  // fails and cancel() lands while the request is being solved. Run under TSan in CI.
+  {
+    auto divert = std::make_unique<DivertGuidance>(config());
+    ASSERT_TRUE(divert->start_planner_thread(kStackBytes, 10));
+    divert->set_wait_for_plans(false);
+    PlanWorker& w = divert->worker_for_test();
+    w.pause_after_units_for_test(5);
+    divert->begin(Vec3{0.0, 0.0, 23.0}, start_mass(), Vec3{40.0, 10.0, 11.0}, Vec3{}, 0.0);
+    w.wait_paused_for_test();
+    const int k = divert->config().first_plan_handoff_cycles;
+    DivertStatus st;
+    for (int i = 0; i <= k; ++i) {
+      st = divert->update(0.01 * i, Vec3{0.0, 0.0, 23.0}, Vec3{}, start_mass());
+      EXPECT_EQ(st.planner_overrun, i == k) << "cycle N + " << i;
+    }
+    EXPECT_TRUE(st.failed);
+    EXPECT_EQ(divert->phase(), DivertPhase::kFailed);
+    EXPECT_FALSE(w.outstanding());
+    w.release_pause_for_test();  // the thread finds its request abandoned and drops it
+    divert->stop_planner_thread();
+    EXPECT_EQ(w.stats().solved, 0);
+    EXPECT_EQ(w.stats().abandoned, 1);
+  }
+  {
+    auto divert = std::make_unique<DivertGuidance>(config());
+    ASSERT_TRUE(divert->start_planner_thread(kStackBytes, 10));
+    PlanWorker& w = divert->worker_for_test();
+    Vec3 pos{0.0, 0.0, 23.0};
+    Vec3 vel{};
+    double mass = start_mass();
+    divert->begin(pos, mass, Vec3{40.0, 10.0, 11.0}, Vec3{}, 0.0);
+    int overruns = 0;
+    bool armed = false;
+    bool released = false;
+    for (int i = 0; i < 3000 && divert->phase() != DivertPhase::kArrived; ++i) {
+      const double t = 0.01 * static_cast<double>(i);
+      const int replans = divert->replans();
+      const DivertStatus st = divert->update(t, pos, vel, mass);
+      if (st.plan_started && !armed) {
+        // The first plan is active and nothing is outstanding: the next request (the
+        // first re-plan) stops after 3 units, and its handoff no longer waits.
+        armed = true;
+        w.pause_after_units_for_test(3);
+        divert->set_wait_for_plans(false);
+      }
+      if (armed && !released && divert->replans() > replans) {
+        w.wait_paused_for_test();  // the re-plan is mid-solve
+      }
+      if (st.planner_overrun) {
+        ++overruns;
+        EXPECT_FALSE(st.failed);
+        EXPECT_EQ(divert->phase(), DivertPhase::kTracking);
+        EXPECT_TRUE(divert->has_plan()) << "the active plan is kept";
+        EXPECT_FALSE(w.outstanding());
+        w.release_pause_for_test();
+        released = true;
+        divert->set_wait_for_plans(true);
+      }
+      pos = st.reference.position_m;
+      vel = st.reference.velocity_mps * 1.01;
+      mass = std::min(mass, st.reference.mass_kg);
+    }
+    divert->stop_planner_thread();
+    EXPECT_EQ(overruns, 1);
+    EXPECT_EQ(divert->overruns(), 1);
+    EXPECT_EQ(divert->phase(), DivertPhase::kArrived);
+    EXPECT_GE(divert->replans(), 2) << "re-plans after the overrun are taken";
+  }
+}
+
+TEST(PlanWorker, AnAdoptedPlanDoesNotDependOnWhenTheRequestBeforeWasCancelled) {
+  // A request cancelled before it completes, or after (its result never taken), leaves no
+  // trace in the next plan: the plan carries no count of completed solves.
+  auto reference = make_worker();
+  PdgPlan expected;
+  reference->post(window_request());
+  ASSERT_TRUE(reference->take(true, expected));
+  for (const bool after : {false, true}) {
+    auto w = make_worker();
+    ASSERT_TRUE(w->start_thread(kStackBytes, 10));
+    if (!after) {
+      w->pause_after_units_for_test(2);
+    }
+    w->post(search_request());
+    if (after) {
+      for (int i = 0; i < 10000 && w->stats().solved == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      ASSERT_EQ(w->stats().solved, 1) << "completed, not taken";
+    } else {
+      w->wait_paused_for_test();
+    }
+    w->cancel();
+    w->release_pause_for_test();
+    w->post(window_request());
+    PdgPlan got;
+    ASSERT_TRUE(w->take(true, got));
+    expect_same_plan(got, expected);
+    w->stop_thread();
+    EXPECT_EQ(w->stats().abandoned, after ? 0 : 1);
+  }
 }
 
 }  // namespace

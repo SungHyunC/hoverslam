@@ -265,9 +265,10 @@ request at cycle N.
 
 * **As fast as possible:** the loop waits at N + K until the plan is there
   (up to a few tens of ms on the development host), so every flight is
-  bit-identical whatever the host's speed. The wait is left out of the
-  cycle's execution time, so it raises no `LOOP_OVERRUN`; the sim's longer
-  retransmission limit (section 6.3) covers it.
+  bit-identical whatever the host's speed. The wait is left out of that
+  cycle's execution time (and only that cycle's), so it raises no
+  `LOOP_OVERRUN`; the sim's longer retransmission limit (section 6.3) covers
+  it. fsw itself does not bound the wait.
 * **Real time:** the loop never waits. A plan not there at N + K is a
   planner overrun: `PLANNER_OVERRUN` (section 7.1) and the response of
   section 9: a first plan's overrun ends DIVERT (`DIVERT_ABANDONED`, reason
@@ -409,7 +410,7 @@ fault cleared:
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
 | 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4, or an estimate that is not finite: section 9.1); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
-| 10 | `PLANNER_OVERRUN` | WARNING | real-time pacing only: a divert plan was not ready at its handoff cycle (section 6.5; docs/fsw/guidance.md, "Planner thread and handoff"). Raised in the cycle after that handoff, cleared 1 s after the last overrun. The response is in the handoff itself: a first plan's overrun ends DIVERT with `DIVERT_ABANDONED` reason 5, a re-plan's keeps the active plan. Not an abort, and it blocks no command | 1 the first plan, 2 a re-plan |
+| 10 | `PLANNER_OVERRUN` | WARNING | real-time pacing only (never as fast as possible, where the loop waits): in `DIVERT`, the divert plan posted at cycle N was not ready at its handoff cycle N + K (K = 25 for the first plan, 10 for a re-plan; section 6.5; docs/fsw/guidance.md, "Planner thread and handoff", rule 6, which with this row and `DIVERT_ABANDONED` is the definition of this fault). fsw abandons the request (the planner thread stops within one unit of work) and never takes it. Response, in that handoff cycle: a first plan's overrun ends DIVERT with `DIVERT_ABANDONED` reason 5 and fsw descends where it is (DIVERT → DESCENT; not a failed solve, which is reason 2); a re-plan's is dropped, the active plan is kept and flown, and the next re-plan is posted on its usual 2 s schedule. Raised in the cycle after that handoff, cleared 1 s after the last overrun. No other mode plans, so no other mode raises it. Not an abort, and it blocks no command | 1 the first plan, 2 a re-plan |
 
 Codes are never reused (section 10); a new code is a new enum value and changes
 the schema hash.

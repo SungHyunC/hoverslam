@@ -481,10 +481,24 @@ The fixes:
   than 0.5 m/s horizontally, the horizontal velocity is nulled first at up
   to 2.5 m/s², with the divert tracker's 16° tilt limit and a sink
   reference of at most 1 m/s. The stage-1 descent then follows from where
-  the vehicle stopped. It removes class L1.
+  the vehicle stopped. It removes class L1. **The limited arrest:** while
+  the IMU is lost (`IMU_INVALID` in flight) or `ENGINE_PRESSURE` or
+  `ATTITUDE_LIMIT` is active, the arrest asks only for what stage 1 flies:
+  the hover hold's tilt (`[attitude] max_tilt_cmd_rad`, 0.15 rad), the
+  lateral acceleration that tilt gives (g0 · tan of it), and the stage-1
+  1 m/s² rate limit on the descent reference (`[guidance]
+  descent_accel_mps2`) instead of the arrest's 2 m/s². The limit is
+  latched: once it applies it holds until the arrest ends, even if the
+  fault clears.
 * **F3, stalled-descent touchdown.** In a descending mode, touchdown is also
-  confirmed when the estimated height sits low, the vehicle has stopped and
-  the height reference has run below the estimate. It removes class L2.
+  confirmed when the estimated height sits low, the vehicle has stopped,
+  the height reference has run below the estimate, and the thrust measured
+  from the chamber pressure is below (1 − `stall_thrust_margin`) = 0.94 of
+  the estimated weight, all for `stall_time_s`: the ground, not the engine,
+  holds the vehicle up. The configuration refuses a margin with
+  `stall_thrust_margin` · g0 · `stall_time_s` ≤ 2 · `speed_mps`, so a vehicle
+  in the air, which that thrust deficit accelerates downward, cannot meet the
+  rule for `stall_time_s`. It removes class L2.
 
 With all three, the same 1000 flights are **1000 of 1000 safe** (lower bound
 99.70 %), all 131 crashes are cleared, and the nominal campaign stays at
@@ -538,7 +552,8 @@ else of this section. It declares their keys: `fsw.toml` `[abort]`
 `arrest_timeout_s` 10, `arrest_gain_per_s` 1.0, `arrest_accel_limit_mps2`
 2.5, `arrest_max_tilt_rad` 0.28, `arrest_descent_speed_mps` 1.0,
 `arrest_descent_accel_mps2` 2.0) and `[touchdown]` (`stall_height_m` 1.5,
-`stall_ref_below_m` 0.5, `stall_time_s` 1.0). This document cites those
+`stall_ref_below_m` 0.5, `stall_time_s` 1.0, `stall_thrust_margin` 0.06).
+This document cites those
 keys and does not declare them. The rest is built by the stage-3 PRs of
 section 9.2:
 

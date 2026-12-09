@@ -406,7 +406,7 @@ class DetectionAndStatsTest(unittest.TestCase):
         self.assertEqual(doc["exceptions"], {mc.CRASH: [4], mc.DEGRADED: [7]})
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "b.json"
-            path.write_text(json.dumps(doc), encoding="utf-8")
+            path.write_text(mc.baseline_text(doc), encoding="utf-8")
             base = mc.load_baseline(path)
         self.assertEqual(base, {k: r["outcome"] for k, r in records.items()})
         self.assertEqual(mc.baseline_changes(base, records, range(1, 11)), [])
@@ -463,16 +463,18 @@ class DetectionAndStatsTest(unittest.TestCase):
         self.assertEqual(stats["not_applied"]["flights"], 1)
 
     def test_touchdowns(self) -> None:
-        first = {"met_s": 40.0, "vertical_speed_mps": 1.4, "lateral_speed_mps": 0.1, "tilt_rad": 0.01,
-                 "position_error_m": 0.2, "vertical_ok": True}
-        last = dict(first, met_s=41.0, vertical_speed_mps=0.3)
-        worst = {"vertical_speed_mps": 1.4, "lateral_speed_mps": 0.1, "tilt_rad": 0.01}
-        t = mc.touchdowns({"touchdown": last, "first_touchdown": first, "worst_touchdown": worst,
+        first = {"tick": 40000, "met_s": 40.0, "vertical_speed_mps": 1.4, "lateral_speed_mps": 0.1,
+                 "tilt_rad": 0.01, "position_error_m": 0.2, "vertical_ok": True}
+        last = dict(first, tick=41000, met_s=41.0, vertical_speed_mps=0.3, lateral_speed_mps=0.2)
+        envelope = {"vertical_speed_mps": 1.4, "lateral_speed_mps": 0.2, "tilt_rad": 0.01}
+        t = mc.touchdowns({"touchdown": last, "touchdowns": [first, last], "touchdown_envelope": envelope,
                            "touchdown_count": 2})
         self.assertEqual(t["touchdown_count"], 2)
         self.assertEqual(t["first_touchdown"]["met_s"], 40.0)
         self.assertNotIn("vertical_ok", t["first_touchdown"])
-        self.assertEqual(t["worst_touchdown"]["vertical_speed_mps"], 1.4)
+        self.assertEqual(t["worst_touchdown"], envelope)
+        t = mc.touchdowns({"touchdown": None, "touchdowns": [], "touchdown_envelope": None})
+        self.assertEqual((t["touchdown_count"], t["first_touchdown"], t["worst_touchdown"]), (0, None, None))
         # An older summary with only the latest: that is the first and the worst of a single contact...
         t = mc.touchdowns({"touchdown": last, "touchdown_count": 1})
         self.assertEqual((t["first_touchdown"]["met_s"], t["worst_touchdown"]["met_s"]), (41.0, 41.0))

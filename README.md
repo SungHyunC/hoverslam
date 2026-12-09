@@ -398,7 +398,9 @@ from the `sil-faults` relay faults with a random onset, magnitude and duration. 
 is classed from the simulator's truth and fsw's events, and the success fraction gets a
 one-sided 95 % Clopper-Pearson lower bound ([docs/sil.md](docs/sil.md), "Monte Carlo").
 A weekly workflow flies 1000 flights of each campaign and fails below the thresholds set
-from this first run (0.99 and 0.80). Flights 1-1000, development host:
+from this first run (0.99 and 0.80), or when any flight's class differs from the committed
+baseline. A host stall is never a flight outcome: it is flown again. Flights 1-1000,
+development host:
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
@@ -427,10 +429,10 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Component | Tests | Command |
 |---|---|---|
 | Flight software (C++) | 315 CTest cases (5 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
-| Simulator | 115 | `cargo test -p hs-sim` |
+| Simulator | 116 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner, stage-2 campaign tools and the Monte Carlo runner | 104 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner, stage-2 campaign tools and the Monte Carlo runner | 116 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 67, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |

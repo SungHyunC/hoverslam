@@ -1,0 +1,7 @@
+{
+ "schema": "hoverslam.montecarlo-baseline/1",
+ "campaign": "precision_nominal",
+ "flights": "1-1000",
+ "default": "on_target",
+ "exceptions": {}
+}

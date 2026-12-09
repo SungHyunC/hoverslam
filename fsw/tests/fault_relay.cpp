@@ -259,7 +259,13 @@ class Relay {
     msgs::PacketMeta meta{};
     if (apid == msgs::SensorFrame::kApid &&
         msgs::decode(packet, frame, meta) == msgs::DecodeError::kOk) {
-      ++frames_;
+      // Count each tick once: a SensorFrame retransmitted on a slow host is the same frame.
+      const bool new_tick = !counted_any_ || meta.tick > last_counted_tick_;
+      counted_any_ = true;
+      last_counted_tick_ = std::max(last_counted_tick_, meta.tick);
+      if (new_tick) {
+        ++frames_;
+      }
       last_met_us_ = meta.met_us;
       bool changed = false;
       if (o_.gnss_outage && frame.gnss_valid && in_window(frame.gnss_time_met_us)) {
@@ -292,7 +298,9 @@ class Relay {
       if (frame.altimeter_valid && in_window(frame.altimeter_time_met_us) &&
           o_.altimeter_offset != 0.0) {
         frame.altimeter_range_m += ramp(frame.altimeter_time_met_us) * o_.altimeter_offset;
-        ++altimeter_modified_;
+        if (new_tick) {
+          ++altimeter_modified_;
+        }
         changed = true;
       }
       if (changed) {
@@ -374,6 +382,8 @@ class Relay {
   std::vector<EventRecord> events_;
   std::optional<msgs::TelemetryState> last_state_;
   FILE* record_ = nullptr;
+  bool counted_any_ = false;
+  std::uint64_t last_counted_tick_ = 0;
   bool recorded_any_ = false;
   std::uint64_t last_recorded_tick_ = 0;
 };

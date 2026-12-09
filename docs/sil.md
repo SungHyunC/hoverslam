@@ -426,8 +426,9 @@ the base + 200. Two campaigns at once on one machine need slots that do not over
 default, 30000, keeps the slots below the ephemeral port ranges, from which the system
 hands ports to any socket that sends without binding: 32768-60999 on Linux and 49152-65535
 on Windows, which WSL shares. On the development host, shared with other work, a campaign at
-port base 52000 lost 996 of 1000 flights to "address already in use", and one at 44000
-lost 3 of 500 to the same.
+port base 52000 once lost 996 of 1000 flights to "address already in use" and one at 44000
+lost 3 of 500; later runs at 52000, the base other work on that host leaves free, lost up
+to 7 of 1000 on the first attempt, all flown again (below).
 
 A flight that ends in a tool failure is flown again at once, up to `--tool-retries` times
 (default 3): the flight is deterministic, so the retry is the same flight, and the report
@@ -488,7 +489,7 @@ degraded). With *n* = 1000 and no failure the bound is 99.70 %; each failure low
 about 0.15 points (999: 99.53 %, 995: 98.95 %).
 
 A fault is *applied* when it touched at least one measurement before the first touchdown
-(the truth's, `first_touchdown` of `summary.json`). The per-kind and per-phase rows count
+(the truth's, the first entry of `touchdowns` in `summary.json`). The per-kind and per-phase rows count
 only applied faults; a flight whose onset came at or after touchdown is still a flight of
 the campaign and stays in the overall row, and the report lists those flights as *not
 applied*. The phase is fsw's flight mode at the onset, its last MODE_CHANGE event at or
@@ -566,7 +567,7 @@ scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml
 ```
 
 **The gate thresholds, from the first run** (below; the flights CI flies are the same
-flights, bit-identical): `precision_nominal` 0.99, so the job fails from the fifth flight
+flights, bit-identical; the headline next to the baseline comparison): `precision_nominal` 0.99, so the job fails from the fifth flight
 of 1000 that is not on target (996 of 1000: 99.09 %; 995: 98.95 %); `precision_relay_faults`
 0.80, so it fails below 822 safe landings of 1000, 47 fewer than the first run's 869, about
 4.4 standard deviations of the binomial count (10.7 flights at *p* = 0.869). A change that
@@ -577,14 +578,18 @@ full campaign.
 
 ### First campaign
 
-On the code of this PR (main at 1644668 with the relay's `--telemetry-forward`), on the
-development host at 4 jobs; flights 1-500 of each campaign are the first campaign, and
-flights 1-1000 are what the weekly job flies. The 1000 flights took 9.0 min
-(`precision_nominal`) and 11.2 min (`precision_relay_faults`) of wall time, with the host
-shared with other work. On CI (run 48193410711, the workflow flown once on its PR) the same
-2000 flights gave the same outcome, draws, miss and touchdown speeds flight by flight, in
-4.5 and 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside
-the jobs' 60-minute limit.
+On the code of this PR rebased on main at f488bf7 (#27: the touchdown from the four legs,
+every contact reported), on the development host at 4 jobs and port base 52000; flights 1-500
+of each campaign are the first campaign, and flights 1-1000 are what the weekly job flies and
+what the baselines hold. The 1000 flights took 9.0 min of wall time per campaign, with the
+host shared with other work; no flight needed a retry. Against the run before the rebase
+(main at 1644668, the injected values at six significant digits), no flight changed class:
+290 fault flights moved by small amounts (the injected values now reach the relay at full
+precision, and #27 changed the touchdown model), and nominal flight 531's liftoff
+re-contact is gone (every nominal flight now has one touchdown). An earlier CI run of the
+workflow (run 48193410711, on the code before the rebase) matched that run flight by flight
+in 4.5 and 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well
+inside the jobs' 60-minute limit.
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---|---:|---:|---:|---:|---:|---|---:|
@@ -595,19 +600,31 @@ the jobs' 60-minute limit.
 
 Per fault kind, flights 1-1000:
 
-| Fault kind | Flights | On target | Degraded | Crash | Safe landing | 95 % lower bound | Detected | Detection latency min / median / p95 / max |
+| Fault kind | Flights (applied) | On target | Degraded | Crash | Safe landing | 95 % lower bound | Detected | Detection latency min / median / p95 / max |
 |---|---:|---:|---:|---:|---|---:|---:|---|
-| `altimeter_offset` | 237 | 38 | 184 | 15 | 93.67 % | 90.42 % | 199 | 0.26 / 0.27 / 0.27 / 0.27 s |
-| `gnss_outage` | 263 | 0 | 247 | 16 | 93.92 % | 90.91 % | 263 | 0.96 / 1.01 / 1.05 / 1.06 s |
-| `receiver_jump` | 258 | 6 | 187 | 65 | 74.81 % | 69.97 % | 251 | 0.47 / 0.52 / 0.57 / 2.11 s |
+| `altimeter_offset` | 233 | 36 | 182 | 15 | 93.56 % | 90.26 % | 197 | 0.26 / 0.27 / 0.27 / 0.27 s |
+| `gnss_outage` | 261 | 0 | 245 | 16 | 93.87 % | 90.84 % | 261 | 0.96 / 1.01 / 1.05 / 1.06 s |
+| `receiver_jump` | 253 | 5 | 183 | 65 | 74.31 % | 69.39 % | 247 | 0.47 / 0.52 / 0.57 / 2.11 s |
 | `receiver_ramp` | 242 | 92 | 115 | 35 | 85.54 % | 81.29 % | 109 | 1.30 / 5.56 / 13.87 / 18.57 s |
+| *not applied* | 11 | 3 | 8 | 0 | 100.00 % | 76.16 % | | |
 
-Every fault touched at least one measurement, and no detecting fault was raised before an
-onset. The undetected altimeter offsets and receiver ramps are the small and slow ones that
-the filter absorbs; 92 of the 133 undetected ramps still landed on target.
+By phase at onset (fsw's mode when the applied fault began):
+
+| Phase | Flights | On target | Degraded | Crash | Safe landing | 95 % lower bound |
+|---|---:|---:|---:|---:|---|---:|
+| HOVER | 45 | 2 | 36 | 7 | 84.44 % | 72.76 % |
+| DIVERT | 583 | 31 | 452 | 100 | 82.85 % | 80.07 % |
+| TERMINAL_DESCENT | 361 | 100 | 237 | 24 | 93.35 % | 90.78 % |
+
+11 faults began at or after touchdown and were not applied: flights 32, 83, 225, 306, 373,
+452, 496, 535, 592, 623 and 636 (5 receiver jumps, 4 altimeter offsets, 2 GNSS outages; 3
+on target, 8 degraded). No detecting fault was raised before an onset. The undetected
+altimeter offsets (36, all on target) and receiver ramps (133: 92 on target, 31 degraded,
+10 crashed) are the small and slow ones that the filter absorbs.
 
 **The crashes** (flights 1-1000; no fsw change was made for them). All 131 are hard
-touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end:
+touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; three of them
+(550, 585, 876) bounced, with 2 or 3 touchdowns:
 
 * **Faults during the divert.** In 124 the fault began after LAND_AT (fsw in DIVERT in 100,
   in TERMINAL_DESCENT in 24), against 7 of the 45 whose fault began in HOVER. The
@@ -630,7 +647,8 @@ touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end:
 | HOVER | vertical | 366 449 | 563 648 654 703 946 |
 
 Each re-flies alone with `scripts/montecarlo.sh --campaign
-tools/sil/campaigns/precision_relay_faults.toml --flights K --out out/montecarlo/refly-K`.
+tools/sil/campaigns/precision_relay_faults.toml --flights K --port-base 52000 --out
+out/montecarlo/refly-K`.
 
 ## Tools
 

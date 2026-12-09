@@ -433,6 +433,7 @@ TOOL_FAILURE_PREFIXES = (
     "runner error", "interrupted", "not run", "no summary.json", "no execution-time statistics",
     "fsw events:", "fault relay", "bounds: none for scenario", "host stall",
     "hs-fsw still running after hs-sim ended",  # the flight is over; a slow host or a tool fault
+    "summary.json has a touchdown but no touchdowns",  # an hs-sim older than hs_sil
 )
 
 
@@ -686,6 +687,17 @@ def baseline_document(campaign: Campaign, records: dict[int, dict[str, Any]], fl
             "default": default, "exceptions": exceptions}
 
 
+def baseline_text(doc: dict[str, Any]) -> str:
+    """The baseline as JSON with each class's flights on one line, for a readable diff."""
+    lines = ["{"] + [f" {json.dumps(k)}: {json.dumps(v)}," for k, v in doc.items() if k != "exceptions"]
+    items = [f"  {json.dumps(o)}: {json.dumps(ks)}" for o, ks in doc["exceptions"].items()]
+    if items:
+        lines += [' "exceptions": {', ",\n".join(items), " }"]
+    else:
+        lines.append(' "exceptions": {}')
+    return "\n".join(lines + ["}"]) + "\n"
+
+
 def baseline_changes(baseline: dict[int, str], records: dict[int, dict[str, Any]], flights: Sequence[int]
                      ) -> list[str]:
     """Every flown flight of the baseline whose class changed, a lost success first in the text.
@@ -717,7 +729,7 @@ def gate(campaign: Campaign, stats: dict[str, Any], min_lb: float | None,
         lb = o["success_lower_bound"]
         if o["vehicle_flights"] < need:
             notes.append(f"lower-bound gate skipped: {o['vehicle_flights']} flight(s) flown, {need} needed "
-                         f"for a {_pct(min_lb)} bound even with every flight a success")
+                         f"for a lower bound of {_pct(min_lb)} even with every flight a success")
         elif lb is None or lb < min_lb:
             failures.append(f"success lower bound {_pct(lb)} < {_pct(min_lb)}")
     if changes:
@@ -954,15 +966,26 @@ def _touchdown(td: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def touchdowns(summary: dict[str, Any] | None) -> dict[str, Any]:
-    """The first and the worst touchdown of summary.json, and the count. hs-sim reports
-    `first_touchdown` and `worst_touchdown` (the largest speeds and tilt over every contact);
-    an older summary has only the latest, which is both when there was one contact."""
+    """The touchdown count, the first touchdown and the worst of summary.json.
+
+    hs-sim lists every contact in `touchdowns` (the first armed only once the base is clear of
+    the gear's compression, so a liftoff re-contact is none) and their per-field maxima in
+    `touchdown_envelope`: the count is len(touchdowns), the first is touchdowns[0] and the
+    worst is the envelope (its fields possibly of different contacts). An older summary has
+    only the latest touchdown, which is both when there was one contact.
+    """
     if not summary:
         return {"touchdown_count": None, "first_touchdown": None, "worst_touchdown": None}
-    count = summary.get("touchdown_count")
     latest = summary.get("touchdown")
-    first = summary.get("first_touchdown") or (latest if count in (None, 1) else None)
-    worst = summary.get("worst_touchdown") or (latest if count in (None, 1) else None)
+    contacts = summary.get("touchdowns")
+    if isinstance(contacts, list):
+        count: int | None = len(contacts)
+        first = contacts[0] if contacts else None
+    else:
+        count = summary.get("touchdown_count")
+        first = latest if count in (None, 1) else None
+    worst = summary.get("touchdown_envelope") or (latest if count in (None, 1) and not isinstance(contacts, list)
+                                                   else None)
     return {"touchdown_count": count, "first_touchdown": _touchdown(first), "worst_touchdown": _touchdown(worst)}
 
 
@@ -1260,7 +1283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"montecarlo: no baseline written: {e}", file=sys.stderr)
             return hs_sil.EXIT_USAGE
         args.write_baseline.parent.mkdir(parents=True, exist_ok=True)
-        args.write_baseline.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        args.write_baseline.write_text(baseline_text(doc), encoding="utf-8")
         print(f"montecarlo: wrote the baseline {args.write_baseline}", file=sys.stderr)
     (out / "results.json").write_text(json.dumps(report, indent=2, default=_json_default) + "\n", encoding="utf-8")
     md = render_markdown(report)

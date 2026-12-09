@@ -155,8 +155,8 @@ class ReplicaLink {
   void on_control(std::span<const std::uint8_t> datagram, Transport& transport,
                   std::uint64_t tick, std::uint64_t met_us) noexcept;
   void on_inject(std::span<const std::uint8_t> datagram) noexcept;
-  [[nodiscard]] msgs::PacketMeta meta(std::uint16_t& counter, std::uint64_t tick,
-                                      std::uint64_t met_us) noexcept;
+  [[nodiscard]] static msgs::PacketMeta meta(std::uint16_t& counter, std::uint64_t tick,
+                                             std::uint64_t met_us) noexcept;
 
   std::uint8_t channel_;
   ReplicaState state_;

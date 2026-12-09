@@ -122,8 +122,8 @@ class FlipVisitor {
         x = std::bit_cast<float>(std::bit_cast<std::uint32_t>(x) ^ (1U << (bit_ % 32U)));
       } else if constexpr (std::is_enum_v<U>) {
         using R = std::underlying_type_t<U>;
-        x = static_cast<U>(static_cast<R>(
-            as_unsigned(x) ^ static_cast<std::make_unsigned_t<R>>(1ULL << (bit_ % (8U * sizeof(R))))));
+        const auto mask = static_cast<std::make_unsigned_t<R>>(1ULL << (bit_ % (8U * sizeof(R))));
+        x = static_cast<U>(static_cast<R>(as_unsigned(x) ^ mask));
       } else {
         x = static_cast<U>(as_unsigned(x) ^
                            static_cast<std::make_unsigned_t<U>>(1ULL << (bit_ % (8U * sizeof(U)))));
@@ -258,7 +258,7 @@ struct StateAccess {
   /// 1. The mode, its timers and the liftoff time; the cycle count and MET.
   template <typename V, typename F>
   static void mode(V& v, F& fc) noexcept {
-    const auto& m = fc.modes_;
+    auto& m = fc.modes_;
     fields(v, m.mode_, m.entry_met_s_, m.target_altitude_m_, m.hover_duration_s_,
            m.transitions_);
     fields(v, fc.cycles_, fc.met_s_, fc.seen_transitions_, fc.crashed_, fc.target_pad_id_,
@@ -493,10 +493,10 @@ void ReplicaLink::on_stamp(std::span<const std::uint8_t> datagram, Transport& tr
   }
   const bool known =
       s.stamp_seq <= state_.last_stamp_seq ||
-      std::any_of(stamps_.begin(), stamps_.end(),
-                  [&](const Stamp& h) { return h.used && h.msg.stamp_seq == s.stamp_seq; });
+      std::ranges::any_of(stamps_,
+                          [&](const Stamp& h) { return h.used && h.msg.stamp_seq == s.stamp_seq; });
   if (!known) {
-    auto free = std::find_if(stamps_.begin(), stamps_.end(), [](const Stamp& h) { return !h.used; });
+    auto* free = std::ranges::find_if(stamps_, [](const Stamp& h) { return !h.used; });
     if (free == stamps_.end()) {
       return;  // No ack: the voter holds and repeats it.
     }
@@ -521,11 +521,11 @@ void ReplicaLink::on_control(std::span<const std::uint8_t> datagram, Transport& 
   }
   const bool known =
       c.control_seq <= state_.last_control_seq ||
-      std::any_of(controls_.begin(), controls_.end(),
-                  [&](const Control& h) { return h.used && h.msg.control_seq == c.control_seq; });
+      std::ranges::any_of(controls_, [&](const Control& h) {
+        return h.used && h.msg.control_seq == c.control_seq;
+      });
   if (!known) {
-    auto free =
-        std::find_if(controls_.begin(), controls_.end(), [](const Control& h) { return !h.used; });
+    auto* free = std::ranges::find_if(controls_, [](const Control& h) { return !h.used; });
     if (free == controls_.end()) {
       return;
     }
@@ -546,7 +546,7 @@ void ReplicaLink::on_inject(std::span<const std::uint8_t> datagram) noexcept {
   if (msgs::decode(datagram, f, m) != msgs::DecodeError::kOk || f.inject_seq <= last_inject_seq_) {
     return;
   }
-  auto free = std::find_if(injects_.begin(), injects_.end(), [](const Inject& h) { return !h.used; });
+  auto* free = std::ranges::find_if(injects_, [](const Inject& h) { return !h.used; });
   if (free == injects_.end()) {
     return;
   }
@@ -645,8 +645,7 @@ bool ReplicaLink::end_cycle(const msgs::ActuatorCommand& command, const FlightCo
                             const std::array<std::uint16_t, 7>& seq_counts) noexcept {
   const bool command_finite =
       std::isfinite(command.throttle) &&
-      std::all_of(command.gimbal_angle_cmd_rad.begin(), command.gimbal_angle_cmd_rad.end(),
-                  [](double a) { return std::isfinite(a); });
+      std::ranges::all_of(command.gimbal_angle_cmd_rad, [](double a) { return std::isfinite(a); });
   if (!command_finite || !state_finite(fc)) {
     return false;
   }

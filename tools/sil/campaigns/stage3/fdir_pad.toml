@@ -1,0 +1,39 @@
+# Stage-3 pad cases (docs/fdir.md section 7.1; tools/sil/fdir_campaign.py): S9 (a receiver
+# biased 4 m east from power-on) and L5 (one leg switch open on the pad) on alternate flights,
+# 50 each, the unit drawn. Every flight must be REFUSED: LAUNCH refused on the pad. Reported
+# separately, outside the bound.
+#
+#   scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_pad.toml --jobs 4
+
+[campaign]
+name = "fdir_pad"
+type = "pad"
+flights = 100
+seed = 33
+management = true
+timeout_s = 180.0
+
+[[mission]]
+name = "precision"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "headwind"
+scenario = "sim/scenarios/precision_headwind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "crosswind"
+scenario = "sim/scenarios/precision_crosswind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[faults]
+cases = ["S9", "L5"]
+
+[gate]
+all_refused = true
+max_tool_failures = 0

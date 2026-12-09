@@ -63,6 +63,7 @@ STAGE2_PRECISION = ("sim/scenarios/precision_landing.toml", "config/sequences/pr
 ABORT_SEEDS = (1, 2, 3)
 SLOT_STRIDE = hs_sil.RELAY_FSW_PORT_OFFSET + hs_sil.PORT_SLOT_STRIDE  # room for the relay's hs-fsw
 NEES_WINDOW_S = 2.0
+INVALID_RETRIES = 2
 # 99 % quantile of chi-square with 9 degrees of freedom (position, velocity, attitude).
 CHI2_9_99 = 21.665994333461924
 
@@ -201,6 +202,7 @@ def judge(case: dict[str, Any], result: dict[str, Any], replay: Path, nav: Path,
             e["code"] = int(e.get("code") or 0)
             e["value"] = float(e.get("value") or 0.0)
         tool = [f for f in result.get("failures") or [] if f.startswith(montecarlo.TOOL_FAILURE_PREFIXES)]
+        tool += [f for f in fc.lost_events(result, events) if f not in tool]
     else:
         tool = list(result.get("failures") or []) or ["no events.csv"]
     cls, reasons = fc.classify(summary, events, tool)
@@ -347,20 +349,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                          vehicle=args.vehicle, fsw_config=args.fsw_config, record_sensors=True)
     command = shlex.join(["tools/sil/sil_fdir.py", *(argv if argv is not None else sys.argv[1:])])
     started = time.monotonic()
-    camp = hs_sil.run_campaign_interruptible(specs, tools, args.out, args.jobs, args.port_base, args.timeout,
-                                             hs_sil.Criteria(command=command), slot_stride=SLOT_STRIDE)
+    by_name: dict[str, dict[str, Any]] = {}
+    todo = list(specs)
+    camp: dict[str, Any] = {}
+    # A run that failed for a host reason (INVALID_RUN: lost telemetry events, a port clash) says
+    # nothing about fsw; the flight is deterministic, so fly it again, up to INVALID_RETRIES times.
+    for attempt in range(1 + INVALID_RETRIES):
+        camp = hs_sil.run_campaign_interruptible(todo, tools, args.out, args.jobs, args.port_base, args.timeout,
+                                                 hs_sil.Criteria(command=command), slot_stride=SLOT_STRIDE)
+        results = {r["name"]: r for r in camp["runs"]}
+        for spec in todo:
+            r = results.get(spec.name)
+            case = by_label[spec.name]
+            if r is None or "dir" not in r:
+                rec = {"case": case["id"], "run": spec.name, "seed": spec.seed, "class": fc.INVALID_RUN,
+                       "failures": ["not flown: " + "; ".join((r or {}).get("failures", []))]}
+            else:
+                rec = judge(case, r, args.replay, nav if case["management"] else ROOT / "config/nav.toml",
+                            args.vehicle)
+            rec["attempt"] = attempt + 1
+            by_name[spec.name] = rec
+        todo = [s for s in todo if by_name[s.name]["class"] == fc.INVALID_RUN]
+        if not todo or camp.get("interrupted"):
+            break
+        print(f"sil-fdir: flying {len(todo)} invalid run(s) again", file=sys.stderr, flush=True)
     minutes = (time.monotonic() - started) / 60.0
-    results = {r["name"]: r for r in camp["runs"]}
-    records = []
-    for spec in specs:
-        r = results.get(spec.name)
-        if r is None or "dir" not in r:
-            records.append({"case": by_label[spec.name]["id"], "run": spec.name, "seed": spec.seed,
-                            "class": fc.INVALID_RUN, "failures": ["not flown: " + "; ".join((r or {}).get("failures", []))]})
-            continue
-        case = by_label[spec.name]
-        records.append(judge(case, r, args.replay, nav if case["management"] else ROOT / "config/nav.toml",
-                             args.vehicle))
+    records = [by_name[s.name] for s in specs]
     md, ok = report(records, minutes, args.jobs, command)
     (args.out / "report.md").write_text(md, encoding="utf-8")
     (args.out / "results.json").write_text(json.dumps(records, indent=2, default=str) + "\n", encoding="utf-8")

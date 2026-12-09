@@ -1,0 +1,63 @@
+# Stage-3 second-fault campaign (docs/fdir.md section 7.1, FDIR-24; tools/sil/fdir_campaign.py):
+# S13 or S14 with drawn units (their catalogue timing), or two single faults drawn in turn
+# (a third each): the first phase-first from `first`, the second after the first's isolation
+# (its latency bound in tools/sil/fdir_cases.toml plus 0.5 to 2 s), either the same case on
+# another unit or a case of another sensor from `then` (half each).
+# Missions: the precision landing, in its own wind and with the head- and crosswind of
+# stage 2, each with the scenario's per-seed dispersions (hs-sim draws each unit's bias,
+# misalignment and receiver bias per seed); a DESCENT draw flies the hover mission, an ABORT
+# draw the abort mission (a ground ABORT 4 s into DIVERT). Simplex, measurement management on.
+#
+#   scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_second_fault.toml --jobs 4
+
+[campaign]
+name = "fdir_second_fault"
+type = "second"
+flights = 300
+seed = 32
+management = true
+timeout_s = 180.0
+
+[[mission]]
+name = "precision"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "headwind"
+scenario = "sim/scenarios/precision_headwind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "crosswind"
+scenario = "sim/scenarios/precision_crosswind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "hover"
+role = "hover"
+scenario = "sim/scenarios/hover_dispersed.toml"
+sequence = "config/sequences/hover_demo.toml"
+
+[[mission]]
+name = "abort"
+role = "abort"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_abort.toml"
+
+[faults]
+phases = ["ASCENT/HOVER", "DIVERT", "TERMINAL_DESCENT", "LAST_2S", "DESCENT", "ABORT"]
+
+[faults.second]
+first = ["S2", "S5", "S7", "S10", "S11", "S12"]     # isolated, with a latency bound
+then = ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S10", "S11", "S12"]
+S13_weight = 1.0
+S14_weight = 1.0
+pair_weight = 1.0
+
+[gate]
+min_safe_lower_bound = 0.97         # FDIR-24: at most 3 unsafe flights in 300
+max_tool_failures = 0

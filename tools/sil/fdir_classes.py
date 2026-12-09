@@ -75,6 +75,26 @@ def faults_raised(events: Sequence[dict[str, Any]]) -> list[str]:
     return seen
 
 
+def lost_events(result: dict[str, Any], events: Sequence[dict[str, Any]] | None) -> list[str]:
+    """Tool failures of fsw's event stream, from hs_sil's result: events fsw sent that the
+    runner did not receive (UDP on a loaded host), or that fsw dropped from its queue. hs_sil
+    checks this only for a bounds file's event gates; a class judged on events needs it always:
+    a lost LANDED would read as TIMEOUT."""
+    if events is None:
+        return []
+    m = result.get("metrics") or {}
+    sent, dropped = m.get("events_sent"), m.get("events_dropped")
+    out = []
+    got = len({e.get("event_id") for e in events})
+    if sent is None:
+        out.append("fsw events: hs-fsw did not report how many events it sent")
+    elif got != int(sent):
+        out.append(f"fsw events: received {got} of {sent} sent")
+    if dropped:
+        out.append(f"fsw events: {dropped} dropped from fsw's event queue")
+    return out
+
+
 def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | None,
              tool_failures: Sequence[str] = ()) -> tuple[str, list[str]]:
     """(class, reasons) of one flight from the simulator's summary.json and fsw's events.

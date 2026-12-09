@@ -1,0 +1,63 @@
+# Stage-3 relay-fault campaign (docs/fdir.md sections 6.6 and 7.1, FDIR-13;
+# tools/sil/fdir_campaign.py): one stage-2 relay fault per flight (R2-R6: a receiver jump, an
+# altimeter offset, a receiver ramp of 5 to 60 s, a GNSS outage), injected by
+# hs-fsw-fault-relay with a phase-first onset (the relay's --after-mode). The relay corrupts
+# unit A's view and copies it into every unit (common-mode), so this campaign flies the
+# stage-2 configuration: management off, the stage-2 sequence.
+#
+#   scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_relay_faults.toml --jobs 4
+
+[campaign]
+name = "fdir_relay_faults"
+type = "relay"
+flights = 1000
+seed = 35
+management = false
+timeout_s = 180.0
+
+[[mission]]
+name = "precision"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+weight = 1.0
+
+[[mission]]
+name = "headwind"
+scenario = "sim/scenarios/precision_headwind.toml"
+sequence = "config/sequences/precision_landing.toml"
+weight = 1.0
+
+[[mission]]
+name = "crosswind"
+scenario = "sim/scenarios/precision_crosswind.toml"
+sequence = "config/sequences/precision_landing.toml"
+weight = 1.0
+
+[faults]
+phases = ["ASCENT/HOVER", "DIVERT", "TERMINAL_DESCENT", "LAST_2S"]
+
+[[faults.relay]]
+kind = "receiver_jump"
+magnitude_m = [2.0, 20.0]           # [m]
+duration_s = [1.0, 10.0]            # [s]
+permanent_fraction = 0.25
+
+[[faults.relay]]
+kind = "altimeter_offset"
+magnitude_m = [2.0, 10.0]
+duration_s = [1.0, 10.0]
+permanent_fraction = 0.25
+
+[[faults.relay]]
+kind = "receiver_ramp"
+magnitude_m = [5.0, 20.0]
+ramp_s = [5.0, 60.0]
+
+[[faults.relay]]
+kind = "gnss_outage"
+duration_s = [1.0, 10.0]
+permanent_fraction = 0.1
+
+[gate]
+min_safe_lower_bound = 0.98         # FDIR-13: at most 12 unsafe flights in 1000
+max_tool_failures = 0

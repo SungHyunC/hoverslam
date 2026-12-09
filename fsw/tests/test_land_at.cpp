@@ -585,6 +585,30 @@ TEST(LandAt, FaultActiveIsCheckedBeforeThePadAndNav) {
   EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
 }
 
+TEST(LandAt, RefusedOnANavMonitorFlagAndOnLowRedundancy) {
+  // NAV_MONITOR refuses LAND_AT only, SENSOR_REDUNDANCY_LOW LAUNCH and LAND_AT (fdir.md 3.6
+  // and 3.7); ALTIMETER_DISAGREE is a warning and refuses neither.
+  EXPECT_EQ(kLandAtBlockingFaultMask,
+            kCommandBlockingFaultMask | fault_bit(msgs::FaultCode::kNavMonitor));
+  EXPECT_EQ(kLandAtBlockingFaultMask & fault_bit(msgs::FaultCode::kAltimeterDisagree), 0U);
+  for (const msgs::FaultCode code :
+       {msgs::FaultCode::kNavMonitor, msgs::FaultCode::kSensorRedundancyLow,
+        msgs::FaultCode::kAltimeterDisagree}) {
+    Rig rig;
+    rig.climb_and_hover();
+    rig.fc->set_fault(code, true, 1.0F);
+    const msgs::TelemetryEvent e = rig.send(land_at(++rig.seq, kTargetPad));
+    if (code == msgs::FaultCode::kAltimeterDisagree) {
+      EXPECT_EQ(e.kind, msgs::EventKind::kCmdAck);
+      EXPECT_EQ(rig.fc->mode(), FlightMode::kDivert);
+    } else {
+      EXPECT_EQ(e.nack_reason, NackReason::kFaultActive) << msgs::to_string(code);
+      EXPECT_NE(static_cast<std::uint32_t>(e.value) & fault_bit(code), 0U);
+      EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
+    }
+  }
+}
+
 TEST(LandAt, NavNotReadyUnlessNominal) {
   for (const msgs::NavStatus st :
        {msgs::NavStatus::kAligning, msgs::NavStatus::kDegraded, msgs::NavStatus::kInvalid}) {
@@ -644,20 +668,26 @@ TEST(Launch, OneSlowCycleDoesNotBlockIt) {
 }
 
 TEST(Launch, RefusedWhileAFlightFaultIsActive) {
-  // The blocking set: the abort faults, NAV_INVALID among them, and PROPELLANT_LOW (icd.md
-  // 8.1 and 9).
+  // The blocking set: the abort faults, NAV_INVALID and the two abort-class disagreements
+  // among them, PROPELLANT_LOW and SENSOR_REDUNDANCY_LOW (icd.md 8.1 and 9, fdir.md 3.6).
   EXPECT_NE(kAbortFaultMask & fault_bit(msgs::FaultCode::kNavInvalid), 0U);
-  EXPECT_EQ(kCommandBlockingFaultMask,
-            kAbortFaultMask | fault_bit(msgs::FaultCode::kPropellantLow));
+  EXPECT_EQ(kCommandBlockingFaultMask, kAbortFaultMask |
+                                           fault_bit(msgs::FaultCode::kPropellantLow) |
+                                           fault_bit(msgs::FaultCode::kSensorRedundancyLow));
   for (const msgs::FaultCode code :
        {msgs::FaultCode::kLoopOverrun, msgs::FaultCode::kAltimeterInvalid,
-        msgs::FaultCode::kLockstepLost}) {
+        msgs::FaultCode::kLockstepLost, msgs::FaultCode::kAltimeterDisagree,
+        msgs::FaultCode::kNavMonitor, msgs::FaultCode::kPlannerOverrun}) {
     EXPECT_EQ(kCommandBlockingFaultMask & fault_bit(code), 0U) << msgs::to_string(code);
   }
   for (const msgs::FaultCode code :
        {msgs::FaultCode::kImuInvalid, msgs::FaultCode::kGnssLost, msgs::FaultCode::kEnginePressure,
         msgs::FaultCode::kAttitudeLimit, msgs::FaultCode::kNavInvalid,
-        msgs::FaultCode::kPropellantLow}) {
+        msgs::FaultCode::kPropellantLow, msgs::FaultCode::kImuDisagree,
+        msgs::FaultCode::kGnssDisagree, msgs::FaultCode::kSensorRedundancyLow,
+        msgs::FaultCode::kNavMonitor}) {
+    // NAV_MONITOR refuses LAND_AT only (fdir.md 3.7): LAUNCH goes.
+    const bool blocks = code != msgs::FaultCode::kNavMonitor;
     Rig rig;
     rig.run_for(1.0);
     ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
@@ -666,6 +696,10 @@ TEST(Launch, RefusedWhileAFlightFaultIsActive) {
     rig.fc->set_fault(code, true, 0.0F);
     const std::uint32_t mask = rig.fc->faults().active_mask();
     const msgs::TelemetryEvent e = rig.send(launch(++rig.seq));
+    if (!blocks) {
+      EXPECT_EQ(e.kind, msgs::EventKind::kCmdAck) << msgs::to_string(code);
+      continue;
+    }
     EXPECT_EQ(e.nack_reason, NackReason::kFaultActive) << msgs::to_string(code);
     // The value is the whole active_faults mask, warnings included.
     EXPECT_EQ(static_cast<std::uint32_t>(e.value), mask);

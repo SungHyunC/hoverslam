@@ -207,6 +207,13 @@ the content-hashed files under `assets/` are `immutable`.
   SIL until fsw FDIR fills it; the fake shows it after landing:
 
   ![Fake vehicle after landing: test statistics against their threshold, receiver C isolated, the four legs debounced closed](../docs/img/dashboard-stage3-fake-landed.jpg)
+
+  With management on, fsw FDIR fills every field: a SIL precision landing
+  (seed 1) with GNSS receiver C 15 m off from 0.5 s into HOVER (fault case
+  S5), after landing. Receiver C is isolated by the cross-comparison and the
+  set is DUPLEX; the legs' debounced count waits for the legs-only touchdown:
+
+  ![SIL precision landing with management on and fault case S5: receiver C isolated by CROSS_COMPARE, the GNSS set DUPLEX, each receiver's calibration](../docs/img/dashboard-stage3-sil-sensors-managed.jpg)
 * **Navigation** (extended): the GNSS bias `b_p` and the altimeter bias
   `b_h` with their sigmas, the active monitor flags (GNSS and altimeter
   bias and innovation monitors) and the gimbal trim, from `SensorHealth`.

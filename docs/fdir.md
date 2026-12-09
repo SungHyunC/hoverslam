@@ -96,13 +96,13 @@ others exist in this PR.
 |---|---|---|
 | FDIR-1 | With measurement management off, the stage-2 flight is unchanged bit for bit: fsw, hs-nav and the Python reference read unit A only. | Two guards (nav.md section 12): the cross-check of `reference_vector.json` in every `nav-crosscheck` cell, and `test_mm_ref.py`'s management-off identity (`test_reference_vector_through_the_wire_layout`); the 62 CI `truth.csv` files compared byte for byte against `main` for this PR; fsw's `ManagementOff.IsTheStage2FilterBitForBit` (the managed filter with management off against `NavFilter` on the whole of `reference_vector.json`, bit for bit) [fsw nav]; *the hs-nav port replays the management-off vector too* [Rust nav] |
 | FDIR-2 | Measurement management gives the same result in Python, Rust and C++, to the tolerance of the filter cross-check (nav.md section 8.3), with bit-identical events and health. | `test_mm_ref` against `reference_vector_mm.json` (every branch of section 12 taken, state and covariance to 8.3); fsw's `ManagementReference.EveryCaseMatchesTheReference` (every management record identical, the filter's records bit-identical; built with GCC and with Clang in CI) [fsw nav]; the hs-nav replay of the same vector [Rust nav]; the management cases of the `nav-crosscheck` cells' `--vector` (Python, Rust and C++ management records identical, byte for byte as it happens, and identical to the vector's; `--require-management rust --require-management cpp`) |
-| FDIR-3 | Neither the filter nor fsw's backup estimator ever sees a sample that is not finite, out of range, out of sequence, or from an isolated unit. | `test_mm_ref` (the 1e300 sample and implausible isolation); fsw's `ClosedLoop.TheBackupReadsTheFusedFrame` (the backup's input is the fused frame: never a NaN sample nor an isolated unit's) and `ClosedLoop.ManagementExcludesTheAbsurdGyroSample` (the 1e300 rad/s sample, in one unit or all three) [fsw nav] |
+| FDIR-3 | Neither the filter nor fsw's backup estimator ever sees a sample that is not finite, out of range, out of sequence, or from an isolated unit. | `test_mm_ref` (the 1e300 sample and implausible isolation); fsw's `ClosedLoop.TheBackupReadsTheFusedFrame` (the backup's input is the fused frame: never a NaN sample nor an isolated unit's) and `ClosedLoop.ManagementExcludesTheAbsurdGyroSample` (the 1e300 rad/s sample, in one unit or all three) [fsw nav]; the flight computer's own checks read the fused frame too: `FusedFrame.*` (IMU A NaN, receiver A without a fix, altimeter A without a return low in the descent: no `IMU_INVALID`, `GNSS_LOST` or `ALTIMETER_INVALID`, a landing on target; unit A reading lying over in an abort's arrest cuts nothing) [fsw FDIR] |
 | FDIR-4 | A fault-free flight isolates nothing and raises no stage-3 fault. In particular, no false isolation in any CI campaign, nor in the weekly fault-free control (1000 flights). | *`sil-fdir` gate on every CI campaign; weekly control campaign* [SIL] |
 | FDIR-5 | A single sensor-unit fault of the catalogue (section 6.1), with an onset in any airborne phase, is isolated within the latency of section 6.1 or masked by the median. The mission then completes: `LAND_AT` lands on the target pad within the precision bounds and the touchdown limits. | *Catalogue cases in `sil-fdir` (per push, the phases of section 6) and the weekly Monte Carlo* [SIL] |
-| FDIR-6 | Isolation is latched for the flight. Every isolation sends `SENSOR_ISOLATED` with its reason, kind and unit, and `SensorHealth` shows it from the next 10 Hz sample. | `test_mm_ref` (every reason); *fsw telemetry test* [fsw FDIR] |
-| FDIR-7 | With two receivers or two altimeters left and disagreeing, the tie-break of nav.md section 12.11 isolates the unit far from the filter once the other agrees with it clearly, and otherwise declines. While it declines nothing of that kind is fused and the kind's `*_DISAGREE` fault is raised: `GNSS_DISAGREE` aborts, `ALTIMETER_DISAGREE` warns. Two disagreeing IMUs are `IMU_DISAGREE`, which aborts. The tie-break never isolates the healthy unit of the slow-ramp study. | `test_mm_ref` (tie-break isolation of altimeter B and receiver B; the slow-ramp case declines); `tools/nav/study_tie_break.py`: 0 wrong isolations in 20 seeds; *closed-loop second-fault cases* [fsw FDIR] |
-| FDIR-8 | With one usable unit or none left, `SENSOR_REDUNDANCY_LOW` is raised. It blocks `LAUNCH` and `LAND_AT`. A running divert is abandoned (`DIVERT_ABANDONED` reason 6) when the kind is IMU or GNSS, and only then. Every other phase continues. | *Closed-loop cases* [fsw FDIR] |
-| FDIR-9 | `LAUNCH` is refused with `SENSORS_NOT_READY` unless every kind is TRIPLEX, the GNSS calibration is complete and every leg sensor reads closed. A receiver whose calibration offset is beyond `calibration_limit_m` is isolated on the pad. | `test_mm_ref` (the latency case isolates receiver B by CALIBRATION); *command test* [fsw FDIR] |
+| FDIR-6 | Isolation is latched for the flight. Every isolation sends `SENSOR_ISOLATED` with its reason, kind and unit, and `SensorHealth` shows it from the next 10 Hz sample. | `test_mm_ref` (every reason); fsw's `SensorHealthValues.AreTheManagementRecordFieldForField` (the record field for field, `SENSOR_ISOLATED` with its value), `Readiness.AReceiverIsolatedByTheCalibrationRefusesLaunch` (`GNSS_CALIBRATED` then `SENSOR_ISOLATED`), `SensorHealthValues.CarryTheExcludedCountsAndTheMonitorFlags` (both non-zero), `Fdir.NavMonitorChangeWarnsOnSetAndInformsOnClear` [fsw FDIR] |
+| FDIR-7 | With two receivers or two altimeters left and disagreeing, the tie-break of nav.md section 12.11 isolates the unit far from the filter once the other agrees with it clearly, and otherwise declines. While it declines nothing of that kind is fused (DUPLEX_DISAGREE). The kind's `*_DISAGREE` fault is raised only once DUPLEX_DISAGREE has lasted the tie-break's decision time, (`window` + `isolate` − 1) epochs at the kind's rate: 0.7 s for the receivers, under the 0.9 s of `GNSS_LOST` on the fused frame, and 0.14 s for the altimeters. A pair the tie-break settles raises nothing. `GNSS_DISAGREE` aborts, `ALTIMETER_DISAGREE` warns. Two disagreeing IMUs are `IMU_DISAGREE`, which aborts. The tie-break never isolates the healthy unit of the slow-ramp study. | `test_mm_ref` (tie-break isolation of altimeter B and receiver B; the slow-ramp case declines); `tools/nav/study_tie_break.py`: 0 wrong isolations in 20 seeds; fsw's `Fdir.TwoImusDisagreeingAbort` and `Fdir.TwoReceiversDisagreeingAbort` (the abort lands, after 0.7 s of DUPLEX_DISAGREE); `TieBreakFirst.*` (receiver B stepped or ramping in DIVERT: isolated, no `GNSS_DISAGREE`, `DIVERT_ABANDONED` 6, landed; stepped in TERMINAL_DESCENT: on target; an altimeter: no `ALTIMETER_DISAGREE`), `FaultMonitorTest.DisagreementsRaiseTheirKindsFault` [fsw FDIR] |
+| FDIR-8 | With one usable unit left, or none with one of the kind isolated, `SENSOR_REDUNDANCY_LOW` is raised (none left with none isolated is the units' samples lost together, the kind's stage-2 fault). The IMUs and receivers count at every height; the altimeters only on the ground and, airborne, below `altimeter_check_below_m` (80 m), where they are expected to return. It blocks `LAUNCH` and `LAND_AT`. A running divert is abandoned (`DIVERT_ABANDONED` reason 6) when the kind is IMU or GNSS, and only then. Every other phase continues. | fsw's `Fdir.OneReceiverLeftInDivertAbandonsIt` and `Fdir.OneImuLeftInDivertAbandonsIt` (reason 6), `Fdir.OneAltimeterLeftInDivertContinues`, `Fdir.TheAltimetersCountOnlyBelowTheirCheckHeight` and `Fdir.TheReceiversCountAboveTheAltimeterCheckHeight` (`altimeter_check_below_m`), `Readiness.OneReceiverLeftOnThePadIsRedundancyLow` (`LAUNCH` refused, cleared when the units come back), `LandAt.RefusedOnANavMonitorFlagAndOnLowRedundancy`, `FaultMonitorTest.RedundancyLow*` (cleared 0.5 s after the units return), `FaultMonitorTest.ImusAndReceiversCountAtEveryHeight` [fsw FDIR] |
+| FDIR-9 | `LAUNCH` is refused with `SENSORS_NOT_READY` unless every kind is TRIPLEX, the GNSS calibration is complete and every leg sensor reads closed. A receiver whose calibration offset is beyond `calibration_limit_m` is isolated on the pad. | `test_mm_ref` (the latency case isolates receiver B by CALIBRATION); fsw's `Readiness.*` (values 1 and 2, the calibration isolation, the sequenced `LAUNCH` that is refused rather than waited for); value 3, the legs, with the leg disqualification [fsw FDIR] |
 | FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
 | FDIR-11 | The engine is not cut on the height estimate alone. Touchdown needs leg contact (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | *#18's closed-loop case and catalogue case S11* [touchdown, #18] |
 | FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone. One stuck open does not delay the engine cut beyond the touchdown limits. | *Catalogue cases L1-L4* [fsw FDIR] |
@@ -322,7 +322,13 @@ persists cannot be resolved by majority:
   beyond the gate **and** the near unit is within `tie_break_separation` ×
   the gate (0.25), for the persistence count. Otherwise the tie-break
   declines, and the kind is DUPLEX_DISAGREE: nothing of it is fused while
-  that lasts. The separation makes a filter that has followed the mean of
+  that lasts. The kind's fault waits for the tie-break: it is raised only
+  when DUPLEX_DISAGREE outlasts the longest the tie-break takes to decide a
+  step, (`window` + `isolate` − 1) epochs (nav.md section 12.11). That is
+  0.7 s for the receivers, still under the outage response on the fused
+  frame (`GNSS_LOST`, 0.9 s after the last fused fix), and 0.14 s for the
+  altimeters. A second fault the tie-break settles is an isolation, not a
+  disagreement. The separation makes a filter that has followed the mean of
   the two (a slow drift it absorbed) decline instead of picking the healthy
   unit. In the slow-ramp study (a receiver ramping at 0.1 m/s as the second
   fault, 20 seeds) it isolated the ramping receiver in all 20, 33 to 50 s
@@ -333,6 +339,12 @@ persists cannot be resolved by majority:
     does above the altimeter's range, and the touchdown waits for the legs
     (section 3.8).
 * IMU: no tie-break (section 3.4). `IMU_DISAGREE` aborts.
+
+The DISAGREE faults are evaluated in every mode, `LANDED` included. That is
+harmless and kept: the abort they call for applies only in an airborne phase
+(section 4.2), and on the ground they only refuse `LAUNCH`, which a set that
+cannot agree should. A touchdown jolt that splits a pair for a moment clears
+0.5 s after the pair agrees again.
 
 **One left (SIMPLEX).** A single unit is trusted alone. It has no
 comparison, only its validity checks and the filter's gates. Isolating it on
@@ -349,11 +361,19 @@ the filter's word alone would turn a filter fault into a sensor loss.
 is usable while it took part in at least one of its kind's last `W` epochs.
 A unit that stops delivering, or whose samples always arrive too late for
 their epoch, is counted out of the redundancy after one window without
-being isolated. The fault clears if the unit comes back.
+being isolated. The fault clears 0.5 s after the unit comes back. The
+altimeters count only where they are expected to return: on the ground,
+and airborne below `altimeter_check_below_m` (80 m), so a climb past their
+range is no loss of redundancy; the IMUs and receivers count at every
+height.
 `SensorHealth.set_status` reports the usable units.
 
 **None left.** The kind's stage-2 faults apply: `IMU_INVALID`, `GNSS_LOST`
-or `ALTIMETER_INVALID`, with their stage-2 responses.
+or `ALTIMETER_INVALID`, with their stage-2 responses. If one of the kind is
+isolated, `SENSOR_REDUNDANCY_LOW` is raised as well (and its effects
+apply): the set has lost a unit for good. If none is, the units have lost
+their samples together (the altimeters out of range, an outage) and only
+the stage-2 fault applies; they count again when they return.
 
 ### 3.7 Filter monitors and launch readiness
 
@@ -369,7 +389,10 @@ cross-comparison, and the filter, which has no other horizontal reference,
 takes it into `b_p` or into the position. Aborting would not help, because
 the abort flies on the same receivers. So the monitor sets bit 0
 (`NAV_MONITOR`, `NAV_MONITOR_CHANGE`) and refuses `LAND_AT`, but a divert
-already running continues. Near the ground the altimeters set the height,
+already running continues. `NAV_MONITOR` is raised with the flags (their
+windows already persist) and cleared 0.5 s after they have all cleared, so
+that a statistic at its limit neither chatters nor opens `LAND_AT` for a
+frame; `NAV_MONITOR_CHANGE` reports every change of the flags. Near the ground the altimeters set the height,
 so a vertical common drift does not reach the touchdown.
 
 **What a common drift does (measured, catalogue case C1).** In the Python
@@ -513,7 +536,7 @@ With all three, the same 1000 flights are **1000 of 1000 safe** (lower bound
 | The height an arrest loses | at most 8.6 m. The divert's own sink dominates: braking 6.2 m/s of sink to 1 m/s at 2 m/s² costs 9.4 m. The lowest arrest ended at 10.6 m |
 | The propellant reserve | every flight kept at least 242 kg, 200 kg above the 40 kg reserve. `PROPELLANT_LOW` was never raised. It is checked in `ASCENT`, `HOVER`, `DIVERT` and `TERMINAL_DESCENT` only. Checked in `ABORT`, an arrest plus a descent from the highest abort would need about 150 kg |
 | The commit height | 8 m, the gate height. Every arrest observed fitted above it, and at the gate `DIVERT` has already brought v_h under 0.5 m/s. **No commit rule changed any outcome**: an abort entered in `TERMINAL_DESCENT` restarts bumplessly over the pad and lands |
-| The velocity source during the arrest | IMU-only drift is at most 0.2 m/s over 10 s (0.02 to 0.06 m/s during the arrests). The backup lags by up to 0.5 m/s while the vehicle manoeuvres, with or without a fault. So after a GNSS-triggered abort the arrest flies the filter without GNSS, and the backup stays the source for IMU-class faults (section 4.3) |
+| The velocity source during the arrest | IMU-only drift is at most 0.2 m/s over 10 s (0.02 to 0.06 m/s during the arrests). The backup lags by up to 0.5 m/s while the vehicle manoeuvres, with or without a fault. The arrest flies the filter without GNSS after `GNSS_LOST` and `GNSS_DISAGREE`, and the backup after `NAV_INVALID` and the IMU-class faults; no separate switch is built (section 4.3) |
 | Whether a sub-gate position ramp leaks into the horizontal velocity | not with intact Doppler: at most 0.08 m/s over 133 undetected ramps. A ramp whose Doppler follows the position is a limit of the campaign (section 4.3) |
 | The GNSS-to-altimeter height switch | the lower-height rule and its bumpless switch (section 4.3) |
 | The trigger, height and speed of each crash | the table above |
@@ -575,11 +598,27 @@ that step, in the same PR; #26 has merged (9986d12), so it is #30.
 
 **Velocity.**
 
-* After a GNSS-triggered abort (`NAV_INVALID` from the GNSS innovations,
-  `GNSS_DISAGREE`, `GNSS_LOST`), the arrest flies the filter **without
-  GNSS**, as `GNSS_LOST` already does. Its horizontal velocity drifts by at
-  most 0.2 m/s in 10 s, and 0.2 m/s exit plus 0.2 m/s drift stays under the
+* After `GNSS_LOST` and `GNSS_DISAGREE` the arrest flies the filter
+  **without GNSS**. Neither needs a switch: after `GNSS_LOST` no fix reaches
+  the filter, and while the pair is DUPLEX_DISAGREE management fuses no
+  GNSS (nav.md section 12.11). After `GNSS_DISAGREE` that holds only until
+  the tie-break isolates one of the two, if it still does: from then the
+  remaining receiver is fused (SIMPLEX) and the arrest flies with GNSS
+  again. The filter's horizontal velocity drifts by at most
+  0.2 m/s in 10 s, and 0.2 m/s exit plus 0.2 m/s drift stays under the
   0.5 m/s touchdown limit.
+* After `NAV_INVALID`, the backup estimator, as in stage 2. This is the
+  re-scope of the fsw FDIR PR. A `NAV_INVALID` from the GNSS innovations is
+  a filter that has already reset its position and velocity to a fix it then
+  failed to confirm (nav.md section 7.4): "the filter without GNSS" no
+  longer exists at the abort, and rebuilding it would mean keeping a second
+  filter state from before every reset, a new mechanism. The measurement
+  does not ask for it: with the backup as the source, #30's relay campaign
+  landed 1000 of 1000 (lower bound 99.70 %), the arrest exits on the
+  backup's velocity, and no unsafe flight came from the backup's lag. With
+  management on, a single receiver's fault is isolated before it reaches
+  the filter (section 4.2), so a `NAV_INVALID` abort is left for the
+  common-mode faults, which that campaign flies.
 * After an IMU-class fault, the backup estimator, as in stage 2.
 
 **A ramp that leaks into the velocity.** The relay offsets the GNSS
@@ -1111,7 +1150,7 @@ isolated.
 | S10 | Altimeter reads 8 m long, for good | `TERMINAL_DESCENT` (precision) | cross-comparison: 5 samples, 0.05 s | mission continues | `test_mm_ref` (altimeter A); `sil-fdir` |
 | S11 | Altimeter reads 0.4 m short from 0.8 m base height (#18's case, one unit) | `TERMINAL_DESCENT`, last 2 s (precision) | cross-comparison: 11 samples, 0.11 s, masked before | lands within the limits; the legs confirm touchdown | `sil-fdir`; #18 closed-loop |
 | S12 | Altimeter returns NaN or a negative range beyond the margin | `DESCENT` (hover) | implausible, 3 samples | mission continues | `test_mm_ref` (altimeter C); `sil-fdir` |
-| S13 | Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B | A 0.5 s into `HOVER` (as S5), B at `LAND_AT` (precision) | B passes the threshold. The tie-break isolates B once the filter clearly agrees with A; until then `GNSS_DISAGREE` (abort) | lands within the limits (fail-safe): on target if the tie-break decides first, by the abort otherwise | `test_mm_ref` (tie-break, slow-ramp case); `study_tie_break.py`; `sil-fdir` |
+| S13 | Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B | A 0.5 s into `HOVER` (as S5), B at `LAND_AT` (precision) | B passes the threshold. The tie-break isolates B once the filter clearly agrees with A; `GNSS_DISAGREE` (abort) only if DUPLEX_DISAGREE outlasts the tie-break's decision time (0.7 s, FDIR-7) | lands within the limits (fail-safe): on target if the tie-break decides first, by the abort otherwise | `test_mm_ref` (tie-break, slow-ramp case); `study_tie_break.py`; `sil-fdir` |
 | S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `IMU_DISAGREE`, 60 ms | abort with an arrest, lands within the limits | `sil-fdir` |
 
 The ids are the per-push sample's names.

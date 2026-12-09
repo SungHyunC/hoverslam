@@ -245,7 +245,8 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
   if (launch || land_at) {
     // docs/icd.md section 7.1: FAULT_ACTIVE, then NAV_NOT_READY for LAUNCH; UNKNOWN_PAD,
     // NAV_NOT_READY and TARGET_UNREACHABLE for LAND_AT.
-    if (faults_.blocks_flight_commands()) {
+    // NAV_MONITOR refuses LAND_AT only (docs/fdir.md section 3.7).
+    if (land_at ? faults_.blocks_land_at() : faults_.blocks_flight_commands()) {
       const auto mask = static_cast<float>(faults_.active_mask());
       return {.reason = NackReason::kFaultActive, .value = mask};
     }
@@ -264,6 +265,10 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
       double distance = 0.0;
       if (!on_a_pad(distance)) {
         return {.reason = NackReason::kNavNotReady, .value = static_cast<float>(distance)};
+      }
+      const int not_ready = sensors_not_ready();
+      if (not_ready != 0) {
+        return {.reason = NackReason::kSensorsNotReady, .value = static_cast<float>(not_ready)};
       }
     }
     if (land_at) {
@@ -290,8 +295,11 @@ CommandOutcome FlightComputer::execute_command(const msgs::Command& cmd, double 
 void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexcept {
   // Sequence entries go through the same queue and handler as uplink commands. Push them
   // one at a time so a long burst can never overflow the queue. An entry marked
-  // wait_nav_nominal waits for the status of the last cycle to be NOMINAL.
-  const bool nav_nominal = estimator_.status() == msgs::NavStatus::kNominal;
+  // wait_nav_nominal waits for the status of the last cycle to be NOMINAL and, with
+  // measurement management on, for the receivers' calibration on the pad to be complete
+  // (docs/icd.md section 8.3), which LAUNCH needs (docs/fdir.md section 3.7), as long as it
+  // can complete: with a receiver out the LAUNCH goes, and is refused SENSORS_NOT_READY.
+  const bool nav_nominal = estimator_.status() == msgs::NavStatus::kNominal && sensors_settled();
   for (auto due = sequence_.next_due(met_us, nav_nominal); due.has_value();
        due = sequence_.next_due(met_us, nav_nominal)) {
     if (commands_.queued() == CommandHandler::kQueueCapacity) {
@@ -304,9 +312,9 @@ void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexce
 
 msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
                                            const msgs::PacketMeta& meta) noexcept {
-  // Unit A of each sensor kind for the flight computer's own checks, with management on as
-  // well: the estimators read the fused frame (NavEstimator), these checks move onto it with
-  // the fsw FDIR PR (docs/fdir.md section 9.2).
+  // The chamber pressure, the gimbal resolvers and the leg switches are not managed sensors;
+  // unit A's view carries them. The IMU, GNSS and altimeter checks below read the estimator's
+  // sample instead (step 2).
   const SensorSample frame = unit_view(packet);
   const double met_s = static_cast<double>(meta.met_us) * 1e-6;
   double dt = kNominalDtS;
@@ -344,10 +352,6 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // filter is the source unless it is not usable (aligning, INVALID) or backup_required()
   // (docs/icd.md section 9.1).
   leg_contact_ = frame.leg_contact;
-  const bool new_fix = frame.gnss_valid && frame.gnss_fix_count != last_fix_count_;
-  if (frame.gnss_valid) {
-    last_fix_count_ = frame.gnss_fix_count;
-  }
   // Actuator model for the backup, used while the IMU is out, and its gates, off once the IMU
   // is declared lost: IMU_INVALID as of the last cycle (FDIR runs after the estimators), so a
   // dropout shorter than the persistence keeps them.
@@ -357,9 +361,18 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   const std::array<double, 2>& trim = attitude_.trim_rad();
   estimator_.set_gimbal_bias({-std::get<0>(trim), -std::get<1>(trim)});
   estimator_.update(packet, meta, dt);
+  // The flight computer's own checks (FDIR, the tip-over fixes) read the sample the backup
+  // read: unit A with management off, as in stage 2; with it on, the fused frame, never an
+  // isolated or implausible unit's sample (docs/fdir.md section 3.3).
+  const SensorSample& sensed = estimator_.backup_input();
+  const bool new_fix = sensed.gnss_valid && sensed.gnss_fix_count != last_fix_count_;
+  if (sensed.gnss_valid) {
+    last_fix_count_ = sensed.gnss_fix_count;
+  }
   const bool on_backup_before = estimator_.on_backup();
   estimator_.select(backup_required());
   report_nav_resets(met_s);
+  report_management_events();
 
   // 3. Fault detection.
   FaultInputs fi;
@@ -368,11 +381,13 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   const FlightMode now_mode = modes_.mode();
   fi.propellant_check = now_mode == FlightMode::kAscent || now_mode == FlightMode::kHover ||
                         is_land_at_mode(now_mode);
-  fi.imu_ok = frame.imu_valid && is_finite(Vec3::from(frame.imu_specific_force_mps2)) &&
-              is_finite(Vec3::from(frame.imu_angular_rate_radps));
+  fi.imu_ok = sensed.imu_valid && is_finite(Vec3::from(sensed.imu_specific_force_mps2)) &&
+              is_finite(Vec3::from(sensed.imu_angular_rate_radps));
   fi.new_gnss_fix = new_fix;
-  fi.altimeter_valid = frame.altimeter_valid;
+  fi.altimeter_valid = sensed.altimeter_valid;
   fi.height_m = height_m();
+  fi.management = management_inputs();
+  fi.altimeter_expected = !fi.airborne || fi.height_m < config_.faults.altimeter_check_below_m;
   fi.tilt_rad = tilt_angle(estimator_.state().attitude);
   fi.nav_invalid = estimator_.status() == msgs::NavStatus::kInvalid;
   fi.engine_on_cmd = output_.engine_on;
@@ -411,7 +426,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
 
   // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
   // stays in ABORT with the engine off and a HARD_IMPACT event.
-  track_impact(frame, new_fix, descending, height, source_changed);
+  track_impact(sensed, new_fix, descending, height, source_changed);
   bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
   // A descent the ground has stopped under an estimate biased high (GroundStallDetector),
   // against the reference the descent flies: in TERMINAL_DESCENT, LAND_AT guidance's profile.
@@ -444,7 +459,10 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   const msgs::NavStatus nav_st = nav_status();
   mc.nav_invalid = nav_st == msgs::NavStatus::kInvalid;
   mc.nav_degraded = nav_st == msgs::NavStatus::kDegraded;
-  mc.divert_abandon = land_cmd_.abandon != guidance::AbandonReason::kNone;
+  // The IMU or GNSS down to one usable unit or none abandons a running divert (docs/fdir.md
+  // section 3.6, reason 6); one altimeter left does not: the terminal descent has the legs.
+  const bool redundancy_abandon = faults_.navigation_redundancy_low();
+  mc.divert_abandon = land_cmd_.abandon != guidance::AbandonReason::kNone || redundancy_abandon;
   mc.at_gate = land_cmd_.at_gate;
   modes_.update(mc, events_);
 
@@ -468,8 +486,12 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
       events_.info(msgs::InfoCode::kPropellantDescent, msgs::Severity::kWarning,
                    static_cast<float>(fi.propellant_kg));
     } else if (mode == FlightMode::kDescent && before == FlightMode::kDivert) {
-      const guidance::AbandonReason why =
-          mc.nav_degraded ? guidance::AbandonReason::kNavDegraded : land_cmd_.abandon;
+      guidance::AbandonReason why = land_cmd_.abandon;
+      if (mc.nav_degraded) {
+        why = guidance::AbandonReason::kNavDegraded;
+      } else if (why == guidance::AbandonReason::kNone && redundancy_abandon) {
+        why = guidance::AbandonReason::kSensorRedundancy;
+      }
       events_.info(msgs::InfoCode::kDivertAbandoned, msgs::Severity::kWarning,
                    static_cast<float>(why));
     }
@@ -542,6 +564,72 @@ void FlightComputer::track_impact(const SensorSample& frame, bool new_fix, bool 
         !frame.altimeter_valid &&
         (imu_degraded_ || tilt_angle(nav.attitude) > vehicle_.max_touchdown_tilt_rad);
     tipped_fixes_ = low && lying ? tipped_fixes_ + 1 : 0;
+  }
+}
+
+ManagementInputs FlightComputer::management_inputs() const noexcept {
+  ManagementInputs in;
+  in.enabled = estimator_.managed();
+  if (!in.enabled) {
+    return in;
+  }
+  const nav::ManagementRecord& m = estimator_.management();
+  in.set_status = m.set_status;
+  for (std::size_t kind = 0; kind < 3; ++kind) {
+    const auto& reasons = element(m.isolation, kind);
+    element(in.any_isolated, kind) = std::ranges::any_of(
+        reasons, [](msgs::IsolationReason r) { return r != msgs::IsolationReason::kNone; });
+    const auto& stats = element(m.statistic, kind);
+    element(in.statistic, kind) = *std::ranges::max_element(stats);
+  }
+  in.monitor_flags = m.monitor_flags;
+  const nav::ManagementParams& p = estimator_.filter().params().management;
+  in.gnss_disagree_raise_s =
+      tie_break_decision_s(p.gnss_window, p.gnss_isolate, vehicle_.gnss_rate_hz);
+  in.altimeter_disagree_raise_s =
+      tie_break_decision_s(p.altimeter_window, p.altimeter_isolate, vehicle_.altimeter_rate_hz);
+  return in;
+}
+
+int FlightComputer::sensors_not_ready() const noexcept {
+  // docs/fdir.md section 3.7: only with management on; with it off, as in stage 2.
+  if (!estimator_.managed()) {
+    return 0;
+  }
+  const nav::ManagementRecord& m = estimator_.management();
+  if (!std::ranges::all_of(m.set_status, [](msgs::SensorSetStatus s) {
+        return s == msgs::SensorSetStatus::kTriplex;
+      })) {
+    return kNotReadyRedundancy;
+  }
+  if (!m.gnss_calibrated) {
+    return kNotReadyCalibration;
+  }
+  return 0;
+}
+
+bool FlightComputer::sensors_settled() const noexcept {
+  if (!estimator_.managed()) {
+    return true;
+  }
+  const nav::ManagementRecord& m = estimator_.management();
+  return m.gnss_calibrated ||
+         element(m.set_status, kGnssKind) != msgs::SensorSetStatus::kTriplex;
+}
+
+void FlightComputer::report_management_events() noexcept {
+  // SENSOR_ISOLATED, GNSS_CALIBRATED and NAV_MONITOR_CHANGE of this frame, in management's
+  // order (docs/icd.md section 7.1). Management off raises none.
+  if (!estimator_.managed()) {
+    return;
+  }
+  for (const nav::ManagementEvent& e : estimator_.management().frame_events()) {
+    msgs::Severity severity = msgs::Severity::kInfo;
+    if (e.code == msgs::InfoCode::kSensorIsolated ||
+        (e.code == msgs::InfoCode::kNavMonitorChange && e.value != 0.0)) {
+      severity = msgs::Severity::kWarning;
+    }
+    events_.info(e.code, severity, static_cast<float>(e.value));
   }
 }
 
@@ -785,7 +873,37 @@ msgs::SensorHealth FlightComputer::sensor_health() const noexcept {
   const nav::Record& rec = estimator_.record();
   msgs::SensorHealth h{};
   // Management off: unit A only, nothing managed (the zero values NOT_MANAGED, NONE, 0).
-  h.management_enabled = false;
+  h.management_enabled = estimator_.managed();
+  if (h.management_enabled) {
+    // Field for field the management record of the last frame (docs/icd.md section 7).
+    const nav::ManagementRecord& m = estimator_.management();
+    h.set_status = m.set_status;
+    h.imu_health = element(m.health, kImuKind);
+    h.gnss_health = element(m.health, kGnssKind);
+    h.altimeter_health = element(m.health, kAltimeterKind);
+    h.imu_isolation = element(m.isolation, kImuKind);
+    h.gnss_isolation = element(m.isolation, kGnssKind);
+    h.altimeter_isolation = element(m.isolation, kAltimeterKind);
+    const auto to_f32 = [](const std::array<double, nav::kManagedUnits>& v) {
+      return std::array<float, 3>{static_cast<float>(std::get<0>(v)),
+                                  static_cast<float>(std::get<1>(v)),
+                                  static_cast<float>(std::get<2>(v))};
+    };
+    h.imu_test_statistic = to_f32(element(m.statistic, kImuKind));
+    h.gnss_test_statistic = to_f32(element(m.statistic, kGnssKind));
+    h.altimeter_test_statistic = to_f32(element(m.statistic, kAltimeterKind));
+    h.imu_excluded = element(m.excluded, kImuKind);
+    h.gnss_excluded = element(m.excluded, kGnssKind);
+    h.altimeter_excluded = element(m.excluded, kAltimeterKind);
+    h.gnss_calibrated = m.gnss_calibrated;
+    for (std::size_t u = 0; u < nav::kManagedUnits; ++u) {
+      for (std::size_t i = 0; i < 3; ++i) {
+        element(h.gnss_calibration_m, (3 * u) + i) =
+            static_cast<float>(element(element(m.gnss_calibration_m, u), i));
+      }
+    }
+    h.monitor_flags = m.monitor_flags;
+  }
   h.leg_contact = leg_contact_;
   // The filter's GNSS and altimeter biases, zero until it has aligned (as in TelemetryState).
   for (std::size_t i = 0; i < 3; ++i) {

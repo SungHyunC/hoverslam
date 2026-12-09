@@ -1531,7 +1531,7 @@ TEST_F(ClosedLoop, AbortJustAfterLiftoffLandsOnTheGround) {
 }
 
 /// What ends the hover in the arrest flights: the operator's ABORT, or a fault.
-enum class ArrestTrigger { kCommand, kEnginePressure, kAttitudeLimit };
+enum class ArrestTrigger { kCommand, kEnginePressure, kAttitudeLimit, kImuLoss };
 
 struct ArrestRun {
   double abort_s = -1.0;     ///< ABORT entered (truth time)
@@ -1611,6 +1611,9 @@ ArrestRun fly_arrest(const VehicleConfig& vehicle, const FswConfig& config,
           case ArrestTrigger::kAttitudeLimit:
             tilt_error_cycles = 1;
             break;
+          case ArrestTrigger::kImuLoss:
+            plant.set_imu_valid(false);
+            break;
         }
       }
     }
@@ -1654,7 +1657,8 @@ ArrestRun fly_arrest(const VehicleConfig& vehicle, const FswConfig& config,
               "abort, %.1f kg left; touchdown %.2f m/s down, %.2f m/s lateral\n",
               trigger == ArrestTrigger::kCommand          ? "ABORT command"
               : trigger == ArrestTrigger::kEnginePressure ? "ENGINE_PRESSURE"
-                                                           : "ATTITUDE_LIMIT",
+              : trigger == ArrestTrigger::kAttitudeLimit  ? "ATTITUDE_LIMIT"
+                                                           : "IMU lost",
               r.entry_sink_mps, r.abort_height_m, r.arrest_end_s - r.abort_s, r.arrest_end_est_mps,
               r.arrest_end_true_mps, r.stopped_s - r.abort_s,
               r.abort_height_m - r.min_height_in_arrest_m, r.max_tilt_rad * 180.0 / std::numbers::pi,
@@ -1755,6 +1759,16 @@ TEST_F(ClosedLoop, ArrestAfterAttitudeLimitKeepsToTheHoverLimits) {
   EXPECT_TRUE(r.limited);
   EXPECT_LT(r.max_tilt_rad, 0.15 + 0.03);
   EXPECT_GT(r.left_kg, vehicle.propellant_reserve_kg);
+}
+
+TEST_F(ClosedLoop, ArrestAfterImuLossIsLimited) {
+  // The IMU lost at 7.6 m/s: IMU_INVALID aborts, and without a measured attitude the arrest
+  // keeps to the hover hold's limits. Whether it then lands within the limits is the stage-2
+  // IMU-loss limit (docs/fsw/README.md, "Limits of stage 2"), so only the limit is checked.
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kImuLoss);
+  ASSERT_GT(r.abort_s, 0.0);
+  EXPECT_TRUE(raised(r, msgs::FaultCode::kImuInvalid));
+  EXPECT_TRUE(r.limited);
 }
 
 TEST_F(ClosedLoop, TheArrestRestartsWithTheFallbackDescent) {

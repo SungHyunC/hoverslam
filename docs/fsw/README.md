@@ -693,7 +693,11 @@ reserve); without the thrust condition it would stall in the air below 1.5 m and
 would cut the engine there (`ClosedLoop.AnEngineThatCannotDescendIsNoTouchdown`, the plant's
 throttle floor held over the weight). The price: below about 868 kg (68 kg of propellant)
 the floor's 8 kN is over 0.94 of the weight and the rule cannot confirm on the ground
-either. The touchdowns in the campaigns leave 240 kg or more.
+either. The descents that end in that range are those after PROPELLANT_LOW and the
+`LandAt.*` flights that start at 925-935 kg and land with about 60 kg; the touchdowns in
+the campaigns leave 240 kg or more. The thrust condition trusts the chamber pressure and the
+mass estimate: a pressure reading biased low weakens it in the air, and one biased high
+turns the rule off on the ground; either needs a second fault besides the height bias.
 
 The same limits then judge the touchdown. It confirms on the ground
 (`ClosedLoop.AHeightEstimateBiasedHighLandsOnTheStalledDescent`,
@@ -1196,7 +1200,7 @@ The `ClosedLoop.*` flights cover:
 - an engine failure that must not be reported LANDED
 - the arrest from the largest divert speed, 7.6 m/s (tilt, propellant, touchdown), from a
   hover and while sinking; limited to the hover limits after ENGINE_PRESSURE (the pressure
-  sensor reading low) and ATTITUDE_LIMIT; restarted with the fallback descent
+  sensor reading low), ATTITUDE_LIMIT and the IMU loss; restarted with the fallback descent
 - tip-over: a plant that really tips 85° after contact, with and without the IMU, the
   antenna check on the evidence of every sensor, and a low GNSS height on an upright
   vehicle that must not cut the engine

@@ -106,8 +106,8 @@ others exist in this PR.
 | FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
 | FDIR-11 | The engine is not cut on the height estimate alone. Touchdown needs leg contact (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | *#18's closed-loop case and catalogue case S11* [touchdown, #18] |
 | FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone. One stuck open does not delay the engine cut beyond the touchdown limits. | *Catalogue cases L1-L4* [fsw FDIR] |
-| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 869 of 1000 (85.01 %). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when the safe-abort PR and #26 have both merged. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [safe abort, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [safe abort in `sil-faults`, then SIL in `sil-fdir`] |
-| FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | *R3 in `TERMINAL_DESCENT` (per push); catalogue cases with an onset below commit* [safe abort, SIL] |
+| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 869 of 1000 (85.01 %). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
+| FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | *R3 in `TERMINAL_DESCENT` (per push); catalogue cases with an onset below commit* [#30, fsw FDIR, SIL] |
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
 | FDIR-17 | After one channel is isolated, the loss of a second (omission, or a self-halt on a non-finite value) leaves one channel flying, with `truth.csv` still identical. A finite commission between the two left is reported as `NO_MAJORITY`. | *`sil-triplex`* [voter] |
@@ -520,14 +520,28 @@ by cross-comparison (section 6.1) and no longer reach the filter. The
 abort is then left for the common-mode faults (the relay faults of section
 6.6) and the second faults of section 3.6.
 
-The safe-abort PR owns the abort's configuration and declares it:
-`fsw.toml` `[abort]` (`arrest_enter_speed_mps` 0.5, `arrest_exit_speed_mps`
-0.2, `arrest_timeout_s` 10, `arrest_gain_per_s` 1.0,
-`arrest_accel_limit_mps2` 2.5, `arrest_max_tilt_rad` 0.28,
-`arrest_descent_speed_mps` 1.0, `arrest_descent_accel_mps2` 2.0, the commit
-height and the height-disagreement gate) and `[touchdown]` (`stall_height_m`
-1.5, `stall_ref_below_m` 0.5, `stall_time_s` 1.0). This document cites
-those keys. It does not declare them (section 10).
+**Who builds what.** The safe abort, **#30**, builds F1-F3 and nothing
+else of this section. It declares their keys: `fsw.toml` `[abort]`
+(`arrest_enter_speed_mps` 0.5, `arrest_exit_speed_mps` 0.2,
+`arrest_timeout_s` 10, `arrest_gain_per_s` 1.0, `arrest_accel_limit_mps2`
+2.5, `arrest_max_tilt_rad` 0.28, `arrest_descent_speed_mps` 1.0,
+`arrest_descent_accel_mps2` 2.0) and `[touchdown]` (`stall_height_m` 1.5,
+`stall_ref_below_m` 0.5, `stall_time_s` 1.0). This document cites those
+keys and does not declare them. The rest is built by the stage-3 PRs of
+section 9.2:
+
+| Part | Built by | Keys (section 10) |
+|---|---|---|
+| The legs-only engine cut, and the tip-over check after contact once the legs are in use | touchdown (#18) | `[legs] legs_required`, `touchdown_disagree_s` (this PR) |
+| The lower-height rule, with its bumpless switch and the sink below an estimated zero | fsw FDIR | the height-disagreement gate, `[abort]` |
+| The height-disagreement gate | fsw FDIR | `[abort]` |
+| The commit height (8 m) | fsw FDIR | `[abort]` |
+
+**The relay gate of #26.** #26 gates the relay-fault campaign at a lower
+bound of 0.80 against its stage-2 relay baseline. Once both #26 and #30 are
+on `main`, that gate rises to **0.98** (FDIR-13) and the relay baseline is
+regenerated with F1-F3 flying. Whichever of #26 and #30 merges second takes
+that step, in the same PR; #30 is the likely one.
 
 ### 4.3 The sources the abort flies on
 
@@ -608,7 +622,7 @@ R2 as section 6.6 has it, (15, 0, +8) m, does not discriminate: its upward
 offset cannot trip the tip-over check, and it lands 3 of 3 on both builds.
 The downward offset is the one every class-V crash had. R3-TERMINAL passes
 on both builds too. It is the regression guard for FDIR-14 and fails under
-an altimeter-first rule. The safe-abort PR adds these cases to `sil-faults`.
+an altimeter-first rule. #30 adds these cases to `sil-faults`.
 The SIL PR moves them into `sil-fdir`.
 
 ## 5. Triplex flight software
@@ -705,7 +719,13 @@ its handoff cycle `N + K`. This document adds only how a replica decides
   `CommandStamp` with `apply_tick = N + K`:
   * **PLAN_TAKE**: a majority was ready. Every replica waits for its own
     plan and takes it. A replica whose planner is slower only waits
-    (`planner_wait_us`).
+    (`planner_wait_us`). It is not isolated for that wait: the 50 ms lag
+    limit of 5.4 does not apply to it while it waits. In its place it has
+    the planner-wait bound of FDIR-18, 1 s, counted from the first answer
+    to frame `N + K`. The vote goes on with the ready majority in the
+    meantime, and the slow replica answers its queued frames once its plan
+    is in. A planner that is still not done after 1 s is a fault of that
+    replica, isolated as OMISSION.
   * **PLAN_LATE**: no majority was ready. Every replica applies #29's
     planner-overrun response: for a first plan, `PLANNER_OVERRUN` (value 1)
     and `DIVERT_ABANDONED` reason 5; for a re-plan, `PLANNER_OVERRUN`
@@ -824,6 +844,13 @@ No timeout is involved.
   (OMISSION). A stall of the whole host delays the leading replica too, so
   it isolates no channel. `VoterStatus.lag_frames` shows each channel's lag
   behind the leader.
+* **Except a replica waiting on a PLAN_TAKE** (5.3). From frame `N + K`,
+  where the stamp tells it to wait for its own plan, until it is back within
+  `lag_limit_frames` of the leader, its limit is the planner-wait bound
+  (1 s from the first answer to frame `N + K`), not 50 ms. The voter knows
+  which replica waits: it is the one whose `plan_ready` was false in the
+  majority's PLAN_TAKE decision. Its late answers are still compared with
+  the recorded votes.
 * A later answer is compared with the recorded vote when it arrives, and a
   difference isolates it (MISCOMPARE).
 * With **no answer at all** the voter has nothing to forward, and it does
@@ -837,7 +864,7 @@ decides.**
 |---|---|---|---|
 | Simplex, afap (no voter) | n/a | 99 retransmissions × 20 ms ≈ 2 s (#29). #26 classes a give-up with fsw alive as a host stall | 2 s (`[executive] lockstep_timeout_s`) |
 | Triplex, afap | crash: the next `waitpid`. Hang or host stall: 5 s | 749 retransmissions × 20 ms ≈ 15 s. The triplex runner sets this with hs-sim's retransmission option | 20 s (`[replica] lockstep_timeout_s`) |
-| Triplex, real time | 50 ms after the first answer, plus the 10 ms cycle | 5 retransmissions × 20 ms ≈ 120 ms (today's default) | 20 s |
+| Triplex, real time | 50 ms after the first answer, plus the 10 ms cycle (a replica waiting on a PLAN_TAKE: 1 s, while the majority's votes keep hs-sim served) | 5 retransmissions × 20 ms ≈ 120 ms (today's default) | 20 s |
 
 In afap, 15 s against 5 s leaves room for a stamp or control the voter is
 still holding (5.5, 5.6), each bounded by the same 5 s. A replica idle
@@ -1096,7 +1123,7 @@ Carlo of section 7 draws them in every phase.
 | Pad cases | 100 (50 each) | precision, dispersed | S9, L5 | simplex, management on | weekly | every one refused; reported separately, outside the bound |
 | Common drift | 100 | hover, 60 s | C1 with a drawn rate (0.02 to 0.1 m/s) and onset | simplex, management on | weekly | reported separately, outside the bound (FDIR-10) |
 | Second-fault | 300 | as sensor-fault | S13 or S14 (100 each), or two single faults drawn in turn (100): the second after the first's isolation, same kind on another unit or another kind | simplex, management on | weekly | FDIR-24: bound ≥ 97.0 % |
-| Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when the safe-abort PR and #26 have merged |
+| Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when #30 and #26 have merged (4.2) |
 | Fault-free control | 1000 | as sensor-fault | none | simplex, management on | weekly | FDIR-4: 0 isolations, 0 stage-3 faults |
 | Triplex | 500 | precision, dispersed | one draw from X1-X4 | triplex | weekly | 500 of 500 safe, `truth.csv` identical |
 | `sil-fdir` sample | 29 | as each case's row in section 6 | S1-S14, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex, management on | per push | every flight safe; the mode and fault gate; the NEES check |
@@ -1254,14 +1281,14 @@ Stage-2 flights, gates and the cross-check are bit-identical (FDIR-1).
 
 | PR | Builds | Depends on |
 |---|---|---|
-| **#29** (planner thread) | the planner thread and handoff, `PLANNER_OVERRUN` = 10, `DIVERT_ABANDONED` reason 5, hs-sim's afap retransmissions (99) | merges before this PR |
+| **#29** (planner thread) | the planner thread and handoff, `PLANNER_OVERRUN` = 10, `DIVERT_ABANDONED` reason 5, hs-sim's afap retransmissions (99) | merged (5bae1ba) |
 | **#26** (Monte Carlo runner) | the runner, the outcome classes and `[gate]` keys of section 7, the host-stall classification | main |
-| **safe abort** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; then the lower-height rule, the legs-only cut and the commit height; the per-push abort cases in `sil-faults` | the investigation of section 4 |
+| **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | the investigation of section 4 |
 | **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | this PR |
 | **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | this PR |
 | **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | this PR |
-| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`) | this PR, the safe abort |
-| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values | fsw nav |
+| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | this PR, #30 |
+| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | fsw nav, #30 |
 | **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry and its test, the self-halt | this PR, #29 |
 | **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | sim, fsw FDIR, voter, #26 |
 | **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | this PR |
@@ -1274,19 +1301,19 @@ ones. Generated files are never edited by hand: a PR that changes
 
 | File | Edited by | Owner | Merge order |
 |---|---|---|---|
-| `fsw/src/config.cpp`, `fsw/include/hoverslam/config.hpp`, `fsw/config/fsw.toml`, `fsw/tests/test_config.cpp` | #29 (planner keys); this PR (`[legs]`); safe abort (`[abort]`, `[touchdown] stall_*`); touchdown (uses `[legs]`); fsw nav (accepts `enabled`); fsw FDIR; voter (`[replica]`) | fsw FDIR | #29, this PR, safe abort, touchdown, fsw nav, fsw FDIR, voter |
-| `fsw/src/flight_computer.cpp` (and its header) | #29; safe abort (`ABORT` entry, the arrest); touchdown (the engine cut on the legs); fsw FDIR (readiness, redundancy, legs, `SensorHealth`); voter (stamp injection, `CHANNEL_ISOLATED`, the digest registry, host fields in replica mode) | fsw FDIR | #29, safe abort, touchdown, fsw FDIR, voter |
+| `fsw/src/config.cpp`, `fsw/include/hoverslam/config.hpp`, `fsw/config/fsw.toml`, `fsw/tests/test_config.cpp` | #29 (planner keys); this PR (`[legs]`); #30 (`[abort]`, `[touchdown] stall_*`); touchdown (uses `[legs]`); fsw nav (accepts `enabled`); fsw FDIR; voter (`[replica]`) | fsw FDIR | #29, this PR, #30, touchdown, fsw nav, fsw FDIR, voter |
+| `fsw/src/flight_computer.cpp` (and its header) | #29; #30 (`ABORT` entry, the arrest); touchdown (the engine cut on the legs); fsw FDIR (readiness, redundancy, legs, `SensorHealth`); voter (stamp injection, `CHANNEL_ISOLATED`, the digest registry, host fields in replica mode) | fsw FDIR | #29, #30, touchdown, fsw FDIR, voter |
 | `fsw/src/fault_monitor.cpp` (and `kCount`) | #29 (`PLANNER_OVERRUN`, `kCount` 19); fsw FDIR (11 to 17); voter (18, no `LOOP_OVERRUN` in replica mode) | fsw FDIR | #29, fsw FDIR, voter |
 | `fsw/src/executive.cpp` | #29 (the afap planner wait); voter (replica mode, test port, self-halt) | voter | #29, voter |
-| `fsw/src/guidance.cpp` | safe abort (the arrest, the stall confirmation); touchdown (the touchdown detector, `ImpactMonitor`) | safe abort | safe abort, touchdown |
-| `fsw/src/estimator.cpp` (the backup) | safe abort (the velocity source after a GNSS-triggered abort); fsw nav (the fused frame as input, FDIR-3) | fsw nav | safe abort, fsw nav |
+| `fsw/src/guidance.cpp` | #30 (the arrest, the stall confirmation); touchdown (the touchdown detector, `ImpactMonitor`) | #30 | #30, touchdown |
+| `fsw/src/estimator.cpp` (the backup) | #30 (the velocity source after a GNSS-triggered abort); fsw nav (the fused frame as input, FDIR-3) | fsw nav | #30, fsw nav |
 | `interface/messages.toml` and the generated files | #29 (`PLANNER_OVERRUN`); this PR (protocol 4); any later change | this PR until it merges, then the PR that changes it | #29, this PR |
 | `sim/scenarios/*.toml` | #27 (merged: the leg layout); sim (fault tables); SIL (campaign scenarios) | sim | sim, SIL |
 | `sim/src/lockstep.rs` | #29 (afap retransmissions); voter (the triplex give-up option) | voter | #29, voter |
 | `tools/sil/hs_sil.py` | #26 (the runner, the classes); this PR (`FAULT_CODES`); SIL | SIL | this PR after #29, #26, SIL |
-| `fsw/tests/sil_faults.py`, `.github/workflows/ci.yml` | safe abort (the per-push abort cases); #26; SIL (`sil-fdir`, `sil-triplex`) | SIL | safe abort, #26, SIL |
+| `fsw/tests/sil_faults.py`, `.github/workflows/ci.yml` | #30 (the per-push abort cases); #26; SIL (`sil-fdir`, `sil-triplex`) | SIL | #30, #26, SIL |
 
-**Order:** #29, then this PR; #26 and the safe abort; then sim, Rust nav,
+**Order:** #29, then this PR; #26 and #30; then sim, Rust nav,
 fsw nav, touchdown and ground in parallel; then fsw FDIR; the voter after
 fsw FDIR (it edits the same fsw files); SIL last.
 
@@ -1302,10 +1329,10 @@ the key exists now; the others are declared by the PR named, in that file.
 | `[legs] debounce_cycles` | 5 | `fsw/config/fsw.toml` | this PR |
 | `[legs] stuck_closed_height_m`, `stuck_closed_after_liftoff_s` | 1.0 m, 2.0 s | `fsw/config/fsw.toml` | this PR |
 | `[legs] legs_required`, `touchdown_disagree_s` | 2, 0.5 s | `fsw/config/fsw.toml` | this PR (used by the touchdown PR) |
-| `[abort] arrest_*`; `[touchdown] stall_*` | section 4.2 | `fsw/config/fsw.toml` | safe abort |
-| `[abort]` commit height, height-disagreement gate | 8 m; set by the safe abort | `fsw/config/fsw.toml` | safe abort |
+| `[abort] arrest_*`; `[touchdown] stall_*` | section 4.2 | `fsw/config/fsw.toml` | #30 |
+| `[abort]` commit height, height-disagreement gate | 8 m; the gate set with the lower-height rule | `fsw/config/fsw.toml` | fsw FDIR |
 | `[replica] lockstep_timeout_s` | 20 s | `fsw/config/fsw.toml` | voter |
-| Omission timeout (afap), lag limit, link retransmission interval, rejoin margin and moves, recording size | 5 s, 5 frames, 20 ms, 10 frames and 10, 12 MB | `voter/config/voter.toml` (strict, as fsw.toml) | voter |
+| Omission timeout (afap), lag limit, the lag limit of a replica waiting on a PLAN_TAKE, link retransmission interval, rejoin margin and moves, recording size | 5 s, 5 frames, 1 s, 20 ms, 10 frames and 10, 12 MB | `voter/config/voter.toml` (strict, as fsw.toml) | voter |
 | hs-sim's retransmissions in triplex afap | 749 | hs-sim option, set by the triplex runner | voter |
 | Exit codes 7 (voter: host stall) and 8 (replica: self-halt on a non-finite value) | 7, 8 | icd.md section 6.6 | voter |
 | `CommandStamp` and `ReplicaControl` repeat interval; the 64-byte command limit | 20 ms, 64 bytes | `interface/messages.toml` (protocol 4) | this PR |

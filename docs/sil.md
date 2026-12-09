@@ -543,7 +543,10 @@ On the code of this PR (main at 1644668 with the relay's `--telemetry-forward`),
 development host at 4 jobs; flights 1-500 of each campaign are the first campaign, and
 flights 1-1000 are what the weekly job flies. The 1000 flights took 9.0 min
 (`precision_nominal`) and 11.2 min (`precision_relay_faults`) of wall time, with the host
-shared with other work.
+shared with other work. On CI (run 48193410711, the workflow flown once on its PR) the same
+2000 flights gave the same outcome, draws, miss and touchdown speeds flight by flight, in
+4.5 and 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside
+the jobs' 60-minute limit.
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---|---:|---:|---:|---:|---:|---|---:|

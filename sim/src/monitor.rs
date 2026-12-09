@@ -12,6 +12,12 @@ use crate::scenario::Scenario;
 
 /// Consecutive ticks without leg contact that count as liftoff.
 const LIFTOFF_TICKS: u32 = 50;
+/// Height of the base centre above `[contact] max_compression_m` that the
+/// vehicle must reach after liftoff before a leg contact counts as a
+/// touchdown [m]. A leg that scuffs the pad while the thrust builds up (the
+/// legs unload one by one and the vehicle rocks) is not a landing: one did
+/// 2 ms after the 50 contact-free liftoff ticks, with the base 3 cm up.
+const ARM_MARGIN_M: f64 = 0.15;
 /// Consecutive ticks without leg contact after a touchdown that count as a
 /// bounce or hop: the next contact is assessed as a new touchdown. Short
 /// enough to catch any real bounce, long enough to ignore contact chatter.
@@ -23,7 +29,8 @@ const SETTLED_RATE_RADPS: f64 = 0.02;
 /// Thrust fraction below which the engine counts as off for settling.
 const SETTLED_THRUST_FRACTION: f64 = 0.01;
 
-/// Touchdown assessment, taken at the first leg contact after liftoff.
+/// Touchdown assessment, taken at each leg contact after the vehicle has
+/// flown (the first, and each one after a bounce or hop).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Touchdown {
     /// Tick of first leg contact.
@@ -56,11 +63,16 @@ impl Touchdown {
     }
 }
 
-/// The worst of every touchdown of a run (bounces and hops included): each
-/// quantity is its largest over the touchdowns, so a hop cannot hide a harder
-/// first contact behind a softer last one.
+/// The envelope of every touchdown of a run (bounces and hops included):
+/// each field is the largest of that quantity over the touchdowns, **possibly
+/// from different contacts** (a hop's first contact may set the vertical
+/// speed and its second the lateral speed). Every `vehicle.toml` limit is a
+/// bound on one quantity, so the envelope within the limits means every
+/// contact within every limit, and a hop cannot hide a harder first contact
+/// behind a softer last one. A criterion that couples the quantities must
+/// be evaluated per contact (`Summary::touchdowns`) instead.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct WorstTouchdown {
+pub struct TouchdownEnvelope {
     /// Largest downward CoM speed just before a contact [m/s].
     pub vertical_speed_mps: f64,
     /// Largest horizontal CoM speed at a contact [m/s].
@@ -69,7 +81,7 @@ pub struct WorstTouchdown {
     pub tilt_rad: f64,
 }
 
-impl WorstTouchdown {
+impl TouchdownEnvelope {
     fn add(worst: Option<Self>, td: &Touchdown) -> Self {
         let w = worst.unwrap_or(Self {
             vertical_speed_mps: td.vertical_speed_mps,
@@ -260,10 +272,14 @@ pub struct Monitor {
     /// Assessment of the latest touchdown (the one that ended the run if
     /// it broke the limits).
     pub touchdown: Option<Touchdown>,
-    /// Assessment of the first touchdown (the first leg contact after liftoff).
-    pub first_touchdown: Option<Touchdown>,
-    /// The worst of every touchdown so far.
-    pub worst_touchdown: Option<WorstTouchdown>,
+    /// Every touchdown so far, in order (bounces and hops included).
+    pub touchdowns: Vec<Touchdown>,
+    /// Per-field maxima over every touchdown so far.
+    pub touchdown_envelope: Option<TouchdownEnvelope>,
+    /// The vehicle has flown (the base above `max_compression_m` +
+    /// `ARM_MARGIN_M` after liftoff, or a run that starts in the air): only
+    /// then does a leg contact count as a touchdown.
+    flown: bool,
     /// Touchdowns so far, bounces and hops included.
     pub touchdown_count: u32,
     /// Statistics.
@@ -297,8 +313,9 @@ impl Monitor {
             hover_start_tick: None,
             last_free: (Vec3::ZERO, 0.0),
             touchdown: None,
-            first_touchdown: None,
-            worst_touchdown: None,
+            touchdowns: Vec::new(),
+            touchdown_envelope: None,
+            flown: !s.initial.on_pad,
             touchdown_count: 0,
             stats: FlightStats::default(),
         }
@@ -343,14 +360,21 @@ impl Monitor {
                 }
             }
             GroundPhase::Airborne => {
-                if in_contact {
+                if o.altitude > self.max_compression + ARM_MARGIN_M {
+                    self.flown = true;
+                }
+                // Before the vehicle has flown, a leg contact is a scuff at
+                // liftoff, not a touchdown (gear failure and tip-over still
+                // apply, below).
+                if in_contact && self.flown {
                     self.phase = GroundPhase::Landed;
                     self.airborne_ticks = 0;
                     self.settled_ticks = 0;
                     let td = self.assess(o, met);
                     self.touchdown = Some(td);
-                    self.first_touchdown.get_or_insert(td);
-                    self.worst_touchdown = Some(WorstTouchdown::add(self.worst_touchdown, &td));
+                    self.touchdowns.push(td);
+                    self.touchdown_envelope =
+                        Some(TouchdownEnvelope::add(self.touchdown_envelope, &td));
                     self.touchdown_count += 1;
                     if !td.ok() {
                         return Self::lost(

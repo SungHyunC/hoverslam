@@ -93,6 +93,9 @@ class TouchdownDetector {
 /// * the contact is released when the lowest foot is clearly airborne again (more than
 ///   `kReleaseM` above `height_m`) or the base leaves the zone: an estimate glitch that looked
 ///   arrested and low for a cycle or two, or a bounce, then does not hide the next contact.
+///   The released contact's horizontal speed is kept (largest over the contacts of the
+///   descent), so a soft re-contact after a hop does not hide a harder first one either; a
+///   glitch's contact is kept too, which errs on the side of reporting.
 ///   No contact is latched on a cycle on which the estimate source changed (filter to backup
 ///   or back, docs/icd.md section 9.1): the source step is such a glitch.
 /// * sink rate: the largest estimated sink rate in the zone, never frozen, so a fall after
@@ -106,7 +109,8 @@ class ImpactMonitor {
   /// The contact is released when the lowest foot rises this far above `height_m` [m].
   static constexpr double kReleaseM = 0.10;
 
-  /// The legs are those of `vehicle` (`leg_count`, at most VehicleConfig::kMaxLegs, clamped).
+  /// The legs are those of `vehicle` (`leg_count`, clamped to VehicleConfig::kMinLegs to
+  /// kMaxLegs as the config reader bounds it).
   ImpactMonitor(const TouchdownConfig& config, const VehicleConfig& vehicle) noexcept;
 
   void reset() noexcept;
@@ -123,7 +127,8 @@ class ImpactMonitor {
   [[nodiscard]] bool contact() const noexcept { return contact_; }
   /// Largest sink rate in the zone so far this descent [m/s] (0 before the zone).
   [[nodiscard]] double sink_mps() const noexcept { return sink_max_; }
-  /// Horizontal speed at contact; before contact, the largest of the latest cycles [m/s].
+  /// Largest horizontal speed at any contact so far this descent, and of the latest cycles
+  /// (at the current contact, its frozen value; before it, the look-back window) [m/s].
   [[nodiscard]] double horizontal_mps() const noexcept;
 
  private:
@@ -132,9 +137,14 @@ class ImpactMonitor {
   int leg_count_ = 0;
   bool contact_ = false;
   double sink_max_ = 0.0;
+  double released_max_ = 0.0;  ///< Largest horizontal speed of the released contacts.
   std::array<double, kLookbackCycles + 1> recent_{};  ///< Horizontal speed, ring buffer.
   int recent_count_ = 0;
   int recent_next_ = 0;
+
+  [[nodiscard]] double window_max_mps() const noexcept;
+  /// Ends the contact, if any, keeping its horizontal speed in `released_max_`.
+  void release() noexcept;
 };
 
 }  // namespace hoverslam

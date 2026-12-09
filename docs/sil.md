@@ -194,9 +194,15 @@ Every `sil-precision` run must, on top of the simulator's verdict:
   table reports overruns and the longest cycle;
 * stay within the four numeric bounds below: the truth miss, the **fsw-estimated miss** and
   the two touchdown speeds. The touchdown speeds (and the tilt the reports show) are the
-  largest over every touchdown of the run, `summary.json` `worst_touchdown`, so a hop cannot
-  hide a harder first contact behind a softer last one; the miss is the latest touchdown's,
-  where the vehicle came to rest. Until #20 the gate read the latest touchdown only (the wind
+  largest over every touchdown of the run, so a hop cannot hide a harder first contact
+  behind a softer last one: `summary.json` lists each contact in `touchdowns` (time, down
+  speed, lateral speed, tilt, position) and their per-field maxima in `touchdown_envelope`.
+  The maxima may come from different contacts; each bound limits one quantity, so the
+  envelope within the bounds means every contact within every bound. The miss is the latest
+  touchdown's, where the vehicle came to rest. A summary without `touchdowns` and
+  `touchdown_envelope` (an older hs-sim) fails the run rather than fall back to the latest
+  touchdown. `fsw/tests/sil_faults.py`, `tools/sil/wind_sweep.py` and
+  `tools/sim/standalone_table.py` judge every contact the same way. Until #20 the gate read the latest touchdown only (the wind
   sweep's two hops, Wind-envelope sweep below, reported a touchdown at 0.001 and 0.018 m/s
   down after a first contact at 0.53 and 0.52 m/s).
 
@@ -466,12 +472,13 @@ limit, and none is over 0.5 m/s. The sink rate peaks at 0.50-0.58 m/s.
   truth at the first contact (0.224 and 0.406 m/s). Until #20 this page said these two
   latch 0.2 s *before* the first foot: that compared the latch with the second touchdown,
   which was the only one `summary.json` reported, and read the second touchdown's speeds
-  (0.193 and 0.453 m/s) as the first's. `summary.json` now reports the first and the worst
-  touchdown as well, and the gate judges the worst (Precision-landing bounds, above). The footprint circle fsw used
+  (0.193 and 0.453 m/s) as the first's. `summary.json` now reports every touchdown
+  (`touchdowns`) and their per-field maxima (`touchdown_envelope`), and the gate judges
+  every contact (Precision-landing bounds, above). The footprint circle fsw used
   until #20 put the lowest foot up to r sin θ (1 − cos 45°) below the four legs (about 6 cm
   here), but it moved no latch: re-flown with the four legs, the 170 truth logs and event
   logs are byte-identical and every latch falls on the same cycle with the same speed.
-* **The class B |vz| margin.** On the stage-1 estimator the two pivots latched with |vz|
+* **The class B |vz| margin.** On the stage-1 estimator the two class B runs latched with |vz|
   0.011 and 0.025 m/s under `touchdown.speed_mps`. On the filter they latch with 0.059
   and 0.061 m/s to spare, but other one-leg landings (base over 0.12 m at the latch) latch
   with as little as 0.002 m/s (headwind 40 m/s seed 7), 0.003 (crosswind 40 m/s seed 8)

@@ -138,7 +138,7 @@ bool TouchdownDetector::update(bool descending, double height, double vz) noexce
 
 ImpactMonitor::ImpactMonitor(const TouchdownConfig& config, const VehicleConfig& vehicle) noexcept
     : config_(config),
-      leg_count_(std::clamp(vehicle.leg_count, 1, VehicleConfig::kMaxLegs)) {
+      leg_count_(std::clamp(vehicle.leg_count, VehicleConfig::kMinLegs, VehicleConfig::kMaxLegs)) {
   const double r = vehicle.leg_footprint_radius_m;
   const auto n = static_cast<double>(leg_count_);
   for (int i = 0; i < leg_count_; ++i) {
@@ -161,6 +161,7 @@ double ImpactMonitor::lowest_foot_m(double height_m, const Quat& attitude) const
 void ImpactMonitor::reset() noexcept {
   contact_ = false;
   sink_max_ = 0.0;
+  released_max_ = 0.0;
   recent_count_ = 0;
   recent_next_ = 0;
 }
@@ -172,8 +173,8 @@ void ImpactMonitor::update(bool descending, double height_m, const Quat& attitud
     return;
   }
   if (height_m >= kZoneM) {
-    // Out of the zone (or back up above it): forget the contact and the look-back.
-    contact_ = false;
+    // Out of the zone (or back up above it): keep the contact's speed, forget the look-back.
+    release();
     recent_count_ = 0;
     recent_next_ = 0;
     return;
@@ -184,7 +185,7 @@ void ImpactMonitor::update(bool descending, double height_m, const Quat& attitud
     if (lowest_foot <= config_.height_m + kReleaseM) {
       return;  // still on its feet: the horizontal speed at contact stays frozen
     }
-    contact_ = false;  // airborne again (a glitch that recovered, or a bounce): re-arm
+    release();  // airborne again (a glitch that recovered, or a bounce): re-arm
   }
   *std::next(recent_.begin(), recent_next_) = horizontal_mps;
   recent_next_ = (recent_next_ + 1) % static_cast<int>(recent_.size());
@@ -193,9 +194,20 @@ void ImpactMonitor::update(bool descending, double height_m, const Quat& attitud
       may_latch && lowest_foot < config_.height_m && std::abs(vz_mps) < config_.speed_mps;
 }
 
-double ImpactMonitor::horizontal_mps() const noexcept {
+double ImpactMonitor::window_max_mps() const noexcept {
   const auto* const end = std::next(recent_.begin(), recent_count_);
   return recent_count_ > 0 ? *std::max_element(recent_.begin(), end) : 0.0;
+}
+
+void ImpactMonitor::release() noexcept {
+  if (contact_) {
+    released_max_ = std::max(released_max_, window_max_mps());
+  }
+  contact_ = false;
+}
+
+double ImpactMonitor::horizontal_mps() const noexcept {
+  return std::max(released_max_, window_max_mps());
 }
 
 }  // namespace hoverslam

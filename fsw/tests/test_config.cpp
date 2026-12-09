@@ -105,6 +105,11 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
                  std::regex_replace(base, std::regex("schema_version = 3"), "schema_version = 2")),
       v);
   ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("unsupported vehicle.schema_version 2 (this build reads 3)"),
+            std::string::npos)
+      << *error;
+  EXPECT_NE(error->find("moved from the scenario's [contact] to [geometry]"), std::string::npos)
+      << *error;
 
   error = load_vehicle_config(
       write_temp("vec.toml",

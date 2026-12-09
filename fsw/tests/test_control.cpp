@@ -536,8 +536,36 @@ TEST(ImpactMonitor, LeavingTheZoneReleasesTheContact) {
   ASSERT_TRUE(m.contact());
   impact_cycle(m, ImpactMonitor::kZoneM, -0.5, 0.2);
   EXPECT_FALSE(m.contact());
-  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);  // the look-back starts over
-  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.05);       // the zone's sink maximum is kept
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.9);  // the released contact's speed is kept
+  EXPECT_DOUBLE_EQ(m.sink_mps(), 0.05);       // and so is the zone's sink maximum
+  impact_cycle(m, 0.9, -0.5, 0.2);            // back in the zone: the look-back starts over
+  impact_cycle(m, 0.8, -0.5, 0.2);
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.9);
+  m.update(false, 0.8, Quat{}, 0.5, 0.2);  // not descending (a new descent): all forgotten
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);
+}
+
+TEST(ImpactMonitor, AHopDoesNotHideAHarderFirstContact) {
+  // Review of #27: the first contact slides 0.7 m/s sideways, the vehicle hops clear of the
+  // ground and comes down again at 0.1 m/s. The descent is judged on the harder contact.
+  const TouchdownConfig c;
+  ImpactMonitor m(c, kLegs);
+  for (double h = 0.9; h > 0.12; h -= 0.005) {
+    impact_cycle(m, h, -0.5, 0.2);
+  }
+  impact_cycle(m, 0.1, -0.1, 0.7);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.7);
+  for (double h = 0.1; h < 0.4; h += 0.01) {  // the hop
+    impact_cycle(m, h, 0.3, 0.1);
+  }
+  ASSERT_FALSE(m.contact());
+  for (double h = 0.4; h > 0.12; h -= 0.005) {  // its window is long past
+    impact_cycle(m, h, -0.3, 0.1);
+  }
+  impact_cycle(m, 0.1, -0.1, 0.1);
+  ASSERT_TRUE(m.contact());
+  EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.7);
 }
 
 TEST(ImpactMonitor, SinkRateIsNeverFrozen) {

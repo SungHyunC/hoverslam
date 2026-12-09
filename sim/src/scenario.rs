@@ -332,7 +332,9 @@ impl Default for ResolverParams {
 
 /// `[contact]`: the landing legs (their layout is the vehicle's, `[geometry]`
 /// of `config/vehicle.toml`), each a vertical spring-damper with viscous
-/// friction capped by Coulomb friction.
+/// friction capped by Coulomb friction. `leg_count` and `first_leg_azimuth_rad`
+/// moved from here to vehicle.toml `[geometry]` (vehicle schema 3); a scenario
+/// that still gives them is refused as an unknown key.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Contact {

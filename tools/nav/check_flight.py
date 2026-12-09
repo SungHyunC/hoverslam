@@ -174,10 +174,15 @@ def read_truth(path: Path) -> dict[int, dict]:
 
 
 def read_touchdown_tick(path: Path) -> int | None:
-    """Tick of the first touchdown (summary.json `touchdown.tick`), None without one."""
+    """Tick of the first touchdown (summary.json `touchdowns[0].tick`), None without one."""
     with open(path, encoding="utf-8") as f:
-        td = json.load(f).get("touchdown")
-    return int(td["tick"]) if td and td.get("tick") is not None else None
+        summary = json.load(f)
+    if summary.get("touchdown") is None:
+        return None
+    contacts = summary.get("touchdowns")
+    if not contacts:
+        raise ValueError(f"{path}: a touchdown but no touchdowns (an hs-sim older than this tool)")
+    return int(contacts[0]["tick"])
 
 
 def add_gnss_drift(frames: list[dict], mps: float) -> None:

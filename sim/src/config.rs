@@ -12,6 +12,10 @@ use crate::math::Vec3;
 
 /// `[vehicle] schema_version` this reader understands.
 pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
+/// Fewest landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMinLegs`).
+pub const MIN_LEGS: u32 = 3;
+/// Most landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMaxLegs`).
+pub const MAX_LEGS: u32 = 8;
 
 /// The whole vehicle file.
 #[derive(Debug, Clone, Deserialize)]
@@ -225,6 +229,26 @@ impl VehicleConfig {
 
     /// Parses and validates vehicle TOML text.
     pub fn parse(text: &str) -> Result<Self> {
+        // The schema first, so an old file says it is old rather than which key it lacks.
+        let raw: toml::Value = toml::from_str(text)?;
+        if let Some(found) = raw
+            .get("vehicle")
+            .and_then(|v| v.get("schema_version"))
+            .and_then(toml::Value::as_integer)
+        {
+            if found != i64::from(VEHICLE_SCHEMA_VERSION) {
+                let mut why = format!(
+                    "unsupported vehicle schema_version {found} (this build reads {VEHICLE_SCHEMA_VERSION})"
+                );
+                if found == 2 {
+                    why.push_str(
+                        ": schema 2 is no longer supported; the leg layout (leg_count, \
+                         first_leg_azimuth_rad) moved from the scenario's [contact] to [geometry]",
+                    );
+                }
+                bail!(why);
+            }
+        }
         let cfg: Self = toml::from_str(text)?;
         cfg.validate()?;
         Ok(cfg)
@@ -307,8 +331,8 @@ impl VehicleConfig {
             "leg radius must be > 0"
         );
         ensure!(
-            (3..=8).contains(&self.geometry.leg_count),
-            "leg_count must be in 3..=8"
+            (MIN_LEGS..=MAX_LEGS).contains(&self.geometry.leg_count),
+            "geometry.leg_count must be in {MIN_LEGS}..={MAX_LEGS}"
         );
         ensure!(
             self.geometry.first_leg_azimuth_rad.is_finite(),

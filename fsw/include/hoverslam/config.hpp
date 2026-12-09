@@ -20,7 +20,10 @@ namespace hoverslam {
 
 /// Mirror of config/vehicle.toml (schema_version 3). SI units.
 struct VehicleConfig {
-  /// Most landing legs `[geometry] leg_count` may give (fixed storage, no heap).
+  /// The `[vehicle] schema_version` this build reads.
+  static constexpr int kSchemaVersion = 3;
+  /// Fewest and most landing legs `[geometry] leg_count` may give (fixed storage, no heap).
+  static constexpr int kMinLegs = 3;
   static constexpr int kMaxLegs = 8;
 
   std::string name = "hopper-1";

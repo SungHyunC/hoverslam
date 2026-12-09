@@ -22,7 +22,7 @@ use crate::config::VehicleConfig;
 use crate::control::{CycleError, FlightComputer};
 use crate::dispersion::Draw;
 use crate::lockstep::{encode_sensor_frame, next, FswReport, LinkStats, Pacing, TruthSender};
-use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown, WorstTouchdown};
+use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown, TouchdownEnvelope};
 use crate::scenario::Scenario;
 use crate::sim::{Simulation, Truth, DT};
 use crate::{FSW_RATE_DIVIDER, PHYSICS_RATE_HZ};
@@ -367,10 +367,11 @@ pub fn landing_score(scenario: &Scenario, sim: &Simulation) -> LandingScore {
         min_propellant_remaining_kg: l.min_propellant_remaining_kg,
     };
     // The miss is where the vehicle came to rest (the latest touchdown); the
-    // speeds and the tilt are the worst over every touchdown, so a hop cannot
+    // speeds and the tilt are the largest over every touchdown (each on its
+    // own, the envelope; every limit bounds one quantity), so a hop cannot
     // hide a harder first contact.
     let td = mon.touchdown;
-    let worst = mon.worst_touchdown;
+    let worst = mon.touchdown_envelope;
     let propellant = sim.propellant_kg();
     let within = |v: Option<f64>, max: f64| v.is_some_and(|v| v <= max);
     let miss = td.map(|t| t.position_error_m);
@@ -467,10 +468,11 @@ pub struct Summary {
     pub flight: FlightStats,
     /// Assessment of the latest touchdown (the failing one, if any).
     pub touchdown: Option<Touchdown>,
-    /// Assessment of the first touchdown (the first leg contact after liftoff).
-    pub first_touchdown: Option<Touchdown>,
-    /// The largest vertical speed, lateral speed and tilt over every touchdown.
-    pub worst_touchdown: Option<WorstTouchdown>,
+    /// Every touchdown of the run, in order (bounces and hops included).
+    pub touchdowns: Vec<Touchdown>,
+    /// The largest vertical speed, lateral speed and tilt over every
+    /// touchdown, each on its own: possibly from different contacts.
+    pub touchdown_envelope: Option<TouchdownEnvelope>,
     /// Touchdowns, bounces and hops included.
     pub touchdown_count: u32,
     /// Time with `ActuatorCommand.mode == HOVER` [s].
@@ -594,8 +596,8 @@ pub fn summarize(
         target_altitude_m: scenario.mission.target_altitude_m,
         flight: mon.stats.clone(),
         touchdown: mon.touchdown,
-        first_touchdown: mon.first_touchdown,
-        worst_touchdown: mon.worst_touchdown,
+        touchdowns: mon.touchdowns.clone(),
+        touchdown_envelope: mon.touchdown_envelope,
         touchdown_count: mon.touchdown_count,
         hover_time_s,
         propellant_used_kg: sim.propellant_used_kg(),

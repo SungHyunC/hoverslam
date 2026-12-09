@@ -434,10 +434,12 @@ is not met at its edge: FDIR-10's 50 s detection time ([#42](https://github.com/
 
 **Every number in this section comes from one command**, the weekly Monte Carlo workflow
 dispatched with no inputs (`gh workflow run montecarlo.yml`, [docs/sil.md](docs/sil.md),
-"Stage-3 campaigns"), with one exception labelled where it stands: the long-mission height
-cases, which fly per push in CI's `sil-fdir` job (`scripts/sil-fdir.sh`). It ran as
+"Stage-3 campaigns"), with two exceptions labelled where they stand: the long-mission
+height cases, which fly per push in CI's `sil-fdir` job (`scripts/sil-fdir.sh`), and the
+fault-free twins of the drift flights (`scripts/drift-twins.sh`, run locally). It ran as
 workflow run 48340606695 on commit cd73c97 (main at 50815e2 with the SIL PR; the PR's
-later commits change only this README and docs/fdir.md) on GitHub's 4-core Ubuntu runners,
+later commits change documents and add the drift-twin tool, no flight or campaign code) on
+GitHub's 4-core Ubuntu runners,
 sharded, 4 flights at a time per runner. Every
 flight is simplex unless named triplex, with the seed's dispersions (mass, thrust, the
 receivers' own biases, wind and turbulence), and re-flies alone and bit-identically with
@@ -545,15 +547,15 @@ less, landed first.
 requirement and the monitor are unchanged in this PR. The two ways out, a faster monitor or
 a time limit derived from the landing-error clause with a stated margin, are a candidate
 for the next stage ([#42](https://github.com/SungHyunC/hoverslam/issues/42)). The second clause (until bit 0, the landing
-error at most 0.3 × the drift accumulated since onset) is reported as the landing error
-over that drift at the first touchdown. Its largest ratio is 0.340 (flight 65: 0.94 m
-against 2.77 m), and 11 of the 100 flights are above 0.3. That error is measured from the
-pad, so it includes the landing error the flight has without the drift: 0.12 to 0.31 m
-for those 11 seeds flown without the fault. Measured from the fault-free landing point of
-the same seed instead, the drift moved the vehicle 0.243 to 0.251 × the drift in all 11.
-That figure is from a local re-fly, not from the workflow: the 11 flights again (their
-landing errors as in CI), and each one's fault-free twin (`tools/sil/hs_sil.py`, the same
-hs-sim seed, mission and configuration, no fault). The campaign does not fly the twins.
+error the drift causes at most 0.3 × the drift accumulated since onset) is met. Measured
+from where the same flight lands without the drift, its fault-free twin (same hs-sim seed,
+mission and configuration, no fault), the drift moved the vehicle 0.241 to 0.252 × the
+drift; the largest is 0.252 (flight 20: 1.44 m against 5.72 m). Measured from the pad, as
+the campaign's report does, the largest is 0.340 (flight 65: 0.94 m against 2.77 m), and 11
+flights are above 0.3. The two differ by the landing error the flight has without any
+fault: 0.12 to 0.31 m for those 11 seeds. The twins are not in the weekly run:
+`scripts/drift-twins.sh --jobs 4` flies the drift campaign again (all 100 flights as in
+run 48340606695) and each twin, and computes both ratios.
 
 **The voter's overhead**, in real time, 10 seeds of the precision landing, triplex against
 simplex of the same seed (`scripts/voter-overhead.sh --seeds 1-10`, the workflow's
@@ -652,7 +654,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 116 | `cargo test -p hs-sim` |
 | Ground station | 82, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 160 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 163 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, measurement management, flight check, replay tools and cross-check (Python) | 77, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |

@@ -775,6 +775,15 @@ cycles over 2 ms (hs-sim's `round_trips_over_2ms`) and the deadline misses, agai
 10 ms frame. A report's command carries no local path (`hs_sil.portable_command`). The workflow's `voter_overhead` job
 runs it on a runner of its own, so no other flight shares its cores.
 
+**FDIR-10's second clause.** [`tools/sil/drift_twins.py`](../tools/sil/drift_twins.py)
+(`scripts/drift-twins.sh --jobs 4`) flies the common-drift campaign as the workflow does,
+then each flight's fault-free twin: the same hs-sim seed, mission and configuration, no
+fault. The clause bounds the landing error the drift causes, the distance between the two
+first touchdown points, at 0.3 × the drift accumulated from onset to touchdown. The report
+gives that ratio per flight and, next to it, the ratio from the pad, which also holds the
+twin's own landing error. It exits 1 if any flight is above 0.3. It runs locally, not in
+the weekly workflow (100 more flights).
+
 ## Tools
 
 All in [`tools/sil/`](../tools/sil), Python standard library only (3.11 or newer for

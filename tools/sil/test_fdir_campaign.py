@@ -13,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fdir_campaign as fcm  # noqa: E402
+import drift_twins as dt  # noqa: E402
 import fdir_classes as fc  # noqa: E402
 
 CAMPAIGNS = sorted((Path(__file__).resolve().parent / "campaigns" / "stage3").glob("fdir_*.toml"))
@@ -213,6 +214,34 @@ class TriplexAndShardsTest(unittest.TestCase):
                 a, b = map(int, s["flights"].split("-"))
                 covered += range(a, b + 1)
             self.assertEqual(covered, list(range(1, fs.total(c) + 1)), c)
+
+
+
+class DriftTwinsTest(unittest.TestCase):
+    """FDIR-10's second clause: the error the drift caused is measured from the twin."""
+
+    REC = {"flight": 7, "sim_seed": 42, "onset_met_s": 10.0,
+           "fault": {"case": "C1", "rate_mps": 0.05},
+           "first_touchdown": {"met_s": 50.0, "position_error_m": 0.65}}
+
+    def test_both_ratios(self):
+        # 0.05 m/s for 40 s: 2 m of drift. The twin landed 0.15 m from the pad, the drift moved
+        # the vehicle 0.5 m further: 0.25 from the twin, 0.325 from the pad.
+        r = dt.ratios(self.REC, (0.65, 0.0), (0.15, 0.0))
+        self.assertAlmostEqual(r["drift_m"], 2.0)
+        self.assertAlmostEqual(r["twin"], 0.25)
+        self.assertAlmostEqual(r["pad"], 0.325)
+        self.assertIn("Clause met", " ".join(dt.report([r], "cmd")))
+        over = dt.ratios(self.REC, (0.75, 0.0), (0.0, 0.0))
+        self.assertIn("NOT met: 1 flight(s)", " ".join(dt.report([r, over], "cmd")))
+
+    def test_no_ratio_before_the_onset(self):
+        early = dict(self.REC, first_touchdown={"met_s": 9.0, "position_error_m": 0.1})
+        self.assertIsNone(dt.ratios(early, (0.1, 0.0), (0.0, 0.0)))
+
+    def test_touchdown_point(self):
+        self.assertEqual(dt.first_touchdown_xy({"touchdowns": [{"position_m": [1.0, 2.0]}]}), (1.0, 2.0))
+        self.assertIsNone(dt.first_touchdown_xy({"touchdowns": []}))
 
 
 if __name__ == "__main__":

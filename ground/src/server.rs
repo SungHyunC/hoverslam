@@ -374,6 +374,8 @@ async fn client(mut socket: WebSocket, h: StationHandle) {
         let Ok(s) = h.shared.lock() else { return };
         let mut v: Vec<Arc<str>> = s.hello.iter().cloned().collect();
         v.extend(s.backlog.iter().map(|(_, j)| j.clone()));
+        v.extend(s.latest_health.iter().cloned());
+        v.extend(s.latest_voter.iter().cloned());
         v
     };
     for m in snapshot.into_iter().chain(command_snapshot(&h)) {

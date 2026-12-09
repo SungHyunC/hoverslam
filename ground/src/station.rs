@@ -174,6 +174,11 @@ pub struct Shared {
     pub commands: Vec<CommandRecord>,
     /// Latest statistics JSON.
     pub stats: Option<Arc<str>>,
+    /// Latest `SensorHealth` JSON (stage 3). It and `latest_voter` are not
+    /// kept in the backlog: their views show only the latest.
+    pub latest_health: Option<Arc<str>>,
+    /// Latest `VoterStatus` JSON; `None` until one arrives (simplex).
+    pub latest_voter: Option<Arc<str>>,
     /// Hello message JSON (rebuilt when the NAV_INVALID episodes change).
     pub hello: Option<Arc<str>>,
     /// NAV_INVALID episodes not yet acknowledged.
@@ -424,11 +429,13 @@ impl Core {
             Update::NavError(v) => Some(v.header.rx_s),
             Update::Uplink(v) => Some(v.header.rx_s),
             Update::Link { rx_s, .. } => Some(*rx_s),
-            Update::Stats(_) => None,
+            Update::Stats(_) | Update::SensorHealth(_) | Update::Voter(_) => None,
         };
         if let Ok(mut s) = self.shared.lock() {
-            match rx_s {
-                Some(t) => {
+            match (u, rx_s) {
+                (Update::SensorHealth(_), _) => s.latest_health = Some(json.clone()),
+                (Update::Voter(_), _) => s.latest_voter = Some(json.clone()),
+                (_, Some(t)) => {
                     s.backlog.push_back((t, json.clone()));
                     while s
                         .backlog
@@ -438,7 +445,7 @@ impl Core {
                         s.backlog.pop_front();
                     }
                 }
-                None => s.stats = Some(json.clone()),
+                (_, None) => s.stats = Some(json.clone()),
             }
         }
         // No receivers is fine.

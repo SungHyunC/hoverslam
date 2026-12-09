@@ -81,7 +81,8 @@ enum Mode {
         #[command(flatten)]
         web: WebArgs,
     },
-    /// Export a recording to CSV files (state, events, truth, uplink).
+    /// Export a recording to CSV files (state, events, truth, uplink, plans,
+    /// nav errors, sensor health, voter).
     ExportCsv {
         /// Recording (.hsrec).
         file: PathBuf,
@@ -143,6 +144,21 @@ enum Mode {
         /// for 3 s at this MET, then recover with a GNSS reset.
         #[arg(long, requires = "stage2")]
         nav_invalid_at: Option<f64>,
+        /// Stage-3 synthetic data: SensorHealth with measurement management
+        /// on (calibration, legs, test statistics, bias estimates).
+        #[arg(long)]
+        stage3: bool,
+        /// With --stage3: send the voter's VoterStatus (triplex).
+        #[arg(long, requires = "stage3")]
+        triplex: bool,
+        /// With --stage3: receiver C steps off at this MET and is isolated
+        /// (CROSS_COMPARE).
+        #[arg(long, requires = "stage3")]
+        sensor_fault_at: Option<f64>,
+        /// With --triplex: channel B crashes at this MET and is isolated
+        /// (EXITED).
+        #[arg(long, requires = "triplex")]
+        channel_fault_at: Option<f64>,
     },
 }
 
@@ -283,7 +299,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let s = hs_ground::csv::export(&records, &out_dir, &vehicle)?;
             println!(
                 "{}: {} states, {} events, {} truth, {} uplink, {} plans, {} nav errors, \
-                 {} rejected, {} unknown enum values -> {}",
+                 {} sensor health, {} voter, {} rejected, {} unknown enum values -> {}",
                 file.display(),
                 s.states,
                 s.events,
@@ -291,6 +307,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 s.uplinks,
                 s.plans,
                 s.nav_errors,
+                s.sensor_health,
+                s.voter,
                 s.rejected,
                 s.unknown_enum_values,
                 out_dir.display()
@@ -324,6 +342,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             duration,
             stage2,
             nav_invalid_at,
+            stage3,
+            triplex,
+            sensor_fault_at,
+            channel_fault_at,
         } => {
             let socket = UdpSocket::bind((LOCALHOST, ports.fsw_command))
                 .await
@@ -354,6 +376,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 });
                 truth_dest = Some(SocketAddr::new(LOCALHOST, ports.truth));
                 tracing::info!("fake vehicle: stage 2, truth to :{}", ports.truth);
+            }
+            if stage3 {
+                v = v.with_stage3(fake::Stage3Config {
+                    triplex,
+                    sensor_fault_at_s: sensor_fault_at,
+                    channel_fault_at_s: channel_fault_at,
+                });
+                tracing::info!(
+                    "fake vehicle: stage 3 (SensorHealth{})",
+                    if triplex { ", VoterStatus" } else { "" }
+                );
             }
             tokio::select! {
                 r = fake::run_with_truth(socket, dest, truth_dest, v, imp, secs(duration)?) => r?,
@@ -624,8 +657,12 @@ async fn send_command(host: &str, port: u16, req: CommandRequest) -> anyhow::Res
                         return Ok(ExitCode::SUCCESS);
                     }
                     "NACKED" => {
+                        let detail = v["nack_detail"]
+                            .as_str()
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default();
                         println!(
-                            "NACK {} #{}: {}",
+                            "NACK {} #{}: {}{detail}",
                             req.opcode,
                             v["cmd_seq"],
                             v["nack_reason"].as_str().unwrap_or("?")

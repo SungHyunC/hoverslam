@@ -28,6 +28,9 @@ pub struct VehicleConfig {
     pub throttle_min: f64,
     /// `engine.isp_s`.
     pub isp_s: f64,
+    /// `geometry.leg_count`: legs with a touchdown switch. `SensorHealth`
+    /// leg arrays hold 8 entries; those from this count on are not legs.
+    pub leg_count: u8,
 }
 
 /// The `[vehicle] schema_version` this reader understands (hs-sim's and fsw's). It reads only
@@ -56,6 +59,7 @@ struct Mass {
 #[derive(Deserialize)]
 struct Geometry {
     com_height_above_base_m: f64,
+    leg_count: u8,
 }
 
 #[derive(Deserialize)]
@@ -81,10 +85,16 @@ impl VehicleConfig {
             max_thrust_n: f.engine.max_thrust_n,
             throttle_min: f.engine.throttle_min,
             isp_s: f.engine.isp_s,
+            leg_count: f.geometry.leg_count,
         };
         anyhow::ensure!(
             c.com_height_above_base_m.is_finite() && c.com_height_above_base_m >= 0.0,
             "com_height_above_base_m must be finite and >= 0"
+        );
+        anyhow::ensure!(
+            (3..=8).contains(&c.leg_count),
+            "leg_count must be 3 to 8, not {}",
+            c.leg_count
         );
         Ok(c)
     }

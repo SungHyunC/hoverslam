@@ -145,6 +145,38 @@ class FlipVisitor {
   bool done_ = false;
 };
 
+/// Sets every scalar to a value fixed by its position and every message to its default: the
+/// golden digest then depends only on the field lists (tests/test_replica.cpp).
+class FillVisitor {
+ public:
+  template <typename T>
+  void scalar(T& x) noexcept {
+    using U = std::remove_const_t<T>;
+    if constexpr (!std::is_const_v<T>) {
+      const std::uint64_t k = ++count_;
+      if constexpr (std::is_same_v<U, bool>) {
+        x = (k & 1U) != 0;
+      } else if constexpr (std::is_floating_point_v<U>) {
+        x = static_cast<U>(k) + static_cast<U>(0.25);
+      } else if constexpr (std::is_enum_v<U>) {
+        x = static_cast<U>(static_cast<std::underlying_type_t<U>>(k & 0x7FU));
+      } else {
+        x = static_cast<U>(k);
+      }
+    }
+  }
+  void presence(bool /*present*/) noexcept {}
+  template <typename M>
+  void message(M& m) noexcept {
+    if constexpr (!std::is_const_v<M>) {
+      m = M{};
+    }
+  }
+
+ private:
+  std::uint64_t count_ = 0;
+};
+
 /// Every double and float finite.
 class FiniteVisitor {
  public:
@@ -164,6 +196,15 @@ class FiniteVisitor {
 };
 
 }  // namespace
+
+/// The size of T, pinned (the tripwire below). The compiler prints both sizes on a mismatch.
+template <typename T, std::size_t Pinned>
+[[nodiscard]] constexpr bool pinned() noexcept {
+  static_assert(sizeof(T) == Pinned,
+                "a registered state class changed: hash or exclude the member in replica.cpp, "
+                "then pin its new size (docs/fdir.md section 5.3)");
+  return true;
+}
 
 /// Friend of every registered class: the field lists of the state objects.
 struct StateAccess {
@@ -372,6 +413,77 @@ struct StateAccess {
     field(v, fc.mass_kg_);
   }
 
+  // ---- The tripwire (docs/fdir.md section 5.3). ----
+  //
+  // Every class a field list above reads, and every struct the lists descend into, with its
+  // size on the CI toolchain (x86-64, libstdc++). A member added or removed changes the size
+  // and stops the build here: hash it (its field list above) or exclude it (the list below,
+  // with the reason), then pin the new size. A field dropped from a list or two fields
+  // swapped leave the sizes alone; the golden digest (tests/test_replica.cpp) catches those.
+  //
+  // Not hashed, on purpose:
+  //   configuration, constant after construction: FlightComputer vehicle_, config_, site_;
+  //     FlightModeMachine timings_; SequenceCursor entries_; FaultMonitor config_, settle_s_;
+  //     NavFilter params_, lag_, alignment_frames_, zupt_window_, reject_limit_,
+  //     alt_reject_limit_, confirm_fixes_, max_hold_, degraded_after_us_, cos_max_tilt_;
+  //     CascadedEstimator vehicle_, config_; VerticalController and PlanTracker config_, g0_,
+  //     max_thrust_n_, throttle_min_, throttle_max_; AttitudeController config_,
+  //     gimbal_limit_rad_, gimbal_rate_limit_radps_, lever_z_m_; HorizontalController (all
+  //     configuration: it keeps no state); Guidance config_, abort_; AbortArrest,
+  //     GroundStallDetector, TouchdownDetector config_; ImpactMonitor config_, legs_;
+  //     LandAtGuidance config_, g0_; DivertGuidance config_, initial_latency_s_, lookahead_s_;
+  //   host measurements (5.3): FlightComputer timing_; NavEstimator filter_time_,
+  //     filter_gnss_time_; LandAtCommand plan_wait_ns;
+  //   a test hook, never set in flight: FlightComputer nav_status_override_;
+  //   rewritten by ReplicaLink::begin_cycle before every step: DivertGuidance
+  //     wait_for_plans_, decision_;
+  //   the planner thread (PlanWorker, all of it): its request is hashed through
+  //     pending_request() (object 11) and its result enters the state only at the stamped
+  //     take; the rest is threading, host statistics and the stack.
+  // Every other member is hashed in the object named in its field list.
+#if defined(__x86_64__) && defined(__GLIBCXX__)
+  static_assert(pinned<FlightComputer, 704688>());
+  static_assert(pinned<FlightModeMachine, 64>());
+  static_assert(pinned<CommandHandler, 240>());
+  static_assert(pinned<CommandHandler::Pending, 24>());
+  static_assert(pinned<CommandHandler::SourceState, 16>());
+  static_assert(pinned<SequenceCursor, 24>());
+  static_assert(pinned<FaultMonitor, 544>());
+  static_assert(pinned<FaultMonitor::Filter, 24>());
+  static_assert(pinned<EventQueue, 920>());
+  static_assert(pinned<NavEstimator, 50000>());
+  static_assert(pinned<nav::NavFilter, 15232>());
+  static_assert(pinned<nav::NavFilter::Epoch, 128>());
+  static_assert(pinned<nav::State, 160>());
+  static_assert(pinned<nav::Record, 3128>());
+  static_assert(pinned<NavState, 184>());
+  static_assert(pinned<EstimateError, 56>());
+  static_assert(pinned<GateStats, 32>());
+  static_assert(pinned<CascadedEstimator, 1440>());
+  static_assert(pinned<AxisKalman, 40>());
+  static_assert(pinned<VerticalController, 88>());
+  static_assert(pinned<AttitudeController, 160>());
+  static_assert(pinned<HorizontalController, 24>());
+  static_assert(pinned<guidance::PlanTracker, 136>());
+  static_assert(pinned<Guidance, 200>());
+  static_assert(pinned<GuidanceOutput, 56>());
+  static_assert(pinned<AbortArrest, 80>());
+  static_assert(pinned<GroundStallDetector, 72>());
+  static_assert(pinned<TouchdownDetector, 72>());
+  static_assert(pinned<ImpactMonitor, 336>());
+  static_assert(pinned<guidance::LandAtGuidance, 650008>());
+  static_assert(pinned<guidance::LandAtCommand, 64>());
+  static_assert(pinned<guidance::DivertGuidance, 649344>());
+  static_assert(pinned<guidance::PlanWorker, 645024>());
+  static_assert(pinned<guidance::PlanRequest, 184>());
+  static_assert(pinned<guidance::PdgInput, 136>());
+  static_assert(pinned<guidance::PdgPlan, 1976>());
+  static_assert(pinned<guidance::PdgTrajectory, 1728>());
+  static_assert(pinned<guidance::PdgViolations, 80>());
+  static_assert(pinned<Vec3, 24>());
+  static_assert(pinned<Quat, 32>());
+#endif
+
   template <typename V, typename F>
   static void object(std::size_t index, V& v, F& fc, const ReplicaState* r) noexcept {
     switch (index) {
@@ -422,6 +534,11 @@ std::size_t object_words(std::size_t index, FlightComputer& fc) noexcept {
   FlipVisitor v(SIZE_MAX, 0, false);
   StateAccess::object(index, v, fc, nullptr);
   return v.count();
+}
+
+void fill_object(std::size_t index, FlightComputer& fc) noexcept {
+  FillVisitor v;
+  StateAccess::object(index, v, fc, nullptr);
 }
 
 bool flip_object(std::size_t index, FlightComputer& fc, std::size_t word, unsigned bit) noexcept {

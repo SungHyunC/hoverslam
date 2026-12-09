@@ -86,6 +86,9 @@ void digest_object(std::size_t index, const FlightComputer& fc, const ReplicaSta
                                          const ReplicaState& replica) noexcept;
 /// Scalars of registered object `index` inside the flight computer (tests: the bit flips).
 [[nodiscard]] std::size_t object_words(std::size_t index, FlightComputer& fc) noexcept;
+/// Test only (the golden digest): sets every scalar of object `index` to a value fixed by its
+/// position in the field list and every message to its default.
+void fill_object(std::size_t index, FlightComputer& fc) noexcept;
 /// Flips bit `bit` (modulo its width) of scalar `word` of object `index`; false if out of range.
 bool flip_object(std::size_t index, FlightComputer& fc, std::size_t word, unsigned bit) noexcept;
 /// Every double and float the digest covers is finite (the self-halt check).

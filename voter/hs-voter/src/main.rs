@@ -23,7 +23,6 @@ mod recording;
 
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,8 +122,8 @@ struct Cli {
     /// arrived on the uplink once hs-sim has sent a frame at or after tick.
     #[arg(long)]
     uplink: Vec<String>,
-    /// Test only: stop every replica (SIGSTOP to their process group) once hs-sim has
-    /// sent a frame at or after tick, and resume them ms later (`tick:ms`, X7).
+    /// Test only: stop every replica (SIGSTOP) once hs-sim has sent a frame at or after
+    /// tick, and resume them (SIGCONT) ms later (`tick:ms`, X7).
     #[arg(long)]
     stop_replicas: Option<String>,
     /// Print only the summary.
@@ -262,8 +261,6 @@ struct Shell {
     downlink: [DownlinkStream; CHANNELS],
     /// CMD_ACK and CMD_NACK events for uplinked commands relayed to the ground.
     ground_answers: u64,
-    /// The replicas' process group (the first replica's PID).
-    replica_group: Option<u32>,
 }
 
 /// One replica's downlink as received: datagrams and an FNV-1a 64 over each datagram's length
@@ -385,9 +382,6 @@ fn spawn_replicas(cli: &Cli, test_port: bool) -> Result<[Option<Child>; CHANNELS
             cmd.arg("--test-port");
         }
         cmd.args(&cli.fsw_args).stdin(Stdio::null());
-        // One process group for the three (X7 stops and resumes them together).
-        let group = children[0].as_ref().map_or(0, Child::id);
-        cmd.process_group(i32::try_from(group).unwrap_or(0));
         if let Some(dir) = &cli.log_dir {
             let path = dir.join(format!("replica-{}.log", CHANNEL_NAMES[k]));
             let f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -518,9 +512,7 @@ fn run(cli: &Cli) -> Result<u8> {
         send_errors: 0,
         downlink: [DownlinkStream::default(); CHANNELS],
         ground_answers: 0,
-        replica_group: None,
     };
-    shell.replica_group = shell.children[0].as_ref().map(Child::id);
     if !cli.quiet {
         eprintln!(
             "hs-voter: replicas A, B, C started; waiting for SimHello on 127.0.0.1:{base} (pacing from SimHello)"
@@ -568,17 +560,17 @@ impl Hooks {
             voter.on_ground(now_us, &cmd.encode(&meta), shell);
             self.next_uplink += 1;
         }
-        if let (Some((at, hold)), Some(group)) = (self.stop, shell.replica_group) {
+        if let Some((at, hold)) = self.stop {
             match self.stopped_at {
                 None if tick >= at => {
-                    signal_group(group, "STOP");
+                    signal_replicas(shell, "STOP");
                     self.stopped_at = Some(now);
                     if !cli.quiet {
                         eprintln!("hs-voter: replicas stopped at frame {tick} for {hold:?}");
                     }
                 }
                 Some(t) if !self.resumed && now - t >= hold => {
-                    signal_group(group, "CONT");
+                    signal_replicas(shell, "CONT");
                     self.resumed = true;
                 }
                 _ => {}
@@ -587,13 +579,22 @@ impl Hooks {
     }
 }
 
-/// Sends SIGSTOP or SIGCONT to the replicas' process group (the shell's own children only).
-fn signal_group(group: u32, signal: &str) {
-    let _ = Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(format!("-{group}"))
-        .status();
+/// Sends SIGSTOP or SIGCONT to every running replica (the shell's own children, by PID) in
+/// one `kill`, so they stop and resume together.
+fn signal_replicas(shell: &Shell, signal: &str) {
+    let pids: Vec<String> = shell
+        .children
+        .iter()
+        .flatten()
+        .map(|c| c.id().to_string())
+        .collect();
+    if !pids.is_empty() {
+        let _ = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg("--")
+            .args(pids)
+            .status();
+    }
 }
 
 fn parse_uplink(s: &str) -> Result<(u64, hs_msgs::Command)> {

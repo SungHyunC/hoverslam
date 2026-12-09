@@ -377,7 +377,10 @@ fn spawn_replicas(cli: &Cli, test_port: bool) -> Result<[Option<Child>; CHANNELS
         cmd.arg("--replica")
             .arg(k.to_string())
             .arg("--port-base")
-            .arg(cli.port_base.to_string());
+            .arg(cli.port_base.to_string())
+            // The replica dies with this process (docs/fdir.md 5.1).
+            .arg("--voter-pid")
+            .arg(std::process::id().to_string());
         if test_port {
             cmd.arg("--test-port");
         }
@@ -387,13 +390,23 @@ fn spawn_replicas(cli: &Cli, test_port: bool) -> Result<[Option<Child>; CHANNELS
             let f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
             cmd.stdout(f.try_clone()?).stderr(f);
         }
-        children[k] = Some(cmd.spawn().with_context(|| {
-            format!(
-                "starting replica {} ({})",
-                CHANNEL_NAMES[k],
-                cli.fsw.display()
-            )
-        })?);
+        match cmd.spawn() {
+            Ok(child) => children[k] = Some(child),
+            Err(e) => {
+                // Do not leave the replicas already started running without a voter.
+                for mut c in children.iter_mut().filter_map(Option::take) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return Err(e).with_context(|| {
+                    format!(
+                        "starting replica {} ({})",
+                        CHANNEL_NAMES[k],
+                        cli.fsw.display()
+                    )
+                });
+            }
+        }
     }
     Ok(children)
 }

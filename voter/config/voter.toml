@@ -26,8 +26,10 @@ shutdown_wait_s = 0.5
 [rejoin]
 # Re-integration by replay (section 5.8): live_from_tick is set this many
 # frames ahead once the replay is within it of the live tick ...
+# Reserved, unused: hs-voter has no --rejoin yet (FDIR-20 open).
 margin_frames = 10
 # ... and moved at most this often before REJOIN_FAILED.
+# Reserved, unused, as margin_frames.
 max_moves = 10
 # Preallocated recording of every input sent (MB). A 120 s flight needs
 # about 5.5 MB; a longer one disables re-integration instead of allocating.

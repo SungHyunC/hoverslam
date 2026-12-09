@@ -14,6 +14,12 @@
 #include <system_error>
 #include <vector>
 
+#include <csignal>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
 #include "hoverslam/cycle_stats.hpp"
@@ -50,6 +56,7 @@ constexpr std::string_view kUsage =
     "  --handshake-timeout <s>     wait for SimHello this long (default: from --config)\n"
     "  --replica <k>               triplex replica k (0, 1, 2) of hs-voter (docs/fdir.md 5)\n"
     "  --test-port                 replica only: accept ReplicaInjectFault on P_k + 3 (tests)\n"
+    "  --voter-pid <pid>           replica only: hs-voter's PID; exit if it is not the parent\n"
     "  --dry-run                   load the configuration, print a summary and exit\n"
     "  --version                   print version and interface hashes\n"
     "  -h, --help                  print this help\n";
@@ -65,6 +72,7 @@ struct Options {
   std::uint16_t port_base = kDefaultPortBase;
   std::optional<double> handshake_timeout_s;
   std::optional<std::uint8_t> replica;
+  std::optional<pid_t> voter_pid;
   bool test_port = false;
   bool dry_run = false;
 };
@@ -80,6 +88,22 @@ bool parse_number(std::string_view text, T& out) {
   const char* const last = first + text.size();
   const auto [ptr, ec] = std::from_chars(first, last, out);
   return ec == std::errc{} && ptr == last;
+}
+
+/// A replica dies with its voter (docs/fdir.md 5.1): the kernel sends it SIGKILL when the
+/// thread that started it exits. A voter that died between fork and this call is caught by
+/// the parent check: the replica has then been re-parented, and exits at once.
+std::optional<std::string> die_with_voter(std::optional<pid_t> voter_pid) {
+#ifdef __linux__
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the prctl(2) API.
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+    return "cannot set the parent-death signal";
+  }
+#endif
+  if (voter_pid.has_value() && getppid() != *voter_pid) {
+    return "hs-voter (PID " + std::to_string(*voter_pid) + ") is no longer the parent";
+  }
+  return std::nullopt;
 }
 
 void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode code,
@@ -189,6 +213,13 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
         return ExitCode::kUsage;
       }
       opt.replica = k;
+    } else if (arg == "--voter-pid") {
+      pid_t pid = 0;
+      if (!parse_number(value, pid) || pid <= 0) {
+        err << "hs-fsw: invalid --voter-pid '" << value << "'\n";
+        return ExitCode::kUsage;
+      }
+      opt.voter_pid = pid;
     } else if (arg == "--handshake-timeout") {
       double seconds = 0.0;
       if (!parse_number(value, seconds) || seconds < 0.0) {
@@ -250,6 +281,10 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: --test-port needs --replica\n";
     return ExitCode::kUsage;
   }
+  if (opt.voter_pid.has_value() && !opt.replica.has_value()) {
+    err << "hs-fsw: --voter-pid needs --replica\n";
+    return ExitCode::kUsage;
+  }
   if (opt.replica.has_value()) {
     config.executive.lockstep_timeout_s = config.replica.lockstep_timeout_s;
   }
@@ -270,6 +305,12 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       << "sequence: " << sequence.size() << " commands, port base " << opt.port_base << '\n';
   if (opt.dry_run) {
     return ExitCode::kOk;
+  }
+  if (opt.replica.has_value()) {
+    if (auto error = die_with_voter(opt.voter_pid); error.has_value()) {
+      err << "hs-fsw: " << *error << '\n';
+      return ExitCode::kError;
+    }
   }
 
   std::string error;

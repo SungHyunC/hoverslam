@@ -382,11 +382,14 @@ struct StateAccess {
       fields(v, r->last_stamp_seq, r->last_control_seq, r->isolated_mask);
     }
   }
-  /// 3. The fault monitor: active faults, persistence timers and counters.
+  /// 3. The fault monitor: active faults, persistence timers and counters (the filters and
+  /// latches of faults 11-15 among them), and the navigation redundancy (IMU or GNSS SIMPLEX,
+  /// which abandons a divert).
   template <typename V, typename F>
   static void fault_monitor(V& v, F& fc) noexcept {
     auto& f = fc.faults_;
-    fields(v, f.filters_, f.mask_, f.since_fix_s_, f.imu_bad_cycles_, f.nav_invalid_cycles_);
+    fields(v, f.filters_, f.mask_, f.since_fix_s_, f.imu_bad_cycles_, f.nav_invalid_cycles_,
+           f.nav_redundancy_low_);
   }
   /// 4. The event queue and the event and telemetry sequence counters.
   template <typename V, typename F>
@@ -528,13 +531,13 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 1157552>());
+  static_assert(pinned<FlightComputer, 1157560>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());
   static_assert(pinned<CommandHandler::SourceState, 16>());
   static_assert(pinned<SequenceCursor, 24>());
-  static_assert(pinned<FaultMonitor, 544>());
+  static_assert(pinned<FaultMonitor, 552>());
   static_assert(pinned<FaultMonitor::Filter, 24>());
   static_assert(pinned<EventQueue, 920>());
   static_assert(pinned<NavEstimator, 502864>());

@@ -7,7 +7,10 @@
 //   * drops every GNSS fix measured in it (--gnss-outage: the frames carry no valid fix).
 //
 // The window opens a given time after fsw enters HOVER (the mode of its ActuatorCommands) and
-// lasts a given time, or for the rest of the run. With --ramp-s the offsets grow linearly from
+// lasts a given time, or for the rest of the run. With --below-range-m it opens no earlier than
+// the first altimeter sample after that time whose range reads below the given value (a fault
+// near the ground on the way down; the altimeters are on the base, so the range is about the
+// base height). With --ramp-s the offsets grow linearly from
 // zero over that time after the window opens (a drifting receiver), then stay at their full
 // value. The relay also receives fsw's telemetry (the
 // ground port of fsw's port base; no ground station runs in SIL) and writes the events and the
@@ -22,6 +25,7 @@
 //   hs-fsw --port-base B ... &
 //   hs-fsw-fault-relay --sim-port-base A --fsw-port-base B --gnss-offset 15,0,8
 //       [--altimeter-offset 8] [--ramp-s 20] [--gnss-outage] [--after-hover-s 2]
+//       [--below-range-m 0.8]
 //       [--duration-s 3] [--out relay.json] [--telemetry-forward PORT] &
 //   hs-sim --port-base A ...
 
@@ -88,6 +92,7 @@ struct Options {
   double ramp_s = 0.0;       ///< The offsets reach their full value this long after the start.
   bool gnss_outage = false;  ///< Drop the GNSS fixes measured in the window.
   double after_hover_s = 2.0;
+  double below_range_m = std::numeric_limits<double>::quiet_NaN();  ///< NaN: no range onset.
   double duration_s = std::numeric_limits<double>::infinity();
   std::string out;
   std::string record;
@@ -197,11 +202,12 @@ class Relay {
                  o_.gnss_outage ? "true" : "false");
     std::fprintf(f, "  \"after_hover_s\": %g,\n  \"duration_s\": %s,\n", o_.after_hover_s,
                  num(o_.duration_s).c_str());
+    std::fprintf(f, "  \"below_range_m\": %s,\n", num(o_.below_range_m).c_str());
     std::fprintf(f, "  \"hover_entry_met_s\": %s,\n  \"fault_start_met_s\": %s,\n",
                  hover_us_ ? num(static_cast<double>(*hover_us_) * 1e-6).c_str() : "null",
-                 hover_us_ ? num(start_s()).c_str() : "null");
+                 started() ? num(start_s()).c_str() : "null");
     std::fprintf(f, "  \"fault_end_met_s\": %s,\n",
-                 hover_us_ ? num(start_s() + o_.duration_s).c_str() : "null");
+                 started() ? num(start_s() + o_.duration_s).c_str() : "null");
     std::fprintf(f, "  \"frames\": %llu,\n  \"fixes_modified\": %llu,\n  \"fixes_dropped\": %llu,\n",
                  static_cast<unsigned long long>(frames_), static_cast<unsigned long long>(fixes_modified_),
                  static_cast<unsigned long long>(fixes_dropped_));
@@ -235,12 +241,18 @@ class Relay {
   }
 
  private:
+  /// The window's start is known: HOVER seen, and the range onset if one is asked for.
+  [[nodiscard]] bool started() const {
+    return hover_us_.has_value() && (std::isnan(o_.below_range_m) || below_us_.has_value());
+  }
   [[nodiscard]] double start_s() const {
-    return (static_cast<double>(*hover_us_) * 1e-6) + o_.after_hover_s;
+    const double after_hover = (static_cast<double>(*hover_us_) * 1e-6) + o_.after_hover_s;
+    return below_us_.has_value() ? std::max(after_hover, static_cast<double>(*below_us_) * 1e-6)
+                                 : after_hover;
   }
   /// True if a measurement taken at `met_us` falls in the fault window.
   [[nodiscard]] bool in_window(std::uint64_t met_us) const {
-    if (!hover_us_.has_value()) {
+    if (!started()) {
       return false;
     }
     const double t = static_cast<double>(met_us) * 1e-6;
@@ -271,6 +283,12 @@ class Relay {
         ++frames_;
       }
       last_met_us_ = meta.met_us;
+      if (!std::isnan(o_.below_range_m) && hover_us_.has_value() && !below_us_.has_value() &&
+          frame.altimeter_valid && frame.altimeter_range_m < o_.below_range_m &&
+          static_cast<double>(frame.altimeter_time_met_us) * 1e-6 >=
+              (static_cast<double>(*hover_us_) * 1e-6) + o_.after_hover_s) {
+        below_us_ = frame.altimeter_time_met_us;
+      }
       bool changed = false;
       if (o_.gnss_outage && frame.gnss_valid && in_window(frame.gnss_time_met_us)) {
         // No fix: what a frame carries before the first one (interface/messages.toml), with
@@ -379,6 +397,7 @@ class Relay {
   std::uint64_t frames_ = 0;
   std::uint64_t fixes_modified_ = 0;
   std::uint64_t altimeter_modified_ = 0;
+  std::optional<std::uint64_t> below_us_;  ///< MET of the sample that opened a range onset.
   std::uint64_t fixes_dropped_ = 0;
   std::uint32_t last_modified_fix_ = std::numeric_limits<std::uint32_t>::max();
   std::uint32_t last_dropped_fix_ = std::numeric_limits<std::uint32_t>::max();
@@ -413,6 +432,8 @@ int main(int argc, char** argv) {
       o.ramp_s = std::stod(std::string(args[++i]));
     } else if (a == "--gnss-outage") {
       o.gnss_outage = true;
+    } else if (a == "--below-range-m" && more) {
+      o.below_range_m = std::stod(std::string(args[++i]));
     } else if (a == "--after-hover-s" && more) {
       o.after_hover_s = std::stod(std::string(args[++i]));
     } else if (a == "--duration-s" && more) {
@@ -431,7 +452,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: hs-fsw-fault-relay --sim-port-base A --fsw-port-base B "
                  "[--gnss-offset X,Y,Z] [--altimeter-offset M] [--ramp-s S] [--gnss-outage] "
-                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH] "
+                 "[--after-hover-s S] [--below-range-m M] [--duration-s S|inf] [--out PATH] "
+                 "[--record PATH] "
                  "[--telemetry-forward PORT]\n");
     return 2;
   }

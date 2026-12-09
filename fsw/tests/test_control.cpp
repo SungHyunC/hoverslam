@@ -474,7 +474,9 @@ TEST(AbortArrest, LateralCommandIsAClampedVelocityNull) {
 TEST(GroundStallDetector, ConfirmsAStalledDescentAfterTheHoldTime) {
   const TouchdownConfig c;
   GroundStallDetector d(c);
+  constexpr double kG = 9.80665;
   constexpr double kWeight = 10000.0;
+  constexpr double kMass = kWeight / kG;
   constexpr double kFloor = 8000.0;  // the engine at its floor, the ground carrying the rest
   // On the ground with the estimate 0.6 m high: the reference runs down at 0.5 m/s from the
   // estimate; it is 0.5 m below after 1 s, then the hold time starts.
@@ -484,29 +486,36 @@ TEST(GroundStallDetector, ConfirmsAStalledDescentAfterTheHoldTime) {
   bool confirmed = false;
   while (!confirmed && cycles < 1000) {
     ref -= 0.5 * kDt;
-    confirmed = d.update(true, 0.6, 0.02, ref, kFloor, kWeight, kDt);
+    confirmed = d.update(true, 0.6, 0.02, ref, kFloor, kMass, kG, kDt);
     ++cycles;
   }
   EXPECT_TRUE(confirmed);
   const int below_at = static_cast<int>(std::ceil(c.stall_ref_below_m / (0.5 * kDt)));
   EXPECT_NEAR(cycles, below_at + hold, 2);
-  // Every condition is needed, and the hold restarts.
-  const double thrust_at_margin = (1.0 - c.stall_thrust_margin) * kWeight;
+  // The thrust deficit is needed: an engine that holds the weight, or falls short of it by
+  // less than the margin over the window, gathers less than margin g0 stall_time_s.
+  const double thrust_inside_margin = (1.0 - (0.9 * c.stall_thrust_margin)) * kWeight;
+  for (const double thrust : {kWeight, thrust_inside_margin}) {
+    GroundStallDetector h(c);
+    for (int i = 0; i < hold; ++i) {
+      EXPECT_FALSE(h.update(true, 0.6, 0.0, -1.0, thrust, kMass, kG, kDt)) << thrust;
+    }
+  }
+  // Every geometric condition is needed, and the hold restarts.
   GroundStallDetector e(c);
   for (int i = 0; i < 3 * hold; ++i) {
-    EXPECT_FALSE(e.update(false, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));  // not descending
-    EXPECT_FALSE(e.update(true, c.stall_height_m + 0.01, 0.0, -1.0, kFloor, kWeight, kDt));
-    EXPECT_FALSE(e.update(true, 0.6, -0.3, -1.0, kFloor, kWeight, kDt));  // still sinking
-    EXPECT_FALSE(e.update(true, 0.6, 0.0, 0.6 - c.stall_ref_below_m + 0.01, kFloor, kWeight,
+    EXPECT_FALSE(e.update(false, 0.6, 0.0, -1.0, kFloor, kMass, kG, kDt));  // not descending
+    EXPECT_FALSE(e.update(true, c.stall_height_m + 0.01, 0.0, -1.0, kFloor, kMass, kG, kDt));
+    EXPECT_FALSE(e.update(true, 0.6, -0.3, -1.0, kFloor, kMass, kG, kDt));  // still sinking
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, 0.6 - c.stall_ref_below_m + 0.01, kFloor, kMass, kG,
                           kDt));                                               // tracking
-    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, thrust_at_margin, kWeight, kDt));  // engine holds
   }
   for (int i = 0; i < hold - 1; ++i) {
-    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kMass, kG, kDt));
   }
-  EXPECT_TRUE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
+  EXPECT_TRUE(e.update(true, 0.6, 0.0, -1.0, kFloor, kMass, kG, kDt));
   e.reset();
-  EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
+  EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kMass, kG, kDt));
 }
 
 TEST(GroundStallDetector, AnEngineThatCannotDescendIsNoTouchdown) {
@@ -519,7 +528,54 @@ TEST(GroundStallDetector, AnEngineThatCannotDescendIsNoTouchdown) {
   double ref = 1.2;
   for (int i = 0; i < 1000; ++i) {
     ref -= 0.5 * kDt;
-    EXPECT_FALSE(d.update(true, 1.2, 0.05, ref, 8000.0, 7900.0, kDt)) << "cycle " << i;
+    EXPECT_FALSE(d.update(true, 1.2, 0.05, ref, 8000.0, 7900.0 / 9.80665, 9.80665, kDt))
+        << "cycle " << i;
+  }
+}
+
+TEST(GroundStallDetector, ALightVehicleOnTheGroundConfirmsOnTheIntegratedDeficit) {
+  // Issue #18 review: below about 868 kg the floor's 8 kN is above 0.94 of the weight, and
+  // #30's per-cycle thrust test never held on the ground. The deficit, integrated, gathers
+  // the margin over a longer window: margin g0 stall_time_s / (g0 - floor / m).
+  const TouchdownConfig c;
+  constexpr double kG = 9.80665;
+  constexpr double kFloor = 8000.0;
+  for (const double mass : {849.0, 840.0, 830.0}) {
+    GroundStallDetector d(c);
+    const double expected_s = c.stall_thrust_margin * kG * c.stall_time_s / (kG - (kFloor / mass));
+    int cycles = 0;
+    bool confirmed = false;
+    while (!confirmed && cycles < 2000) {
+      confirmed = d.update(true, 0.6, 0.01, -1.0, kFloor, mass, kG, kDt);
+      ++cycles;
+    }
+    EXPECT_TRUE(confirmed) << mass;
+    EXPECT_NEAR(cycles * kDt, std::max(expected_s, c.stall_time_s), 2 * kDt) << mass;
+  }
+}
+
+TEST(GroundStallDetector, InTheAirTheDeficitCannotGatherInsideTheSpeedWindow) {
+  // The in-air argument, flown: a vehicle in the air at thrust T gains (g - T/m) dt of
+  // downward speed per cycle, so its integrated deficit is the change of vz, at most
+  // 2 speed_mps while |vz| stays inside the window: below the margin g0 stall_time_s the
+  // rule needs. Every mass from empty to full, the throttle anywhere from the floor to the
+  // hover thrust, entering the window at its top, with the reference running away below.
+  const TouchdownConfig c;
+  constexpr double kG = 9.80665;
+  for (double mass = 800.0; mass <= 1200.0; mass += 5.0) {
+    for (double thrust = 8000.0; thrust <= mass * kG + 1.0; thrust += 25.0) {
+      GroundStallDetector d(c);
+      double vz = c.speed_mps - 1e-6;
+      double height = 1.4;
+      double ref = 0.0;
+      for (int i = 0; i < 6000 && std::abs(vz) < c.speed_mps; ++i) {
+        ASSERT_FALSE(d.update(true, height, vz, ref, thrust, mass, kG, kDt))
+            << mass << " kg, " << thrust << " N, cycle " << i;
+        vz += ((thrust / mass) - kG) * kDt;
+        height = std::max(height + (vz * kDt), 0.2);  // inside the zone, whatever the height
+        ref -= 0.5 * kDt;
+      }
+    }
   }
 }
 

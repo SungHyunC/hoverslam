@@ -559,9 +559,9 @@ std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
            "throttle range [" +
            std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) + "]";
   }
-  // The stalled-descent rule's thrust condition must make a stall in the air impossible: with
-  // the thrust below (1 - margin) of the weight the vehicle accelerates down at margin g at
-  // least, so over stall_time_s its vertical speed changes by more than the 2 speed_mps the
+  // The stalled-descent rule's thrust deficit must make a stall in the air impossible: in the
+  // air the integrated deficit is the downward speed the vehicle gains, so a deficit of
+  // margin g0 stall_time_s changes its vertical speed by more than the 2 speed_mps the
   // |vz| < speed_mps window allows.
   const TouchdownConfig& td = fsw.touchdown;
   if (td.stall_thrust_margin * vehicle.g0_mps2 * td.stall_time_s <= 2.0 * td.speed_mps) {

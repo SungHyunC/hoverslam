@@ -415,10 +415,19 @@ struct StateAccess {
     fields(v, m.calibrated_, m.calibration_changed_, m.cal_sum_, m.cal_n_, m.calibration_,
            m.gnss_nis_, m.alt_nis_, m.flags_, m.frame_imu_, m.events_, m.record_);
   }
-  /// 6. The leg sensors: the last switches and the touchdown debounce count.
+  /// 6. The leg sensors: the last switches and the touchdown debounce count; the debounced
+  /// legs (debounce counts, the debounced, armed, disqualified and excluded masks); the
+  /// touchdown judge (the stopped-cycle count, the estimate-only time, the TOUCHDOWN_DISAGREE
+  /// latch and its event); the descent's leg-contact latch, its LEG_CONTACT event and the
+  /// leaning-on-the-legs count.
   template <typename V, typename F>
   static void leg_sensors(V& v, F& fc) noexcept {
     fields(v, fc.leg_contact_, fc.touchdown_.count_);
+    auto& l = fc.legs_;
+    fields(v, l.closed_cycles_, l.debounced_, l.armed_, l.disqualified_, l.excluded_);
+    auto& j = fc.judge_;
+    fields(v, j.stopped_cycles_, j.estimate_only_s_, j.disagree_, j.raised_);
+    fields(v, fc.leg_contact_seen_, fc.leg_contact_reported_, fc.tilted_on_legs_);
   }
   /// 7. The navigation filter: nominal state, covariance, the fixed-lag buffer, the counts,
   /// the status, divergence and recovery; the estimator's selection and output.
@@ -486,11 +495,13 @@ struct StateAccess {
       }
     }
   }
-  /// 12. The touchdown detector, the ground-stall detector and the ImpactMonitor.
+  /// 12. The touchdown detector, the ground-stall detector (its window and the thrust deficit
+  /// over it) and the ImpactMonitor.
   template <typename V, typename F>
   static void touchdown(V& v, F& fc) noexcept {
     auto& i = fc.impact_;
-    fields(v, fc.touchdown_.count_, fc.stall_.held_s_, i.leg_count_, i.contact_, i.sink_max_, i.released_max_,
+    fields(v, fc.touchdown_.count_, fc.stall_.held_s_, fc.stall_.deficit_mps_, i.leg_count_,
+           i.contact_, i.sink_max_, i.released_max_,
            i.recent_, i.recent_count_, i.recent_next_);
   }
   /// 13. The propellant estimate.
@@ -520,6 +531,7 @@ struct StateAccess {
   //     gimbal_limit_rad_, gimbal_rate_limit_radps_, lever_z_m_; HorizontalController (all
   //     configuration: it keeps no state); Guidance config_, abort_; AbortArrest,
   //     GroundStallDetector, TouchdownDetector config_; ImpactMonitor config_, legs_;
+  //     LegSensors config_, leg_count_; TouchdownJudge touchdown_, legs_;
   //     LandAtGuidance config_, g0_; DivertGuidance config_, initial_latency_s_, lookahead_s_;
   //   host measurements (5.3): FlightComputer timing_; NavEstimator filter_time_,
   //     filter_gnss_time_; LandAtCommand plan_wait_ns;
@@ -531,7 +543,7 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 1157560>());
+  static_assert(pinned<FlightComputer, 1157800>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());
@@ -571,7 +583,9 @@ struct StateAccess {
   static_assert(pinned<Guidance, 200>());
   static_assert(pinned<GuidanceOutput, 56>());
   static_assert(pinned<AbortArrest, 80>());
-  static_assert(pinned<GroundStallDetector, 72>());
+  static_assert(pinned<GroundStallDetector, 80>());
+  static_assert(pinned<LegSensors, 96>());
+  static_assert(pinned<TouchdownJudge, 128>());
   static_assert(pinned<TouchdownDetector, 72>());
   static_assert(pinned<ImpactMonitor, 336>());
   static_assert(pinned<guidance::LandAtGuidance, 650008>());

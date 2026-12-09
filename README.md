@@ -388,11 +388,12 @@ What stage 2 does not do yet, all on the stage-3 list:
   in over 60 s is absorbed into `b_p` instead of being caught (Sensor faults, above).
   The vehicle lands about 1 m from where it should, and the filter goes `INVALID` only
   near or after touchdown.
-* **Touchdown judging.** A sustained altimeter under-read confirms touchdown in the air,
-  a false LANDED (#18). A tip-over is judged from the GNSS antenna only when the altimeter
-  and the IMU agree that the vehicle is lying over (an upright vehicle with a low GNSS
-  height keeps its engine); a tip-over judged from the legs alone comes with the leg
-  contact sensors of #18.
+* **Touchdown judging.** An estimate that read the vehicle stopped near the ground
+  confirmed touchdown in the air, a false LANDED (#18). Stage 3 cuts the engine only with a
+  closed leg switch to confirm the estimate, or two to confirm a stalled descent (docs/fdir.md
+  section 3.8). A tip-over is judged from the GNSS antenna
+  only when the altimeter and the IMU agree that the vehicle is lying over and, with the
+  legs, after a leg contact (an upright vehicle with a low GNSS height keeps its engine).
 * **IMU loss at divert speed still lands hard.** The arrest that stops an abort at divert
   speed flies at the hover hold's tilt without the IMU, so it brakes the vehicle nearer the
   loss point but not always below the lateral limit (docs/fsw/README.md, "Limits of stage

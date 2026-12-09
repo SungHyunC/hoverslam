@@ -117,31 +117,51 @@ class AbortArrest {
 };
 
 /// Stalled-descent touchdown ([touchdown] stall_* in fsw.toml): while descending, the
-/// estimated base height below `stall_height_m`, |vz| below `speed_mps`, the height
-/// reference more than `stall_ref_below_m` below the estimate and the measured thrust below
-/// (1 - `stall_thrust_margin`) of the estimated weight, for `stall_time_s`.
+/// estimated base height below `stall_height_m`, |vz| below `speed_mps` and the height
+/// reference more than `stall_ref_below_m` below the estimate for `stall_time_s` at least,
+/// over a window in which the thrust has fallen short of the weight by
+/// `stall_thrust_margin` g0 `stall_time_s` of velocity: the integral of g - thrust / mass
+/// since the geometric conditions began to hold.
 ///
 /// The descent reference keeps going down at touchdown speed until contact, so in the air it
 /// stays within the vertical loop's tracking error of the estimate (a few cm, see the tests).
 /// It only runs away from the estimate while something other than the controller stops the
 /// descent: the ground under a height estimate biased high, or an engine whose minimum thrust
-/// exceeds the weight (a light vehicle at the throttle floor). The thrust condition excludes
-/// the second: with the thrust that far below the weight, a vehicle in the air accelerates
-/// down by more than the |vz| window allows over the hold time (check_fsw_against_vehicle). That is the case where the
-/// height-based detector (TouchdownDetector) never confirms: a GNSS-only height reading
-/// 0.35-0.9 m high on the ground kept the engine running for a minute in the stage-3
-/// relay-fault campaign.
+/// exceeds the weight (a light vehicle at the throttle floor). The thrust deficit excludes
+/// the second: a vehicle in the air whose thrust falls that far short of its weight gains
+/// more downward velocity than the 2 `speed_mps` the |vz| window allows, however long the
+/// window (check_fsw_against_vehicle). That is the case where the height-based detector
+/// (TouchdownDetector) never confirms: a GNSS-only height reading 0.35-0.9 m high on the
+/// ground kept the engine running for a minute in the stage-3 relay-fault campaign.
+///
+/// The deficit is integrated, not tested cycle by cycle against (1 - margin) of the weight
+/// (#30's rule, which it contains): a light vehicle has its throttle floor above
+/// (1 - margin) of the weight below about 868 kg, and on the ground at the floor it then
+/// gathers the deficit over a longer window instead of never (issue #18 review: switches
+/// stuck open on a PROPELLANT_LOW descent burnt the propellant on the ground). From the
+/// floor's 8 kN, landed with p kg of propellant above the 800 kg dry mass, it confirms in
+/// 1.0 s at 68 kg, 1.7 s at 49 kg, 2.5 s at 40 kg (the reserve) and 3.8 s at 35 kg; below
+/// about 34 kg (37 kg in closed loop, where the window opens after the reference gap and the
+/// throttle's descent to the floor) the floor's burn brings the weight down to the floor
+/// (815.8 kg) first, and below that the floor lifts the vehicle (docs/fdir.md section 3.8).
 class GroundStallDetector {
   friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit GroundStallDetector(const TouchdownConfig& config) noexcept : config_(config) {}
-  void reset() noexcept { held_s_ = 0.0; }
+  void reset() noexcept {
+    held_s_ = 0.0;
+    deficit_mps_ = 0.0;
+  }
+  /// `thrust_n` the measured thrust, `mass_kg` the estimated mass, `g_mps2` gravity.
   [[nodiscard]] bool update(bool descending, double height, double vz, double height_ref,
-                            double thrust_n, double weight_n, double dt) noexcept;
+                            double thrust_n, double mass_kg, double g_mps2, double dt) noexcept;
+  /// The thrust deficit integrated over the current window [m/s].
+  [[nodiscard]] double deficit_mps() const noexcept { return deficit_mps_; }
 
  private:
   TouchdownConfig config_;
   double held_s_ = 0.0;
+  double deficit_mps_ = 0.0;  ///< integral of g - thrust / mass while the window holds
 };
 
 /// Touchdown: base height below `height_m` and |vz| below `speed_mps` for `confirm_cycles`

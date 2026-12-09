@@ -12,6 +12,7 @@ add_executable(hs_fsw_tests
   test_fault_monitor.cpp
   test_fdir.cpp
   test_flight_mode_machine.cpp
+  test_legs.cpp
   test_guidance_socp.cpp
   test_guidance_pdg.cpp
   test_guidance_plan_worker.cpp

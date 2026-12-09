@@ -60,6 +60,9 @@ constexpr unsigned kCauseTipOver = 8U;
 /// IMU lost).
 constexpr double kTipOverMarginM = 2.5;
 constexpr int kTipOverFixes = 3;
+/// Leaning on the legs: after a leg contact, the IMU attitude past max_touchdown_tilt_rad for
+/// this many consecutive cycles (0.3 s) without a touchdown is an impact out of limits (tilt).
+constexpr int kTiltedOnLegsCycles = 30;
 /// NAV_RESET: the first reset of an INVALID episode, then at most one event per this period.
 /// A receiver that stays offset is reset at every fix (10 Hz); nav_resets counts them all.
 constexpr double kNavResetEventPeriodS = 1.0;
@@ -146,6 +149,8 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       stall_(config.touchdown),
       arrest_(config.abort),
       impact_(config.touchdown, vehicle),
+      legs_(config.legs, vehicle.leg_count),
+      judge_(config.touchdown, config.legs),
       horizontal_(config.horizontal),
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                 vehicle.throttle_max),
@@ -352,6 +357,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // filter is the source unless it is not usable (aligning, INVALID) or backup_required()
   // (docs/icd.md section 9.1).
   leg_contact_ = frame.leg_contact;
+  legs_.update(frame.leg_contact);
   // Actuator model for the backup, used while the IMU is out, and its gates, off once the IMU
   // is declared lost: IMU_INVALID as of the last cycle (FDIR runs after the estimators), so a
   // dropout shorter than the persistence keeps them.
@@ -426,22 +432,44 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
 
   // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
   // stays in ABORT with the engine off and a HARD_IMPACT event.
+  // The cuts a closed leg starts (a sink past the limit, leaning on the legs) take a second
+  // piece of evidence: legs_required legs closed, or the estimate's lowest foot at the
+  // contact height. One switch closing in the air (stuck, or a glitch) during an arrest
+  // tilted up to arrest_max_tilt_rad, or a descent at 2 m/s, cuts nothing (issue #18 review).
+  const bool foot_down =
+      impact_.lowest_foot_m(height, imu_degraded_ ? Quat{} : nav.attitude) <
+      config_.touchdown.height_m;
+  track_legs(descending, height, tilt, foot_down);
   track_impact(sensed, new_fix, descending, height, source_changed);
-  bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
+  // The engine is never cut on the height estimate alone (FDIR-11, docs/fdir.md section 3.8):
+  // the stage-2 confirmation and the stalled-descent confirmation count with the legs
+  // (TouchdownJudge).
+  const bool estimate_down = touchdown_.update(descending && !crashed_, height, vz);
   // A descent the ground has stopped under an estimate biased high (GroundStallDetector),
   // against the reference the descent flies: in TERMINAL_DESCENT, LAND_AT guidance's profile.
   const double stall_ref_m = before == FlightMode::kTerminalDescent
                                  ? land_at_.terminal_height_ref_m(guidance_out_.height_ref_m)
                                  : guidance_out_.height_ref_m;
-  touchdown = stall_.update(descending && !crashed_, height, vz, stall_ref_m, thrust_est_n_,
-                            mass_kg_ * vehicle_.g0_mps2, dt) ||
-              touchdown;
-  const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
-                                   impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
+  const bool stalled = stall_.update(descending && !crashed_, height, vz, stall_ref_m,
+                                     thrust_est_n_, mass_kg_, vehicle_.g0_mps2, dt);
+  const TouchdownBasis basis = judge_.update(descending && !crashed_, estimate_down, stalled,
+                                             height, vz, legs_, dt);
+  if (judge_.disagree_raised()) {
+    faults_.set(msgs::FaultCode::kTouchdownDisagree, true, static_cast<float>(height), events_,
+                msgs::Severity::kWarning);
+  }
+  bool touchdown = basis != TouchdownBasis::kNone;
+  const bool fast_ground_contact =
+      descending &&
+      (height < config_.touchdown.height_m ||
+       (legs_.closed() > 0 && (foot_down || legs_.down()))) &&
+      impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
   const bool tipped_over = descending && tipped_fixes_ >= kTipOverFixes;
-  if (!crashed_ && (fast_ground_contact || tipped_over || touchdown)) {
+  const bool leaning_on_legs = descending && tilted_on_legs_ >= kTiltedOnLegsCycles;
+  if (!crashed_ && (fast_ground_contact || tipped_over || leaning_on_legs || touchdown)) {
     unsigned causes = touchdown ? impact_causes(tilt) : 0U;
-    causes |= (fast_ground_contact ? kCauseSink : 0U) | (tipped_over ? kCauseTipOver : 0U);
+    causes |= (fast_ground_contact ? kCauseSink : 0U) | (tipped_over ? kCauseTipOver : 0U) |
+              (leaning_on_legs ? kCauseTilt : 0U);
     if (causes != 0U) {
       crashed_ = true;
       touchdown = false;
@@ -502,9 +530,15 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
     if (mode == FlightMode::kAscent) {
       vertical_.reset();
       attitude_.reset_trim();  // each flight learns its own trim
+      legs_.start_flight();
+      judge_.start_flight();
+      leg_contact_reported_ = false;
+      faults_.set(msgs::FaultCode::kTouchdownDisagree, false, 0.0F, events_,
+                  msgs::Severity::kWarning);
     }
     touchdown_.reset();
     stall_.reset();
+    judge_.reset();
   }
 
   // 5. Guidance. When the source changes in ABORT (the fallback descent starts in an ABORT
@@ -555,8 +589,12 @@ void FlightComputer::track_impact(const SensorSample& frame, bool new_fix, bool 
   // its 30 deg incidence limit, so a vehicle lying over has none) and the IMU shows the
   // vehicle tilted beyond the touchdown limit, or is lost. An upright vehicle in the air with
   // a receiver offset downwards meets neither, and its engine is not cut (docs/fsw/README.md,
-  // "Touchdown assessment").
-  if (new_fix && frame.gnss_valid) {
+  // "Touchdown assessment"). While the legs are in use, only after contact as well: a low
+  // antenna before any leg has closed is not a vehicle on its side (docs/fdir.md section 3.8).
+  const bool after_contact = !legs_.in_use() || leg_contact_seen_ || judge_.disagree();
+  if (!after_contact) {
+    tipped_fixes_ = 0;
+  } else if (new_fix && frame.gnss_valid) {
     const double upright_m = vehicle_.com_height_above_base_m + vehicle_.gnss_antenna_body_m.z;
     const double antenna_z = std::get<2>(frame.gnss_position_m);
     const bool low = std::isfinite(antenna_z) && antenna_z < upright_m - kTipOverMarginM;
@@ -631,6 +669,25 @@ void FlightComputer::report_management_events() noexcept {
     }
     events_.info(e.code, severity, static_cast<float>(e.value));
   }
+}
+
+void FlightComputer::track_legs(bool descending, double height, double tilt,
+                                bool foot_down) noexcept {
+  // A switch closed above the touchdown zone is a stuck switch or an estimate biased high:
+  // excluded until it reads open (LegSensors::set_above_zone()).
+  legs_.set_above_zone(height >= config_.legs.stuck_closed_height_m);
+  const int closed = legs_.closed();
+  leg_contact_seen_ = descending && (leg_contact_seen_ || closed > 0);
+  if (leg_contact_seen_ && !leg_contact_reported_ && height < ImpactMonitor::kZoneM) {
+    leg_contact_reported_ = true;
+    events_.info(msgs::InfoCode::kLegContact, msgs::Severity::kInfo, static_cast<float>(closed));
+  }
+  // Leaning past the touchdown limit on the legs: the IMU attitude after contact (not observable
+  // without the IMU; the GNSS check remains), on the ground by the estimate's lowest foot or
+  // legs_required legs closed.
+  const bool tilted = leg_contact_seen_ && legs_.in_use() && !imu_degraded_ &&
+                      (foot_down || legs_.down()) && tilt > vehicle_.max_touchdown_tilt_rad;
+  tilted_on_legs_ = tilted ? std::min(tilted_on_legs_ + 1, kTiltedOnLegsCycles) : 0;
 }
 
 bool FlightComputer::backup_required() const noexcept {
@@ -905,6 +962,10 @@ msgs::SensorHealth FlightComputer::sensor_health() const noexcept {
     h.monitor_flags = m.monitor_flags;
   }
   h.leg_contact = leg_contact_;
+  for (std::size_t i = 0; i < h.leg_disqualified.size(); ++i) {
+    h.leg_disqualified.at(i) = (legs_.disqualified() & (1U << i)) != 0U;
+  }
+  h.legs_closed = static_cast<std::uint8_t>(legs_.closed());
   // The filter's GNSS and altimeter biases, zero until it has aligned (as in TelemetryState).
   for (std::size_t i = 0; i < 3; ++i) {
     element(h.gnss_bias_est_m, i) = static_cast<float>(element(rec.state.bp, i));

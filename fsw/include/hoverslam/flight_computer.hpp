@@ -27,6 +27,7 @@
 #include "hoverslam/flight_mode_machine.hpp"
 #include "hoverslam/guidance.hpp"
 #include "hoverslam/guidance/land_at.hpp"
+#include "hoverslam/legs.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav_estimator.hpp"
@@ -186,9 +187,12 @@ class FlightComputer {
   /// HARD_IMPACT, then one IMPACT_* event per criterion out of limits (docs/icd.md 7.1).
   void report_hard_impact(unsigned causes, double tilt_rad) noexcept;
   /// Feeds the ImpactMonitor from the selected estimate (`height` and the attitude: this
-  /// cycle's, after the source selection) and counts the GNSS tip-over fixes.
+  /// cycle's, after the source selection) and counts the GNSS tip-over fixes: while the legs
+  /// are in use, only after a leg contact (or once the legs have disagreed with the estimate).
   void track_impact(const SensorSample& frame, bool new_fix, bool descending, double height,
                     bool source_changed) noexcept;
+  /// LEG_CONTACT, the leg-contact latch of the descent and the legs-and-IMU tip-over count.
+  void track_legs(bool descending, double height, double tilt, bool foot_down) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
   /// Whether guidance and control must fly the backup estimator even if the filter is usable:
@@ -213,6 +217,8 @@ class FlightComputer {
   GroundStallDetector stall_;  ///< Touchdown on a stalled descent (height estimate biased high).
   AbortArrest arrest_;         ///< Arrest before DESCENT and ABORT descend from a moving state.
   ImpactMonitor impact_;
+  LegSensors legs_;
+  TouchdownJudge judge_;
   HorizontalController horizontal_;
   VerticalController vertical_;
   AttitudeController attitude_;
@@ -241,6 +247,9 @@ class FlightComputer {
   double reset_event_met_s_ = 0.0;     ///< MET of the last NAV_RESET event.
   bool crashed_ = false;               ///< Out-of-limits impact: engine off, never LANDED.
   int tipped_fixes_ = 0;  ///< Consecutive GNSS fixes with the antenna far below upright.
+  bool leg_contact_seen_ = false;      ///< A leg has closed (debounced) in this descent.
+  bool leg_contact_reported_ = false;  ///< LEG_CONTACT sent this flight.
+  int tilted_on_legs_ = 0;  ///< Consecutive cycles leaning past the limit after a leg contact.
 };
 
 }  // namespace hoverslam

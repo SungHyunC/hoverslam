@@ -104,8 +104,8 @@ others exist in this PR.
 | FDIR-8 | With one usable unit left, or none with one of the kind isolated, `SENSOR_REDUNDANCY_LOW` is raised (none left with none isolated is the units' samples lost together, the kind's stage-2 fault). The IMUs and receivers count at every height; the altimeters only on the ground and, airborne, below `altimeter_check_below_m` (80 m), where they are expected to return. It blocks `LAUNCH` and `LAND_AT`. A running divert is abandoned (`DIVERT_ABANDONED` reason 6) when the kind is IMU or GNSS, and only then. Every other phase continues. | fsw's `Fdir.OneReceiverLeftInDivertAbandonsIt` and `Fdir.OneImuLeftInDivertAbandonsIt` (reason 6), `Fdir.OneAltimeterLeftInDivertContinues`, `Fdir.TheAltimetersCountOnlyBelowTheirCheckHeight` and `Fdir.TheReceiversCountAboveTheAltimeterCheckHeight` (`altimeter_check_below_m`), `Readiness.OneReceiverLeftOnThePadIsRedundancyLow` (`LAUNCH` refused, cleared when the units come back), `LandAt.RefusedOnANavMonitorFlagAndOnLowRedundancy`, `FaultMonitorTest.RedundancyLow*` (cleared 0.5 s after the units return), `FaultMonitorTest.ImusAndReceiversCountAtEveryHeight` [fsw FDIR] |
 | FDIR-9 | `LAUNCH` is refused with `SENSORS_NOT_READY` unless every kind is TRIPLEX, the GNSS calibration is complete and every leg sensor reads closed. A receiver whose calibration offset is beyond `calibration_limit_m` is isolated on the pad. | `test_mm_ref` (the latency case isolates receiver B by CALIBRATION); fsw's `Readiness.*` (values 1 and 2, the calibration isolation, the sequenced `LAUNCH` that is refused rather than waited for); value 3, the legs, with the leg disqualification [fsw FDIR] |
 | FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
-| FDIR-11 | The engine is not cut on the height estimate alone. Touchdown needs leg contact (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | *#18's closed-loop case and catalogue case S11* [touchdown, #18] |
-| FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone. One stuck open does not delay the engine cut beyond the touchdown limits. | *Catalogue cases L1-L4* [fsw FDIR] |
+| FDIR-11 | The engine is not cut on the height estimate alone: every cut needs two independent pieces of evidence, the stage-2 confirmation and one closed leg, or two closed legs and the stalled descent (F3) or a stopped descent (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | `TouchdownJudgeTest` (`test_legs.cpp`); `ClosedLoop.EstimateArrestedInTheAirDoesNotCutTheEngine`, `ClosedLoop.ALightContactOnOneLegLandsAtOnce`, `ClosedLoop.AltimeterUnderReadTouchesDownOnTheLegs`, `ClosedLoop.EstimateReadingLowNearTheGroundTouchesDownOnTheLegs`, `LandAt.AltimeterUnderReadInTerminalDescentTouchesDownOnTheLegs`; SIL `sil_faults.py --cases altimeter-under-read` (CI `sil-faults`); *catalogue case S11* (`sil-fdir`) |
+| FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone; until then a switch closed above the zone, or since the pad, never counts towards touchdown. One closure in the zone cuts nothing without the estimate's confirmation. One stuck open does not delay the engine cut beyond the touchdown limits. | `LegSensorsTest`, `TouchdownJudgeTest.ALegStuckClosedFromThePadOrAboveTheZoneDoesNotCount`, `TouchdownJudgeTest.ASingleClosureWithTheEstimateNotDownDoesNotCut`, `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`, `ClosedLoop.OneSwitchClosedWhileLeaningInTheAirIsNoCut`, `ClosedLoop.OneSwitchClosedInAFastDescentIsNoCut`; *catalogue cases L1-L4* [fsw FDIR] |
 | FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 896 of 1000 (87.87 %, #26's relay baseline, flown on #29). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
 | FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | *R3 in `TERMINAL_DESCENT` (per push); catalogue cases with an onset below commit* [#30, fsw FDIR, SIL] |
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
@@ -446,33 +446,218 @@ index as the unit and the reason, as for the other sensors.
 
 A spurious closure shorter than the debounce changes nothing.
 
-**Touchdown with legs** (the #18 fix, built by the touchdown PR). The
-engine cut needs two inputs:
+**Touchdown with legs** (the #18 fix, built by the touchdown PR:
+`LegSensors` and `TouchdownJudge`, `fsw/src/legs.cpp`). Every engine cut in
+a descending mode needs two independent pieces of evidence. A **closed
+leg** is a switch that is debounced closed, qualified, and has read open at
+least once since `LAUNCH`, with the estimated base height below
+`stuck_closed_height_m` (1 m). Two kinds of leg are **excluded**:
 
-* the estimate-based confirmation of stage 2;
-* at least `legs_required` (2) debounced closed qualified legs.
+* a switch closed throughout, from the pad on, never counts, whether or not
+  it is disqualified yet;
+* a switch that becomes debounced closed while the estimated base height is
+  at or above `stuck_closed_height_m` neither counts nor is available until
+  it reads open again, wherever the estimate goes meanwhile. A switch stuck
+  closed in flight, or legs that closed under an estimate biased high by
+  more than a metre, then do not cut the engine before the FDIR has
+  disqualified them (STUCK_CLOSED).
 
-Two legs, because on a tilted vehicle the first foot touches earlier, and a
-single stuck switch must not cut the engine. If fewer than two qualified
-legs remain, the specific-force contact cue and the safe abort's
-stalled-descent confirmation (section 4.2, F3) stand in for the legs.
+While the legs are in use (at least `legs_required` legs neither
+disqualified nor excluded), the touchdown is confirmed on one of these:
 
-When the estimate says down and the legs say not, beyond
-`touchdown_disagree_s` (0.5 s), fsw raises `TOUCHDOWN_DISAGREE` (a warning)
-and keeps descending at the terminal sink rate, below an estimated zero if
-need be. The engine is not cut until the legs close. This turns #18's
-sustained under-read into a landing at the terminal sink rate instead of a
-fall from 0.8 m.
+* **the estimate route**: the stage-2 confirmation (estimated base height
+  below `touchdown.height_m`, |vz| below `touchdown.speed_mps`, for
+  `confirm_cycles`) and **one** closed leg (a fixed rule,
+  `TouchdownJudge::kEstimateLegs`, not a key);
+* **the routes that do not trust the estimate**, each with
+  `legs_required` (2) closed legs:
+  * the stalled-descent confirmation (section 4.2, F3);
+  * the descent stopped (|vz| below `touchdown.speed_mps` for
+    `confirm_cycles`) with the estimate still higher, the reverse case
+    below.
 
-In the reverse case, two or more qualified legs closed in a descent while
-the estimate is still above the confirmation height, fsw confirms the
-touchdown on the legs and raises `TOUCHDOWN_DISAGREE` with the estimated
-height.
+This keeps the two reasons for two legs:
 
-`LEG_CONTACT` reports the first debounced contact of a descent. The contact
+* **A single stuck switch cannot cut the engine.** A leg stuck closed above
+  1 m is excluded. A spurious closure in the last metre still needs the
+  estimate to say down.
+* **#18's under-read cannot cut the engine.** It reads the vehicle down in
+  the air, and no leg is closed there.
+
+The estimate route needs only one leg because a second switch need not
+close while the engine still carries the weight. At first contact the
+throttle is 0.50 to 0.52, so the floor (0.4) carries about 77 % of the
+landing weight. A first contact that rocks the vehicle onto
+one leg leaves the other feet touching with less than the switches' 2 mm of
+compression, and the vehicle bounces. With two legs required on this route,
+15 of 1000 `precision_nominal` flights and 1 of 1000
+`precision_relay_faults` flights waited 0.7 to 1.5 s on one leg. Each
+bounced, with a second contact at 0.19 to 0.25 m/s lateral, and raised
+`TOUCHDOWN_DISAGREE`, losing *on target*. With one leg they land as main
+does, about 80 ms after contact. The bounce remains on the routes that need
+two legs: `terminal-altimeter-plus-30cm` seed 3 (estimate high, so the
+estimate route is off) waits 1163 ms on one leg and re-contacts at
+0.158 m/s lateral, inside FDIR-12's bound and faster than main's 2090 ms.
+
+F3 stands in for the legs, on its own, in two cases: fewer than
+`legs_required` legs remain available, or the legs have disagreed with the
+estimate (next paragraph), which is how four switches stuck open (L4)
+still end in a touchdown. F3 is the independent contact cue: the vehicle
+has stopped while the height reference runs away below it and the thrust
+has fallen short of the weight by more than a vehicle in the air could
+absorb, which no estimate error alone produces. The
+specific-force contact cue this section first named is not built: no
+campaign yet supports a spike threshold that a 0.5 m/s contact on the leg
+springs clears and the vertical loop's own transients do not.
+
+| Legs | The touchdown is confirmed on |
+|---|---|
+| in use, agreeing with the estimate | stage-2 and one closed leg; or two closed legs and (F3 or the descent stopped) |
+| in use, after `TOUCHDOWN_DISAGREE` | as above, or F3 alone |
+| fewer than `legs_required` available | F3 alone |
+
+**F3 at every landing mass.** #30's F3 tested the thrust cycle by cycle
+against 0.94 of the weight. Below about 868 kg (68 kg of propellant) the
+throttle floor's 8 kN is over 0.94 of the weight, so on a light vehicle F3
+never confirmed on the ground. Where F3 decides alone, that left the engine
+burning on the ground until the propellant ran out: L4 on a
+`PROPELLANT_LOW` descent (contact with 49 kg), or legs excluded under an
+estimate high at contact. F3 now integrates the deficit: over a window of
+at least `stall_time_s` in which the geometric conditions hold, the
+integral of g − thrust/mass must reach `stall_thrust_margin` × g0 ×
+`stall_time_s` (0.59 m/s). On the ground at the floor that takes
+0.59 / (g0 − 8000/m): 1.0 s at 68 kg of propellant, 1.7 s at 49 kg, 2.5 s
+at 40 kg (the reserve) and 3.8 s at 35 kg, the floor burning 3.3 kg/s
+meanwhile. In closed loop, counting the disagreement's 0.5 s and the
+throttle's descent to the floor, L4 on the `PROPELLANT_LOW` descent lands
+2.87 s after contact with 39.9 kg left, and the legs excluded under an
+estimate 1.2 m high 2.46 s after contact
+(`ClosedLoop.SwitchesStuckOpenOnALowPropellantDescentTouchDown`,
+`ClosedLoop.LegsExcludedUnderAnEstimateHighTouchDownOnALightVehicle`). Above
+868 kg nothing changes: #30's rule is the case of a constant deficit, and
+L4 with 78 and 91 kg lands 1.97 s after contact as before.
+
+**The limit: the floor itself.** Analytically, at the floor from the
+contact on, below about 34 kg of propellant at contact the floor's burn
+brings the weight down to the floor's thrust (815.8 kg, 15.8 kg of
+propellant) before the deficit is gathered. In closed loop the deficit
+gathers only once the reference has run 0.5 m below the estimate and the
+throttle has come down to the floor, so the boundary is higher: L4 with
+37.6 kg at contact lands 5.6 s after it, and with 35.7 kg it does not
+(`ClosedLoop.SwitchesStuckOpenJustAboveTheF3LimitTouchDown`). No force
+measurement tells ground from air there: the ground carries less than 2 %
+of the weight. A tighter threshold moves the analytic limit only to about
+23 kg; integrating from the contact rather than from the reference's
+0.5 m gains about 2 kg in closed loop.
+
+What follows below the limit
+(`ClosedLoop.SwitchesStuckOpenBelowTheF3LimitBurnOutAndFall`, 33.7 kg at
+contact): the engine burns on at its floor on the ground until the weight
+falls to the floor's thrust, about 6 s after contact. Then the floor lifts
+the vehicle off. It climbs to 0.78 m, the propellant runs out about 4 s
+later, and it falls back at 3.8 m/s: `HARD_IMPACT` (`IMPACT_SINK_RATE`),
+never `LANDED`.
+
+Who lands that light. A `PROPELLANT_LOW` descent from `HOVER` reaches the
+ground with about 49 kg, the fault's margin above the reserve. An arrest
+inside it does not take it below the limit: `ABORT` descends faster than
+`DESCENT`. A ground `ABORT` after a push to 5 or 7.6 m/s at 4 to 18 m
+in that descent touches down with 44.2 kg or more (#30's check is not
+evaluated in `DESCENT` or `ABORT`). The chain that does is
+`PROPELLANT_LOW` raised in `DIVERT` at divert speed. It is raised once
+the propellant falls to the reserve plus the plan's remainder plus the
+terminal descent. The arrest that follows is not in that requirement
+and takes 7.5 kg of the reserve at 5 m/s
+(`LandAt.PropellantLowAtDivertSpeedIsCoveredByTheReserve`), so the
+vehicle reaches the ground with about 32.5 kg. For `PROPELLANT_LOW` in
+`DIVERT`, the flight must burn more than its plan allows: a thrust
+shortfall (a fault), or a plan flown at its propellant floor whose
+re-plans are rejected (no fault). With L4 that is a double fault, or
+one fault plus that operating case: the fourth entry of the list below.
+
+**What an in-air cut on F3 alone needs.** In the air the deficit is the
+vehicle's own gain of downward speed. While |vz| stays below
+`touchdown.speed_mps` for the whole window, that gain is at most
+2 × 0.25 m/s, short of 0.59 m/s however long the window
+(`GroundStallDetector.InTheAirTheDeficitCannotGatherInsideTheSpeedWindow`
+flies every mass from empty to full). So with L4, or with the legs
+excluded, an in-air cut needs a second fault: the vertical speed estimate
+held inside ±0.25 m/s while the vehicle sinks, or the thrust or mass
+estimate reading the thrust-to-mass ratio low. Over the 1 s window #30
+needed a 6 % under-read; over the 3.8 s window at 35 kg about 1.5 %
+does it.
+
+When the estimate says down (the stage-2 confirmation) and no leg is
+closed for `touchdown_disagree_s` (0.5 s), fsw raises `TOUCHDOWN_DISAGREE`
+(a warning, value the estimated base height; latched for the flight,
+cleared at the next `LAUNCH`) and keeps descending: every descending mode's
+profile sinks at the terminal sink rate below an estimated zero. The engine
+is not cut on the estimate alone, ever.
+
+In the reverse case, two or more legs closed in a descent with the descent
+stopped while the estimate is still above the confirmation height, fsw
+confirms the touchdown on the legs and raises `TOUCHDOWN_DISAGREE` with the
+estimated height.
+
+**Stage-3 limits: four double faults.** The rule protects against any single
+fault of the estimate or of a switch. Two faults together can defeat it:
+
+* one switch closing spuriously, for the debounce or longer, inside the last
+  metre, while the estimate falsely says down, cuts the engine in the air;
+* the estimate biased high while the switches have failed open never starts
+  the disagreement, and nothing cuts the engine. F3 needs the legs or the
+  disagreement;
+* F3 deciding alone (L4, or the legs excluded) with the vertical speed
+  estimate held near zero while the vehicle sinks, or the thrust-to-mass
+  estimate low (previous paragraphs), cuts the engine in the air;
+* L4, or the legs excluded, on a landing below the F3 limit (about 37 kg
+  of propellant at contact): `PROPELLANT_LOW` in `DIVERT` at divert speed
+  reaches the ground with about 32.5 kg, and the engine burns on until the
+  floor lifts the vehicle, then flames out (the limit above). The
+  `PROPELLANT_LOW` needs a thrust shortfall, or a plan at its propellant
+  floor with its re-plans rejected.
+
+**On current main #18's case no longer cuts in the air.** #18 was found
+before the navigation filter flew (#13). Now the filter rejects a 0.4 m
+short range near the ground (in SIL it goes `INVALID` and the fallback
+descent's gate rejects the altimeter too), and when the estimate does take
+up a low height, the profile sinks on through the estimated zero, so the
+stage-2 confirmation holds only once the vehicle has stopped on the ground. What still cut the
+engine in the air is an estimate that reads the vehicle *arrested* and low:
+a 0.1 s glitch to 0.05 m and |vz| 0 at 0.6 m was a `LANDED` 0.58 m up and a
+3.1 m/s fall, with no `HARD_IMPACT` (`ClosedLoop.EstimateArrestedInTheAirDoesNotCutTheEngine`).
+With the legs it lands at the terminal sink rate.
+
+**Tip-over after contact.** While the legs are in use, the GNSS tip-over
+check counts a low-antenna fix only after a leg contact in the descent (or
+after `TOUCHDOWN_DISAGREE`): a low antenna before any leg has closed is a
+receiver fault, not a vehicle on its side. With F1 (section 4.2) a fix must
+also come with agreeing sensors; both conditions hold together. After a leg
+contact, an IMU attitude past `max_touchdown_tilt_rad` for 0.3 s without a
+touchdown is a `HARD_IMPACT` (`IMPACT_TILT`), counted only while the
+estimated lowest foot is below `touchdown.height_m` or `legs_required` legs
+are closed. One switch closing in the air below 1 m during an arrest
+(tilted up to `arrest_max_tilt_rad`, 16 deg) is not enough.
+
+**The interface to the leg sensor FDIR** (the fsw FDIR PR builds OPEN_ON_PAD
+and STUCK_CLOSED): `LegSensors::debounced()` gives the debounced switches as
+bits, armed or not; the FDIR calls `LegSensors::disqualify(mask)` in step 3
+of the cycle (fault detection), before the touchdown judgement of step 4,
+and the leg stops counting in that cycle. `legs_closed` in `SensorHealth`
+is `LegSensors::closed()` and `leg_disqualified` its `disqualified()`.
+
+`LEG_CONTACT` reports the first debounced contact of the landing descent
+with the estimated base height in the touchdown zone (below 1 m), once per
+flight. The contact
 time that freezes the touchdown assessment (icd.md section 7.1, #20's
 lowest-foot definition) is unchanged, and fsw's `ImpactMonitor` keeps
-judging every contact, as the simulator's `touchdown_envelope` does.
+judging every contact, as the simulator's `touchdown_envelope` does. The
+legs also feed the fast-contact check: a sink rate above
+`max_touchdown_speed_mps` with `legs_required` legs closed, or one leg closed
+with the estimated lowest foot below `touchdown.height_m`, is a
+`HARD_IMPACT` as with the estimated height below `touchdown.height_m`. One
+switch closing during a 2 m/s sink in the zone does not cut the engine in
+the air.
 
 ## 4. Abort and fallback in every phase
 
@@ -860,7 +1045,11 @@ votes it with the command and with `plan_due_tick`.
      angular rates (ω̂ of the last two frames), the fused fix and altimeter
      sample, the calibration, the NIS windows and monitor flags, and the
      frame's events and record (`SensorHealth`'s source);
-  6. the leg sensors: debounce counters and disqualifications;
+  6. the leg sensors: debounce counters, the debounced, armed,
+     disqualified and excluded masks; the touchdown judge's stopped-cycle
+     count and estimate-only time, the `TOUCHDOWN_DISAGREE` latch and its
+     event; the descent's leg-contact latch, its `LEG_CONTACT` event and
+     the leaning-on-the-legs count;
   7. the navigation filter: nominal state, covariance, the fixed-lag buffer
      of delayed epochs (every field of every epoch), the counts, the status,
      the divergence and recovery state, and the frame's gated updates;
@@ -870,7 +1059,8 @@ votes it with the command and with `plan_due_tick`.
   10. the controllers' integrators and the gimbal trim;
   11. guidance: the divert state, the active plan, the planner's pending
       request (its inputs and `plan_due_tick`) and the plan taken;
-  12. the touchdown detector and `ImpactMonitor`;
+  12. the touchdown detector, the ground-stall detector (its window and
+      the thrust deficit over it) and `ImpactMonitor`;
   13. the propellant estimate.
 * **Test** (voter PR, in fsw): the digest of two flight computers driven by
   the same inputs is equal. Changing any one bit of any one registered
@@ -1161,8 +1351,8 @@ The ids are the per-push sample's names.
 |---|---|---|---|---|---|
 | L1 | One leg's switch closes for 20 ms | `HOVER` (precision) | below the debounce: ignored | nothing changes | fsw unit test; `sil-fdir` |
 | L2 | One leg's switch stuck closed | `ASCENT`, from 2 s after liftoff (precision) | STUCK_CLOSED after the debounce, at once if above 1 m | `LEG_SENSOR_FAULT`; landing on the other legs | `sil-fdir` |
-| L3 | One leg's switch stuck open | `ASCENT` onset, effect at touchdown (precision) | at touchdown: the others give two closed | lands as nominal | `sil-fdir` |
-| L4 | Three legs stuck open | as L3 | `TOUCHDOWN_DISAGREE` after 0.5 s; the specific-force cue confirms | lands within the limits | `sil-fdir` |
+| L3 | One leg's switch stuck open | `ASCENT` onset, effect at touchdown (precision) | at touchdown: the others close | lands as nominal | `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`; `sil-fdir` |
+| L4 | Every leg's switch stuck open (with three, the fourth confirms the estimate as in L3) | as L3 | `TOUCHDOWN_DISAGREE` after 0.5 s; the stalled descent (F3) confirms on the integrated thrust deficit | lands within the limits with about 37 kg of propellant or more at contact (1.97 s after contact with 78-91 kg, 2.87 s with 49.6 kg, 5.6 s with 37.6 kg); lighter, the engine burns on at its floor until the floor lifts the vehicle, which falls back at flameout: `HARD_IMPACT` (section 3.8) | `ClosedLoop.SwitchesStuckOpenTouchDownOnTheStalledDescent`, `ClosedLoop.SwitchesStuckOpenOnALowPropellantDescentTouchDown`, `ClosedLoop.SwitchesStuckOpenJustAboveTheF3LimitTouchDown`, `ClosedLoop.SwitchesStuckOpenBelowTheF3LimitBurnOutAndFall`, `ClosedLoop.ALightContactOnOneLegLandsAtOnce`; `sil-fdir` |
 | L5 | One leg open on the pad | pad | OPEN_ON_PAD before `LAUNCH` | `LAUNCH` refused | fsw command test; `sil-fdir` command case |
 
 ### 6.3 Channel faults (triplex)
@@ -1467,7 +1657,7 @@ the key exists now; the others are declared by the PR named, in that file.
 | Per-unit mounts, misalignments, antennas, latencies, ranges, biases; `[sensors.legs] closure_compression_m` | vehicle.toml | `config/vehicle.toml` (vehicle schema 4) | this PR |
 | `[legs] debounce_cycles` | 5 | `fsw/config/fsw.toml` | this PR |
 | `[legs] stuck_closed_height_m`, `stuck_closed_after_liftoff_s` | 1.0 m, 2.0 s | `fsw/config/fsw.toml` | this PR |
-| `[legs] legs_required`, `touchdown_disagree_s` | 2, 0.5 s | `fsw/config/fsw.toml` | this PR (used by the touchdown PR) |
+| `[legs] legs_required`, `touchdown_disagree_s` | 2, 0.5 s | `fsw/config/fsw.toml` | this PR (used by the touchdown PR: `legs_required` on the routes that do not trust the estimate; the estimate route needs one closed leg, a fixed rule, `TouchdownJudge::kEstimateLegs`) |
 | `[abort] arrest_*`; `[touchdown] stall_*` | section 4.2 | `fsw/config/fsw.toml` | #30 |
 | `[abort]` commit height, height-disagreement gate | 8 m; the gate set with the lower-height rule | `fsw/config/fsw.toml` | fsw FDIR |
 | `[replica] lockstep_timeout_s` | 20 s | `fsw/config/fsw.toml` | voter |

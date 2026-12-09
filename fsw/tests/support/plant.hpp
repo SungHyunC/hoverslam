@@ -6,14 +6,16 @@
 // servo lag with angle and rate limits), mass depletion, drag, a flat ground with contact,
 // and sensors per docs/icd.md section 6.2 (IMU averaged over the fsw period; 10 Hz GNSS with
 // lever arm, measured at multiples of 100 ms and delivered 50 ms later; 100 Hz slant-range
-// altimeter; chamber pressure), with optional seeded noise.
+// altimeter; chamber pressure; leg touchdown switches), with optional seeded noise.
 //
 // No heap allocation after construction, so it can run inside the allocation-counting test.
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <random>
 
@@ -58,6 +60,13 @@ class Plant {
     position_ = {0.0, 0.0, v.com_height_above_base_m};
     mass_ = v.wet_mass_kg();
     omega_ = options.initial_rate_radps;
+    leg_count_ = std::clamp(v.leg_count, VehicleConfig::kMinLegs, VehicleConfig::kMaxLegs);
+    const double r = v.leg_footprint_radius_m;
+    for (int i = 0; i < leg_count_; ++i) {
+      const double az = v.first_leg_azimuth_rad +
+                        (static_cast<double>(i) * 2.0 * std::numbers::pi / leg_count_);
+      legs_.at(static_cast<std::size_t>(i)) = Vec3{r * std::cos(az), r * std::sin(az), 0.0};
+    }
   }
 
   /// Applies `cmd` (zero-order hold) for one fsw period (10 physics ticks).
@@ -77,8 +86,9 @@ class Plant {
   }
 
   /// SensorFrame for the current tick (call after advance(), or at t = 0).
-  /// Units B and C carry unit A's sample, as in the stage-3 sim stub; every leg switch reads
-  /// open.
+  /// Units B and C carry unit A's sample, as in the stage-3 sim stub. A leg switch reads
+  /// closed while its foot is within kLegSwitchM of the ground (the simulator closes it on the
+  /// leg's compression), unless overridden (set_leg_switch).
   [[nodiscard]] msgs::SensorFrame sense() {
     SensorSample f{};
     const double avg_s = static_cast<double>(kDivider) * kDt;
@@ -140,6 +150,11 @@ class Plant {
         (pressure_scale_ * throttle_ * v_.chamber_pressure_max_pa) +
         noise(v_.chamber_pressure_sigma_pa);
     f.gimbal_angle_meas_rad = gimbal_;
+    for (int i = 0; i < leg_count_; ++i) {
+      const auto k = static_cast<std::size_t>(i);
+      const std::optional<bool>& forced = leg_override_.at(k);
+      f.leg_contact.at(k) = forced.has_value() ? *forced : foot_height(i) <= kLegSwitchM;
+    }
     return replicate_units(f);
   }
 
@@ -152,6 +167,10 @@ class Plant {
 
   [[nodiscard]] double base_height() const noexcept {
     return position_.z - (v_.com_height_above_base_m * body_z_in_world(attitude_).z);
+  }
+  /// Height of foot `leg` (the vehicle.toml leg layout) above the ground [m].
+  [[nodiscard]] double foot_height(int leg) const noexcept {
+    return base_height() + rotate(attitude_, legs_.at(static_cast<std::size_t>(leg))).z;
   }
   [[nodiscard]] const Vec3& position() const noexcept { return position_; }
   [[nodiscard]] const Vec3& velocity() const noexcept { return velocity_; }
@@ -178,6 +197,8 @@ class Plant {
   /// Range error added to every valid altimeter sample from now on (e.g. a fault).
   void set_altimeter_offset(double offset_m) noexcept { altimeter_offset_ = offset_m; }
   void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
+  /// The propellant is gone: the engine has flamed out (step_physics).
+  [[nodiscard]] bool flamed_out() const noexcept { return mass_ <= v_.dry_mass_kg; }
   /// An engine that cannot throttle below `floor` (above the vehicle's throttle_min): the
   /// chamber pressure, and so fsw's thrust estimate, shows what it delivers.
   void set_throttle_floor(double floor) noexcept { throttle_floor_ = floor; }
@@ -188,6 +209,14 @@ class Plant {
   /// A world-frame force on the CoM that fsw does not model (a push), from now on. The IMU
   /// senses it like any other force.
   void set_external_force(const Vec3& force_n) noexcept { external_force_n_ = force_n; }
+  /// Leg switch `leg` reads `state` from now on (stuck open or closed); nullopt: the foot.
+  void set_leg_switch(int leg, std::optional<bool> state) noexcept {
+    leg_override_.at(static_cast<std::size_t>(leg)) = state;
+  }
+
+  /// A leg switch closes with its foot this close to the ground [m]: the rigid plant's stand-in
+  /// for the simulator's leg compression (sensors.legs.closure_compression_m, 2 mm).
+  static constexpr double kLegSwitchM = 0.005;
 
  private:
   [[nodiscard]] Vec3 gravity() const noexcept { return Vec3{0.0, 0.0, -v_.g0_mps2}; }
@@ -215,7 +244,9 @@ class Plant {
   void step_physics(const msgs::ActuatorCommand& cmd) {
     // Engine: ignition delay, then first-order lag toward the clamped throttle.
     double target = 0.0;
-    if (cmd.engine_on && !engine_failed_) {
+    // Flameout at the dry mass, as the simulator's engine (sim/src/engine.rs): no propellant,
+    // no thrust, whatever fsw commands.
+    if (cmd.engine_on && !engine_failed_ && mass_ > v_.dry_mass_kg) {
       on_time_ += kDt;
       if (on_time_ > v_.ignition_delay_s) {
         target = std::clamp(cmd.throttle, std::max(v_.throttle_min, throttle_floor_), v_.throttle_max) *
@@ -327,6 +358,9 @@ class Plant {
   double touchdown_tilt_ = 0.0;
   Quat tip_start_;          ///< Attitude at the first contact (tip_over_at_contact).
   double tip_angle_ = 0.0;  ///< Rotation fallen through so far.
+  int leg_count_ = 0;
+  std::array<Vec3, VehicleConfig::kMaxLegs> legs_{};  ///< Feet from the base centre, body.
+  std::array<std::optional<bool>, VehicleConfig::kMaxLegs> leg_override_{};
 };
 
 }  // namespace hoverslam::testing

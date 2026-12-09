@@ -198,14 +198,15 @@ struct TouchdownConfig {
   /// Stalled-descent touchdown (docs/fsw/README.md, "Touchdown assessment"): in a descending
   /// mode, touchdown is also confirmed when, for `stall_time_s`, the estimated base height is
   /// below `stall_height_m`, |vz| is below `speed_mps` and the height reference has run more
-  /// than `stall_ref_below_m` below the estimate, and the measured thrust is below
-  /// (1 - `stall_thrust_margin`) of the estimated weight. The ground is then what stops the vehicle,
+  /// than `stall_ref_below_m` below the estimate, over a window in which the measured thrust
+  /// has fallen short of the estimated weight by `stall_thrust_margin` g0 `stall_time_s` of
+  /// velocity (GroundStallDetector). The ground is then what stops the vehicle,
   /// so the height estimate is biased high (a GNSS-only height after the altimeter's rejection).
   double stall_height_m = 1.5;
   double stall_ref_below_m = 0.5;
   double stall_time_s = 1.0;
-  /// The thrust condition (check_fsw_against_vehicle: margin x g0 x stall_time_s > 2 speed_mps,
-  /// so a vehicle in the air cannot hold the other conditions for stall_time_s).
+  /// The thrust deficit (check_fsw_against_vehicle: margin x g0 x stall_time_s > 2 speed_mps,
+  /// so a vehicle in the air cannot hold the other conditions while gathering it).
   double stall_thrust_margin = 0.06;
 };
 
@@ -262,8 +263,10 @@ struct DivertSettings {
   double launch_pad_margin_m = 1.0;
 };
 
-/// Leg touchdown switches ([legs], docs/fdir.md section 3.8). Stage 3: declared, not read
-/// by any flight code yet.
+/// Leg touchdown switches ([legs], docs/fdir.md section 3.8): LegSensors and TouchdownJudge
+/// (legs.hpp). The stuck-closed keys are the fsw FDIR PR's leg disqualification; this PR reads
+/// stuck_closed_height_m only as the height below which the legs may confirm a touchdown the
+/// estimate has not.
 struct LegsConfig {
   int debounce_cycles = 5;
   double stuck_closed_height_m = 1.0;

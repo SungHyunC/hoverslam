@@ -1473,7 +1473,8 @@ isolated.
 | S6 | Receiver offset ramped to (15, 0, 8) m over 60 s | `HOVER` (precision); isolated in `DIVERT` | the east component passes 3 m 12 s after onset: isolated about 12.4 s after onset at 3.1 m, masked before | mission continues | `sil-fdir` |
 | S7 | The same ramped over 20 s | `DIVERT` (precision) | about 4.4 s | mission continues | `sil-fdir` |
 | S8 | Receiver without fix from onset (outage of one) | `DIVERT` (precision) | no sample. GNSS fuses two. Counted unusable after one window (0.5 s) | mission continues | `sil-fdir` |
-| S9 | Receiver bias of 4 m east from power-on | pad (precision) | on the pad, by the cross-comparison (CROSS_COMPARE, 0.65 s): 4 m is over the 3 m east position threshold, and the calibration needs 2 s of epochs with all three receivers, so it never completes. A bias between `calibration_limit_m` (2 m) and the threshold is the calibration's to isolate (CALIBRATION) | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_mm_ref` (the latency case, receiver B); `sil-fdir` command case |
+| S9 | Receiver bias of 4 m east from power-on | pad (precision, every dispersion on) | on the pad, by the cross-comparison (CROSS_COMPARE, 0.65 s on seed 1): 4 m is over the 3 m east position threshold, and the calibration, which needs 2 s of epochs with all three receivers, never completes. A bias of 3 m or more is caught by CROSS_COMPARE before the calibration | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_fdir` (`Readiness.TheSequencedLaunchIsRefusedNotWaitedFor`); `sil-fdir` command case; `fdir_pad` campaign |
+| S9c | Receiver bias of 2.5 m east from power-on, the receivers' own biases off (`precision_landing_gnss_unbiased.toml`) | pad (precision) | the calibration on the pad: isolated (CALIBRATION) when it completes, about 2.95 s after start: 2.5 m lies between `calibration_limit_m` (2 m) and the 3 m threshold | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_mm_ref` (the latency case, receiver B); `sil-fdir` command case |
 | S10 | Altimeter reads 8 m long, for good | `TERMINAL_DESCENT` (precision) | cross-comparison: 5 samples, 0.05 s | mission continues | `test_mm_ref` (altimeter A); `sil-fdir` |
 | S11 | Altimeter reads 0.4 m short from 0.8 m base height (#18's case, one unit) | `TERMINAL_DESCENT`, last 2 s (precision) | cross-comparison: 11 samples, 0.11 s, masked before | lands within the limits; the legs confirm touchdown | `sil-fdir`; #18 closed-loop |
 | S12 | Altimeter returns NaN or a negative range beyond the margin | `DESCENT` (hover) | implausible, 3 samples | mission continues | `test_mm_ref` (altimeter C); `sil-fdir` |
@@ -1481,6 +1482,30 @@ isolated.
 | S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `SENSOR_ISOLATED` 110 (A, CROSS_COMPARE) in `HOVER`; `IMU_DISAGREE` within 60 ms of B's onset (20 ms measured), and the abort. The filter flies the mean of B and C, which carries half of B's bias (0.25 m/s², nav.md 12.4 step 6), so its GNSS innovations grow: `NAV_MONITOR` toggling bit 3 (the altimeter innovations) from 3.87 s after the abort, and bit 2 (the GNSS NIS) alone 5.15 to 6.25 s after it, then a reset of 2.6 to 3.0 m (`NAV_RESET`) and `NAV_INVALID` for 0.3 s 7.6 to 8.9 s after it, which latches the backup for the rest of the ABORT (section 4.3); `NAV_MONITOR` clears about 2 s later | abort with an arrest, lands within the limits away from the pad (`SAFE_ELSEWHERE`, measured 29 to 30 m off TP-1). The arrest on the filter leaves 0.24 to 0.56 m/s of true horizontal speed 8 s after the abort, which the descent on the backup removes: touchdown 0.01 to 0.04 m/s lateral, 0.51 to 0.53 m/s vertical (seeds 1-4, management on) | `sil-fdir` |
 
 The ids are the per-push sample's names.
+
+**S9 and S9c: the calibration window against the receivers' own biases.** The window
+between `calibration_limit_m` (2 m east) and the cross-comparison's position threshold
+(3 m east) is 1 m wide. Each receiver's own east bias is drawn with σ 0.3 m (bound
+0.9 m), so a receiver's offset from the median, which the calibration judges, and its
+distance to the other two, which the cross-comparison judges, each move by about
+±0.4 m (σ) and by up to 1.8 m. Flown as the pad campaign flies S9 (precision,
+headwind and crosswind, the unit drawn, every dispersion on), a 2.5 m pad bias was
+caught by CALIBRATION in 27 of 50 flights, by CROSS_COMPARE in 9, and launched in
+14, where the drawn biases took the offset under the 2 m limit. The 14 launched
+flights cost nothing measurable: the calibration removes the offset, no isolation or
+fault followed, and all 14 landed on target, 0.02 to 0.09 m from the pad centre
+(fdir_campaign.py, `fdir_pad.toml` with S9 at 2.5 m, flights 1-100 at the commit
+after #38). So the pad campaign keeps S9 at 4 m, refused on every flight by
+CROSS_COMPARE, with the full dispersion, and the per-push sample adds S9c, at 2.5 m
+on a scenario with the receiver-bias dispersion off. That removes the draws, not the
+receivers' white noise (0.5 m per fix, vehicle.toml): a 5-fix window mean of a pair's
+difference still has σ 0.32 m against the 0.5 m to the threshold, and the median the
+calibration measures from leans about 0.28 m toward the biased receiver. Over 30 flights
+of S9c (seeds of a scratch pad campaign, the unit drawn) CALIBRATION isolated it in 28;
+one was isolated by CROSS_COMPARE (0.85 s) and one launched and landed on target. A
+lower bias moves flights to launching, a higher one to CROSS_COMPARE, so 2.5 m is about
+the best a 1 m window allows. The per-push flight is deterministic: seed 1 is
+CALIBRATION, and it is S9c's gate.
 
 ### 6.2 Leg-sensor faults (hs-sim)
 
@@ -1578,7 +1603,7 @@ Carlo of section 7 draws them in every phase.
 | Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when #30 and #26 have merged (4.2) |
 | Fault-free control | 1000 | as sensor-fault | none | simplex, management on | weekly | FDIR-4: 0 isolations, 0 stage-3 faults |
 | Triplex | 500 | precision, dispersed | one draw from X1-X4 | triplex | weekly | 500 of 500 safe, `truth.csv` identical |
-| `sil-fdir` sample | 29 | as each case's row in section 6 | S1-S14, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check |
+| `sil-fdir` sample | 30 | as each case's row in section 6 | S1-S14, S9c, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check |
 
 **Onsets cover every phase.** The runner flies the fault-free flight of the
 seed first. It draws the phase uniformly among `ASCENT`/`HOVER`, `DIVERT`,
@@ -1625,7 +1650,7 @@ the **Clopper-Pearson one-sided 95 % lower bound** on it: the `p_L` with
 
 | Flights | Bound with 0 / 1 / 5 / 20 unsafe |
 |---|---|
-| 29 (per push) | 90.2 % / 84.7 % / 67.1 % / 17.3 % |
+| 30 (per push) | 90.5 % / 85.1 % / 68.1 % / 19.3 % |
 | 300 | 99.01 % / 98.43 % / 96.53 % / 90.46 % |
 | 500 | 99.40 % / 99.05 % / 97.91 % / 94.24 % |
 | 1000 | 99.70 % / 99.53 % / 98.95 % / 97.11 % |
@@ -1657,10 +1682,10 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
-| `sil-fdir` | 29 flights of about 3 s each (C1 about 6 s), the catalogue cases with management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
+| `sil-fdir` | 30 flights of about 3 s each (C1 about 6 s), the catalogue cases with management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
 | `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
 | `sil-faults` | none: the three abort cases of 4.5 moved to `sil-fdir` (9 flights fewer) | under 30 s less |
-| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 28 logs, S2 excepted, nav.md section 10.3) | the fdir cells took 2.2 and 3.6 min with their builds (default, variant), the others 2.0 to 2.7 min; the cells end before the fsw jobs do |
+| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 29 logs, S2 excepted, nav.md section 10.3) | the fdir cells took 2.2 and 3.6 min with their builds (default, variant), the others 2.0 to 2.7 min; the cells end before the fsw jobs do |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |
 
 The new jobs run beside the existing ones and are shorter than the current

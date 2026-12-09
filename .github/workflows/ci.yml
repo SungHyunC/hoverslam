@@ -437,12 +437,12 @@ jobs:
           retention-days: 14
 
   # The stage-3 per-push fault sample (docs/fdir.md section 7.1): the catalogue cases
-  # S1-S14, L1-L5 and C1 on seed 1 with measurement management on (hs-sim's per-unit and
+  # S1-S14, S9c, L1-L5 and C1 on seed 1 with measurement management on (hs-sim's per-unit and
   # leg-switch faults) and the three abort cases of section 4.5 on seeds 1-3 (relay faults);
   # every flight safe, each case's modes, faults and isolations, the NEES check after an IMU
   # isolation. The frames fsw received go to the nav cross-check's fdir cells.
   sil-fdir:
-    name: sil-fdir (29 fault flights, simplex, management on, S1-S14 L1-L5 C1 + 4.5)
+    name: sil-fdir (30 fault flights, simplex, management on, S1-S14 S9c L1-L5 C1 + 4.5)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -453,7 +453,7 @@ jobs:
           workspaces: ". -> .ci-build/target"
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - name: Build hs-fsw, its nav replay, the relay and hs-sim, fly the 29 flights
+      - name: Build hs-fsw, its nav replay, the relay and hs-sim, fly the 30 flights
         run: scripts/sil-fdir.sh --jobs 4 --out out/sil-fdir
       - name: Report in the job summary
         if: always()
@@ -557,11 +557,11 @@ jobs:
           - logs: faults
             expect: 25
             extra: tools/nav/testdata/synthetic
-          # The sil-fdir flights but S2 (28): the cross-check replays unit A's frames with
+          # The sil-fdir flights but S2 (29): the cross-check replays unit A's frames with
           # management off, and S2's IMU A returns 1e300, which takes all three filters
           # to NaN on the same frame (the comparison counts NaN as a difference).
           - logs: fdir
-            expect: 28
+            expect: 29
           - pass: default
             config: ""
           - pass: variant

@@ -109,13 +109,13 @@ class EventsTest(unittest.TestCase):
 
 
 class CasesTest(unittest.TestCase):
-    def test_the_29_flights(self):
+    def test_the_30_flights(self):
         cases = sil_fdir.load_cases()
         ids = [c["id"] for c in cases]
-        catalogue = [f"S{i}" for i in range(1, 15)] + [f"L{i}" for i in range(1, 6)] + ["C1"]
+        catalogue = [f"S{i}" for i in range(1, 15)] + ["S9c"] + [f"L{i}" for i in range(1, 6)] + ["C1"]
         self.assertTrue(set(catalogue) <= set(ids), set(catalogue) - set(ids))
         flights = sum(len(c["seeds"]) for c in cases)
-        self.assertEqual(flights, 29)
+        self.assertEqual(flights, 30)
         for c in cases:
             self.assertIn(c["class"], ("SAFE", *fc.CLASSES), c["id"])
             for iso in c.get("isolate", []) + c.get("isolate_optional", []):

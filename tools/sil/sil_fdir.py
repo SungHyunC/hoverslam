@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """sil-fdir: the per-push stage-3 fault sample (docs/fdir.md sections 6 and 7.1).
 
-29 flights, simplex:
+30 flights, simplex:
 
-* the catalogue cases S1-S14, L1-L5 and C1 once each on seed 1, with measurement management
+* the catalogue cases S1-S14, S9c, L1-L5 and C1 once each on seed 1, with measurement management
   on (config/nav.toml with [management] enabled = true, passed to hs-fsw with --nav): hs-sim's
   per-unit sensor faults and leg-switch faults (sim/scenarios/faults/cases.toml: each case's
   fault table, scenario, sequence and hs-sim arguments);
@@ -90,7 +90,7 @@ def management_nav(out: Path) -> Path:
 
 
 def load_cases() -> list[dict[str, Any]]:
-    """The 23 cases (20 catalogue, 3 abort; 29 flights) with their expectations, in the order flown."""
+    """The 24 cases (21 catalogue, 3 abort; 30 flights) with their expectations, in the order flown."""
     catalogue = {c["id"]: c for c in tomllib.loads(CATALOGUE.read_text(encoding="utf-8"))["case"]}
     expect = tomllib.loads(EXPECTATIONS.read_text(encoding="utf-8"))
     cases = []

@@ -1,4 +1,4 @@
-# The sensor-fault catalogue of docs/fdir.md section 6 (S1-S14, L1-L5, C1) as
+# The sensor-fault catalogue of docs/fdir.md section 6 (S1-S14 with S9c, L1-L5, C1) as
 # fault tables for hs-sim: one file per case, holding only its [[faults]]
 # entries (docs/sim/models.md, "Sensor faults"). A case is its base scenario
 # plus its table, either with
@@ -84,6 +84,14 @@ named = false
 id = "S9"
 faults = "s09_receiver_bias_on_pad.toml"
 scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "S9c"
+faults = "s09c_receiver_calibration_on_pad.toml"
+scenario = "sim/scenarios/precision_landing_gnss_unbiased.toml"
 sequence = "config/sequences/precision_landing_managed.toml"
 mission = "precision"
 named = false

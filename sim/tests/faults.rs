@@ -830,7 +830,7 @@ fn summary_records_the_onsets() {
 }
 
 /// Every case of sim/scenarios/faults/cases.toml loads on its scenario,
-/// and the catalogue is complete: S1-S14, L1-L5 and C1, with the cases of
+/// and the catalogue is complete: S1-S14 (S9c after S9), L1-L5 and C1, with the cases of
 /// docs/fdir.md section 6.5 marked.
 #[test]
 fn fault_case_tables_load_on_their_scenarios() {
@@ -857,6 +857,7 @@ fn fault_case_tables_load_on_their_scenarios() {
         ids.push(id);
     }
     let mut want: Vec<String> = (1..=14).map(|i| format!("S{i}")).collect();
+    want.insert(9, "S9c".into()); // S9 at 4 m (CROSS_COMPARE), S9c at 2.5 m (CALIBRATION)
     want.extend((1..=5).map(|i| format!("L{i}")));
     want.push("C1".into());
     assert_eq!(ids, want);

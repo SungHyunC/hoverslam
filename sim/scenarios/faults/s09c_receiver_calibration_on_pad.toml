@@ -1,0 +1,18 @@
+# S9c: Receiver B biased 2.5 m east from power-on, the receivers' own biases off.
+#
+# Mission: precision without the receiver-bias dispersion
+# (sim/scenarios/precision_landing_gnss_unbiased.toml; fsw sequence:
+# config/sequences/precision_landing_managed.toml, management on).
+# Onset: on the pad, from MET 0.
+# docs/fdir.md section 6: 2.5 m lies between calibration_limit_m (2 m east) and the
+# cross-comparison's position threshold (3 m east), so the calibration on the pad isolates it
+# (CALIBRATION, at its completion about 2.95 s after start); LAUNCH refused
+# (SENSORS_NOT_READY). S9's 4 m is over the threshold and is caught earlier by CROSS_COMPARE.
+
+[[faults]]
+id = "S9c"
+sensor = "gnss"
+unit = "B"
+kind = "bias"
+quantity = "position"
+magnitude = [2.5, 0.0, 0.0]

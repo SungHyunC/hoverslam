@@ -1258,7 +1258,7 @@ five log groups, each checked for its expected number of logs: `hover` (10),
 `dispersed` (13: 10 of `hover_dispersed.toml` and 3 with a 30 s pad hold,
 whose receiver and altimeter carry biases), `precision` (18), `faults` (25:
 the 24 flights of fsw's sensor-fault campaign, as fsw received them, and the
-synthetic log of `tools/nav/testdata/synthetic`) and `fdir` (28: the flights
+synthetic log of `tools/nav/testdata/synthetic`) and `fdir` (29: the flights
 of `sil-fdir`, as fsw received them, but S2, whose IMU A returns 1e300 and
 takes all three filters, replaying unit A with management off, to NaN on the
 same frame). The hover

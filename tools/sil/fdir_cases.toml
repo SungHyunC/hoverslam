@@ -82,6 +82,14 @@ isolate = ["GNSS B CROSS_COMPARE"]
 modes = { forbid = ["ASCENT"] }
 faults = { allow = ["SENSOR_REDUNDANCY_LOW"] }
 
+
+[S9c]  # receiver B 2.5 m east from power-on, the receivers' own biases off: between the
+       # 2 m calibration limit and the 3 m threshold, so the calibration isolates it when it
+       # completes (about 2.95 s), LAUNCH refused
+class = "REFUSED"
+isolate = ["GNSS B CALIBRATION"]
+modes = { forbid = ["ASCENT"] }
+faults = { allow = ["SENSOR_REDUNDANCY_LOW"] }
 [S10]  # altimeter A 8 m long from TERMINAL_DESCENT: 5 samples, 0.05 s
 class = "ON_TARGET"
 isolate = ["ALTIMETER A CROSS_COMPARE"]

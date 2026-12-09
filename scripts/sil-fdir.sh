@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The per-push stage-3 fault sample (docs/fdir.md section 7.1, docs/sil.md "sil-fdir"):
 # build hs-fsw, its nav replay and the fault relay (RelWithDebInfo) and hs-sim (release),
-# then fly tools/sil/sil_fdir.py: the catalogue cases S1-S14, L1-L5 and C1 on seed 1 and the
+# then fly tools/sil/sil_fdir.py: the catalogue cases S1-S14, S9c, L1-L5 and C1 on seed 1 and the
 # three abort cases of section 4.5 on seeds 1-3, simplex with measurement management on,
 # and write report.md and results.json.
 #

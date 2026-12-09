@@ -108,6 +108,8 @@ class NavEstimator {
   /// The filter's output record of the last frame (docs/nav.md sections 4.5 and 10.2).
   [[nodiscard]] const nav::Record& record() const noexcept { return filter_.record(); }
   [[nodiscard]] const nav::NavFilter& filter() const noexcept { return filter_.filter(); }
+  /// nav.toml management.enabled: the filter and the backup read the fused frame.
+  [[nodiscard]] bool managed() const noexcept { return filter_.managed(); }
   /// Measurement management's record of the last frame (docs/nav.md section 12): the
   /// SensorHealth fields, the frame's events and the fused frame.
   [[nodiscard]] const nav::ManagementRecord& management() const noexcept {

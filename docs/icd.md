@@ -625,7 +625,14 @@ hover_duration_s = 10.0
   until `nav_status` was `NOMINAL` in the previous cycle, and the entries after
   it wait with it, keeping their order. A `LAUNCH` entry sets it so that it
   never runs while the filter is still aligning (section 8.1); with the
-  default alignment it changes nothing for a `LAUNCH` at T+2 s.
+  default alignment it changes nothing for a `LAUNCH` at T+2 s. With
+  measurement management on (stage 3) the entry also waits for the receivers'
+  calibration on the pad to be complete (`SensorHealth.gnss_calibrated`,
+  fdir.md section 3.7), which takes 20 stationary epochs after the filter
+  has aligned. It waits only while the calibration can complete: once the
+  receivers are no longer TRIPLEX (one isolated or silent on the pad) the
+  entry runs, and the `LAUNCH` is refused `SENSORS_NOT_READY` (value 1)
+  rather than waited for.
 * fsw loads and validates the file at init (sorted by `met_us`, `cmd_seq`
   strictly increasing, opcodes and arguments valid); any error is exit code 2.
   Whether a `LAND_AT` pad exists is checked when the command runs

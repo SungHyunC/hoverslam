@@ -1088,6 +1088,22 @@ h_ref, v_ref, a_ref ─▶ Vertical PID ─▶ a_z ─▶ thrust = m̂ (g + a_z)
 | LOCKSTEP_LOST | sim silent for 2 s | engine-off command, fault event, exit 4 |
 | PROPELLANT_LOW | see the mode table | early DESCENT (latched) |
 | NAV_INVALID | `nav_status` INVALID, raised and cleared in the cycle the status changes (the filter's own detection is the persistence, nav.md §7.4) | abort if airborne; the fallback descent on the backup (ICD §9.1); when it clears, the descent goes on from the filter's estimate, except in the touchdown zone |
+| IMU_DISAGREE | management on: two IMUs left, `set_status` DUPLEX_DISAGREE (management's persistence is the raise time); clears 0.5 s after they agree | abort (critical); the fused IMU stays their mean (docs/fdir.md §3.4) |
+| GNSS_DISAGREE | management on: two receivers left and the tie-break declines (DUPLEX_DISAGREE); clears after 0.5 s | abort (critical): no GNSS is fused while it lasts |
+| ALTIMETER_DISAGREE | as GNSS_DISAGREE, for two altimeters | warning: the filter flies on GNSS and the IMU, the touchdown waits for the legs |
+| SENSOR_REDUNDANCY_LOW | management on: a kind down to one usable unit, or to none with one isolated (no usable unit and none isolated is a common loss of samples, which the kind's stage-2 fault covers); the altimeters only on the ground or below 80 m (`altimeter_check_below_m`); value the worst kind's `set_status`; clears 0.5 s after a unit is usable again | warning; refuses `LAUNCH` and `LAND_AT`; for the IMU or GNSS a running `DIVERT` is abandoned (`DIVERT_ABANDONED` reason 6, docs/fdir.md §3.6) |
+| NAV_MONITOR | management on: `monitor_flags` not 0 (nav.md §12.8), raised and cleared with the flags | warning; refuses `LAND_AT` only, a divert already running continues |
+
+**Measurement management on** (docs/fdir.md section 3). The flight computer's own checks
+(the IMU, GNSS and altimeter conditions above and the GNSS tip-over fixes) read the sample the
+backup reads: unit A with management off, as in stage 2, and the fused frame with it on, so
+an isolated or implausible unit's sample never raises a fault. Management's events become
+INFO events in the cycle they occur: `SENSOR_ISOLATED` (warning), `GNSS_CALIBRATED` (info)
+and `NAV_MONITOR_CHANGE` (warning when a flag is set). `SensorHealth` carries the management
+record of the last frame field for field. `LAUNCH` is refused `SENSORS_NOT_READY` after
+`NAV_NOT_READY` unless every kind is TRIPLEX (value 1) and the GNSS calibration is complete
+(value 2); a sequence entry with `wait_nav_nominal` waits for the calibration as long as it
+can complete (ICD §8.3).
 
 **NAV_RESET** (INFO, ICD §7.1): sent for the first GNSS reset of an `INVALID` episode, then
 for a later reset of the same episode only if the last one was sent at least 1 s earlier.
@@ -1203,7 +1219,7 @@ telemetry it saw as JSON (`--out`) and can record the frames fsw received (`--re
 | Measurement management | `ManagementReference.*` (every case of `reference_vector_mm.json`: every management record identical, the filter's records per nav.md §8.3, FDIR-2, with GCC and with Clang (`scripts/fsw.sh clang`); an ignored frame after events, the innovation monitors' full window, the range limits, the backup's input on every frame of the main case with every receiver and altimeter isolated at its end), `StackUse.ManagementOnWithIsolationsAndTheTieBreak` (0 allocations and the cycle's stack, management on, with isolations and the tie-break), `ManagementOff.*` (management off is the stage-2 filter bit for bit, FDIR-1), `ClosedLoop.ManagementExcludesTheAbsurdGyroSample`, `ClosedLoop.TheBackupReadsTheFusedFrame` (FDIR-3), `NavConfig.AcceptsManagementEnabled` |
 | Backup estimator | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating, innovation gates with and without the IMU |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*` (with `Guidance.ArrestHoldsTheVehicleAndSlowsTheDescent`), `AbortArrest.*`, `Touchdown.*`, `GroundStallDetector.*` against small plant models |
-| FDIR | `FaultMonitorTest.*` (including NAV_INVALID), `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
+| FDIR | `FaultMonitorTest.*` (including NAV_INVALID and the stage-3 faults 11 to 15), `CycleStats.*` (the slowest cycle's MET, mode and planner units), `Readiness.*` (FDIR-9: `SENSORS_NOT_READY` 1 and 2, the calibration isolation, the sequenced `LAUNCH`), `SensorHealthValues.*` (FDIR-6), `Fdir.*` (FDIR-4, FDIR-7 and FDIR-8 at the flight computer: the fault-free managed `LAND_AT`, S5 then `LAND_AT`, one receiver left in `DIVERT` (reason 6), one altimeter left, `IMU_DISAGREE` and `GNSS_DISAGREE` aborts), `LandAt.RefusedOnANavMonitorFlagAndOnLowRedundancy` |
 | Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceSearch.*` and `GuidanceDivert.*` (search against a scan, below-cone rules, ceiling), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
 | End to end | `ClosedLoop.*`, listed below. Also `UdpTransport.*`, `App.*`, `hs_fsw.sil_smoke` and `NoAllocation.*` (nominal, off-nominal and guidance) |

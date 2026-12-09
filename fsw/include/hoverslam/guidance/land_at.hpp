@@ -62,6 +62,9 @@ enum class AbandonReason : std::uint8_t {
   kNavDegraded = 3,    ///< nav_status DEGRADED (decided by the flight computer).
   kGateTimeout = 4,    ///< The gate was not captured within gate_timeout_s.
   kPlannerOverrun = 5,  ///< The first plan was not ready at its handoff cycle (real time).
+  /// The IMU or GNSS down to one usable unit or none (SENSOR_REDUNDANCY_LOW, docs/fdir.md
+  /// section 3.6; decided by the flight computer).
+  kSensorRedundancy = 6,
 };
 
 struct LandAtCommand {

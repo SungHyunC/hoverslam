@@ -10,6 +10,7 @@ add_executable(hs_fsw_tests
   test_estimator.cpp
   test_executive.cpp
   test_fault_monitor.cpp
+  test_fdir.cpp
   test_flight_mode_machine.cpp
   test_guidance_socp.cpp
   test_guidance_pdg.cpp

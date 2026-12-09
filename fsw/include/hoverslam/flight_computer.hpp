@@ -48,6 +48,11 @@ struct CycleTiming {
 [[nodiscard]] guidance::LandAtConfig land_at_config(const VehicleConfig& vehicle,
                                                     const FswConfig& config) noexcept;
 
+/// SENSORS_NOT_READY values (docs/icd.md section 7.1): the first failed readiness check.
+inline constexpr int kNotReadyRedundancy = 1;   ///< A sensor kind is not TRIPLEX.
+inline constexpr int kNotReadyCalibration = 2;  ///< The GNSS calibration is not complete.
+inline constexpr int kNotReadyLegs = 3;  ///< A leg sensor does not read closed, or is disqualified.
+
 class FlightComputer {
   friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
@@ -77,9 +82,10 @@ class FlightComputer {
 
   /// Snapshot for TelemetryState, as of the end of the last cycle.
   [[nodiscard]] msgs::TelemetryState telemetry() const noexcept;
-  /// Snapshot for SensorHealth (docs/icd.md section 7), as of the end of the last cycle. Until
-  /// measurement management lands (docs/nav.md section 12) every health field reads
-  /// NOT_MANAGED or 0; the leg switches, the filter's b_p and b_h and the gimbal trim are real.
+  /// Snapshot for SensorHealth (docs/icd.md section 7), as of the end of the last cycle: the
+  /// management record of the last frame field for field (with management off every health
+  /// field reads NOT_MANAGED or 0), the leg switches, the filter's b_p and b_h and the gimbal
+  /// trim.
   [[nodiscard]] msgs::SensorHealth sensor_health() const noexcept;
   /// The plan being flown, for GuidancePlan (docs/icd.md section 7); false without one.
   [[nodiscard]] bool guidance_plan(msgs::GuidancePlan& out) const noexcept;
@@ -162,6 +168,17 @@ class FlightComputer {
   [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s, double height_m,
                                             double vz_mps) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
+  /// SENSORS_NOT_READY's value for LAUNCH (docs/fdir.md section 3.7, docs/icd.md section 7.1):
+  /// the first failed check, 0 when ready. Only with management on.
+  [[nodiscard]] int sensors_not_ready() const noexcept;
+  /// What a sequence entry with wait_nav_nominal waits for besides NOMINAL (docs/icd.md
+  /// section 8.3): with management on, the GNSS calibration complete, or no longer possible
+  /// (the receivers not TRIPLEX). Always true with management off.
+  [[nodiscard]] bool sensors_settled() const noexcept;
+  /// Measurement management's report of the last frame for FDIR.
+  [[nodiscard]] ManagementInputs management_inputs() const noexcept;
+  /// The management events of the last frame as INFO events (docs/icd.md section 7.1).
+  void report_management_events() noexcept;
   /// Touchdown criteria out of limits (ImpactCause bits): peak sink rate in the zone,
   /// horizontal speed at contact, tilt (while the IMU is valid) and tip-over. 0 for a
   /// touchdown in limits.

@@ -114,6 +114,49 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
       in.nav_invalid ? std::min(nav_invalid_cycles_, kMaxCycleCount - 1U) + 1U : 0U;
   evaluate(FaultCode::kNavInvalid, in.nav_invalid, 0.0, 0.0, dt, Severity::kCritical,
            static_cast<float>(nav_invalid_cycles_), events);
+  update_management(in, events);
+}
+
+void FaultMonitor::update_management(const FaultInputs& in, EventQueue& events) noexcept {
+  // With management off every condition is false: nothing is ever raised (FDIR-1).
+  const ManagementInputs& m = in.management;
+  const double dt = in.dt_s;
+  const auto disagree = [&m](std::size_t kind) {
+    return m.enabled && element(m.set_status, kind) == msgs::SensorSetStatus::kDuplexDisagree;
+  };
+  const auto statistic = [&m](std::size_t kind) {
+    return static_cast<float>(element(m.statistic, kind));
+  };
+  // Management's persistence (docs/nav.md sections 12.4 and 12.11) is the raise time.
+  evaluate(FaultCode::kImuDisagree, disagree(kImuKind), 0.0, kDefaultClearS, dt,
+           Severity::kCritical, statistic(kImuKind), events);
+  evaluate(FaultCode::kGnssDisagree, disagree(kGnssKind), 0.0, kDefaultClearS, dt,
+           Severity::kCritical, statistic(kGnssKind), events);
+  evaluate(FaultCode::kAltimeterDisagree, disagree(kAltimeterKind), 0.0, kDefaultClearS, dt,
+           Severity::kWarning, statistic(kAltimeterKind), events);
+
+  // One usable unit or none left (docs/fdir.md section 3.6). Usable already has a window of
+  // persistence, and a unit that comes back clears it. The altimeters count only where they
+  // are expected to return, so the climb past their range is no loss of redundancy.
+  bool low = false;
+  bool nav_low = false;
+  auto worst = msgs::SensorSetStatus::kNotManaged;
+  for (std::size_t kind = 0; kind < 3; ++kind) {
+    const msgs::SensorSetStatus status = element(m.set_status, kind);
+    const bool counted = kind != kAltimeterKind || in.altimeter_expected;
+    if (m.enabled && counted && redundancy_low(status, element(m.any_isolated, kind))) {
+      low = true;
+      nav_low = nav_low || kind != kAltimeterKind;
+      worst = std::max(worst, status);
+    }
+  }
+  nav_redundancy_low_ = nav_low;
+  evaluate(FaultCode::kSensorRedundancyLow, low, 0.0, kDefaultClearS, dt, Severity::kWarning,
+           static_cast<float>(worst), events);
+  // The filter monitors (docs/nav.md section 12.8) evaluate their own windows: raised and
+  // cleared with the flags.
+  evaluate(FaultCode::kNavMonitor, m.enabled && m.monitor_flags != 0U, 0.0, 0.0, dt,
+           Severity::kWarning, static_cast<float>(m.monitor_flags), events);
 }
 
 }  // namespace hoverslam

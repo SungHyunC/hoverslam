@@ -1,5 +1,8 @@
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -22,7 +25,10 @@ class FaultMonitorTest : public ::testing::Test {
   EventQueue events;
 
   /// Nominal inputs: airborne in hover, everything healthy, a fresh GNSS fix each call.
-  static FaultInputs nominal() {
+  static FaultInputs nominal() { return nominal_inputs(); }
+
+ public:
+  static FaultInputs nominal_inputs() {
     FaultInputs in;
     in.airborne = true;
     in.propellant_check = true;
@@ -268,6 +274,130 @@ TEST(CycleStats, RemembersWhatTheSlowestCycleWasDoing) {
   EXPECT_EQ(s.max_met_us(), 16'020'000U);
   EXPECT_EQ(s.max_mode(), divert);
   EXPECT_EQ(s.max_planner_units(), 12);
+}
+
+// --- Stage-3 faults of measurement management (docs/fdir.md section 3) -----------------------
+
+/// Management on, three units of each kind, nothing isolated.
+FaultInputs managed() {
+  FaultInputs in = FaultMonitorTest::nominal_inputs();
+  in.management.enabled = true;
+  in.management.set_status.fill(msgs::SensorSetStatus::kTriplex);
+  return in;
+}
+
+TEST_F(FaultMonitorTest, ManagementOffRaisesNoStage3Fault) {
+  FaultInputs in = nominal();
+  // Whatever the record says, management off is the stage-2 path (FDIR-1).
+  in.management.set_status.fill(msgs::SensorSetStatus::kDuplexDisagree);
+  in.management.monitor_flags = 1;
+  run(in, 100);
+  EXPECT_EQ(monitor.active_mask(), 0U);
+  in.management.set_status.fill(msgs::SensorSetStatus::kSimplex);
+  run(in, 100);
+  EXPECT_EQ(monitor.active_mask(), 0U);
+  EXPECT_FALSE(monitor.navigation_redundancy_low());
+}
+
+TEST_F(FaultMonitorTest, TriplexAndDuplexRaiseNothing) {
+  FaultInputs in = managed();
+  run(in, 100);
+  in.management.set_status = {msgs::SensorSetStatus::kDuplex, msgs::SensorSetStatus::kDuplex,
+                              msgs::SensorSetStatus::kDuplex};
+  in.management.any_isolated = {true, true, true};
+  run(in, 100);
+  EXPECT_EQ(monitor.active_mask(), 0U);
+  EXPECT_TRUE(events.empty());
+}
+
+TEST_F(FaultMonitorTest, DisagreementsRaiseTheirKindsFault) {
+  const std::array<std::pair<std::size_t, FaultCode>, 3> kinds{{
+      {kImuKind, FaultCode::kImuDisagree},
+      {kGnssKind, FaultCode::kGnssDisagree},
+      {kAltimeterKind, FaultCode::kAltimeterDisagree},
+  }};
+  for (const auto& [kind, code] : kinds) {
+    FaultMonitor m{config, 0.7};
+    EventQueue q;
+    FaultInputs in = managed();
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kDuplexDisagree;
+    in.management.statistic.at(kind) = 1.75;
+    m.update(in, q);
+    ASSERT_TRUE(m.active(code)) << msgs::to_string(code);
+    const auto e = q.pop();
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->fault, code);
+    EXPECT_EQ(e->value, 1.75F);
+    // IMU and GNSS abort; the altimeters warn (docs/fdir.md section 3.6).
+    const bool aborts = code != FaultCode::kAltimeterDisagree;
+    EXPECT_EQ(m.abort_required(), aborts);
+    EXPECT_EQ(e->severity, aborts ? msgs::Severity::kCritical : msgs::Severity::kWarning);
+    // Agreeing again (DUPLEX) clears it after the default clear time.
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kDuplex;
+    for (int i = 0; i < 49; ++i) {
+      m.update(in, q);
+    }
+    EXPECT_TRUE(m.active(code));
+    m.update(in, q);
+    EXPECT_FALSE(m.active(code));
+  }
+}
+
+TEST_F(FaultMonitorTest, RedundancyLowOnOneUnitOrNoneWithAnIsolation) {
+  FaultInputs in = managed();
+  in.management.set_status.at(kGnssKind) = msgs::SensorSetStatus::kSimplex;
+  monitor.update(in, events);
+  EXPECT_TRUE(monitor.active(FaultCode::kSensorRedundancyLow));
+  EXPECT_TRUE(monitor.navigation_redundancy_low());
+  EXPECT_FALSE(monitor.abort_required());
+  EXPECT_TRUE(monitor.blocks_flight_commands());
+  const auto e = events.pop();
+  ASSERT_TRUE(e.has_value());
+  EXPECT_EQ(e->severity, msgs::Severity::kWarning);
+  EXPECT_EQ(e->value, static_cast<float>(msgs::SensorSetStatus::kSimplex));
+  // The worst kind's status is the value.
+  FaultMonitor m{config, 0.7};
+  EventQueue q;
+  in.management.set_status.at(kImuKind) = msgs::SensorSetStatus::kNone;
+  in.management.any_isolated.at(kImuKind) = true;
+  m.update(in, q);
+  EXPECT_EQ(q.pop()->value, static_cast<float>(msgs::SensorSetStatus::kNone));
+}
+
+TEST_F(FaultMonitorTest, EveryUnitSilentTogetherIsNoRedundancyLoss) {
+  // No usable unit and none isolated: the samples stopped together (a GNSS outage, the
+  // altimeters out of range). The kind's stage-2 fault covers it.
+  FaultInputs in = managed();
+  in.management.set_status.fill(msgs::SensorSetStatus::kNone);
+  run(in, 10);
+  EXPECT_FALSE(monitor.active(FaultCode::kSensorRedundancyLow));
+}
+
+TEST_F(FaultMonitorTest, OneAltimeterLeftCountsOnlyWhereTheyReturn) {
+  FaultInputs in = managed();
+  in.management.set_status.at(kAltimeterKind) = msgs::SensorSetStatus::kSimplex;
+  in.altimeter_expected = false;
+  run(in, 10);
+  EXPECT_FALSE(monitor.active(FaultCode::kSensorRedundancyLow));
+  in.altimeter_expected = true;
+  monitor.update(in, events);
+  EXPECT_TRUE(monitor.active(FaultCode::kSensorRedundancyLow));
+  // An altimeter alone does not abandon a divert (docs/fdir.md section 3.6).
+  EXPECT_FALSE(monitor.navigation_redundancy_low());
+}
+
+TEST_F(FaultMonitorTest, NavMonitorFollowsTheFlagsAndBlocksLandAtOnly) {
+  FaultInputs in = managed();
+  in.management.monitor_flags = 0x5;
+  monitor.update(in, events);
+  EXPECT_TRUE(monitor.active(FaultCode::kNavMonitor));
+  EXPECT_EQ(events.pop()->value, 5.0F);
+  EXPECT_FALSE(monitor.abort_required());
+  EXPECT_FALSE(monitor.blocks_flight_commands());
+  EXPECT_TRUE(monitor.blocks_land_at());
+  in.management.monitor_flags = 0;
+  monitor.update(in, events);
+  EXPECT_FALSE(monitor.active(FaultCode::kNavMonitor));
 }
 
 }  // namespace

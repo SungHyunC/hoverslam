@@ -11,7 +11,6 @@ name: Monte Carlo SIL
 on:
   schedule:
     - cron: "23 4 * * 1"           # Mondays 04:23 UTC
-  pull_request:                    # TEMPORARY: one run on the PR that adds the workflow; reverted before merge
   workflow_dispatch:
     inputs:
       flights:

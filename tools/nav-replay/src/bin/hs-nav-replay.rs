@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use hs_nav_replay::{replay_file_managed, require_file, status_name, Config};
+use hs_nav_replay::{event_value, replay_file_managed, require_file, status_name, Config};
 
 /// Runs the Rust navigation filter (docs/nav.md) over a sensor replay log
 /// and writes a nav output file (implementation 2).
@@ -84,7 +84,8 @@ fn main() -> ExitCode {
         eprintln!("hs-nav-replay: warning: {w}");
     }
     if !cli.quiet {
-        for (_, met_us, name, value) in &stats.events {
+        for (_, met_us, e) in &stats.events {
+            let (name, value) = (e.name(), event_value(e));
             eprintln!("hs-nav-replay: management event at met {met_us} us: {name} {value}");
         }
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;

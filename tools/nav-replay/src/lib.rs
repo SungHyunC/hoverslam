@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use hs_msgs::{Message, NavStatus, SensorFrame};
 use hs_nav::compare::{Comparison, Difference, Quantity, Tolerance, Values};
-use hs_nav::management::MgmtRecord;
+use hs_nav::management::{Event, MgmtRecord};
 use hs_nav::{ManagedNavFilter, MgmtParams, Params, UnitsFrame, VehicleUnitValues, VehicleValues};
 use hs_sensorlog::{
     config_hash, fnv1a64, implementation, NavOutputHeader, NavOutputReader, NavRecord,
@@ -154,8 +154,8 @@ pub struct ReplayStats {
     pub warnings: Vec<String>,
     /// Measurement management applied (docs/nav.md section 12).
     pub managed: bool,
-    /// Every management event: `(frame, met_us, name, value)`.
-    pub events: Vec<(u64, u64, &'static str, f64)>,
+    /// Every management event: `(frame, met_us, event)`.
+    pub events: Vec<(u64, u64, Event)>,
     /// The last management record, with management on.
     pub last_management: Option<MgmtRecord>,
 }
@@ -203,66 +203,144 @@ impl ReplayStats {
             "final_counts": self.last.counts,
             "warnings": self.warnings,
             "management": self.managed.then(|| serde_json::json!({
-                "events": self.events.iter().map(|(frame, met_us, name, value)| serde_json::json!({
-                    "frame": frame, "met_us": met_us, "event": name, "value": json_float(*value),
+                "events": self.events.iter().map(|(frame, met_us, e)| serde_json::json!({
+                    "frame": frame, "met_us": met_us, "event": e.name(),
+                    "value": serde_json::from_str::<serde_json::Value>(&event_value(e))
+                        .expect("an event value is JSON"),
                 })).collect::<Vec<_>>(),
-                "final": self.last_management.as_ref().map(management_json),
+                "final": self.last_management.as_ref().map(|r| {
+                    serde_json::from_str::<serde_json::Value>(&management_json(r))
+                        .expect("a management record is JSON")
+                }),
             })),
         })
     }
 }
 
-/// A float for JSON: the number, or "nan", "inf", "-inf" as the Python
-/// reference writes them.
-fn json_float(x: f64) -> serde_json::Value {
-    if x.is_finite() {
-        serde_json::json!(x)
-    } else if x.is_nan() {
-        serde_json::json!("nan")
-    } else if x > 0.0 {
-        serde_json::json!("inf")
+/// A float as Python's `repr` spells it (shortest round-trip digits; fixed
+/// notation for decimal exponents -4 < e <= 16, else `d.ddde±XX`), and
+/// non-finite values as the strings `"nan"`, `"inf"`, `"-inf"`, as
+/// `replay_ref.py`'s `json_safe` writes them.
+pub fn py_float(x: f64) -> String {
+    if x.is_nan() {
+        return "\"nan\"".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "\"inf\"" } else { "\"-inf\"" }.into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x == 0.0 {
+        return format!("{sign}0.0");
+    }
+    // `{:e}` gives the shortest round-trip digits: "1.1478020213544369e-5".
+    let e = format!("{:e}", x.abs());
+    let (mantissa, exp) = e.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("an integer exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let n = digits.len() as i32;
+    let point = exp + 1; // the value is 0.DIGITS x 10^point
+    if -4 < point && point <= 16 {
+        if point <= 0 {
+            format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point >= n {
+            format!("{sign}{digits}{}.0", "0".repeat((point - n) as usize))
+        } else {
+            let (a, b) = digits.split_at(point as usize);
+            format!("{sign}{a}.{b}")
+        }
     } else {
-        serde_json::json!("-inf")
+        let (a, b) = digits.split_at(1);
+        let frac = if b.is_empty() {
+            String::new()
+        } else {
+            format!(".{b}")
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{a}{frac}e{esign}{:02}", exp.abs())
     }
 }
 
-fn json_floats(a: &[f64]) -> serde_json::Value {
-    serde_json::Value::Array(a.iter().map(|&x| json_float(x)).collect())
+fn list<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
+    let v: Vec<String> = items.into_iter().map(f).collect();
+    format!("[{}]", v.join(", "))
 }
 
-/// A management record as JSON, with the keys and layout of the Python
-/// reference's `MgmtRecord.to_json` (`tools/nav/mm_ref.py`): kinds in the
-/// order IMU, GNSS, altimeter, events as `[name, value]`, and the fused frame
-/// without `tick` and `met_us`.
-pub fn management_json(r: &MgmtRecord) -> serde_json::Value {
+fn object(fields: &[(&str, String)]) -> String {
+    let v: Vec<String> = fields
+        .iter()
+        .map(|(k, v)| format!("\"{k}\": {v}"))
+        .collect();
+    format!("{{{}}}", v.join(", "))
+}
+
+fn floats(a: &[f64]) -> String {
+    list(a.iter().copied(), py_float)
+}
+
+fn ints<T: fmt::Display>(a: &[T]) -> String {
+    list(a.iter(), |v| v.to_string())
+}
+
+/// An event's value as the reference writes it (`tools/nav/mm_ref.py`): an
+/// integer for `SENSOR_ISOLATED`, a float for `GNSS_CALIBRATED` and for
+/// `NAV_MONITOR_CHANGE` (`float(flags)`).
+pub fn event_value(e: &Event) -> String {
+    match *e {
+        Event::SensorIsolated(v) => v.to_string(),
+        Event::NavMonitorChange(v) => py_float(f64::from(v)),
+        Event::GnssCalibrated(v) => py_float(v),
+    }
+}
+
+/// A management record as one JSON object, byte for byte as `replay_ref.py`
+/// writes `json.dumps(json_safe(MgmtRecord.to_json()))` (`tools/nav/mm_ref.py`):
+/// the keys in `to_json`'s order (`set_status`, `health`, `isolation`,
+/// `statistic`, `excluded`, `gnss_calibrated`, `gnss_calibration_m`,
+/// `monitor_flags`, `events`, `fused`), kinds in the order IMU, GNSS,
+/// altimeter, events as `[name, value]` ([`event_value`]), the fused frame
+/// without `tick` and `met_us`, separators `", "` and `": "`, integers as
+/// integers and floats as [`py_float`] spells them.
+pub fn management_json(r: &MgmtRecord) -> String {
     let f = &r.fused;
-    serde_json::json!({
-        "set_status": r.set_status,
-        "health": r.health,
-        "isolation": r.isolation,
-        "statistic": r.statistic.iter().map(|k| json_floats(k)).collect::<Vec<_>>(),
-        "excluded": r.excluded,
-        "gnss_calibrated": r.gnss_calibrated,
-        "gnss_calibration_m": r.gnss_calibration_m.iter().map(|c| json_floats(c)).collect::<Vec<_>>(),
-        "monitor_flags": r.monitor_flags,
-        "events": r.events.as_slice().iter()
-            .map(|e| serde_json::json!([e.name(), json_float(e.value())]))
-            .collect::<Vec<_>>(),
-        "fused": {
-            "imu_specific_force_mps2": json_floats(&f.imu_specific_force_mps2),
-            "imu_angular_rate_radps": json_floats(&f.imu_angular_rate_radps),
-            "imu_valid": f.imu_valid,
-            "gnss_position_m": json_floats(&f.gnss_position_m),
-            "gnss_velocity_mps": json_floats(&f.gnss_velocity_mps),
-            "gnss_valid": f.gnss_valid,
-            "gnss_fix_count": f.gnss_fix_count,
-            "gnss_time_met_us": f.gnss_time_met_us,
-            "altimeter_range_m": json_float(f.altimeter_range_m),
-            "altimeter_valid": f.altimeter_valid,
-            "altimeter_count": f.altimeter_count,
-            "altimeter_time_met_us": f.altimeter_time_met_us,
-        },
-    })
+    let b = |v: bool| if v { "true" } else { "false" }.to_string();
+    let fused = [
+        (
+            "imu_specific_force_mps2",
+            floats(&f.imu_specific_force_mps2),
+        ),
+        ("imu_angular_rate_radps", floats(&f.imu_angular_rate_radps)),
+        ("imu_valid", b(f.imu_valid)),
+        ("gnss_position_m", floats(&f.gnss_position_m)),
+        ("gnss_velocity_mps", floats(&f.gnss_velocity_mps)),
+        ("gnss_valid", b(f.gnss_valid)),
+        ("gnss_fix_count", f.gnss_fix_count.to_string()),
+        ("gnss_time_met_us", f.gnss_time_met_us.to_string()),
+        ("altimeter_range_m", py_float(f.altimeter_range_m)),
+        ("altimeter_valid", b(f.altimeter_valid)),
+        ("altimeter_count", f.altimeter_count.to_string()),
+        ("altimeter_time_met_us", f.altimeter_time_met_us.to_string()),
+    ];
+    let record = [
+        ("set_status", ints(&r.set_status)),
+        ("health", list(r.health.iter(), |k| ints(k))),
+        ("isolation", list(r.isolation.iter(), |k| ints(k))),
+        ("statistic", list(r.statistic.iter(), |k| floats(k))),
+        ("excluded", list(r.excluded.iter(), |k| ints(k))),
+        ("gnss_calibrated", b(r.gnss_calibrated)),
+        (
+            "gnss_calibration_m",
+            list(r.gnss_calibration_m.iter(), |k| floats(k)),
+        ),
+        ("monitor_flags", r.monitor_flags.to_string()),
+        (
+            "events",
+            list(r.events.as_slice().iter(), |e| {
+                format!("[\"{}\", {}]", e.name(), event_value(e))
+            }),
+        ),
+        ("fused", object(&fused)),
+    ];
+    object(&record)
 }
 
 /// Runs the Rust filter over the sensor log `log` (the whole file) and writes
@@ -344,10 +422,10 @@ pub fn replay_managed<W: Write, M: Write>(
         last = record.clone();
         if let Some(mr) = mr {
             for e in mr.events.as_slice() {
-                events.push((frames, frame.met_us, e.name(), e.value()));
+                events.push((frames, frame.met_us, *e));
             }
             if let Some(m) = management.as_mut() {
-                serde_json::to_writer(&mut *m, &management_json(mr))?;
+                m.write_all(management_json(mr).as_bytes())?;
                 m.write_all(b"\n")?;
             }
             last_management = Some(*mr);

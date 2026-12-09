@@ -20,7 +20,7 @@ build=1
 expect=""
 args=()
 inputs=()
-takes_value=" --out --rust --compare --impl --vehicle --site --nav --tolerance --jobs "
+takes_value=" --out --rust --compare --impl --require-management --vehicle --site --nav --tolerance --jobs "
 skip=0
 while [ $# -gt 0 ]; do
   a="$1"

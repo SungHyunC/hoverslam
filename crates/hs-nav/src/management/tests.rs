@@ -601,3 +601,287 @@ fn the_vector_catches_every_mutant() {
         "mutants the vector does not catch: {survivors:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The behaviours the vector cannot pin (the #33 review's surviving mutants)
+// ---------------------------------------------------------------------------
+
+/// The vector's main case run up to (not including) frame `n`.
+fn main_case_until(n: usize) -> (mm_vector::Case, ManagedNavFilter) {
+    let case = mm_vector::cases().remove(0);
+    assert_eq!(case.name, "main");
+    let mut nav = ManagedNavFilter::new(case.params.clone(), Some(case.mgmt.clone())).unwrap();
+    for f in &case.frames[..n] {
+        nav.step(f);
+    }
+    (case, nav)
+}
+
+#[test]
+fn a_pair_that_stops_miscomparing_restarts_the_tie_break_persistence() {
+    // Miss, no miss, miss: two verdicts, but not in a row, so no isolation at
+    // isolate_after = 2.
+    let mut k = tie_breaker(1, 2);
+    let mut e = ev();
+    k.compare_and_fuse(&two(0.0, 5.0), &mut e, &mut residuals(0.0, 4.0));
+    assert_eq!((k.tie_unit, k.tie_run), (Some(1), 1));
+    k.compare_and_fuse(&two(0.0, 0.5), &mut e, &mut residuals(0.0, 4.0));
+    assert_eq!((k.tie_unit, k.tie_run), (None, 0));
+    k.compare_and_fuse(&two(0.0, 5.0), &mut e, &mut residuals(0.0, 4.0));
+    assert_eq!((k.tie_unit, k.tie_run), (Some(1), 1));
+    assert!(e.is_empty() && !k.isolated[1]);
+}
+
+#[test]
+fn the_tie_break_limits_are_exact() {
+    // S = 1, so d2 = r * r exactly: gate 9, separation 0.25 (near limit 2.25).
+    // The far unit exactly at the gate is not beyond it.
+    let mut k = tie_breaker(1, 1);
+    let mut e = ev();
+    k.compare_and_fuse(&two(0.0, 5.0), &mut e, &mut residuals(0.0, 3.0));
+    assert!(!k.isolated[1], "d2 = 9 is not > 9");
+    k.compare_and_fuse(
+        &two(0.0, 5.0),
+        &mut e,
+        &mut residuals(0.0, 3.0000000000000004),
+    );
+    assert!(k.isolated[1], "d2 just above 9");
+    // The near unit exactly at separation x gate is near enough.
+    let mut k = tie_breaker(1, 1);
+    let mut e = ev();
+    k.compare_and_fuse(
+        &two(0.0, 5.0),
+        &mut e,
+        &mut residuals(1.5000000000000002, 3.5),
+    );
+    assert!(!k.isolated[1], "the near unit's d2 just above 2.25");
+    k.compare_and_fuse(&two(0.0, 5.0), &mut e, &mut residuals(1.5, 3.5));
+    assert_eq!(isolations(&e), [321], "d2 = 2.25 <= 0.25 x 9");
+}
+
+#[test]
+fn plausibility_limits_are_inclusive() {
+    assert!(within(&[2.0, -2.0], &[2.0, 2.0]));
+    assert!(!within(&[2.0000000000000004], &[2.0]));
+    assert!(!within(&[f64::NAN], &[f64::INFINITY]));
+    assert!(!within(&[f64::INFINITY], &[f64::INFINITY]));
+    // Altimeters: both ends of [low, high] are plausible.
+    let case = mm_vector::cases().remove(0);
+    let mut mg = Manager::new(case.params.clone(), case.mgmt.clone()).unwrap();
+    let nav = NavFilter::new(case.params.clone()).unwrap();
+    let (low, high) = (mg.limits.altimeter_low, mg.limits.altimeter_high);
+    assert!(low < 0.0 && high > 0.0);
+    let frame = UnitsFrame {
+        met_us: 10_000,
+        altimeter_range_m: [low, high, f64::from_bits(high.to_bits() + 1)],
+        altimeter_valid: [true; UNITS],
+        altimeter_count: [1; UNITS],
+        altimeter_time_met_us: [10_000; UNITS],
+        ..UnitsFrame::default()
+    };
+    mg.altimeter_epoch(&nav, &frame);
+    assert_eq!(mg.alt.implausible_run, [0, 0, 1]);
+    assert_eq!(mg.alt_epochs.last_time, [Some(10_000), Some(10_000), None]);
+}
+
+#[test]
+fn the_bias_monitors_flag_only_beyond_their_limits() {
+    let case = mm_vector::cases().remove(0);
+    let (m, p) = (&case.mgmt, &case.params);
+    let gnss = m.gnss_bias_limit_sigmas * p.gnss_bias_sigma_m[1];
+    let alt = m.altimeter_bias_limit_sigmas * p.altimeter_bias_sigma_m;
+    let up = |x: f64| f64::from_bits(x.to_bits() + 1);
+    let mut s = [0.0; 20];
+    s[17] = -gnss;
+    s[19] = alt;
+    assert_eq!(bias_flags(&s, m, p), 0, "exactly at the limits");
+    s[17] = -up(gnss);
+    assert_eq!(bias_flags(&s, m, p), monitor_flag::GNSS_BIAS);
+    s[19] = up(alt);
+    assert_eq!(
+        bias_flags(&s, m, p),
+        monitor_flag::GNSS_BIAS | monitor_flag::ALTIMETER_BIAS
+    );
+}
+
+#[test]
+fn a_count_first_seen_invalid_is_not_new_when_it_turns_valid() {
+    // Section 12.2: a sample is new if valid and its count differs from the
+    // previous frame's count, valid or not.
+    let case = mm_vector::cases().remove(0);
+    let mut mg = Manager::new(case.params.clone(), case.mgmt.clone()).unwrap();
+    let nav = NavFilter::new(case.params.clone()).unwrap();
+    let frame = |met_us: u64, valid: bool, count: u32| UnitsFrame {
+        met_us,
+        imu_specific_force_mps2: [0.0, 0.0, 9.8, 0.0, 0.0, 9.8, 0.0, 0.0, 9.8],
+        imu_valid: [valid; UNITS],
+        imu_count: [count; UNITS],
+        gnss_valid: [valid; UNITS],
+        gnss_fix_count: [count; UNITS],
+        gnss_time_met_us: [met_us; UNITS],
+        altimeter_range_m: [3.0; UNITS],
+        altimeter_valid: [valid; UNITS],
+        altimeter_count: [count; UNITS],
+        altimeter_time_met_us: [met_us; UNITS],
+        ..UnitsFrame::default()
+    };
+    let omega = [0.0; 3];
+    let f = frame(10_000, false, 5);
+    assert!(mg.imu_epoch(&f).is_none());
+    mg.gnss_epoch(&nav, &f, &omega);
+    mg.altimeter_epoch(&nav, &f);
+    let f = frame(20_000, true, 5);
+    assert!(mg.imu_epoch(&f).is_none(), "IMU count 5 was seen");
+    mg.gnss_epoch(&nav, &f, &omega);
+    mg.altimeter_epoch(&nav, &f);
+    assert_eq!(
+        mg.gnss_epochs.last_time, [None; UNITS],
+        "GNSS count 5 was seen"
+    );
+    assert_eq!(
+        mg.alt_epochs.last_time, [None; UNITS],
+        "altimeter count 5 was seen"
+    );
+    let f = frame(30_000, true, 6);
+    assert!(mg.imu_epoch(&f).is_some());
+    mg.gnss_epoch(&nav, &f, &omega);
+    mg.altimeter_epoch(&nav, &f);
+    assert_eq!(mg.gnss_epochs.last_time, [Some(30_000); UNITS]);
+    assert_eq!(mg.alt_epochs.last_time, [Some(30_000); UNITS]);
+}
+
+#[test]
+fn the_calibration_starts_on_the_frame_the_still_run_reaches_the_window() {
+    // calibrate reads the filter as the previous frame left it. The vector's
+    // pad phase is still from the first frame, so the filter is aligned only
+    // after the still run passed the window: one frame with a moving IMU
+    // restarts the run, then the pad frames count it up again.
+    let case = mm_vector::cases().remove(0);
+    let window = case.params.zupt_window_frames;
+    let mut nav = ManagedNavFilter::new(case.params.clone(), Some(case.mgmt.clone())).unwrap();
+    let mut k = 0;
+    while nav.filter().fused().is_none() {
+        nav.step(&case.frames[k]);
+        k += 1;
+    }
+    let mut filt = nav.filter().clone();
+    let mut moving = case.frames[k].unit(0);
+    moving.imu_specific_force_mps2[0] += 5.0;
+    filt.step(&moving);
+    assert_eq!(filt.still_run(), 0);
+    let (mut before, mut at) = (None, None);
+    for f in &case.frames[k + 1..] {
+        if filt.still_run() == window - 1 {
+            before = Some(filt.clone());
+        }
+        if filt.still_run() == window {
+            at = Some(filt.clone());
+            break;
+        }
+        filt.step(&f.unit(0));
+    }
+    let (before, at) = (before.expect("still run W - 1"), at.expect("still run W"));
+    assert!(before.fused().is_some() && at.fused().is_some());
+    let fix = Some([0.0; 6]);
+    let mut mg = Manager::new(case.params.clone(), case.mgmt.clone()).unwrap();
+    mg.calibrate(&before, &mut [fix; UNITS]);
+    assert_eq!(mg.cal_n, 0, "one frame before the window");
+    mg.calibrate(&at, &mut [fix; UNITS]);
+    assert_eq!(mg.cal_n, 1, "on the frame the window is reached");
+}
+
+#[test]
+fn an_ignored_frame_after_an_event_repeats_no_event() {
+    let (case, _) = main_case_until(0);
+    let (k, _, _) = &case.events[0];
+    let (case, mut nav) = main_case_until(*k);
+    let (_, mr) = nav.step(&case.frames[*k]);
+    let with_events = *mr.unwrap();
+    assert!(!with_events.events.is_empty());
+    let again = UnitsFrame {
+        tick: case.frames[*k].tick + 1,
+        ..case.frames[*k]
+    };
+    let (_, mr) = nav.step(&again);
+    let mr = *mr.unwrap();
+    assert!(mr.events.is_empty(), "{:?}", mr.events);
+    assert_eq!(
+        MgmtRecord {
+            events: with_events.events,
+            fused: with_events.fused,
+            ..mr
+        },
+        with_events
+    );
+    assert_eq!(
+        mr.fused,
+        Frame {
+            tick: again.tick,
+            ..with_events.fused
+        }
+    );
+}
+
+#[test]
+fn the_filter_at_tau_propagates_the_buffered_frames_at_or_before_it() {
+    let (case, nav) = main_case_until(700);
+    let p = &case.params;
+    let filt = nav.filter();
+    let (x0, cov0, t0) = filt.fused().unwrap();
+    let (x0, cov0) = (*x0, *cov0);
+    let buf: Vec<(u64, Vec3, Vec3)> = filt.buffered().map(|(t, f, w)| (t, *f, *w)).collect();
+    assert!(buf.len() >= 3 && buf[0].0 > t0, "{buf:?}");
+    let (held_f, held_w) = *filt.last_imu();
+    // This frame's fused IMU sample, unlike every buffered one.
+    let this = [0.5, -0.25, 9.0, 0.01, -0.02, 0.03];
+    let this_f = [this[0], this[1], this[2]];
+    let this_w = [this[3], this[4], this[5]];
+    let through = |n: usize| {
+        let (mut x, mut c, mut t) = (x0, cov0, t0);
+        for (met, f, w) in &buf[..n] {
+            (x, c) = propagate(p, &x, &c, f, w, interval_s(*met, t));
+            t = *met;
+        }
+        (x, c, t)
+    };
+    // τ on a buffered frame: through it, and nothing after.
+    let tau = buf[1].0;
+    let (x, c, _) = through(2);
+    assert!(state_at(p, filt, tau, Some(this)) == Some((x, c)));
+    // τ between frames: on from the last frame before it with this frame's
+    // sample, or the held one if this frame fused none.
+    let tau = buf[1].0 + (buf[2].0 - buf[1].0) / 2;
+    let (x, c, t) = through(2);
+    let with_this = propagate(p, &x, &c, &this_f, &this_w, interval_s(tau, t));
+    let with_held = propagate(p, &x, &c, &held_f, &held_w, interval_s(tau, t));
+    assert!(with_this != with_held);
+    assert!(state_at(p, filt, tau, Some(this)) == Some(with_this));
+    assert!(state_at(p, filt, tau, None) == Some(with_held));
+    // τ at the fused epoch: the fused state; before it: none.
+    assert!(state_at(p, filt, t0, Some(this)) == Some((x0, cov0)));
+    assert!(state_at(p, filt, t0 - 1, Some(this)).is_none());
+}
+
+#[test]
+fn sums_are_in_the_stated_order() {
+    // Operands whose sum rounds differently in the other order.
+    let e = [1.0, 1.1e-8, 1.1e-8];
+    let forward = 1.0 * 1.0 + e[1] * e[1] + e[2] * e[2];
+    let backward = e[2] * e[2] + e[1] * e[1] + 1.0 * 1.0;
+    assert_ne!(forward, backward);
+    assert_eq!(squared_norm(&e), forward);
+    // The IMU set-change widening adds a^2 + m^2 as one term.
+    let (case, mut nav) = main_case_until(700);
+    let mut m = case.mgmt.clone();
+    m.accel_bias_instability_mps2 = 1.1e-8;
+    m.imu_set_change_misalignment_rad = 1.1e-8 / case.params.g0_mps2;
+    let mg = Manager::new(case.params.clone(), m.clone()).unwrap();
+    let a = m.accel_bias_instability_mps2;
+    let mis = m.imu_set_change_misalignment_rad * case.params.g0_mps2;
+    let one = 1.0 + (a * a + mis * mis);
+    assert_ne!(one, (1.0 + a * a) + mis * mis);
+    let cov = nav.nav.fused_cov_mut().unwrap();
+    cov[BA][BA] = 1.0;
+    mg.inflate(&mut nav.nav, kind::IMU);
+    assert_eq!(nav.nav.fused().unwrap().1[BA][BA], one);
+}

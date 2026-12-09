@@ -240,8 +240,8 @@ def run(args) -> int:
         print(f"replay_ref: warning: {w}", file=sys.stderr)
     if not args.quiet:
         for _, met_us, name, value in stats.events:
-            shown = int(value) if math.isfinite(value) and value.is_integer() else repr(value)
-            print(f"replay_ref: management event at met {met_us} us: {name} {shown}", file=sys.stderr)
+            print(f"replay_ref: management event at met {met_us} us: {name} {json.dumps(json_safe(value))}",
+                  file=sys.stderr)
         s = stats.to_json()
         print(
             f"replay_ref: {stats.frames} frames ({stats.ignored} ignored) -> {args.output} in "

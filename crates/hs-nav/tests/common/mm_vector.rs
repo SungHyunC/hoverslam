@@ -213,7 +213,12 @@ pub fn record_json(r: &MgmtRecord) -> Value {
         .events
         .as_slice()
         .iter()
-        .map(|e: &Event| json!([e.name(), float(e.value())]))
+        .map(|e: &Event| match *e {
+            // The reference's types: an integer, a float, `float(flags)`.
+            Event::SensorIsolated(v) => json!([e.name(), v]),
+            Event::GnssCalibrated(v) => json!([e.name(), float(v)]),
+            Event::NavMonitorChange(v) => json!([e.name(), float(f64::from(v))]),
+        })
         .collect();
     json!({
         "set_status": r.set_status,
@@ -229,13 +234,18 @@ pub fn record_json(r: &MgmtRecord) -> Value {
     })
 }
 
-/// JSON values equal with numbers compared as doubles, exactly (an integer
-/// event value 111 equals 111.0).
+/// JSON values equal as docs/nav.md section 12.9 compares management
+/// records: an integer only the same integer, a float only a float of the
+/// same value and sign of zero (111 is not 111.0); key order not significant.
 pub fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_u64(), y.as_u64()) {
-            (Some(p), Some(q)) => p == q,
-            _ => x.as_f64() == y.as_f64(),
+        (Value::Number(x), Value::Number(y)) => match (x.is_f64(), y.is_f64()) {
+            (false, false) => x.as_i64() == y.as_i64() && x.as_u64() == y.as_u64(),
+            (true, true) => {
+                let (p, q) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                p == q && p.is_sign_negative() == q.is_sign_negative()
+            }
+            _ => false,
         },
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))

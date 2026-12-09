@@ -816,6 +816,39 @@ fn replay_cli_with_management_on_writes_the_vectors_records() {
             "record {k}: {got} against {want}"
         );
     }
+    // MgmtRecord.to_json's key order, and Python's separators.
+    let first = lines.lines().next().unwrap();
+    let keys = [
+        "{\"set_status\": [",
+        ", \"health\": [[",
+        ", \"isolation\": [[",
+        ", \"statistic\": [[",
+        ", \"excluded\": [[",
+        ", \"gnss_calibrated\": ",
+        ", \"gnss_calibration_m\": [[",
+        ", \"monitor_flags\": ",
+        ", \"events\": [",
+        ", \"fused\": {\"imu_specific_force_mps2\": [",
+        ", \"imu_angular_rate_radps\": [",
+        ", \"imu_valid\": ",
+        ", \"gnss_position_m\": [",
+        ", \"gnss_velocity_mps\": [",
+        ", \"gnss_valid\": ",
+        ", \"gnss_fix_count\": ",
+        ", \"gnss_time_met_us\": ",
+        ", \"altimeter_range_m\": ",
+        ", \"altimeter_valid\": ",
+        ", \"altimeter_count\": ",
+        ", \"altimeter_time_met_us\": ",
+    ];
+    let mut at = 0;
+    for k in keys {
+        let found = first[at..]
+            .find(k)
+            .unwrap_or_else(|| panic!("{k} after byte {at}: {first}"));
+        at += found + k.len();
+    }
+    assert!(first.ends_with("}}"), "{first}");
     // The events in the stats and on stderr.
     let report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&stats).unwrap()).unwrap();
@@ -876,4 +909,44 @@ fn replay_cli_with_management_on_writes_the_vectors_records() {
     let report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&stats).unwrap()).unwrap();
     assert!(report["management"].is_null());
+}
+
+#[test]
+fn floats_are_spelled_as_python_repr_spells_them() {
+    // Each value's `repr` in CPython (shortest round-trip digits, fixed
+    // notation for decimal exponents -4 < e <= 16).
+    let cases = [
+        (f64::from_bits(0x0000000000000000), "0.0"),
+        (f64::from_bits(0x8000000000000000), "-0.0"),
+        (f64::from_bits(0x3ff0000000000000), "1.0"),
+        (f64::from_bits(0xbff8000000000000), "-1.5"),
+        (f64::from_bits(0x3fb999999999999a), "0.1"),
+        (f64::from_bits(0x3f1a36e2eb1c432d), "0.0001"),
+        (f64::from_bits(0x3ee81237160956c1), "1.1478020213544369e-05"),
+        (f64::from_bits(0x3f1a36e2eb1c432c), "9.999999999999999e-05"),
+        (f64::from_bits(0x3ee4f8b588e368f1), "1e-05"),
+        (f64::from_bits(0x40fe240c9fbe76c9), "123456.789"),
+        (f64::from_bits(0x430c6bf526340000), "1000000000000000.0"),
+        (f64::from_bits(0x4341c37937e08000), "1e+16"),
+        (f64::from_bits(0x434aa535d3d0c000), "1.5e+16"),
+        (f64::from_bits(0x4341c37937e07fff), "9999999999999998.0"),
+        (f64::from_bits(0x01bac9a7b3b7302f), "2.5e-300"),
+        (f64::from_bits(0x0000000000000001), "5e-324"),
+        (
+            f64::from_bits(0x7fefffffffffffff),
+            "1.7976931348623157e+308",
+        ),
+        (f64::from_bits(0xc49b87506a3e7b0d), "-3.25e+22"),
+        (f64::from_bits(0x3fd3333333333334), "0.30000000000000004"),
+        (f64::from_bits(0x43118b54f22aeb03), "1234567890123456.8"),
+        (f64::from_bits(0x4345ee2a2eb5a5c4), "1.2345678901234568e+16"),
+        (f64::from_bits(0x4059000000000000), "100.0"),
+        (f64::from_bits(0x3f50624dd2f1a9fc), "0.001"),
+        (f64::NAN, "\"nan\""),
+        (f64::INFINITY, "\"inf\""),
+        (f64::NEG_INFINITY, "\"-inf\""),
+    ];
+    for (x, want) in cases {
+        assert_eq!(hs_nav_replay::py_float(x), want, "{x:e}");
+    }
 }

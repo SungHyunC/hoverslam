@@ -303,7 +303,7 @@ class ManagedReplayTest(unittest.TestCase):
             argv = ["--nav", str(case.config["nav"]), "--stats", str(stats), "--management", str(management),
                     str(case.log), str(out)]
             self.assertEqual(replay_ref.main(argv), 0)
-            got = crosscheck.read_management(management)
+            got, _ = crosscheck.read_management(management)
             self.assertEqual(crosscheck.compare_management(case_raw["expected"]["management"], got),
                              {"identical": True, "records": len(case_raw["frames"])})
             events = json.loads(stats.read_text(encoding="utf-8"))["management"]["events"]
@@ -366,7 +366,24 @@ class CrosscheckTest(unittest.TestCase):
             impl.argv(Path("a{nav}.hssens"), Path("o{}.hsnav"), Path("s.json"), {**config, "nav": Path("{n}.toml")}),
             ["tool", "a{nav}.hssens", "o{}.hsnav", "--x={other}", "{n}.toml"],
         )
-        for spec in ("cpp", "=tool", "rust=tool", "c-pp=tool"):
+        self.assertFalse(impl.management)
+        # Management records: declared with +management (then --management PATH before the log on
+        # the management vector's logs), or by a {management} placeholder.
+        impl = crosscheck.parse_impl("cpp+management=build/fsw")
+        self.assertTrue(impl.management)
+        self.assertEqual(
+            impl.argv(Path("l.hssens"), Path("o.hsnav"), Path("s.json"), config, Path("m.jsonl")),
+            ["build/fsw", "--vehicle", "v.toml", "--site", "s.toml", "--nav", "n.toml", "--management", "m.jsonl",
+             "l.hssens", "o.hsnav"],
+        )
+        self.assertNotIn("--management", impl.argv(Path("l.hssens"), Path("o.hsnav"), Path("s.json"), config))
+        impl = crosscheck.parse_impl("cpp=tool {log} {output} --records {management}")
+        self.assertTrue(impl.management)
+        self.assertEqual(
+            impl.argv(Path("l.hssens"), Path("o.hsnav"), Path("s.json"), config, Path("m.jsonl")),
+            ["tool", "l.hssens", "o.hsnav", "--records", "m.jsonl"],
+        )
+        for spec in ("cpp", "=tool", "rust=tool", "c-pp=tool", "cpp+stats=tool", "rust+management=tool"):
             with self.assertRaises(Exception):
                 crosscheck.parse_impl(spec)
 
@@ -384,7 +401,10 @@ class CrosscheckTest(unittest.TestCase):
 
     def test_management_records_compare_exactly(self):
         same = crosscheck.same_json
-        self.assertTrue(same({"a": [1, 0.5, "nan", True]}, {"a": [1.0, 0.5, "nan", True]}))
+        self.assertTrue(same({"a": [1, 0.5, "nan", True]}, {"a": [1, 0.5, "nan", True]}))
+        self.assertTrue(same({"a": 1, "b": 2}, {"b": 2, "a": 1}))  # key order is not significant
+        self.assertFalse(same(1, 1.0))  # a counter written as a float differs
+        self.assertFalse(same(0.0, 0))
         self.assertFalse(same(0.0, -0.0))
         self.assertFalse(same(True, 1))
         self.assertFalse(same(0.1, 0.1 + 2**-56))
@@ -562,13 +582,14 @@ class CrosscheckEndToEndTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def crosscheck(self, mode: str | None, *args: str) -> tuple[int, dict]:
+    def crosscheck(self, mode: str | None, *args: str, management: bool = False) -> tuple[int, dict]:
+        """management: the fake declares management records (fake+management=...)."""
         replay, compare = RUST_TOOLS
         out = self.dir / self.id().rsplit(".", 1)[-1]
         argv = ["--rust", str(replay), "--compare", str(compare), "--out", str(out), *args]
         if mode is not None:
             command = " ".join(shlex.quote(str(a)) for a in (sys.executable, FAKE_IMPL, mode, replay))
-            argv += ["--impl", f"fake={command}"]
+            argv += ["--impl", f"fake{'+management' if management else ''}={command}"]
         with contextlib.redirect_stdout(io.StringIO()):
             code = crosscheck.main(argv)
         return code, json.loads((out / "summary.json").read_text(encoding="utf-8"))
@@ -652,7 +673,7 @@ class CrosscheckEndToEndTest(unittest.TestCase):
             else:
                 self.assertEqual(c["differences"], [])
 
-    def managed_crosscheck(self, mode: str, edit=None, *args: str) -> tuple[int, dict]:
+    def managed_crosscheck(self, mode: str, edit=None, *args: str, management: bool = False) -> tuple[int, dict]:
         """--vector with the management vector's tilt case only (the Python reference is slow);
         edit(case) may change the case first."""
         real = crosscheck.mm_vector_cases
@@ -662,7 +683,7 @@ class CrosscheckEndToEndTest(unittest.TestCase):
             return [edit(case) if edit else case]
 
         with mock.patch.object(crosscheck, "mm_vector_cases", tilt_only):
-            return self.crosscheck(mode, "--vector", *args)
+            return self.crosscheck(mode, "--vector", *args, management=management)
 
     def test_management_records_identical_and_a_tool_without_management_not_ported(self):
         code, summary = self.managed_crosscheck("stage-2")
@@ -672,12 +693,50 @@ class CrosscheckEndToEndTest(unittest.TestCase):
         self.assertEqual(tilt["replays"]["fake"]["outcome"], "not ported")
         self.assertEqual({m["label"]: m["identical"] for m in tilt["management"]}, {
             "Rust vs Python reference": True, "Python reference vs the vector": True, "Rust vs the vector": True})
+        # The two tools write the same bytes (section 12.9: MgmtRecord.to_json's layout).
+        (pair,) = [m for m in tilt["management"] if m["label"] == "Rust vs Python reference"]
+        self.assertTrue(pair["bytes_identical"])
         self.assertTrue(self.pairs(summary, "reference-vector-mm/tilt")[("rust", "python")]["bit_identical"])
         self.assertIn(("fake", "python"), self.pairs(summary, "reference-vector"))
         # A tool that reads the managed log is compared on its filter records like the others.
         code, summary = self.managed_crosscheck("faithful")
         self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
         self.assertIn(("fake", "rust"), self.pairs(summary, "reference-vector-mm/tilt"))
+
+    def test_a_tool_declaring_management_records_is_compared_on_them(self):
+        code, summary = self.managed_crosscheck("faithful", management=True)
+        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
+        (tilt,) = [c for c in summary["cases"] if c["name"] == "reference-vector-mm/tilt"]
+        labels = {m["label"]: m["identical"] for m in tilt["management"]}
+        for label in ("fake vs Python reference", "fake vs Rust", "fake vs the vector"):
+            self.assertTrue(labels[label], label)
+        # One flag off in one record: exit 1, and the comparison names the record.
+        code, summary = self.managed_crosscheck("mgmt-flip:120", management=True)
+        self.assertEqual(code, 1)
+        (tilt,) = [c for c in summary["cases"] if c["name"] == "reference-vector-mm/tilt"]
+        verdicts = {m["label"]: m for m in tilt["management"]}
+        self.assertTrue(verdicts["Rust vs Python reference"]["identical"])
+        self.assertEqual(verdicts["fake vs Rust"]["first_difference"], "record 120: monitor_flags: 0 against 1")
+
+    def test_require_management_fails_a_tool_that_writes_none(self):
+        # Not ported is a skip, unless --require-management names the tool.
+        code, summary = self.managed_crosscheck("stage-2", None, "--require-management", "fake", management=True)
+        self.assertEqual(code, 2)
+        (tilt,) = [c for c in summary["cases"] if c["name"] == "reference-vector-mm/tilt"]
+        self.assertEqual(tilt["not_ported"], [])
+        self.assertIn("fake refused management on as not implemented, but --require-management names it",
+                      " ".join(tilt["errors"]))
+        # Faithful: it writes them, so the requirement holds.
+        code, summary = self.managed_crosscheck("faithful", None, "--require-management", "fake",
+                                                "--require-management", "rust", management=True)
+        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
+        # A tool that does not declare management records cannot be required to write them.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = crosscheck.main(["--rust", str(RUST_TOOLS[0]), "--compare", str(RUST_TOOLS[1]),
+                                    "--out", str(self.dir / "undeclared"), "--impl", "fake=tool",
+                                    "--require-management", "fake", str(self.log)])
+        self.assertEqual(code, 2)
+        self.assertIn("does not declare management records", err.getvalue())
 
     def test_a_management_record_off_the_vector_exits_1(self):
         def edit(case):

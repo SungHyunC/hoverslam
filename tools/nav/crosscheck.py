@@ -18,19 +18,25 @@ stream (vector_log.py) and the five cases of the measurement-management
 vector (section 12.9, interface/nav/reference_vector_mm.json) as sensor logs
 of three units each, replayed with management on: each case's nav.toml is
 the given one with management.enabled = true and the case's overrides. On
-those the Python reference and the Rust filter also write their management
-records (--management), which must be identical record by record, and, when
-the given configuration is the one the vector was generated with, identical
-to the vector's. An --impl tool that refuses management on as not
-implemented (exit 2 saying so) is reported as not ported, not as a failure.
+those the Python reference, the Rust filter and every --impl tool declared
+with NAME+management=COMMAND also write their management records (section
+12.9, one JSON line per frame), which must be identical record by record
+(compared as parsed JSON values: section 12.9), and, when the given
+configuration is the one the vector was generated with, identical to the
+vector's. An --impl tool that refuses management on as not implemented
+(exit 2 saying so) is reported as not ported, not as a failure, unless
+--require-management names it: then that, like any implementation named
+there writing no management records, is a failure (exit 2).
 --conformance adds the committed logs of the section
 10.1 reading rules (conformance_logs.py): every implementation must refuse
 the ones under testdata/conformance/refuse and read the ones under
 testdata/conformance/read.
 
-An --impl command gets `--vehicle V --site S --nav N LOG OUTPUT` appended,
-unless it contains {log} and {output} (and optionally {vehicle}, {site},
-{nav}) placeholders. Like replay_ref.py and hs-nav-replay it must exit with 0
+An --impl command gets `--vehicle V --site S --nav N LOG OUTPUT` appended
+(and `--management PATH` before them on the management vector's logs, if
+declared with NAME+management=COMMAND), unless it contains {log} and
+{output} (and optionally {vehicle}, {site}, {nav}, {management})
+placeholders; a {management} placeholder declares management records too. Like replay_ref.py and hs-nav-replay it must exit with 0
 when it wrote the output, with 1 when it refused the log (section 10.1)
 without leaving an output, and with 2 on a usage or configuration error; and
 its output must carry an implementation code of its own (section 10.2: 1 for
@@ -77,7 +83,7 @@ ROOT = HERE.parent.parent
 VECTOR_CASE = "reference-vector"
 MM_VECTOR_PREFIX = "reference-vector-mm"
 NOT_IMPLEMENTED = "not implemented"  # in the stderr of a tool that refuses management on (exit 2)
-PLACEHOLDER = re.compile(r"\{(log|output|vehicle|site|nav)\}")
+PLACEHOLDER = re.compile(r"\{(log|output|vehicle|site|nav|management)\}")
 
 
 @dataclass(frozen=True)
@@ -89,12 +95,14 @@ class Impl:
     command: tuple  # argv prefix, or argv with {log} {output} {vehicle} {site} {nav} placeholders
     has_stats: bool  # takes --stats PATH and -q like replay_ref.py and hs-nav-replay
     code: int | None = None  # the implementation code its outputs must carry; None: one no other uses
+    management: bool = False  # writes management records (section 12.9) to --management PATH
 
     def argv(self, log: Path, output: Path, stats: Path, config: dict, management: Path | None = None) -> list[str]:
-        """The command line; management: where to write the management records (only tools
-        with has_stats take --management)."""
+        """The command line; management: where to write the management records (given for
+        tools that declare them, on the management vector's logs)."""
         if any("{log}" in a for a in self.command):
-            values = {"log": str(log), "output": str(output), **{k: str(v) for k, v in config.items()}}
+            values = {"log": str(log), "output": str(output), "management": str(management or ""),
+                      **{k: str(v) for k, v in config.items()}}
             # One pass per argument: braces in the substituted paths stay as they are.
             return [PLACEHOLDER.sub(lambda m: values[m.group(1)], a) for a in self.command]
         argv = list(self.command)
@@ -102,8 +110,8 @@ class Impl:
             argv += [f"--{k}", str(config[k])]
         if self.has_stats:
             argv += ["--stats", str(stats), "-q"]
-            if management is not None:
-                argv += ["--management", str(management)]
+        if self.management and management is not None:
+            argv += ["--management", str(management)]
         return argv + [str(log), str(output)]
 
 
@@ -236,12 +244,12 @@ def mm_vector_cases(out: Path, config: dict) -> list[Case]:
 
 
 def same_json(a, b) -> bool:
-    """Equal JSON values: numbers by value with the sign of zero (an integer equals the same
-    float), everything else exactly."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    """Equal JSON values (section 12.9): numbers of the same type (an integer is not equal to
+    the same float) and value, with the sign of zero; everything else exactly. Key order and
+    number spelling are not significant."""
+    if isinstance(a, (bool, int, float)) or isinstance(b, (bool, int, float)):
+        return type(a) is type(b) and a == b and (
+            type(a) is not float or math.copysign(1.0, a) == math.copysign(1.0, b))
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
@@ -262,7 +270,7 @@ def first_json_difference(a, b, path: str = "") -> str:
 
 
 def compare_management(reference: list, candidate: list) -> dict:
-    """Section 12.9: management records identical, record by record."""
+    """Section 12.9: management records identical, record by record, as parsed values."""
     for k, (a, b) in enumerate(zip(reference, candidate)):
         if not same_json(a, b):
             return {"identical": False, "records": len(reference),
@@ -273,9 +281,10 @@ def compare_management(reference: list, candidate: list) -> dict:
     return {"identical": True, "records": len(reference)}
 
 
-def read_management(path: Path) -> list:
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
+def read_management(path: Path) -> tuple[list, bytes]:
+    """The records of a --management file, and its bytes."""
+    data = path.read_bytes()
+    return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()], data
 
 
 def records_identical(a: Path, b: Path) -> bool:
@@ -292,7 +301,10 @@ def tail(text: str, lines: int = 5) -> str:
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
-def run_case(case: Case, impls: list[Impl], compare: Path, out: Path, config: dict, tolerance: float) -> dict:
+def run_case(case: Case, impls: list[Impl], compare: Path, out: Path, config: dict, tolerance: float,
+             required: frozenset = frozenset()) -> dict:
+    """Runs every implementation on one log and compares them; required: the implementations
+    that must write management records on a managed log."""
     d = out / case.name
     d.mkdir(parents=True, exist_ok=True)
     config = case.config or config
@@ -303,7 +315,7 @@ def run_case(case: Case, impls: list[Impl], compare: Path, out: Path, config: di
     codes: dict[int, Impl] = {i.code: i for i in impls if i.code is not None}
     for impl in impls:
         output, stats = d / f"{impl.name}.hsnav", d / f"{impl.name}.stats.json"
-        management = d / f"{impl.name}.management.jsonl" if case.managed and impl.has_stats else None
+        management = d / f"{impl.name}.management.jsonl" if case.managed and impl.management else None
         output.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         if management is not None:
@@ -321,10 +333,13 @@ def run_case(case: Case, impls: list[Impl], compare: Path, out: Path, config: di
             replay["outcome"] = "refused"
             refused.append(impl)
             continue
-        if (case.managed and not impl.has_stats and p.returncode == 2 and not output.exists()
-                and NOT_IMPLEMENTED in p.stderr):
+        if case.managed and p.returncode == 2 and not output.exists() and NOT_IMPLEMENTED in p.stderr:
             replay["outcome"] = "not ported"
-            result["not_ported"].append(impl.label)
+            if impl.name in required:
+                result["errors"].append(f"{impl.label} refused management on as not implemented, but "
+                                        f"--require-management names it: {tail(p.stderr)}")
+            else:
+                result["not_ported"].append(impl.label)
             continue
         if p.returncode != 0 or not output.is_file():
             what = f"exit {p.returncode}" + (", no output" if p.returncode == 0 else "")
@@ -375,17 +390,22 @@ def run_case(case: Case, impls: list[Impl], compare: Path, out: Path, config: di
                 result["errors"].append(f"{pair['label']}: hs-nav-compare failed (exit {p.returncode}): "
                                         f"{tail(p.stderr)}")
             result["pairs"].append(pair)
-    managed = [i for i in read if case.managed and i.has_stats]
-    records = {}
+    managed = [i for i in read if case.managed and i.management]
+    records, raw = {}, {}
     for impl in managed:
         try:
-            records[impl.name] = read_management(d / f"{impl.name}.management.jsonl")
+            records[impl.name], raw[impl.name] = read_management(d / f"{impl.name}.management.jsonl")
         except (OSError, ValueError) as e:
             result["errors"].append(f"{impl.label}: unreadable management records: {e}")
     managed = [i for i in managed if i.name in records]
+    if case.managed:
+        for impl in impls:
+            if impl.name in required and impl.name not in records and result["replays"][impl.name]["outcome"] == "read":
+                result["errors"].append(f"{impl.label} wrote no management records, but --require-management names it")
     for i, ref in enumerate(managed):
         for cand in managed[i + 1 :]:
             m = compare_management(records[ref.name], records[cand.name])
+            m["bytes_identical"] = raw[ref.name] == raw[cand.name]
             result["management"].append({"label": f"{cand.label} vs {ref.label}", **m})
     if case.expected is not None:
         for impl in managed:
@@ -463,10 +483,14 @@ def summary_markdown(results: list[dict], impls: list[Impl], tolerance: float, c
         lines += [f"- {r['name']}, {p['label']}: {p['report']['first_difference_text']}" for r, p in firsts]
     if mm:
         lines += ["", "Measurement management (section 12.9 vector, management on): every management record "
-                      "identical.", "", "| Log | Comparison | Records | Result |", "|---|---|---:|---|"]
+                      "identical as parsed JSON values; byte-identical: the two files' bytes equal (the "
+                      "vector is stored compactly, so not applicable there).", "",
+                  "| Log | Comparison | Records | Result | Byte-identical |", "|---|---|---:|---|---|"]
         for r, m in mm:
+            b = m.get("bytes_identical")
             lines.append(f"| {r['name']} | {m['label']} | {m['records']} | "
-                         f"{'identical' if m['identical'] else '**DIFFER**'} |")
+                         f"{'identical' if m['identical'] else '**DIFFER**'} | "
+                         f"{'' if b is None else 'yes' if b else 'no'} |")
         mm_firsts = [(r, m) for r, m in mm if not m["identical"]]
         if mm_firsts:
             lines += ["", "First management differences:", ""]
@@ -534,12 +558,17 @@ def summary_markdown(results: list[dict], impls: list[Impl], tolerance: float, c
 
 
 def parse_impl(spec: str) -> Impl:
+    """NAME=COMMAND, or NAME+management=COMMAND for a tool that writes management records
+    (section 12.9) to --management PATH; a {management} placeholder declares them too."""
     name, sep, command = spec.partition("=")
-    if not sep or not name.isidentifier() or not command.strip():
-        raise argparse.ArgumentTypeError(f"--impl {spec!r}: expected NAME=COMMAND")
+    name, plus, what = name.partition("+")
+    if not sep or not name.isidentifier() or not command.strip() or (plus and what != "management"):
+        raise argparse.ArgumentTypeError(f"--impl {spec!r}: expected NAME=COMMAND or NAME+management=COMMAND")
     if name in ("python", "rust"):
         raise argparse.ArgumentTypeError(f"--impl {spec!r}: {name} is built in")
-    return Impl(name, name, tuple(shlex.split(command)), False)
+    argv = tuple(shlex.split(command))
+    management = bool(plus) or any("{management}" in a for a in argv)
+    return Impl(name, name, argv, False, management=management)
 
 
 def main(argv=None) -> int:
@@ -553,8 +582,12 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path, default=Path("out/nav-crosscheck"), help="output directory")
     p.add_argument("--rust", type=Path, default=target / "hs-nav-replay", help="hs-nav-replay executable")
     p.add_argument("--compare", type=Path, default=None, help="hs-nav-compare (default: next to --rust)")
-    p.add_argument("--impl", type=parse_impl, action="append", default=[], metavar="NAME=COMMAND",
-                   help="another replay tool, e.g. cpp=PATH (repeatable)")
+    p.add_argument("--impl", type=parse_impl, action="append", default=[], metavar="NAME[+management]=COMMAND",
+                   help="another replay tool, e.g. cpp=PATH, or cpp+management=PATH if it writes management "
+                        "records with --management PATH (repeatable)")
+    p.add_argument("--require-management", action="append", default=[], metavar="NAME",
+                   help="on the management vector's logs NAME must write management records: not ported or "
+                        "none written is a failure (repeatable; python, rust or an --impl NAME)")
     p.add_argument("--vehicle", type=Path, default=ROOT / "config" / "vehicle.toml")
     p.add_argument("--site", type=Path, default=ROOT / "config" / "site.toml")
     p.add_argument("--nav", type=Path, default=ROOT / "config" / "nav.toml")
@@ -592,12 +625,23 @@ def main(argv=None) -> int:
     cases = unique_names(cases)
     impls = [
         Impl("python", "Python reference", (sys.executable, str(HERE / "replay_ref.py")), True,
-             navfiles.PYTHON_REFERENCE),
-        Impl("rust", "Rust", (str(args.rust),), True, navfiles.RUST),
+             navfiles.PYTHON_REFERENCE, management=True),
+        Impl("rust", "Rust", (str(args.rust),), True, navfiles.RUST, management=True),
         *args.impl,
     ]
+    declared = {i.name: i.management for i in impls}
+    for name in args.require_management:
+        if name not in declared:
+            print(f"crosscheck: --require-management {name}: no such implementation", file=sys.stderr)
+            return 2
+        if not declared[name]:
+            print(f"crosscheck: --require-management {name}: {name} does not declare management records "
+                  f"(--impl {name}+management=COMMAND)", file=sys.stderr)
+            return 2
+    required = frozenset(args.require_management)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(lambda c: run_case(c, impls, compare, args.out, config, args.tolerance), cases))
+        results = list(pool.map(lambda c: run_case(c, impls, compare, args.out, config, args.tolerance, required),
+                                cases))
     text = summary_markdown(results, impls, args.tolerance, config)
     (args.out / "summary.md").write_text(text, encoding="utf-8")
     failed = any(r["errors"] for r in results)
@@ -607,7 +651,9 @@ def main(argv=None) -> int:
     summary = {
         "tolerance": args.tolerance,
         "configuration": {k: str(v) for k, v in config.items()},
-        "implementations": [{"name": i.name, "label": i.label, "code": i.code} for i in impls],
+        "implementations": [{"name": i.name, "label": i.label, "code": i.code, "management": i.management}
+                            for i in impls],
+        "require_management": sorted(required),
         "agree": not failed and not differ,
         "cases": results,
     }

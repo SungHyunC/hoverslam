@@ -1256,6 +1256,19 @@ struct Manager {
     events: Events,
 }
 
+/// The bias monitors of section 12.8 on the output state `s` (the record's
+/// 20 numbers): a flag when an estimate is strictly beyond its limit.
+fn bias_flags(s: &[f64], m: &MgmtParams, p: &Params) -> u32 {
+    let mut flags = 0;
+    if (0..3).any(|i| s[16 + i].abs() > m.gnss_bias_limit_sigmas * p.gnss_bias_sigma_m[i]) {
+        flags |= monitor_flag::GNSS_BIAS;
+    }
+    if s[19].abs() > m.altimeter_bias_limit_sigmas * p.altimeter_bias_sigma_m {
+        flags |= monitor_flag::ALTIMETER_BIAS;
+    }
+    flags
+}
+
 /// The filter at `τ` (section 12.11, step 1): the fused epoch propagated
 /// through the buffered frames at or before `τ`, then on to `τ` with this
 /// frame's fused IMU sample (the held one if none). None before
@@ -1658,13 +1671,7 @@ impl Manager {
         let (m, p) = (&self.m, &self.params);
         let mut flags = 0;
         if nav.fused().is_some() {
-            let s = &nav.record().state;
-            if (0..3).any(|i| s[16 + i].abs() > m.gnss_bias_limit_sigmas * p.gnss_bias_sigma_m[i]) {
-                flags |= monitor_flag::GNSS_BIAS;
-            }
-            if s[19].abs() > m.altimeter_bias_limit_sigmas * p.altimeter_bias_sigma_m {
-                flags |= monitor_flag::ALTIMETER_BIAS;
-            }
+            flags |= bias_flags(&nav.record().state, m, p);
         }
         let n = m.nis_window as usize;
         let gnss_limit = if mutated!(GnssNisLimitDouble) {

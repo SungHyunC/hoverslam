@@ -651,6 +651,8 @@ impl NisTrace {
     /// gated update, accepted or not).
     fn push(&mut self, kind: NisKind, d2: Option<f64>) {
         if let Some(d2) = d2 {
+            // At most one GNSS and one altimeter update per frame (section 4.2).
+            debug_assert!(self.len < 2, "more than two gated updates in one frame");
             if self.len < self.entries.len() {
                 self.entries[self.len] = (kind, d2);
                 self.len += 1;

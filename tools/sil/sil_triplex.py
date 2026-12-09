@@ -45,7 +45,7 @@ import hs_sil  # noqa: E402  (process groups: every flight is stopped as a whole
 # hs-voter uses base + {0, 1, 100, 101} and base + 120 + 10 k + {0..3} (k = 0..2); hs-sim
 # base + {0, 1, 100, 110, 180}. A slot of 200 ports holds either.
 SLOT_PORTS = 200
-DEFAULT_PORT_BASE = 43000
+DEFAULT_PORT_BASE = 26000  # below the ephemeral ports and Monte Carlo's 30000 (docs/sil.md)
 # hs-sim's lockstep give-up for triplex as fast as possible: past the voter's 5 s omission
 # timeout (sim/src/lockstep.rs TRIPLEX_AFAP_MAX_RETRANSMITS).
 TRIPLEX_AFAP_MAX_RETRANSMITS = 749

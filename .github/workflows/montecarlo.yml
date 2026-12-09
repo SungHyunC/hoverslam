@@ -194,7 +194,7 @@ jobs:
     needs: [plan, build]
     if: ${{ needs.plan.outputs.voter == 'true' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 75  # 30 real-time flights of about 45 s, one at a time, and their setup
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

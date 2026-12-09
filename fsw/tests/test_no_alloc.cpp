@@ -789,8 +789,9 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
   const FswConfig config = testing::repo_fsw_config();
   // The divert demo, with LAUNCH waiting for NOMINAL and the GNSS calibration (FDIR-9 refuses
   // it before) and LAND_AT 4 s later than the file's; the faults strike during the divert.
-  // Unit C of each kind goes bad, then B's receiver jumps 4 m: two receivers disagreeing
-  // abort (GNSS_DISAGREE, FDIR-7) before the tie-break isolates B, and the abort lands.
+  // Unit C of each kind goes bad, then B's receiver jumps 4 m and B's altimeter 1 m: the
+  // tie-break isolates both B units before GNSS_DISAGREE or ALTIMETER_DISAGREE could raise
+  // (FDIR-7), and the vehicle lands with no abort.
   std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
   sequence.at(1).wait_nav_nominal = true;
   sequence.at(2).met_us += 4'000'000;
@@ -852,7 +853,7 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
               kCycles, allocations, cycle_bytes);
   EXPECT_EQ(allocations, 0U);
   EXPECT_EQ(lost, 0);
-  EXPECT_TRUE(saw_abort);
+  EXPECT_FALSE(saw_abort);
   EXPECT_TRUE(saw_landed);
   EXPECT_TRUE(plant->touched_down());
   EXPECT_EQ(m.isolation.at(0).at(2), msgs::IsolationReason::kImplausible);

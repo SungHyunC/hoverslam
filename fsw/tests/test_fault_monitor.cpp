@@ -343,6 +343,57 @@ TEST_F(FaultMonitorTest, DisagreementsRaiseTheirKindsFault) {
   }
 }
 
+// GNSS_DISAGREE and ALTIMETER_DISAGREE wait the tie-break's decision time (FDIR-7); a pair the
+// tie-break settles first (DUPLEX_DISAGREE, then SIMPLEX) raises nothing. IMU_DISAGREE does
+// not wait: the IMUs have no tie-break.
+TEST_F(FaultMonitorTest, ReceiverAndAltimeterDisagreementsWaitForTheTieBreak) {
+  EXPECT_DOUBLE_EQ(tie_break_decision_s(5, 3, 10.0), 0.7);
+  EXPECT_DOUBLE_EQ(tie_break_decision_s(10, 5, 100.0), 0.14);
+  const std::array<std::pair<std::size_t, FaultCode>, 2> kinds{{
+      {kGnssKind, FaultCode::kGnssDisagree},
+      {kAltimeterKind, FaultCode::kAltimeterDisagree},
+  }};
+  for (const auto& [kind, code] : kinds) {
+    FaultMonitor m{config, 0.7};
+    EventQueue q;
+    FaultInputs in = managed();
+    in.management.gnss_disagree_raise_s = 0.7;
+    in.management.altimeter_disagree_raise_s = 0.14;
+    const int frames = kind == kGnssKind ? 70 : 14;
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kDuplexDisagree;
+    for (int i = 0; i < frames - 2; ++i) {
+      m.update(in, q);
+    }
+    EXPECT_FALSE(m.active(code)) << msgs::to_string(code);
+    // Settled: one unit isolated, the other left alone. No disagreement fault.
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kSimplex;
+    in.management.any_isolated.at(kind) = true;
+    m.update(in, q);
+    EXPECT_FALSE(m.active(code)) << msgs::to_string(code);
+    // Not settled: raised once DUPLEX_DISAGREE has lasted the raise time (a frame of slack
+    // for the summed 0.01 s steps).
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kDuplexDisagree;
+    in.management.any_isolated.at(kind) = false;
+    for (int i = 0; i < frames - 2; ++i) {
+      m.update(in, q);
+    }
+    EXPECT_FALSE(m.active(code)) << msgs::to_string(code);
+    m.update(in, q);
+    m.update(in, q);
+    m.update(in, q);
+    EXPECT_TRUE(m.active(code)) << msgs::to_string(code);
+  }
+  // The IMUs' raise time is not the receivers': one frame.
+  FaultMonitor m{config, 0.7};
+  EventQueue q;
+  FaultInputs in = managed();
+  in.management.gnss_disagree_raise_s = 0.7;
+  in.management.altimeter_disagree_raise_s = 0.14;
+  in.management.set_status.at(kImuKind) = msgs::SensorSetStatus::kDuplexDisagree;
+  m.update(in, q);
+  EXPECT_TRUE(m.active(FaultCode::kImuDisagree));
+}
+
 TEST_F(FaultMonitorTest, RedundancyLowOnOneUnitOrNoneWithAnIsolation) {
   FaultInputs in = managed();
   in.management.set_status.at(kGnssKind) = msgs::SensorSetStatus::kSimplex;
@@ -362,6 +413,35 @@ TEST_F(FaultMonitorTest, RedundancyLowOnOneUnitOrNoneWithAnIsolation) {
   in.management.any_isolated.at(kImuKind) = true;
   m.update(in, q);
   EXPECT_EQ(q.pop()->value, static_cast<float>(msgs::SensorSetStatus::kNone));
+}
+
+TEST_F(FaultMonitorTest, RedundancyLowClearsAfterTheDefaultClearTime) {
+  FaultInputs in = managed();
+  in.management.set_status.at(kGnssKind) = msgs::SensorSetStatus::kSimplex;
+  monitor.update(in, events);
+  ASSERT_TRUE(monitor.active(FaultCode::kSensorRedundancyLow));
+  in.management.set_status.at(kGnssKind) = msgs::SensorSetStatus::kDuplex;
+  run(in, 49);
+  EXPECT_TRUE(monitor.active(FaultCode::kSensorRedundancyLow));
+  // The divert's abandon reads the condition, not the filtered fault.
+  EXPECT_FALSE(monitor.navigation_redundancy_low());
+  monitor.update(in, events);
+  EXPECT_FALSE(monitor.active(FaultCode::kSensorRedundancyLow));
+}
+
+TEST_F(FaultMonitorTest, ImusAndReceiversCountAtEveryHeight) {
+  // Above altimeter_check_below_m (altimeter_expected false) only the altimeters stop
+  // counting (docs/fdir.md section 3.6).
+  for (const std::size_t kind : {kImuKind, kGnssKind}) {
+    FaultMonitor m{config, 0.7};
+    EventQueue q;
+    FaultInputs in = managed();
+    in.altimeter_expected = false;
+    in.management.set_status.at(kind) = msgs::SensorSetStatus::kSimplex;
+    m.update(in, q);
+    EXPECT_TRUE(m.active(FaultCode::kSensorRedundancyLow)) << kind;
+    EXPECT_TRUE(m.navigation_redundancy_low()) << kind;
+  }
 }
 
 TEST_F(FaultMonitorTest, EveryUnitSilentTogetherIsNoRedundancyLoss) {
@@ -395,7 +475,16 @@ TEST_F(FaultMonitorTest, NavMonitorFollowsTheFlagsAndBlocksLandAtOnly) {
   EXPECT_FALSE(monitor.abort_required());
   EXPECT_FALSE(monitor.blocks_flight_commands());
   EXPECT_TRUE(monitor.blocks_land_at());
+  // Cleared after the flags have stayed clear for the default clear time: a flag flickering at
+  // its limit neither chatters nor opens LAND_AT for a frame.
   in.management.monitor_flags = 0;
+  run(in, 49);
+  EXPECT_TRUE(monitor.active(FaultCode::kNavMonitor));
+  in.management.monitor_flags = 0x1;
+  monitor.update(in, events);
+  in.management.monitor_flags = 0;
+  run(in, 49);
+  EXPECT_TRUE(monitor.active(FaultCode::kNavMonitor));
   monitor.update(in, events);
   EXPECT_FALSE(monitor.active(FaultCode::kNavMonitor));
 }

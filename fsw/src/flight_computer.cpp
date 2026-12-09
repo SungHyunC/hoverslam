@@ -583,6 +583,11 @@ ManagementInputs FlightComputer::management_inputs() const noexcept {
     element(in.statistic, kind) = *std::ranges::max_element(stats);
   }
   in.monitor_flags = m.monitor_flags;
+  const nav::ManagementParams& p = estimator_.filter().params().management;
+  in.gnss_disagree_raise_s =
+      tie_break_decision_s(p.gnss_window, p.gnss_isolate, vehicle_.gnss_rate_hz);
+  in.altimeter_disagree_raise_s =
+      tie_break_decision_s(p.altimeter_window, p.altimeter_isolate, vehicle_.altimeter_rate_hz);
   return in;
 }
 

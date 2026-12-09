@@ -63,7 +63,24 @@ struct ManagementInputs {
   /// threshold (the DISAGREE faults' value).
   std::array<double, 3> statistic{};
   std::uint32_t monitor_flags = 0;  ///< docs/nav.md section 12.8.
+  /// Raise times of GNSS_DISAGREE and ALTIMETER_DISAGREE: the tie-break's decision time
+  /// (tie_break_decision_s), so that it decides first (FDIR-7).
+  double gnss_disagree_raise_s = 0.0;
+  double altimeter_disagree_raise_s = 0.0;
 };
+
+/// The longest the tie-break of two receivers or altimeters takes to decide (docs/nav.md
+/// section 12.11), `window` and `isolate` in epochs of the kind's rate: the miscompare and the
+/// verdict both read window means, so a step offset is fully in the far unit's window mean
+/// at most window - 1 epochs after the first miscompare; the persistence run then reaches
+/// `isolate` isolate - 1 epochs later. One more epoch covers the epochs' timing against the
+/// frames (an epoch completes on its timeout, section 12.10). GNSS: (5 + 3 - 1) / 10 Hz =
+/// 0.7 s, under the outage response on the fused frame (GNSS_LOST, about 0.9 s after the
+/// last fused fix); altimeters: (10 + 5 - 1) / 100 Hz = 0.14 s.
+[[nodiscard]] constexpr double tie_break_decision_s(int window, int isolate,
+                                                    double rate_hz) noexcept {
+  return static_cast<double>(window + isolate - 1) / rate_hz;
+}
 
 /// The kind is down to one usable unit, or to none with one isolated: SENSOR_REDUNDANCY_LOW
 /// (docs/fdir.md section 3.6, FDIR-8).

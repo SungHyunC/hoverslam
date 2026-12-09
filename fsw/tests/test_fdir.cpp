@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -73,8 +74,12 @@ struct Rig {
   std::uint32_t seq = 0;
   FrameFault fault;  ///< Applied to every frame before fsw steps on it.
 
-  explicit Rig(bool managed = true, std::vector<SequenceEntry> entries = {})
+  explicit Rig(bool managed = true, std::vector<SequenceEntry> entries = {},
+               const std::function<void(FswConfig&)>& tune = {})
       : sequence(std::move(entries)) {
+    if (tune) {
+      tune(config);
+    }
     PlantOptions options;
     options.noise = true;
     plant = std::make_unique<Plant>(vehicle, options);
@@ -376,6 +381,39 @@ TEST(SensorHealthValues, AreTheManagementRecordFieldForField) {
             isolated_value(msgs::IsolationReason::kCrossCompare, nav::SensorKind::kGnss, 2));
 }
 
+/// Every SensorHealth field that management fills against the record of the last frame.
+void expect_health_is_the_record(const Rig& rig) {
+  const nav::ManagementRecord& m = rig.fc->estimator().management();
+  const msgs::SensorHealth h = rig.fc->sensor_health();
+  EXPECT_EQ(h.set_status, m.set_status);
+  EXPECT_EQ(h.imu_excluded, m.excluded.at(kImuKind));
+  EXPECT_EQ(h.gnss_excluded, m.excluded.at(kGnssKind));
+  EXPECT_EQ(h.altimeter_excluded, m.excluded.at(kAltimeterKind));
+  EXPECT_EQ(h.monitor_flags, m.monitor_flags);
+}
+
+// The excluded counts and the monitor flags, both non-zero: receiver A without a fix for 1 s
+// in HOVER (excluded from its epochs), then a common 1.5 m east step of all three receivers,
+// which passes every cross-comparison and sets the GNSS innovation monitor (bit 2).
+TEST(SensorHealthValues, CarryTheExcludedCountsAndTheMonitorFlags) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  rig.fault = [](msgs::SensorFrame& f) { f.gnss_valid.at(0) = false; };
+  rig.run_for(1.0);
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (std::size_t u = 0; u < 3; ++u) {
+      f.gnss_position_m.at(3 * u) += 1.5;
+    }
+  };
+  ASSERT_TRUE(
+      rig.run_until([&] { return rig.fc->estimator().management().monitor_flags != 0U; }, 5.0));
+  const msgs::SensorHealth h = rig.fc->sensor_health();
+  EXPECT_GT(h.gnss_excluded.at(0), 5U);
+  EXPECT_EQ(h.gnss_excluded.at(1), 0U);
+  EXPECT_NE(h.monitor_flags, 0U);
+  expect_health_is_the_record(rig);
+}
+
 // --- Faults in flight ----------------------------------------------------------------------
 
 // FDIR-4 at the flight computer: a fault-free managed LAND_AT flight lands on the target pad,
@@ -450,6 +488,97 @@ TEST(Fdir, OneAltimeterLeftInDivertContinues) {
   EXPECT_LT(off_pad_m(rig, kTargetPad), 1.0);
 }
 
+// FDIR-8: IMUs B and C lost in DIVERT leave one usable: the divert is abandoned with reason 6,
+// as for the receivers.
+TEST(Fdir, OneImuLeftInDivertAbandonsIt) {
+  Rig rig;
+  rig.climb_and_hover();
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  rig.run_for(3.0);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kDivert);
+  rig.fault = [](msgs::SensorFrame& f) {
+    f.imu_valid.at(1) = false;
+    f.imu_valid.at(2) = false;
+  };
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() != FlightMode::kDivert; }, 2.0));
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
+  const auto low = rig.raised(FaultCode::kSensorRedundancyLow);
+  ASSERT_EQ(low.size(), 1U);
+  EXPECT_EQ(static_cast<int>(low[0].value), static_cast<int>(msgs::SensorSetStatus::kSimplex));
+  const auto abandoned = rig.infos(msgs::InfoCode::kDivertAbandoned);
+  ASSERT_EQ(abandoned.size(), 1U);
+  EXPECT_EQ(static_cast<int>(abandoned[0].value),
+            static_cast<int>(guidance::AbandonReason::kSensorRedundancy));
+  EXPECT_TRUE(rig.raised(FaultCode::kImuInvalid).empty());
+  EXPECT_TRUE(rig.lands());
+}
+
+/// The altimeter check height lowered to 10 m, so that a 20 m hover is above it.
+void check_below_10_m(FswConfig& c) { c.faults.altimeter_check_below_m = 10.0; }
+
+// The altimeter check height gates the altimeters' redundancy only (docs/fdir.md section
+// 3.6): above it two altimeters lost are no SENSOR_REDUNDANCY_LOW; below it, on the way down,
+// they are.
+TEST(Fdir, TheAltimetersCountOnlyBelowTheirCheckHeight) {
+  Rig rig(true, {}, check_below_10_m);
+  rig.climb_and_hover(1.0);
+  rig.fault = [](msgs::SensorFrame& f) {
+    f.altimeter_valid.at(1) = false;
+    f.altimeter_valid.at(2) = false;
+  };
+  rig.run_for(2.0);
+  ASSERT_EQ(rig.fc->estimator().management().set_status.at(kAltimeterKind),
+            msgs::SensorSetStatus::kSimplex);
+  EXPECT_FALSE(rig.fc->faults().active(FaultCode::kSensorRedundancyLow));
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until(
+      [&] { return rig.fc->faults().active(FaultCode::kSensorRedundancyLow); }, 60.0));
+  EXPECT_LT(rig.fc->height_m(), 10.0);
+  EXPECT_TRUE(rig.lands());
+}
+
+// The IMUs and the receivers count at every height: two receivers lost above the altimeter
+// check height are SENSOR_REDUNDANCY_LOW.
+TEST(Fdir, TheReceiversCountAboveTheAltimeterCheckHeight) {
+  Rig rig(true, {}, check_below_10_m);
+  rig.climb_and_hover(1.0);
+  rig.fault = [](msgs::SensorFrame& f) {
+    f.gnss_valid.at(1) = false;
+    f.gnss_valid.at(2) = false;
+  };
+  ASSERT_TRUE(rig.run_until(
+      [&] { return rig.fc->faults().active(FaultCode::kSensorRedundancyLow); }, 2.0));
+  EXPECT_GT(rig.fc->height_m(), 10.0);
+}
+
+// NAV_MONITOR_CHANGE is a WARNING when a flag sets and INFO when the flags clear (docs/icd.md
+// section 7.1). A common 1.5 m east step of every receiver in HOVER sets the GNSS innovation
+// monitor and clears it once the filter has taken the step; NAV_MONITOR follows the flags and
+// clears 0.5 s after them.
+TEST(Fdir, NavMonitorChangeWarnsOnSetAndInformsOnClear) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (std::size_t u = 0; u < 3; ++u) {
+      f.gnss_position_m.at(3 * u) += 1.5;
+    }
+  };
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->faults().active(FaultCode::kNavMonitor); }, 5.0));
+  ASSERT_TRUE(
+      rig.run_until([&] { return rig.fc->estimator().management().monitor_flags == 0U; }, 10.0));
+  const double cleared = rig.t();
+  ASSERT_TRUE(
+      rig.run_until([&] { return !rig.fc->faults().active(FaultCode::kNavMonitor); }, 2.0));
+  EXPECT_NEAR(rig.t() - cleared, 0.5, 0.02);
+  const auto changes = rig.infos(msgs::InfoCode::kNavMonitorChange);
+  ASSERT_EQ(changes.size(), 2U);
+  EXPECT_NE(changes[0].value, 0.0F);
+  EXPECT_EQ(changes[0].severity, msgs::Severity::kWarning);
+  EXPECT_EQ(changes[1].value, 0.0F);
+  EXPECT_EQ(changes[1].severity, msgs::Severity::kInfo);
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
+}
+
 // S14 in HOVER (docs/fdir.md section 6.1): IMU C is isolated on a gyro bias, then IMU B takes
 // an accelerometer bias. Two IMUs disagree and nothing can tell which: IMU_DISAGREE, an
 // abort-class fault, within about 60 ms; the abort lands.
@@ -484,7 +613,8 @@ TEST(Fdir, TwoImusDisagreeingAbort) {
 
 // Two receivers left and disagreeing with the filter unable to decide is GNSS_DISAGREE, an
 // abort (docs/fdir.md section 3.6). A common offset of B and C after A's isolation cannot be
-// decided either way: the filter follows neither.
+// decided either way: the filter follows neither. The fault waits the tie-break's decision
+// time (0.7 s of DUPLEX_DISAGREE, FDIR-7) and comes before GNSS_LOST on the fused frame.
 TEST(Fdir, TwoReceiversDisagreeingAbort) {
   Rig rig;
   rig.climb_and_hover(1.0);
@@ -502,8 +632,25 @@ TEST(Fdir, TwoReceiversDisagreeingAbort) {
     f.gnss_position_m.at(3) += 2.0;
     f.gnss_position_m.at(6) -= 2.0;
   };
-  ASSERT_TRUE(
-      rig.run_until([&] { return rig.fc->faults().active(FaultCode::kGnssDisagree); }, 3.0));
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        return rig.fc->estimator().management().set_status.at(kGnssKind) ==
+               msgs::SensorSetStatus::kDuplexDisagree;
+      },
+      3.0));
+  const double onset = rig.t();
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        EXPECT_EQ(rig.fc->estimator().management().set_status.at(kGnssKind),
+                  msgs::SensorSetStatus::kDuplexDisagree);
+        return rig.fc->faults().active(FaultCode::kGnssDisagree);
+      },
+      3.0));
+  // Raised on the 70th or 71st frame of DUPLEX_DISAGREE (the persistence sums 0.01 s steps).
+  EXPECT_GE(rig.t() - onset, 0.68);
+  EXPECT_LE(rig.t() - onset, 0.71);
+  EXPECT_FALSE(rig.fc->faults().active(FaultCode::kGnssLost));
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kSensorIsolated).size() == 1U);
   EXPECT_EQ(rig.raised(FaultCode::kGnssDisagree).at(0).severity, msgs::Severity::kCritical);
   EXPECT_EQ(rig.fc->sensor_health().set_status.at(kGnssKind),
             msgs::SensorSetStatus::kDuplexDisagree);
@@ -511,6 +658,204 @@ TEST(Fdir, TwoReceiversDisagreeingAbort) {
   EXPECT_EQ(rig.fc->mode(), FlightMode::kAbort);
   EXPECT_TRUE(rig.lands());
 }
+
+
+// --- The tie-break decides before the DISAGREE faults (FDIR-7) -----------------------------
+
+/// Receiver C 15 m off: isolated by cross-comparison, two receivers left.
+void receiver_c_off(msgs::SensorFrame& f) { f.gnss_position_m.at(6) += 15.0; }
+
+/// Flies until LANDED or `limit_s`, recording every mode it passes through.
+std::vector<FlightMode> fly_recording_modes(Rig& rig, double limit_s = 120.0) {
+  std::vector<FlightMode> modes{rig.fc->mode()};
+  rig.run_until(
+      [&] {
+        if (modes.back() != rig.fc->mode()) {
+          modes.push_back(rig.fc->mode());
+        }
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      limit_s);
+  return modes;
+}
+
+/// The second fault on receiver B, from `t0`: a 6 m east step, or a 0.5 m/s east ramp.
+FrameFault receiver_b_fault(const Rig& rig, bool ramp) {
+  const double t0 = rig.t();
+  return [&rig, t0, ramp](msgs::SensorFrame& f) {
+    receiver_c_off(f);
+    f.gnss_position_m.at(3) += ramp ? 0.5 * (rig.t() - t0) : 6.0;
+  };
+}
+
+/// The review's DIVERT case: C isolated in HOVER, LAND_AT, then B's fault 3 s into DIVERT. The
+/// tie-break isolates B (the filter agrees with A) before GNSS_DISAGREE could raise; one
+/// receiver left abandons the divert (reason 6) and the vehicle lands where it is, with no
+/// abort.
+void second_receiver_fault_in_divert(bool ramp) {
+  Rig rig;
+  rig.climb_and_hover(2.0);
+  rig.fault = receiver_c_off;
+  rig.run_for(2.0);
+  ASSERT_EQ(rig.infos(msgs::InfoCode::kSensorIsolated).size(), 1U);
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  rig.run_for(3.0);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kDivert);
+  rig.fault = receiver_b_fault(rig, ramp);
+  const std::vector<FlightMode> modes = fly_recording_modes(rig);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_EQ(isolated.size(), 2U);
+  EXPECT_EQ(static_cast<std::uint32_t>(isolated[1].value),
+            isolated_value(msgs::IsolationReason::kTieBreak, nav::SensorKind::kGnss, 1));
+  EXPECT_TRUE(rig.raised(FaultCode::kGnssDisagree).empty());
+  const auto abandoned = rig.infos(msgs::InfoCode::kDivertAbandoned);
+  ASSERT_EQ(abandoned.size(), 1U);
+  EXPECT_EQ(static_cast<int>(abandoned[0].value),
+            static_cast<int>(guidance::AbandonReason::kSensorRedundancy));
+  EXPECT_LT(isolated[1].event_id, abandoned[0].event_id);
+  EXPECT_EQ(std::ranges::count(modes, FlightMode::kAbort), 0);
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kLanded);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+}
+
+TEST(TieBreakFirst, AReceiverSteppedInDivertIsIsolatedAndTheDivertAbandoned) {
+  second_receiver_fault_in_divert(false);
+}
+
+TEST(TieBreakFirst, AReceiverRampingInDivertIsIsolatedAndTheDivertAbandoned) {
+  second_receiver_fault_in_divert(true);
+}
+
+// The same second fault in TERMINAL_DESCENT: the tie-break isolates B, no GNSS_DISAGREE, and
+// the terminal descent lands on the target pad.
+TEST(TieBreakFirst, AReceiverSteppedInTerminalDescentLandsOnTarget) {
+  Rig rig;
+  rig.climb_and_hover(2.0);
+  rig.fault = receiver_c_off;
+  rig.run_for(2.0);
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() == FlightMode::kTerminalDescent; }, 60.0));
+  rig.fault = receiver_b_fault(rig, false);
+  const std::vector<FlightMode> modes = fly_recording_modes(rig);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_EQ(isolated.size(), 2U);
+  EXPECT_EQ(static_cast<std::uint32_t>(isolated[1].value),
+            isolated_value(msgs::IsolationReason::kTieBreak, nav::SensorKind::kGnss, 1));
+  EXPECT_TRUE(rig.raised(FaultCode::kGnssDisagree).empty());
+  EXPECT_EQ(std::ranges::count(modes, FlightMode::kAbort), 0);
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kLanded);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(off_pad_m(rig, kTargetPad), 1.0);
+}
+
+// The altimeters likewise: C 5 m long is isolated by cross-comparison in HOVER at 20 m; then B
+// 1 m long. The tie-break isolates B before ALTIMETER_DISAGREE could raise.
+TEST(TieBreakFirst, AnAltimeterSteppedInHoverIsIsolatedWithoutDisagree) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  rig.fault = [](msgs::SensorFrame& f) { f.altimeter_range_m.at(2) += 5.0; };
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        return rig.fc->estimator().management().set_status.at(kAltimeterKind) ==
+               msgs::SensorSetStatus::kDuplex;
+      },
+      2.0));
+  rig.run_for(1.0);
+  rig.fault = [](msgs::SensorFrame& f) {
+    f.altimeter_range_m.at(2) += 5.0;
+    f.altimeter_range_m.at(1) += 1.0;
+  };
+  rig.run_for(2.0);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_EQ(isolated.size(), 2U);
+  EXPECT_EQ(static_cast<std::uint32_t>(isolated[1].value),
+            isolated_value(msgs::IsolationReason::kTieBreak, nav::SensorKind::kAltimeter, 1));
+  EXPECT_TRUE(rig.raised(FaultCode::kAltimeterDisagree).empty());
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
+}
+
+
+// --- The flight computer's checks read the fused frame (docs/fdir.md section 3.3) ----------
+
+/// A managed LAND_AT flight with `fault` applied from `onset` (a mode) on; the stage-2 fault of
+/// the faulty unit's kind must not be raised, and the flight lands on the target pad.
+void lands_on_target_despite(const FrameFault& fault, FlightMode onset, FaultCode stage2) {
+  Rig rig;
+  rig.climb_and_hover(2.0);
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() == onset; }, 60.0));
+  rig.fault = fault;
+  const std::vector<FlightMode> modes = fly_recording_modes(rig);
+  EXPECT_TRUE(rig.raised(stage2).empty()) << msgs::to_string(stage2);
+  EXPECT_EQ(std::ranges::count(modes, FlightMode::kAbort), 0);
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kLanded);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_TRUE(rig.plant->touched_down());
+  EXPECT_LT(off_pad_m(rig, kTargetPad), 1.0);
+}
+
+// IMU A NaN for good in DIVERT: management isolates it (IMPLAUSIBLE) and fuses B and C; the
+// IMU check reads the fused sample, so no IMU_INVALID and no fallback descent.
+TEST(FusedFrame, UnitAImuNanRaisesNoImuInvalid) {
+  lands_on_target_despite(
+      [](msgs::SensorFrame& f) {
+        f.imu_specific_force_mps2.at(0) = std::numeric_limits<double>::quiet_NaN();
+      },
+      FlightMode::kDivert, FaultCode::kImuInvalid);
+}
+
+// Receiver A without a fix from DIVERT on: B and C deliver the fused fixes, so the GNSS
+// timeout never runs out (no GNSS_LOST).
+TEST(FusedFrame, ReceiverAWithoutAFixRaisesNoGnssLost) {
+  lands_on_target_despite([](msgs::SensorFrame& f) { f.gnss_valid.at(0) = false; },
+                          FlightMode::kDivert, FaultCode::kGnssLost);
+}
+
+// Altimeter A without a return (NaN, not valid) low in the terminal descent, below the altimeter check height: B and C
+// carry the fused height, so no ALTIMETER_INVALID.
+TEST(FusedFrame, AltimeterANanLowInTheDescentRaisesNoAltimeterInvalid) {
+  lands_on_target_despite(
+      [](msgs::SensorFrame& f) {
+        f.altimeter_range_m.at(0) = std::numeric_limits<double>::quiet_NaN();
+        f.altimeter_valid.at(0) = false;
+      },
+      FlightMode::kTerminalDescent, FaultCode::kAltimeterInvalid);
+}
+
+
+// The tip-over check reads the fused fix and altimeter too. An abort out of DIVERT arrests the
+// horizontal velocity at more than 10 deg of tilt, as a vehicle lying over would show. Unit
+// A's antenna reads 60 m low there (the divert flies at about 34 m) and altimeter A has no
+// return: unit A's view alone would meet the tip-over conditions and cut the engine in the
+// air. The fused frame (A's receiver isolated, altimeters B and C) does not, and the abort
+// lands.
+TEST(FusedFrame, UnitAReadingLyingOverInTheArrestCutsNothing) {
+  Rig rig;
+  rig.climb_and_hover(2.0);
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  rig.run_for(4.0);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kDivert);
+  rig.fault = [](msgs::SensorFrame& f) {
+    f.engine_chamber_pressure_pa = 0.0;  // ENGINE_PRESSURE: an abort
+    f.gnss_position_m.at(2) -= 60.0;
+    f.altimeter_valid.at(0) = false;
+  };
+  double max_tilt = 0.0;
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        if (rig.fc->mode() == FlightMode::kAbort) {
+          max_tilt = std::max(max_tilt, tilt_angle(rig.plant->attitude()));
+        }
+        return rig.fc->mode() == FlightMode::kLanded || !rig.infos(msgs::InfoCode::kHardImpact).empty();
+      },
+      120.0));
+  EXPECT_FALSE(rig.raised(FaultCode::kEnginePressure).empty());
+  EXPECT_GT(max_tilt, rig.vehicle.max_touchdown_tilt_rad);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kImpactTipOver).empty());
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kLanded);
+}
+
 
 }  // namespace
 }  // namespace hoverslam

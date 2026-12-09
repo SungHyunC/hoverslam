@@ -1998,7 +1998,22 @@ receiver or altimeter kind with exactly two live units, both participating:
 
 Without a verdict a miscomparing pair is DUPLEX_DISAGREE and fuses nothing
 (12.4): the safe side, which ends in the stage-2 outage response if it
-lasts. The full `S` makes a unit's distance honest when the filter itself is
+lasts.
+
+**Decision time.** The miscompare and the verdict both read window means,
+so a step offset is wholly in the far unit's window mean at most `W − 1`
+epochs after the pair first miscompares, and the run reaches `isolate_*`
+`isolate_* − 1` epochs after that: the tie-break decides a step within
+`W + isolate_* − 2` epochs of the first DUPLEX_DISAGREE epoch. FDIR waits
+one epoch more, for the epochs' timing against the frames (12.10), before it
+raises `GNSS_DISAGREE` or `ALTIMETER_DISAGREE` (fdir.md FDIR-7): (`W` +
+`isolate_*` − 1) epochs, 0.7 s for the receivers (5 + 3 − 1 fixes at 10 Hz,
+under the 0.9 s of `GNSS_LOST` on the fused frame) and 0.14 s for the
+altimeters (10 + 5 − 1 samples at 100 Hz). A pair the tie-break settles in
+that time is an isolation and no fault. In the fsw tests a 6 m step and a
+0.5 m/s ramp on receiver B are both decided 0.2 s after the first
+DUPLEX_DISAGREE epoch: the far unit's residual mean passes the gate at once,
+and only the run remains. The full `S` makes a unit's distance honest when the filter itself is
 uncertain; the window mean keeps one noisy fix from deciding; the
 separation demands that one unit agree clearly with the filter, so that a
 filter that has followed the mean of the two (a slow drift it absorbed)

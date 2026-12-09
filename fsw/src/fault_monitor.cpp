@@ -127,13 +127,15 @@ void FaultMonitor::update_management(const FaultInputs& in, EventQueue& events) 
   const auto statistic = [&m](std::size_t kind) {
     return static_cast<float>(element(m.statistic, kind));
   };
-  // Management's persistence (docs/nav.md sections 12.4 and 12.11) is the raise time.
+  // Two IMUs have no tie-break: management's persistence (docs/nav.md section 12.4) is the
+  // raise time. Two receivers or altimeters wait for the tie-break to decide (FDIR-7): a
+  // pair it settles isolates a unit and is no fault.
   evaluate(FaultCode::kImuDisagree, disagree(kImuKind), 0.0, kDefaultClearS, dt,
            Severity::kCritical, statistic(kImuKind), events);
-  evaluate(FaultCode::kGnssDisagree, disagree(kGnssKind), 0.0, kDefaultClearS, dt,
-           Severity::kCritical, statistic(kGnssKind), events);
-  evaluate(FaultCode::kAltimeterDisagree, disagree(kAltimeterKind), 0.0, kDefaultClearS, dt,
-           Severity::kWarning, statistic(kAltimeterKind), events);
+  evaluate(FaultCode::kGnssDisagree, disagree(kGnssKind), m.gnss_disagree_raise_s,
+           kDefaultClearS, dt, Severity::kCritical, statistic(kGnssKind), events);
+  evaluate(FaultCode::kAltimeterDisagree, disagree(kAltimeterKind), m.altimeter_disagree_raise_s,
+           kDefaultClearS, dt, Severity::kWarning, statistic(kAltimeterKind), events);
 
   // One usable unit or none left (docs/fdir.md section 3.6). Usable already has a window of
   // persistence, and a unit that comes back clears it. The altimeters count only where they
@@ -153,9 +155,11 @@ void FaultMonitor::update_management(const FaultInputs& in, EventQueue& events) 
   nav_redundancy_low_ = nav_low;
   evaluate(FaultCode::kSensorRedundancyLow, low, 0.0, kDefaultClearS, dt, Severity::kWarning,
            static_cast<float>(worst), events);
-  // The filter monitors (docs/nav.md section 12.8) evaluate their own windows: raised and
-  // cleared with the flags.
-  evaluate(FaultCode::kNavMonitor, m.enabled && m.monitor_flags != 0U, 0.0, 0.0, dt,
+  // The filter monitors (docs/nav.md section 12.8) evaluate their own windows: raised with
+  // the flags, which already persist, and cleared after the flags have stayed clear for the
+  // default clear time, so that a flag at its limit neither chatters nor opens LAND_AT for a
+  // frame (docs/fdir.md section 3.7).
+  evaluate(FaultCode::kNavMonitor, m.enabled && m.monitor_flags != 0U, 0.0, kDefaultClearS, dt,
            Severity::kWarning, static_cast<float>(m.monitor_flags), events);
 }
 

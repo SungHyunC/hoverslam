@@ -8,9 +8,9 @@ its gate:
     sensor   one airborne single fault per flight from the catalogue cases (S1-S8, S10-S12,
              L1-L4 of sim/scenarios/faults/cases.toml), the case uniform, the unit uniform
              (FDIR-23)
-    second   S13 or S14 with drawn units, or two single faults drawn in turn, the second after
-             the first's isolation: the same case on another unit, or a case of another kind
-             (FDIR-24)
+    second   S13, S14, or two single faults drawn in turn, on flights 1, 2, 3 (mod 3): a
+             third each; the units drawn; the second single fault after the first's isolation:
+             the same case on another unit, or a case of another kind (FDIR-24)
     pad      S9 and L5 on alternate flights, the unit drawn: LAUNCH must be refused
     drift    C1 with a drawn rate, direction and onset, on the 60 s hover (FDIR-10, reported)
     relay    one stage-2 relay fault (R2-R6: montecarlo.py's relay kinds) per flight, through
@@ -179,6 +179,7 @@ class Campaign:
         return (fc.REFUSED,) if self.type == "pad" else fc.SAFE
 
 
+SECOND_KINDS = ("S13", "S14", "pair")  # the second-fault campaign's groups, by flight index
 GATE_KEYS = ("min_safe_lower_bound", "max_tool_failures", "max_isolations", "max_stage3_faults", "all_refused")
 
 
@@ -327,8 +328,7 @@ def draw_flight(campaign: Campaign, flight: int) -> dict[str, Any]:
         plan["fault"] = {"type": "pad", "case": case, "units": units}
     elif t == "second":
         s = campaign.second
-        kinds = ["S13", "S14", "pair"]
-        which = _pick(rng, kinds, [float(s.get(f"{k}_weight", 1.0)) for k in kinds])
+        which = SECOND_KINDS[(flight - 1) % len(SECOND_KINDS)]  # in turn: a third each, exactly
         if which in ("S13", "S14"):
             # Their catalogue timing (HOVER, then DIVERT): a landing mission, no phase drawn.
             plan["phase"], plan["mission"] = None, _mission(rng, campaign, "DIVERT").name
@@ -502,7 +502,7 @@ def judge(campaign: Campaign, plan: dict[str, Any], flown: dict[str, Any], resul
     tool += [f for f in fc.lost_events(result, events) if f not in tool]
     if summary is None and "hs-sim timed out" in failures:
         tool.append("host stall: hs-sim hit the wall-clock limit")
-    cls, reasons = fc.classify(summary, events, tool)
+    cls, reasons = fc.classify(summary, events, tool, fc.fsw_crash(result, summary))
     rec: dict[str, Any] = {"class": cls, "outcome": fc.MC_CLASS[cls], "reasons": reasons}
     rec["self_report"] = fc.self_report(summary, events)
     rec.update(mc.touchdowns(summary))

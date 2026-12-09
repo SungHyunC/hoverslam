@@ -274,14 +274,15 @@ class Pieces(unittest.TestCase):
                 continue
             h = d["gnss_position_bias_horizontal_m"]["sigma"]
             v = d["gnss_position_bias_vertical_m"]["sigma"]
+            self.assertEqual(align["altimeter_bias_sigma_m"], d["altimeter_bias_m"]["sigma"], path.name)
             if h == v == 0.0:
                 # The receiver-bias dispersion turned off on purpose (precision_landing_gnss_unbiased,
-                # fdir.md case S9c): no bias is drawn, so there is no prior to match.
+                # fdir.md case S9c): no receiver bias is drawn, so there is no GNSS prior to match
+                # (the altimeter's is checked above).
                 unbiased.append(path.stem)
                 continue
             drawn.append(path.stem)
             self.assertEqual(align["gnss_bias_sigma_m"], [h, h, v], path.name)
-            self.assertEqual(align["altimeter_bias_sigma_m"], d["altimeter_bias_m"]["sigma"], path.name)
         self.assertIn("hover_dispersed", drawn)
         self.assertEqual(unbiased, ["precision_landing_gnss_unbiased"])
 

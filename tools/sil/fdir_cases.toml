@@ -1,8 +1,9 @@
 # What each flight of the per-push sil-fdir sample must show (docs/fdir.md sections 4.5, 6
 # and 7.1; tools/sil/sil_fdir.py). The fault tables, scenarios and sequences of the
 # catalogue cases are in sim/scenarios/faults/cases.toml; the three abort cases are the
-# relay cases of fsw/tests/sil_faults.py. Every flight is simplex with measurement
-# management on (config/nav.toml with [management] enabled = true).
+# relay cases of fsw/tests/sil_faults.py. Every flight is simplex. Measurement management
+# (config/nav.toml [management] enabled) is on for the catalogue cases, off for the abort
+# cases, and per case for the height cases (`management`).
 #
 # Per case:
 #   class      the outcome class required (docs/fdir.md 7.2): "ON_TARGET",
@@ -216,8 +217,9 @@ faults = { allow = ["NAV_INVALID", "ALTIMETER_INVALID", "ALTIMETER_DISAGREE"] }
 # rule's propellant bound. Hover to 50 m, 60 s of hover (PROPELLANT_LOW ends it after about
 # 34 s; config/sequences/hover_50m_60s.toml against sim/scenarios/hover.toml, hs-sim
 # --duration-s 300), a height fault 0.3 s after the DESCENT entry, seeds 1-2. Management off:
-# the fault on unit A, the unit fsw flies; management on: on every unit alike. Unbounded, the
-# rule lost 5 of these 16 flights out of propellant in the air.
+# the fault on unit A, the unit fsw flies; management on: on every unit alike. Against fsw before
+# the bound (7d4a6ba), 12 of these 16 fail: 11 lost (a hard touchdown out of propellant),
+# and H1 management off, seed 1, lands with 0.0 kg, under the 40 kg reserve.
 #   height      the fault (hs-sim [[faults]] keys); the onset is added
 #   management  measurement management on or off
 # Each must land within the limits with at least the propellant reserve

@@ -401,7 +401,9 @@ impl Monitor {
                             return Self::lost(
                                 LossKind::HardTouchdown,
                                 format!(
-                                    "contact at t = {met:.3} s before the vehicle flew, outside limits:                                      vertical {:.2} m/s (max {:.2}), lateral {:.2} m/s (max {:.2}),                                      tilt {:.1} deg (max {:.1})",
+                                    "contact at t = {met:.3} s before the vehicle flew, outside limits: \
+                                     vertical {:.2} m/s (max {:.2}), lateral {:.2} m/s (max {:.2}), \
+                                     tilt {:.1} deg (max {:.1})",
                                     td.vertical_speed_mps,
                                     self.max_vertical,
                                     td.lateral_speed_mps,

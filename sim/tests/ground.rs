@@ -206,5 +206,9 @@ fn a_hop_below_the_arm_height_is_a_judged_contact() {
     assert!(!m.pad_contacts.is_empty());
     let first = m.pad_contacts[0];
     assert!(first.ok());
-    assert!(first.vertical_speed_mps > 0.05, "{}", first.vertical_speed_mps);
+    assert!(
+        first.vertical_speed_mps > 0.05,
+        "{}",
+        first.vertical_speed_mps
+    );
 }

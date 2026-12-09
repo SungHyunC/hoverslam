@@ -88,6 +88,15 @@ class DrawTest(unittest.TestCase):
                 if f["same_kind"]:
                     self.assertFalse(set(map(str, f["units"])) & set(map(str, f["then_units"])), f)
 
+    def test_second_groups_exactly_a_third_each(self):
+        # Section 7.1: 100 each of S13, S14 and the pairs, by flight index, not drawn.
+        c = campaign("fdir_second_fault")
+        groups = {"S13": 0, "S14": 0, "pair": 0}
+        for k in range(1, c.flights + 1):
+            f = fcm.draw_flight(c, k)["fault"]
+            groups[f["case"] if f["type"] == "named" else "pair"] += 1
+        self.assertEqual(groups, {"S13": 100, "S14": 100, "pair": 100})
+
 
 class ResolveTest(unittest.TestCase):
     def test_phase_windows(self):

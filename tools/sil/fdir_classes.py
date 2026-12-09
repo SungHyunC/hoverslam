@@ -75,6 +75,29 @@ def faults_raised(events: Sequence[dict[str, Any]]) -> list[str]:
     return seen
 
 
+# hs-fsw's exit codes that are not a crash of the flight software: a clean exit, and
+# LOCKSTEP_LOST (hs-sim silent for 2 s: in afap pacing a stalled host).
+FSW_EXIT_NOT_A_CRASH = (0, hs_sil.FSW_EXIT_LOCKSTEP_TIMEOUT)
+
+
+def fsw_crash(result: dict[str, Any], summary: dict[str, Any] | None) -> str | None:
+    """Why fsw died during the flight, from hs_sil's result (`fsw_exit`), or None.
+
+    In afap pacing hs-sim cannot tell a crashed fsw from a stalled host: either way a frame
+    goes unanswered and the run ends as `host_stall` (`fsw_timeout` in real time). fsw's own
+    exit status tells them apart: a process killed by a signal (a negative return code) or
+    exiting with an error after the flight began is the flight software failing, a vehicle
+    outcome (LOST), never a tool failure. A triplex replica's injected crash is the fault
+    under test of the triplex campaign, judged there by the vehicle; this is the simplex fsw.
+    """
+    rc = result.get("fsw_exit")
+    if rc is None or rc in FSW_EXIT_NOT_A_CRASH or summary is None:
+        return None
+    if (summary.get("end") or {}).get("kind") not in ("host_stall", "fsw_timeout"):
+        return None  # fsw outlived the flight: hs-sim ended the run on its own terms
+    return f"fsw_crash (hs-fsw killed by signal {-rc})" if rc < 0 else f"fsw_crash (hs-fsw exit {rc})"
+
+
 def lost_events(result: dict[str, Any], events: Sequence[dict[str, Any]] | None) -> list[str]:
     """Tool failures of fsw's event stream, from hs_sil's result: events fsw sent that the
     runner did not receive (UDP on a loaded host), or that fsw dropped from its queue. hs_sil
@@ -96,7 +119,7 @@ def lost_events(result: dict[str, Any], events: Sequence[dict[str, Any]] | None)
 
 
 def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | None,
-             tool_failures: Sequence[str] = ()) -> tuple[str, list[str]]:
+             tool_failures: Sequence[str] = (), crash: str | None = None) -> tuple[str, list[str]]:
     """(class, reasons) of one flight from the simulator's summary.json and fsw's events.
 
     The vehicle classes are the simulator's verdict (docs/fdir.md 7.2): every contact is
@@ -110,11 +133,14 @@ def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | 
     tool_failures: what the runner already knows went wrong with the tools (no summary, lost
     telemetry events, a relay failure); they make the run INVALID_RUN unless the vehicle's
     own outcome is already decided by the simulator's truth (a loss or a hard contact).
+    crash: fsw_crash()'s reason when fsw died mid-flight: LOST, whatever hs-sim's end says.
     """
     if summary is None:
         return INVALID_RUN, list(tool_failures) or ["no summary.json"]
     end = (summary.get("end") or {})
     kind = end.get("kind")
+    if crash:
+        return LOST, [crash, f"hs-sim end: {kind}"]
     if kind in ("host_stall", "sim_error", "operator"):
         return INVALID_RUN, [f"hs-sim end: {kind}", *tool_failures]
     verdict = summary.get("pass") or {}

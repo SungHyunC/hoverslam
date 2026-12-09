@@ -1,6 +1,6 @@
 # Stage-3 second-fault campaign (docs/fdir.md section 7.1, FDIR-24; tools/sil/fdir_campaign.py):
-# S13 or S14 with drawn units (their catalogue timing), or two single faults drawn in turn
-# (a third each): the first phase-first from `first`, the second after the first's isolation
+# S13 or S14 with drawn units (their catalogue timing), or two single faults drawn in turn,
+# by flight index (flights 1, 2, 3 mod 3: exactly 100 each): the first phase-first from `first`, the second after the first's isolation
 # (its latency bound in tools/sil/fdir_cases.toml plus 0.5 to 2 s), either the same case on
 # another unit or a case of another sensor from `then` (half each).
 # Missions: the precision landing, in its own wind and with the head- and crosswind of
@@ -54,9 +54,6 @@ phases = ["ASCENT/HOVER", "DIVERT", "TERMINAL_DESCENT", "LAST_2S", "DESCENT", "A
 [faults.second]
 first = ["S2", "S5", "S7", "S10", "S11", "S12"]     # isolated, with a latency bound
 then = ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S10", "S11", "S12"]
-S13_weight = 1.0
-S14_weight = 1.0
-pair_weight = 1.0
 
 [gate]
 min_safe_lower_bound = 0.97         # FDIR-24: at most 3 unsafe flights in 300

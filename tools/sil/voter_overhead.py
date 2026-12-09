@@ -58,8 +58,9 @@ def report_lines(rows: list[dict[str, Any]], command: str) -> list[str]:
     """The report: one row per seed, then the summary over the seeds."""
     lines = ["# Voter overhead in real time", "",
              "hs-sim's round trip per cycle (SensorFrame sent to ActuatorCommand accepted), the precision landing "
-             "in real time, one flight at a time, simplex with measurement management off. Added = triplex minus "
-             "simplex of the same seed. fsw's worst cycle: its own cycle time (SensorFrame receipt to "
+             "in real time, one flight at a time, simplex with measurement management off. Added = the triplex "
+             "statistic minus the simplex statistic of the same seed (median minus median, p99 minus p99, largest "
+             "minus largest), not a difference per cycle: the two flights' cycles are not paired. fsw's worst cycle: its own cycle time (SensorFrame receipt to "
              "ActuatorCommand sent), simplex with measurement management off and on. The frame budget is "
              f"{CYCLE_BUDGET_US / 1000:.0f} ms.", "",
              f"Command: `{hs_sil.portable_command(command)}`; host: {os.cpu_count()} logical CPUs.", "",
@@ -85,9 +86,10 @@ def report_lines(rows: list[dict[str, Any]], command: str) -> list[str]:
         cyc = sum(r["triplex"]["commands_received"] or 0 for r in rows)
         miss = sum((r[k]["deadline_misses"] or 0) for r in rows for k in ("simplex", "triplex", "managed"))
         worst = [r["managed"]["exec_max_us"] for r in rows if r["managed"]["exec_max_us"] is not None]
+        big = max(rows, key=lambda r: r["added_max_us"])
         lines += ["", f"**Over {len(rows)} seeds.** Added per cycle: median {statistics.median(med):.0f} us "
                   f"({min(med)} to {max(med)} per seed), p99 {statistics.median(p99):.0f} us ({min(p99)} to "
-                  f"{max(p99)}). Largest round trip: triplex {tmax} us, simplex {smax} us (per seed in the table). "
+                  f"{max(p99)}), largest {big['added_max_us']} us (seed {big['seed']}). Largest round trip: triplex {tmax} us, simplex {smax} us (per seed in the table). "
                   f"Triplex cycles "
                   f"over 2 ms: {over} of {cyc}; deadline misses: {miss} (budget {CYCLE_BUDGET_US} us). fsw's worst "
                   f"cycle with management on: "

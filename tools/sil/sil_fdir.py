@@ -243,7 +243,7 @@ def judge(case: dict[str, Any], result: dict[str, Any], replay: Path, nav: Path,
         tool += [f for f in fc.lost_events(result, events) if f not in tool]
     else:
         tool = list(result.get("failures") or []) or ["no events.csv"]
-    cls, reasons = fc.classify(summary, events, tool)
+    cls, reasons = fc.classify(summary, events, tool, fc.fsw_crash(result, summary))
     rec: dict[str, Any] = {"case": case["id"], "run": result["name"], "seed": result["seed"], "class": cls,
                            "reasons": reasons, "failures": []}
     fail = rec["failures"]

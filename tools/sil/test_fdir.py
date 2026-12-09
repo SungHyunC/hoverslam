@@ -121,6 +121,24 @@ class ClassifyTest(unittest.TestCase):
         lost = summary(end={"kind": "vehicle_lost", "loss": "tip_over"}, **{"pass": {"vehicle_intact": False}})
         self.assertEqual(fc.classify(lost, None, ["no events"])[0], fc.LOST)
 
+    def test_an_fsw_crash_is_lost_not_a_host_fault(self):
+        # afap: a crashed fsw leaves a frame unanswered, and hs-sim ends the run as host_stall.
+        stalled = summary(end={"kind": "host_stall", "tick": 1230, "waited_ms": 131})
+        tool = ["host stall: no answer to SensorFrame(1230) in 131 ms", "no execution-time statistics in hs-fsw output"]
+        for rc, why in ((-11, "signal 11"), (1, "exit 1"), (8, "exit 8")):
+            crash = fc.fsw_crash({"fsw_exit": rc}, stalled)
+            self.assertIn(why, crash)
+            cls, reasons = fc.classify(stalled, NOMINAL[:3], tool, crash)
+            self.assertEqual(cls, fc.LOST)
+            self.assertTrue(reasons[0].startswith("fsw_crash"))
+        # A stalled host: fsw lost lockstep (exit 4), or exited cleanly, or was never waited for.
+        for rc in (4, 0, None):
+            self.assertIsNone(fc.fsw_crash({"fsw_exit": rc}, stalled))
+            self.assertEqual(fc.classify(stalled, NOMINAL, tool, fc.fsw_crash({"fsw_exit": rc}, stalled))[0],
+                             fc.INVALID_RUN)
+        # fsw exiting non-zero after hs-sim ended the flight on its own terms is not a crash in flight.
+        self.assertIsNone(fc.fsw_crash({"fsw_exit": 1}, summary()))
+
     def test_every_class_mapped(self):
         self.assertEqual(set(fc.MC_CLASS), set(fc.CLASSES))
         self.assertTrue(set(fc.SAFE) <= set(fc.CLASSES))

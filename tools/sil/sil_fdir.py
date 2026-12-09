@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """sil-fdir: the per-push stage-3 fault sample (docs/fdir.md sections 6 and 7.1).
 
-30 flights, simplex:
+46 flights, simplex:
 
 * the catalogue cases S1-S14, S9c, L1-L5 and C1 once each on seed 1, with measurement management
   on (config/nav.toml with [management] enabled = true, passed to hs-fsw with --nav): hs-sim's
@@ -11,6 +11,9 @@
   common-mode) in DIVERT and TERMINAL_DESCENT, moved here from fsw/tests/sil_faults.py. They
   fly section 4.5's stage-2 timeline (the stage-2 sequence, so management off; a relay fault
   reaches every unit alike, so management would change nothing but the timeline).
+* the long-mission height cases H1-H4 of section 4.3 on seeds 1-2, management off (the fault on
+  unit A) and on (on every unit): hover to 50 m, 60 s of hover, a height fault 0.3 s after the
+  DESCENT entry; the regression guard of the lower-height rule's propellant bound.
 
 Every flight records its sensor frames, and fsw's own nav replay (hs-fsw-nav-replay, with
 management on) runs over them: fsw flies the same management code on the same frames
@@ -25,7 +28,8 @@ on (tools/sil/fdir_cases.toml):
   the time from the fault's onset to the first one within the case's latency_s;
 * the NEES check: after every IMU isolation, the filter's NEES over position, velocity and
   attitude (9 states) against the truth stays within the 99 % chi-square bound for 2 s;
-* C1: monitor bit 0 within monitor_s of the onset.
+* C1: monitor bit 0 within monitor_s of the onset;
+* the height cases: landed with at least the propellant reserve (config/vehicle.toml).
 
 Standard library only. Usage (normally through scripts/sil-fdir.sh, which builds first):
 
@@ -61,6 +65,11 @@ EXPECTATIONS = HERE / "fdir_cases.toml"
 # The abort cases fly section 4.5's stage-2 timeline: the stage-2 sequence, management off.
 STAGE2_PRECISION = ("sim/scenarios/precision_landing.toml", "config/sequences/precision_landing.toml")
 ABORT_SEEDS = (1, 2, 3)
+# The height cases fly the long mission of section 4.3 (the lower-height rule's propellant bound).
+LONG_MISSION = ("sim/scenarios/hover.toml", "config/sequences/hover_50m_60s.toml")
+LONG_SIM_ARGS = ("--duration-s", "300")
+LONG_SEEDS = (1, 2)
+LONG_ONSET = ("DESCENT", 0.3)  # the fault's onset: 0.3 s after fsw's DESCENT entry
 SLOT_STRIDE = hs_sil.RELAY_FSW_PORT_OFFSET + hs_sil.PORT_SLOT_STRIDE  # room for the relay's hs-fsw
 NEES_WINDOW_S = 2.0
 INVALID_RETRIES = 2
@@ -90,7 +99,7 @@ def management_nav(out: Path) -> Path:
 
 
 def load_cases() -> list[dict[str, Any]]:
-    """The 24 cases (21 catalogue, 3 abort; 30 flights) with their expectations, in the order flown."""
+    """The 32 cases (21 catalogue, 3 abort, 8 height; 46 flights) with their expectations, in the order flown."""
     catalogue = {c["id"]: c for c in tomllib.loads(CATALOGUE.read_text(encoding="utf-8"))["case"]}
     expect = tomllib.loads(EXPECTATIONS.read_text(encoding="utf-8"))
     cases = []
@@ -100,6 +109,11 @@ def load_cases() -> list[dict[str, Any]]:
             e.update(scenario=STAGE2_PRECISION[0], sequence=STAGE2_PRECISION[1], sim_args=[],
                      seeds=list(ABORT_SEEDS), management=False,
                      relay_args=[*e["relay"], "--after-hover-s", f"{e['after_hover']:g}"])
+        elif "height" in e:
+            if not isinstance(e.get("management"), bool):
+                raise ValueError(f"{cid}: management = true or false missing")
+            e.update(scenario=LONG_MISSION[0], sequence=LONG_MISSION[1], sim_args=list(LONG_SIM_ARGS),
+                     seeds=list(LONG_SEEDS), relay_args=None, reserve=True)
         else:
             c = catalogue.get(cid)
             if c is None:
@@ -121,14 +135,38 @@ def specs_of(cases: Sequence[dict[str, Any]], nav: Path, relay: Path | None, out
         for seed in c["seeds"]:
             label = c["id"] if len(c["seeds"]) == 1 else f"{c['id']}-seed-{seed}"
             relay_cmd = None
+            sim_args = tuple(c["sim_args"])
+            if "height" in c:
+                sim_args = ("--faults", str(height_faults(c, out)), *sim_args)
             if c["relay_args"] is not None:
                 # The relay records the frames fsw received (fsw/tests/sil_faults.py does the same).
                 relay_cmd = (str(relay), *c["relay_args"], "--record", str(out / label / RELAY_RECORDS))
             specs.append(hs_sil.RunSpec(
                 seed=seed, label=label, scenario=ROOT / c["scenario"], sequence=ROOT / c["sequence"],
-                sim_args=tuple(c["sim_args"]), fsw_args=("--nav", str(nav)) if c["management"] else (),
+                sim_args=sim_args, fsw_args=("--nav", str(nav)) if c["management"] else (),
                 relay=relay_cmd))
     return specs
+
+
+def height_faults(case: dict[str, Any], out: Path) -> Path:
+    """<out>/<case>.faults.toml: a height case's fault table, its onset 0.3 s after DESCENT."""
+    f = dict(case["height"], id=case["id"], after=LONG_ONSET[0], onset_s=LONG_ONSET[1])
+    lines = ["[[faults]]"]
+    for k, v in f.items():
+        lines.append(f"{k} = {json.dumps(v)}")  # strings, numbers and lists are TOML as JSON writes them
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{case['id']}.faults.toml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def propellant_reserve(vehicle: Path) -> float:
+    """[vehicle] propellant_reserve_kg of config/vehicle.toml."""
+    data = tomllib.loads(vehicle.read_text(encoding="utf-8"))
+    for table in data.values():
+        if isinstance(table, dict) and "propellant_reserve_kg" in table:
+            return float(table["propellant_reserve_kg"])
+    raise ValueError(f"{vehicle}: no propellant_reserve_kg")
 
 
 RELAY_RECORDS = "relay-records.bin"
@@ -212,6 +250,14 @@ def judge(case: dict[str, Any], result: dict[str, Any], replay: Path, nav: Path,
     if cls == fc.INVALID_RUN:
         fail.append("invalid run: " + "; ".join(reasons))
         return rec
+    if summary is not None:
+        rec["propellant_kg"] = summary.get("propellant_remaining_kg")
+    if case.get("reserve"):
+        reserve = propellant_reserve(vehicle)
+        left = rec.get("propellant_kg")
+        if left is None or left < reserve:
+            fail.append(f"landed with {left if left is None else f'{left:.1f}'} kg of propellant, "
+                        f"below the {reserve:g} kg reserve")
     want = case["class"]
     ok = cls in fc.SAFE if want == "SAFE" else cls == want
     if not ok:
@@ -287,13 +333,14 @@ def judge(case: dict[str, Any], result: dict[str, Any], replay: Path, nav: Path,
 def report(records: list[dict[str, Any]], minutes: float, jobs: int, command: str) -> tuple[str, bool]:
     ok = all(not r["failures"] for r in records)
     lines = [
-        f"## sil-fdir: {len(records)} flights, simplex (catalogue cases management on, abort cases off): "
+        f"## sil-fdir: {len(records)} flights, simplex (catalogue cases management on, abort cases off, height cases both): "
         f"{'PASS' if ok else 'FAIL'}",
         "",
         f"{minutes:.1f} min with {jobs} in parallel. `{command}`",
         "",
-        "| Flight | Class | Modes after ARMED | Faults | Isolations (latency from onset) | NEES max (2 s after) | Result |",
-        "|---|---|---|---|---|---|---|",
+        "| Flight | Class | Modes after ARMED | Faults | Isolations (latency from onset) | NEES max (2 s after) "
+        "| Propellant left [kg] | Result |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for r in records:
         modes = " > ".join(m for m in r.get("modes", []) if m not in ("IDLE", "ARMED"))
@@ -304,8 +351,9 @@ def report(records: list[dict[str, Any]], minutes: float, jobs: int, command: st
             isos += f"; monitor bit 0 after {r['monitor_latency_s']:.1f} s"
         nees = ", ".join(f"{n['max']:.1f}" for n in r.get("nees", []) if n.get("max") is not None) or "-"
         res = "pass" if not r["failures"] else "**FAIL**: " + "; ".join(r["failures"])
+        left = "-" if r.get("propellant_kg") is None else f"{r['propellant_kg']:.0f}"
         lines.append(f"| {r['run']} | {r['class']} | {modes} | {', '.join(r.get('faults', [])) or '-'} | {isos} "
-                     f"| {nees} | {res} |")
+                     f"| {nees} | {left} | {res} |")
     lines.append("")
     return "\n".join(lines), ok
 
@@ -347,7 +395,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tools = hs_sil.Tools(fsw=args.fsw, sim=args.sim, scenario=ROOT / STAGE2_PRECISION[0],
                          sequence=ROOT / STAGE2_PRECISION[1],
                          vehicle=args.vehicle, fsw_config=args.fsw_config, record_sensors=True)
-    command = shlex.join(["tools/sil/sil_fdir.py", *(argv if argv is not None else sys.argv[1:])])
+    command = hs_sil.portable_command(shlex.join(["tools/sil/sil_fdir.py", *(argv if argv is not None else sys.argv[1:])]))
     started = time.monotonic()
     by_name: dict[str, dict[str, Any]] = {}
     todo = list(specs)

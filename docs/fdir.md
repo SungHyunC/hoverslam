@@ -947,7 +947,12 @@ the same outcome class. Unbounded, five of the twelve lost the vehicle out
 of propellant and three landed with 10 to 13 kg. The closed-loop case
 `AbortHeight.TheOffsetIsBoundedByThePropellantAboveTheReserve` pins it: a
 20 m disagreement with 210 kg loaded, which without the bound lands with
-23 kg, below the reserve.
+23 kg, below the reserve. Per push, `sil-fdir` flies the long mission as the
+height cases H1-H4 (altimeter A 12 m short and 8 m long, receiver A 20 and
+30 m low; management off on unit A, and on with every unit alike; seeds
+1-2), each gated on landing with at least the reserve: all 16 land on
+target with 73 to 80 kg. Against fsw before the bound (7d4a6ba) 12 of the
+16 fail: 11 lost out of propellant in the air, one landing with none.
 
 On an ordinary flight the bound does not bite and the rule costs what it
 did before it: the same faults on the hover mission (20 m, 10 s of hover,
@@ -1603,7 +1608,7 @@ Carlo of section 7 draws them in every phase.
 | Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when #30 and #26 have merged (4.2) |
 | Fault-free control | 1000 | as sensor-fault | none | simplex, management on | weekly | FDIR-4: 0 isolations, 0 stage-3 faults |
 | Triplex | 500 | precision, dispersed | one draw from X1-X4 | triplex | weekly | 500 of 500 safe, `truth.csv` identical |
-| `sil-fdir` sample | 30 | as each case's row in section 6 | S1-S14, S9c, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check |
+| `sil-fdir` sample | 46 | as each case's row in section 6; the height cases the long mission of 4.3 | S1-S14, S9c, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3; the height cases H1-H4 of 4.3 on seeds 1-2, management off and on | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check; the height cases land with the 40 kg reserve |
 
 **Onsets cover every phase.** The runner flies the fault-free flight of the
 seed first. It draws the phase uniformly among `ASCENT`/`HOVER`, `DIVERT`,
@@ -1650,7 +1655,7 @@ the **Clopper-Pearson one-sided 95 % lower bound** on it: the `p_L` with
 
 | Flights | Bound with 0 / 1 / 5 / 20 unsafe |
 |---|---|
-| 30 (per push) | 90.5 % / 85.1 % / 68.1 % / 19.3 % |
+| 46 (per push) | 93.7 % / 90.1 % / 78.5 % / 43.4 % |
 | 300 | 99.01 % / 98.43 % / 96.53 % / 90.46 % |
 | 500 | 99.40 % / 99.05 % / 97.91 % / 94.24 % |
 | 1000 | 99.70 % / 99.53 % / 98.95 % / 97.11 % |
@@ -1682,7 +1687,7 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
-| `sil-fdir` | 30 flights of about 3 s each (C1 about 6 s), the catalogue cases with management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
+| `sil-fdir` | 46 flights of about 3 s each (C1 about 6 s, the 16 height flights about 4.5 s; the 16 took 0.3 min with 4 jobs), the catalogue cases with management on, with the mode, fault, NEES and reserve gates | about 2 min with the build, in parallel |
 | `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
 | `sil-faults` | none: the three abort cases of 4.5 moved to `sil-fdir` (9 flights fewer) | under 30 s less |
 | `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 29 logs, S2 excepted, nav.md section 10.3) | the fdir cells took 2.2 and 3.6 min with their builds (default, variant), the others 2.0 to 2.7 min; the cells end before the fsw jobs do |

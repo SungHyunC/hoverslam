@@ -2,8 +2,9 @@
 # The per-push stage-3 fault sample (docs/fdir.md section 7.1, docs/sil.md "sil-fdir"):
 # build hs-fsw, its nav replay and the fault relay (RelWithDebInfo) and hs-sim (release),
 # then fly tools/sil/sil_fdir.py: the catalogue cases S1-S14, S9c, L1-L5 and C1 on seed 1 and the
-# three abort cases of section 4.5 on seeds 1-3, simplex with measurement management on,
-# and write report.md and results.json.
+# three abort cases of section 4.5 on seeds 1-3, and the long-mission height cases H1-H4 of
+# section 4.3 on seeds 1-2 (management off and on), simplex, and write report.md and
+# results.json.
 #
 #   scripts/sil-fdir.sh [--no-build] [sil_fdir.py options...]   (--no-build may appear anywhere)
 #   scripts/sil-fdir.sh --jobs 4 --out out/sil-fdir

@@ -442,7 +442,7 @@ jobs:
   # every flight safe, each case's modes, faults and isolations, the NEES check after an IMU
   # isolation. The frames fsw received go to the nav cross-check's fdir cells.
   sil-fdir:
-    name: sil-fdir (30 fault flights, simplex, management on, S1-S14 S9c L1-L5 C1 + 4.5)
+    name: sil-fdir (46 fault flights, simplex, S1-S14 S9c L1-L5 C1, 4.5, height H1-H4)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -453,7 +453,7 @@ jobs:
           workspaces: ". -> .ci-build/target"
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - name: Build hs-fsw, its nav replay, the relay and hs-sim, fly the 30 flights
+      - name: Build hs-fsw, its nav replay, the relay and hs-sim, fly the 46 flights
         run: scripts/sil-fdir.sh --jobs 4 --out out/sil-fdir
       - name: Report in the job summary
         if: always()
@@ -480,6 +480,7 @@ jobs:
           path: |
             out/sil-fdir/*/*.hssens
             !out/sil-fdir/S2/*.hssens
+            !out/sil-fdir/H*/*.hssens
           if-no-files-found: error
           retention-days: 14
 

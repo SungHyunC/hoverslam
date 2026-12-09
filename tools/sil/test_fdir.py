@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -109,13 +111,13 @@ class EventsTest(unittest.TestCase):
 
 
 class CasesTest(unittest.TestCase):
-    def test_the_30_flights(self):
+    def test_the_46_flights(self):
         cases = sil_fdir.load_cases()
         ids = [c["id"] for c in cases]
         catalogue = [f"S{i}" for i in range(1, 15)] + ["S9c"] + [f"L{i}" for i in range(1, 6)] + ["C1"]
         self.assertTrue(set(catalogue) <= set(ids), set(catalogue) - set(ids))
         flights = sum(len(c["seeds"]) for c in cases)
-        self.assertEqual(flights, 30)
+        self.assertEqual(flights, 46)
         for c in cases:
             self.assertIn(c["class"], ("SAFE", *fc.CLASSES), c["id"])
             for iso in c.get("isolate", []) + c.get("isolate_optional", []):
@@ -126,9 +128,22 @@ class CasesTest(unittest.TestCase):
             if c["id"].startswith("R"):
                 self.assertFalse(c["management"], c["id"])
                 self.assertEqual(tuple(c["seeds"]), sil_fdir.ABORT_SEEDS)
+            elif c["id"].startswith("H"):
+                self.assertEqual(tuple(c["seeds"]), sil_fdir.LONG_SEEDS)
+                self.assertTrue(c["reserve"], c["id"])
+                self.assertEqual(c["height"]["unit"], "all" if c["management"] else "A", c["id"])
             else:
                 self.assertTrue(c["management"], c["id"])
                 self.assertEqual(list(c["seeds"]), [1])
+
+    def test_a_height_case_fault_table(self):
+        case = next(c for c in sil_fdir.load_cases() if c["id"] == "H3-ON")
+        with tempfile.TemporaryDirectory() as d:
+            table = tomllib.loads(sil_fdir.height_faults(case, Path(d)).read_text(encoding="utf-8"))
+        self.assertEqual(table["faults"], [{"sensor": "gnss", "unit": "all", "kind": "bias", "quantity": "position",
+                                            "magnitude": [0.0, 0.0, -20.0], "id": "H3-ON", "after": "DESCENT",
+                                            "onset_s": 0.3}])
+        self.assertEqual(sil_fdir.propellant_reserve(sil_fdir.ROOT / "config/vehicle.toml"), 40.0)
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ SCHEMA = "hoverslam.triplex-campaign/1"
 RESULTS_LOG = "results.jsonl"
 FLIGHTS = 500
 CAMPAIGN_SEED = 37
-X3_REGIONS = tuple(st.FLIP_WORD)
+X3_REGIONS = tuple(st.FLIP_FIELD)  # the draw order of the regions: keep it
 DRAWS = ("X1", "X2", "X3", "X4a", "X4b", "X4c")
 TICK_MIN, TICK_MAX = 4_000, 32_000  # [ms] climbing at T+4 s to before the touchdown near T+36 s
 FRAME_TICKS = 10  # a sensor frame every 10 ms (100 Hz): injections are at frame ticks
@@ -64,8 +64,9 @@ def draw_flight(flight: int, tick_min: int = TICK_MIN, tick_max: int = TICK_MAX)
             "region": region if case == "X3" else None}
 
 
-def case_of(plan: dict[str, Any]) -> st.Case:
-    """sil_triplex's case, with the drawn tick."""
+def case_of(plan: dict[str, Any], words: dict[str, int] | None = None) -> st.Case:
+    """sil_triplex's case, with the drawn tick. `words`: each X3 region's word in the build flown
+    (sil_triplex.region_words()); without it (the tests that only plan) the word is 0."""
     t, c = plan["tick"], plan["case"]
     if c == "X1":
         return st.Case("X1", "replica B crashes", ("--inject", f"B:crash:{t}"), isolated=st.iso(B=["EXITED"]))
@@ -74,8 +75,10 @@ def case_of(plan: dict[str, Any]) -> st.Case:
                        isolated=st.iso(B=["OMISSION"]))
     if c == "X3":
         region = plan["region"]
-        word = st.FLIP_WORD[region]
-        return st.Case(f"X3-{region}", f"bit {st.FLIP_BIT} of word {word} of replica C's {region} flips",
+        field, word = st.FLIP_FIELD[region], (words or {}).get(region, 0)
+        # A drawn tick may come before the field is first set (the LAND_AT pad before LAND_AT) or
+        # in a phase that rewrites it: such a flip leaves no trace, and C may stay LIVE ("").
+        return st.Case(f"X3-{region}", f"bit {st.FLIP_BIT} of {field} (word {word}) of replica C's {region} flips",
                        ("--inject", f"C:bitflip:{t}:{region}:{word}:{st.FLIP_BIT}"),
                        isolated=st.iso(C=["DIGEST_MISCOMPARE", "MISCOMPARE", "EXITED", ""]))
     if c == "X4a":
@@ -219,6 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not (args.fsw and args.voter and args.sim):
             p.error("--fsw, --voter and --sim are required to fly")
         tools = st.Tools(args.fsw, args.voter, args.sim, args.scenario, args.sequence, None)
+        words = st.region_words(str(args.fsw)) if any(plans[k]["case"] == "X3" for k in todo) else None
         slots: queue.Queue[int] = queue.Queue()
         for i in range(args.jobs):
             slots.put(args.port_base + i * st.SLOT_PORTS)
@@ -226,7 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def run(k: int) -> dict[str, Any]:
             plan = plans[k]
-            case = case_of(plan)
+            case = case_of(plan, words)
             flight_dir = out / "flights"
             base = slots.get()
             try:

@@ -211,3 +211,72 @@ class = "SAFE"
 isolate = []
 modes = { forbid = [] }
 faults = { allow = ["NAV_INVALID", "ALTIMETER_INVALID", "ALTIMETER_DISAGREE"] }
+
+# The long-mission height cases of section 4.3: the regression guard of the lower-height
+# rule's propellant bound. Hover to 50 m, 60 s of hover (PROPELLANT_LOW ends it after about
+# 34 s; config/sequences/hover_50m_60s.toml against sim/scenarios/hover.toml, hs-sim
+# --duration-s 300), a height fault 0.3 s after the DESCENT entry, seeds 1-2. Management off:
+# the fault on unit A, the unit fsw flies; management on: on every unit alike. Unbounded, the
+# rule lost 5 of these 16 flights out of propellant in the air.
+#   height      the fault (hs-sim [[faults]] keys); the onset is added
+#   management  measurement management on or off
+# Each must land within the limits with at least the propellant reserve
+# (config/vehicle.toml propellant_reserve_kg). PROPELLANT_LOW, which ends the hover, is required;
+# an altimeter reading short raises TOUCHDOWN_DISAGREE (the estimate at the ground with the legs
+# open, section 3.8). Their sensor logs are not cross-checked.
+
+[H1-OFF]  # altimeter A 12 m short
+height = { sensor = "altimeter", unit = "A", kind = "bias", magnitude = -12.0 }
+management = false
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID", "TOUCHDOWN_DISAGREE"] }
+
+[H2-OFF]  # altimeter A 8 m long
+height = { sensor = "altimeter", unit = "A", kind = "bias", magnitude = 8.0 }
+management = false
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID"] }
+
+[H3-OFF]  # receiver A 20 m low
+height = { sensor = "gnss", unit = "A", kind = "bias", quantity = "position", magnitude = [0.0, 0.0, -20.0] }
+management = false
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID"] }
+
+[H4-OFF]  # receiver A 30 m low
+height = { sensor = "gnss", unit = "A", kind = "bias", quantity = "position", magnitude = [0.0, 0.0, -30.0] }
+management = false
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID"] }
+
+[H1-ON]  # every altimeter 12 m short
+height = { sensor = "altimeter", unit = "all", kind = "bias", magnitude = -12.0 }
+management = true
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID", "NAV_MONITOR", "TOUCHDOWN_DISAGREE"] }
+
+[H2-ON]  # every altimeter 8 m long
+height = { sensor = "altimeter", unit = "all", kind = "bias", magnitude = 8.0 }
+management = true
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID", "NAV_MONITOR"] }
+
+[H3-ON]  # every receiver 20 m low
+height = { sensor = "gnss", unit = "all", kind = "bias", quantity = "position", magnitude = [0.0, 0.0, -20.0] }
+management = true
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID", "NAV_MONITOR"] }
+
+[H4-ON]  # every receiver 30 m low
+height = { sensor = "gnss", unit = "all", kind = "bias", quantity = "position", magnitude = [0.0, 0.0, -30.0] }
+management = true
+class = "SAFE"
+isolate = []
+faults = { require = ["PROPELLANT_LOW"], allow = ["NAV_INVALID", "NAV_MONITOR"] }

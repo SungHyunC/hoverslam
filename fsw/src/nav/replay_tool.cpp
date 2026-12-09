@@ -236,7 +236,7 @@ void json_rows(std::ostream& s, const std::array<Row, 3>& rows, Put put) {
   }
   const Frame& f = r.fused;
   const auto flag = [](bool b) { return b ? "true" : "false"; };
-  s << "], \"fused\": {\"imu_specific_force_mps2\": ";
+  s << R"(], "fused": {"imu_specific_force_mps2": )";
   json_floats(s, f.imu_specific_force_mps2);
   s << ", \"imu_angular_rate_radps\": ";
   json_floats(s, f.imu_angular_rate_radps);
@@ -476,7 +476,7 @@ ExitCode run_replay(std::span<const std::string_view> args, std::ostream& out,
     if (stats.managed) {
       // Management's events and record, as tools/nav/replay_ref.py writes them.
       for (const ManagementEvent& e : filter->management().frame_events()) {
-        stats.events.push_back({k, meta.met_us, e});
+        stats.events.push_back({.frame = k, .met_us = meta.met_us, .event = e});
         err << "hs-fsw-nav-replay: management event at met " << meta.met_us
             << " us: " << msgs::to_string(e.code) << ' ' << e.value << '\n';
       }

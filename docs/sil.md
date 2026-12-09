@@ -676,8 +676,10 @@ out/montecarlo/refly-K`.
 
 The crashes above are what #30 fixed: the arrest before the descent to land here, the
 tip-over judged only on agreeing sensors, and the stalled-descent touchdown (docs/fsw/README.md,
-"Abort" and "Touchdown assessment"). On #30 rebased on main at 9986d12, 4 jobs, port base
-49600, flights 1-1000 of each campaign:
+"Abort" and "Touchdown assessment"). On #30 rebased on main at 29c2aeb (#28, protocol 4),
+4 jobs, port base 49600, flights 1-1000 of each campaign. Protocol 4 changes every flight's
+digest against the same code on 9986d12, but no flight's class: both runs gave these rows
+and the same baseline.
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---|---:|---:|---:|---:|---:|---|---:|

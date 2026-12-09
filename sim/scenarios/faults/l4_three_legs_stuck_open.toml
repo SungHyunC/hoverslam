@@ -1,0 +1,26 @@
+# L4: Legs 0, 1 and 3 stuck open.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: ASCENT entry, effect at touchdown.
+# docs/fdir.md section 6: TOUCHDOWN_DISAGREE after 0.5 s; the specific-force cue confirms; lands within the limits.
+
+[[faults]]
+id = "L4-0"
+sensor = "leg"
+unit = 0
+kind = "open"
+after = "ASCENT"
+
+[[faults]]
+id = "L4-1"
+sensor = "leg"
+unit = 1
+kind = "open"
+after = "ASCENT"
+
+[[faults]]
+id = "L4-3"
+sensor = "leg"
+unit = 3
+kind = "open"
+after = "ASCENT"

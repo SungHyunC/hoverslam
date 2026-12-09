@@ -38,14 +38,21 @@
 //! | `altimeter_bias_m` | constant offset of the altimeter range |
 //! | `chamber_pressure_bias_pa` | constant offset of the chamber-pressure reading |
 //! | `gimbal_resolver_bias_rad` | constant offset of each resolver axis |
+//! | `imu_misalignment_rad` | residual misalignment of IMU units B and C, per axis, on top of their calibrated `misalignment_rad` (unit A is the reference: it has none) |
+//!
+//! **Redundant units** (docs/fdir.md section 3.2). The GNSS, altimeter and
+//! IMU-misalignment specs are per unit: unit A keeps the stage-2 draw above,
+//! and units B and C draw the same spec from their own streams (quantities
+//! 12 to 19), so each unit carries its own bias and turning the units on
+//! changes nothing of unit A. They are recorded in [`Draw::units`].
 //!
 //! IMU turn-on biases are already dispersed per seed by the IMU model (drawn
-//! from `N(0, bias instability)` on the IMU stream), so they are not here.
+//! from `N(0, bias instability)` on each unit's IMU stream), so they are not here.
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::VehicleConfig;
+use crate::config::{VehicleConfig, SENSOR_UNITS};
 use crate::rng::{stream, Rng};
 
 /// Distribution of one dispersed quantity.
@@ -165,6 +172,22 @@ pub enum Quantity {
     ChamberPressureBias = 10,
     /// Gimbal resolver bias (x, y).
     GimbalResolverBias = 11,
+    /// GNSS horizontal position bias of receiver B (E, N).
+    GnssBiasHorizontalB = 12,
+    /// GNSS vertical position bias of receiver B (U).
+    GnssBiasVerticalB = 13,
+    /// GNSS horizontal position bias of receiver C (E, N).
+    GnssBiasHorizontalC = 14,
+    /// GNSS vertical position bias of receiver C (U).
+    GnssBiasVerticalC = 15,
+    /// Range bias of altimeter B.
+    AltimeterBiasB = 16,
+    /// Range bias of altimeter C.
+    AltimeterBiasC = 17,
+    /// Residual misalignment of IMU B (x, y, z).
+    ImuMisalignmentB = 18,
+    /// Residual misalignment of IMU C (x, y, z).
+    ImuMisalignmentC = 19,
 }
 
 /// `[dispersions]`
@@ -197,6 +220,10 @@ pub struct DispersionParams {
     pub chamber_pressure_bias_pa: Spec,
     /// Gimbal resolver bias, per axis [rad].
     pub gimbal_resolver_bias_rad: Spec,
+    /// Residual misalignment of IMU units B and C after calibration, per
+    /// axis of the rotation vector [rad]. Unit A is the reference and has
+    /// none, so the stage-2 flights are unchanged.
+    pub imu_misalignment_rad: Spec,
 }
 
 impl DispersionParams {
@@ -220,7 +247,7 @@ impl DispersionParams {
         Ok(())
     }
 
-    fn specs(&self) -> [(&'static str, &Spec); 12] {
+    fn specs(&self) -> [(&'static str, &Spec); 13] {
         [
             ("dry_mass_kg", &self.dry_mass_kg),
             ("propellant_kg", &self.propellant_kg),
@@ -243,6 +270,7 @@ impl DispersionParams {
             ("altimeter_bias_m", &self.altimeter_bias_m),
             ("chamber_pressure_bias_pa", &self.chamber_pressure_bias_pa),
             ("gimbal_resolver_bias_rad", &self.gimbal_resolver_bias_rad),
+            ("imu_misalignment_rad", &self.imu_misalignment_rad),
         ]
     }
 }
@@ -270,6 +298,21 @@ pub struct Draw {
     pub chamber_pressure_bias_pa: f64,
     /// Gimbal resolver bias, x, y [rad].
     pub gimbal_resolver_bias_rad: [f64; 2],
+    /// The per-unit draws of the redundant sensors (unit A's equal the
+    /// fields above).
+    pub units: UnitDraw,
+}
+
+/// The per-unit sensor draws, unit A first (docs/fdir.md section 3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct UnitDraw {
+    /// Position bias of each receiver, world E, N, U [m].
+    pub gnss_position_bias_m: [[f64; 3]; SENSOR_UNITS],
+    /// Range bias of each altimeter [m].
+    pub altimeter_bias_m: [f64; SENSOR_UNITS],
+    /// Residual misalignment of each IMU, a rotation vector added to its
+    /// calibrated `misalignment_rad` [rad]; zero for unit A.
+    pub imu_misalignment_rad: [[f64; 3]; SENSOR_UNITS],
 }
 
 fn rng(seed: u64, q: Quantity) -> Rng {
@@ -292,6 +335,37 @@ impl Draw {
             &p.gnss_position_bias_horizontal_m,
             Quantity::GnssBiasHorizontal,
         );
+        let three = |spec: &Spec, q| {
+            let mut r = rng(seed, q);
+            [spec.draw(&mut r), spec.draw(&mut r), spec.draw(&mut r)]
+        };
+        let gnss = |h: Quantity, v: Quantity| {
+            let xy = two(&p.gnss_position_bias_horizontal_m, h);
+            [xy[0], xy[1], one(&p.gnss_position_bias_vertical_m, v)]
+        };
+        let gnss_a = [
+            gnss_h[0],
+            gnss_h[1],
+            one(&p.gnss_position_bias_vertical_m, Quantity::GnssBiasVertical),
+        ];
+        let altimeter_a = one(&p.altimeter_bias_m, Quantity::AltimeterBias);
+        let units = UnitDraw {
+            gnss_position_bias_m: [
+                gnss_a,
+                gnss(Quantity::GnssBiasHorizontalB, Quantity::GnssBiasVerticalB),
+                gnss(Quantity::GnssBiasHorizontalC, Quantity::GnssBiasVerticalC),
+            ],
+            altimeter_bias_m: [
+                altimeter_a,
+                one(&p.altimeter_bias_m, Quantity::AltimeterBiasB),
+                one(&p.altimeter_bias_m, Quantity::AltimeterBiasC),
+            ],
+            imu_misalignment_rad: [
+                [0.0; 3],
+                three(&p.imu_misalignment_rad, Quantity::ImuMisalignmentB),
+                three(&p.imu_misalignment_rad, Quantity::ImuMisalignmentC),
+            ],
+        };
         Some(Self {
             dry_mass_kg: one(&p.dry_mass_kg, Quantity::DryMass),
             propellant_kg: one(&p.propellant_kg, Quantity::Propellant),
@@ -306,12 +380,8 @@ impl Draw {
                 &p.throttle_time_constant_fraction,
                 Quantity::ThrottleTimeConstant,
             ),
-            gnss_position_bias_m: [
-                gnss_h[0],
-                gnss_h[1],
-                one(&p.gnss_position_bias_vertical_m, Quantity::GnssBiasVertical),
-            ],
-            altimeter_bias_m: one(&p.altimeter_bias_m, Quantity::AltimeterBias),
+            gnss_position_bias_m: gnss_a,
+            altimeter_bias_m: altimeter_a,
             chamber_pressure_bias_pa: one(
                 &p.chamber_pressure_bias_pa,
                 Quantity::ChamberPressureBias,
@@ -320,6 +390,7 @@ impl Draw {
                 &p.gimbal_resolver_bias_rad,
                 Quantity::GimbalResolverBias,
             ),
+            units,
         })
     }
 
@@ -341,13 +412,14 @@ impl Draw {
         }
         let off = self.com_offset_m;
         v.geometry.com_height_above_base_m += off[2];
-        // The IMU units stay where they are: the stage-3 sim stub models unit A
-        // at the CoM (docs/fdir.md section 3.2), so their mounts are not read.
+        // Every sensor stays at its structural mount, the IMUs included:
+        // unit A, at the nominal CoM, moves to `−off` as in stage 2.
         for i in 0..3 {
             v.engine.gimbal_point_body_m[i] -= off[i];
-            for unit in 0..crate::config::SENSOR_UNITS {
+            for unit in 0..SENSOR_UNITS {
                 v.sensors.gnss.antenna_body_m[unit][i] -= off[i];
                 v.sensors.altimeter.mount_body_m[unit][i] -= off[i];
+                v.sensors.imu.mount_body_m[unit][i] -= off[i];
             }
         }
         v.engine.throttle_time_constant_s *= 1.0 + self.throttle_time_constant_fraction;

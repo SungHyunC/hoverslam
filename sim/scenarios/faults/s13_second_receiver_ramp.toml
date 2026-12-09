@@ -1,0 +1,24 @@
+# S13: Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: A in HOVER (0.5 s after its entry), B at LAND_AT (DIVERT entry).
+# docs/fdir.md section 6: the tie-break isolates B once the filter clearly agrees with A, else GNSS_DISAGREE (abort); lands within the limits.
+
+[[faults]]
+id = "S13-A"
+sensor = "gnss"
+unit = "A"
+kind = "bias"
+quantity = "position"
+magnitude = [15.0, 0.0, 8.0]
+after = "HOVER"
+onset_s = 0.5
+
+[[faults]]
+id = "S13-B"
+sensor = "gnss"
+unit = "B"
+kind = "drift"
+quantity = "position"
+rate = [0.1, 0.0, 0.0]
+after = "DIVERT"

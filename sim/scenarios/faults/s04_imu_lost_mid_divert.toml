@@ -1,0 +1,13 @@
+# S4: IMU C lost (valid off for good).
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: DIVERT, 6 s after its entry (mid-divert).
+# docs/fdir.md section 6: no sample: takes no part from its first missed frame, never isolated, unusable after one window; the divert continues on two IMUs.
+
+[[faults]]
+id = "S4"
+sensor = "imu"
+unit = "C"
+kind = "dropout"
+after = "DIVERT"
+onset_s = 6.0

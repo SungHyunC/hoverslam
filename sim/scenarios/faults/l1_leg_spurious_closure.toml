@@ -1,0 +1,14 @@
+# L1: Leg 0's switch closes for 20 ms.
+#
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Onset: HOVER, 0.5 s after its entry.
+# docs/fdir.md section 6: below the debounce: ignored; nothing changes.
+
+[[faults]]
+id = "L1"
+sensor = "leg"
+unit = 0
+kind = "closed"
+after = "HOVER"
+onset_s = 0.5
+duration_s = 0.02

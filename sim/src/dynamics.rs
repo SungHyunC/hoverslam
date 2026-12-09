@@ -20,7 +20,7 @@
 //! neglected (simple model: propellant drains along the axis at low rate).
 //! Mass decreases at `T / (Isp g0)` while there is propellant.
 
-use crate::config::VehicleConfig;
+use crate::config::{VehicleConfig, SENSOR_UNITS};
 use crate::engine::thrust_direction;
 use crate::math::{hypot2, Quat, Vec3};
 use crate::scenario::Contact;
@@ -79,9 +79,9 @@ pub struct Loads {
 /// Ideal IMU means over one integration step (see [`Plant::rk4_step_imu`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StepImu {
-    /// Mean specific force `a − g` at the IMU mount (the CoM unless a
-    /// CoM-offset dispersion moved it), body axes [m/s²].
-    pub specific_force: Vec3,
+    /// Mean specific force `a − g` at each IMU unit's mount (unit A at the
+    /// CoM unless a CoM-offset dispersion moved it), body axes [m/s²].
+    pub specific_force: [Vec3; SENSOR_UNITS],
     /// Mean body angular rate, body axes [rad/s].
     pub rate: Vec3,
 }
@@ -114,10 +114,11 @@ pub struct Plant {
     /// Fixed thrust-axis misalignment about body x and y, added to the
     /// gimbal angles in the thrust direction [rad] (dispersion).
     thrust_misalignment: [f64; 2],
-    /// IMU position relative to the CoM, body frame [m]: zero nominally,
-    /// `-c` with a CoM-offset dispersion `c` (the IMU stays at its
-    /// structural mount, the nominal CoM point, like every other sensor).
-    imu_offset: Vec3,
+    /// Each IMU unit's position relative to the CoM, body frame [m]: the
+    /// vehicle file's `[sensors.imu] mount_body_m`, moved by `-c` with a
+    /// CoM-offset dispersion `c` (every unit stays at its structural mount,
+    /// like every other sensor; unit A is at the nominal CoM).
+    imu_mounts: [Vec3; SENSOR_UNITS],
 }
 
 impl Plant {
@@ -154,13 +155,13 @@ impl Plant {
             com_height: h,
             base_body: Vec3::new(0.0, 0.0, -h),
             thrust_misalignment: [0.0; 2],
-            imu_offset: Vec3::ZERO,
+            imu_mounts: v.sensors.imu.mount_body_m.map(Vec3::from_array),
         }
     }
 
     /// Applies the CoM-offset lateral part and thrust misalignment of a
     /// dispersion draw. The vehicle passed to [`Plant::new`] must already
-    /// carry the axial offset and mass changes
+    /// carry the axial offset, the moved sensor mounts and the mass changes
     /// ([`crate::dispersion::Draw::apply_to_vehicle`]).
     pub fn apply_dispersion(&mut self, d: &crate::dispersion::Draw) {
         let lateral = Vec3::new(d.com_offset_m[0], d.com_offset_m[1], 0.0);
@@ -170,7 +171,6 @@ impl Plant {
         self.nose_body -= lateral;
         self.base_body -= lateral;
         self.thrust_misalignment = d.thrust_misalignment_rad;
-        self.imu_offset = -Vec3::from_array(d.com_offset_m);
     }
 
     /// Standard gravity [m/s^2].
@@ -336,23 +336,31 @@ impl Plant {
         let st4 = s2(&k3, 1.0);
         let k4 = self.deriv(&st4, u);
         let g = Vec3::Z * self.g0;
-        // Specific force at the IMU mount r: the CoM value plus the lever-arm
-        // terms ω̇ × r + ω × (ω × r), each RK4 stage with its own ω and ω̇, so
-        // the interval mean stays exact. Skipped for r = 0 (bit-identical
-        // nominal runs).
-        let r = self.imu_offset;
-        let lever = r != Vec3::ZERO;
-        let sf = |st: &State, k: &Deriv| {
-            let f = st.q.normalized().rotate_inv(k.dvel + g);
-            if lever {
-                f + k.domega.cross(r) + st.omega.cross(st.omega.cross(r))
-            } else {
-                f
-            }
+        // Specific force at each IMU mount r: the CoM value plus the
+        // lever-arm terms ω̇ × r + ω × (ω × r), each RK4 stage with its own ω
+        // and ω̇, so the interval mean stays exact. Skipped for r = 0
+        // (bit-identical nominal runs of unit A).
+        let com = [
+            s.q.normalized().rotate_inv(k1.dvel + g),
+            st2.q.normalized().rotate_inv(k2.dvel + g),
+            st3.q.normalized().rotate_inv(k3.dvel + g),
+            st4.q.normalized().rotate_inv(k4.dvel + g),
+        ];
+        let stages = [(s, &k1), (&st2, &k2), (&st3, &k3), (&st4, &k4)];
+        let mean = |r: Vec3| {
+            let lever = r != Vec3::ZERO;
+            let sf = |i: usize| {
+                let (st, k) = stages[i];
+                if lever {
+                    com[i] + k.domega.cross(r) + st.omega.cross(st.omega.cross(r))
+                } else {
+                    com[i]
+                }
+            };
+            (sf(0) + (sf(1) + sf(2)) * 2.0 + sf(3)) * (1.0 / 6.0)
         };
         let imu = StepImu {
-            specific_force: (sf(s, &k1) + (sf(&st2, &k2) + sf(&st3, &k3)) * 2.0 + sf(&st4, &k4))
-                * (1.0 / 6.0),
+            specific_force: self.imu_mounts.map(mean),
             rate: (s.omega + (st2.omega + st3.omega) * 2.0 + st4.omega) * (1.0 / 6.0),
         };
         let w = h / 6.0;
@@ -373,9 +381,14 @@ impl Plant {
         (next, imu)
     }
 
-    /// IMU position relative to the CoM, body frame [m].
+    /// IMU unit A's position relative to the CoM, body frame [m].
     pub fn imu_offset(&self) -> Vec3 {
-        self.imu_offset
+        self.imu_mounts[0]
+    }
+
+    /// Every IMU unit's position relative to the CoM, body frame [m].
+    pub fn imu_mounts(&self) -> [Vec3; SENSOR_UNITS] {
+        self.imu_mounts
     }
 
     /// World position of a body-frame point.

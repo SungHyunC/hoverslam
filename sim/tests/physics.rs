@@ -295,7 +295,7 @@ fn step_imu_is_the_interval_mean_through_touchdown() {
     for _ in 0..200 {
         let (next, imu) = p.rk4_step_imu(&s, &u, DT);
         let dv = next.vel - s.vel;
-        let from_mean = (imu.specific_force - g) * DT;
+        let from_mean = (imu.specific_force[0] - g) * DT;
         let end_sf = p.specific_force_body(&next, &u);
         let from_end = (end_sf - g) * DT;
         worst_mean = worst_mean.max((dv - from_mean).norm());

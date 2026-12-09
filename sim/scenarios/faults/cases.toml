@@ -1,0 +1,176 @@
+# The sensor-fault catalogue of docs/fdir.md section 6 (S1-S14, L1-L5, C1) as
+# fault tables for hs-sim: one file per case, holding only its [[faults]]
+# entries (docs/sim/models.md, "Sensor faults"). A case is its base scenario
+# plus its table, either with
+#
+#   hs-sim --scenario <scenario> --faults sim/scenarios/faults/<faults>
+#
+# or with the table's text appended to a copy of the scenario (the Monte Carlo
+# runner's scenario_toml). The onsets are tied to the flight's events (a mode
+# fsw commands, liftoff, a base height), so they hold on every seed;
+# summary.json records each one's MET under "faults".
+#
+# Per case: the base scenario, the fsw sequence, the mission of section 6, and
+# named = true for the cases section 6.5 names. The units follow
+# tools/nav/test_mm_ref.py where it has the case. sim/tests/faults.rs loads every
+# entry against its scenario.
+
+[[case]]
+id = "S1"
+faults = "s01_imu_gyro_sample_1e300.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S2"
+faults = "s02_imu_returns_1e300.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S3"
+faults = "s03_imu_gyro_bias_step.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "the precision sequence with a ground ABORT 4 s into DIVERT (SIL PR)"
+mission = "abort"
+named = false
+
+[[case]]
+id = "S4"
+faults = "s04_imu_lost_mid_divert.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S5"
+faults = "s05_receiver_offset.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S6"
+faults = "s06_receiver_ramp_60s.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S7"
+faults = "s07_receiver_ramp_20s.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "S8"
+faults = "s08_receiver_no_fix.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "S9"
+faults = "s09_receiver_bias_on_pad.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "S10"
+faults = "s10_altimeter_8m_long.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S11"
+faults = "s11_altimeter_under_read.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = true
+
+[[case]]
+id = "S12"
+faults = "s12_altimeter_nan.toml"
+scenario = "sim/scenarios/hover_dispersed.toml"
+sequence = "config/sequences/hover_demo.toml"
+mission = "hover"
+named = false
+
+[[case]]
+id = "S13"
+faults = "s13_second_receiver_ramp.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "S14"
+faults = "s14_second_imu_accel_bias.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "L1"
+faults = "l1_leg_spurious_closure.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "L2"
+faults = "l2_leg_stuck_closed.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "L3"
+faults = "l3_leg_stuck_open.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "L4"
+faults = "l4_three_legs_stuck_open.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "L5"
+faults = "l5_leg_open_on_pad.toml"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+mission = "precision"
+named = false
+
+[[case]]
+id = "C1"
+faults = "c1_common_gnss_drift.toml"
+scenario = "sim/scenarios/hover_dispersed.toml"
+sequence = "a hover sequence with hover_duration_s = 60, flown with --duration-s 120 (SIL PR)"
+mission = "hover (60 s hover)"
+named = false

@@ -157,25 +157,35 @@ each axis independently from the same spec.
 |---|---|---|
 | `dry_mass_kg` | kg | dry mass `+ d`; dry inertia scaled by the dry-mass ratio |
 | `propellant_kg` | kg | propellant load `+ d` (the full load, or `initial.propellant_kg` if given); full inertia scaled by the wet-mass ratio |
-| `com_offset_lateral_m` | m | CoM moved off the axis along body x and y: legs, gimbal point, base, nose, GNSS antenna and altimeter mount move by `−d` in body axes. A thrust through the gimbal then has the moment `r_g × F`, about `T d` for a centered gimbal |
+| `com_offset_lateral_m` | m | CoM moved off the axis along body x and y: legs, gimbal point, base, nose, every IMU mount, GNSS antenna and altimeter mount move by `−d` in body axes. A thrust through the gimbal then has the moment `r_g × F`, about `T d` for a centered gimbal |
 | `com_offset_axial_m` | m | CoM moved up along body +z (gimbal arm and CoM height above the base grow by `d`) |
 | `thrust_bias_fraction` | – | actual thrust `× (1 + d)`. Mass flow follows the actual thrust (same Isp); chamber pressure reads the actual thrust. Bound must be < 0.5 |
 | `thrust_misalignment_rad` | rad | fixed angles added to the gimbal angles inside the thrust direction (about body x, then y); the resolver still reads the gimbal itself |
 | `throttle_time_constant_fraction` | – | throttle lag `× (1 + d)`. Bound must be < 0.5 |
-| `gnss_position_bias_horizontal_m`, `gnss_position_bias_vertical_m` | m | constant offset of every GNSS position fix (E, N; U) |
-| `altimeter_bias_m` | m | constant offset of the altimeter range (before the clamp at 0) |
+| `gnss_position_bias_horizontal_m`, `gnss_position_bias_vertical_m` | m | constant offset of each receiver's position fixes (E, N; U), drawn per receiver |
+| `altimeter_bias_m` | m | constant offset of each altimeter's range (before the clamp at 0), drawn per altimeter |
+| `imu_misalignment_rad` | rad | residual misalignment of IMUs B and C after calibration: a rotation vector added to the unit's calibrated `misalignment_rad` (per axis); the unit reads `R(Exp(m))ᵀ v` with the sum `m`. Unit A is the body reference and draws none |
 | `chamber_pressure_bias_pa` | Pa | constant offset of the chamber-pressure reading |
 | `gimbal_resolver_bias_rad` | rad | constant offset of each resolver axis |
 
 * IMU turn-on biases are already a per-seed draw (`N(0, bias instability)` per
-  axis on the IMU stream, scaled by `noise_scale`), so they are not repeated
-  here.
+  axis on each unit's IMU stream, scaled by `noise_scale`), so they are not
+  repeated here.
+* **Per unit.** The sensor biases and the IMU misalignment are drawn for
+  each unit (docs/fdir.md section 3.2). Unit A keeps the stage-2 draw
+  (the quantity's own stream), so a flight that reads unit A only is
+  unchanged; units B and C draw the same spec from streams of their own
+  (`dispersion::Quantity` 12–19). In the dispersed scenarios the bounds
+  keep any two receivers within 2 × 0.9 m per horizontal axis and 2 × 1.5 m
+  vertically, and any two IMUs within the 2 mrad calibration residual of
+  docs/fdir.md section 3.3 (at most 2 × 0.5 × √3 = 1.7 mrad).
 * Inertia about the shifted CoM is not corrected (`m d²` ≤ 1 kg m² for a few
   centimetres against 2500 kg m²).
-* The IMU stays at its structural mount like every other sensor: with a CoM
-  offset `c` it sits at `r = −c` from the CoM and reads the CoM specific
-  force plus `ω̇ × r + ω × (ω × r)` (see Sensors). The rate gyros are
-  unaffected (a rigid body has one ω).
+* Each IMU stays at its structural mount like every other sensor: with a
+  CoM offset `c`, unit `u` sits at `r_u − c` from the CoM (unit A, nominally
+  at the CoM, at `−c`) and reads the CoM specific force plus
+  `ω̇ × r + ω × (ω × r)` (see Sensors). The rate gyros are unaffected (a
+  rigid body has one ω).
 * **Seeding.** Each quantity draws from its own stream
   `DISPERSION_BASE + index` (`dispersion::Quantity`, indices never
   renumbered), separate from the wind and noise streams. Seed N therefore
@@ -188,7 +198,8 @@ each axis independently from the same spec.
 [`sim/scenarios/hover_dispersed.toml`](../../sim/scenarios/hover_dispersed.toml)
 flies the stage-1 mission with light turbulence (Gauss-Markov gusts off) and every dispersion at
 plausible 1σ levels (1 % mass, 1 cm lateral CoM, 1 % thrust, 0.1°
-misalignment, ±20 % throttle lag, 0.3 / 0.5 m GNSS bias, ...).
+misalignment, ±20 % throttle lag, 0.3 / 0.5 m GNSS bias, 0.3 mrad IMU
+misalignment of units B and C, ...).
 
 ## Ground contact (landing legs)
 
@@ -231,6 +242,17 @@ about −1 cm on the pad because of the leg compression).
 
 ## Sensors
 
+The vehicle carries three IMUs, three GNSS receivers and three altimeters
+(units A, B, C; docs/fdir.md section 3.2), and a touchdown switch per leg.
+Every unit is simulated on its own: its own noise streams, turn-on bias and
+bias random walk; its own mount, calibrated misalignment, antenna lever arm
+and latency (`vehicle.toml` `[sensors.*]`, one entry per unit). SensorFrame
+carries each unit's fields (docs/icd.md section 6.2). Unit A draws from the
+streams the single sensor of stage 2 drew from and sits where it sat, so a
+flight that reads unit A only (FDIR-1) is the stage-2 flight: its unit-A
+fields are pinned by `sim/tests/unit_a.rs`. Units B and C draw from
+streams `rng::stream::unit(s, u)` of their own.
+
 Every noise source has its own seeded xoshiro256++ stream derived from the
 run seed and a fixed stream id, so changing one model never perturbs the
 random numbers of another. `[sensors] noise_scale` scales every noise term and
@@ -245,11 +267,81 @@ precision-landing median bounds are derived (docs/sil.md, "Median bounds").
 
 | Sensor | Model | Parameters |
 |---|---|---|
-| IMU (at its structural mount) | Truth specific force `Rᵀ (F_non-grav / m)` at the CoM plus the lever-arm terms `ω̇ × r + ω × (ω × r)` of the mount `r` (zero nominally, `−c` with a CoM-offset dispersion `c`), and body rate, averaged over the 10 ticks before the frame (ICD §6.2; each RK4 stage uses its own ω and ω̇, so the mean stays exact), plus white noise `σ = N/√T` (`T` = 10 ms), a turn-on bias drawn once from `N(0, bias_instability)` per axis, and a bias random walk `b += N(0, q √T)` per frame. On the pad it reads `(0, 0, +9.81)`. | `[sensors.imu]` in vehicle.toml (N, bias instability); random walk `q` in the scenario |
-| GNSS | Antenna position `r + R r_ant` and velocity `v + R (ω × r_ant)` measured at `rate_hz` (10 Hz) on ticks that are multiples of 100, plus white noise; delivered `latency_s` later (default 50 ms). `gnss_fix_count` increments per delivered fix; `gnss_valid` is false until the first one. | `[sensors.gnss]`; `latency_s`, `first_fix_s` in the scenario |
-| Altimeter | Sampled at `rate_hz` (100 Hz: every frame, `altimeter_time_met_us` = the frame's MET) on ticks that are multiples of `1000 / rate_hz`; `altimeter_count` increments per sample. Slant range along body −z from the mount to the plane z = 0 (every pad is on it): `h_mount / cos(tilt)` plus white noise and the dispersed bias, clamped at 0. Invalid (`altimeter_valid = false`, range = `max_range_m`) beyond `max_range_m`, when the beam is more than `max_incidence_rad` (30°) from vertical or points up, or on a dropout (probability `dropout_probability` per sample in range, own seeded stream). Validity is decided on the true range, before noise and bias, so a reading just inside `max_range_m` can come out slightly above it. | `[sensors.altimeter]` |
+| IMU (per unit, at its structural mount) | Truth specific force `Rᵀ (F_non-grav / m)` at the CoM plus the lever-arm terms `ω̇ × r + ω × (ω × r)` of the unit's mount `r` (`mount_body_m`; unit A at the CoM; each moved by `−c` with a CoM-offset dispersion `c`), and body rate, both rotated into the unit's axes (`v_unit = R(Exp(m))ᵀ v_body`, `m` the calibrated `misalignment_rad` plus the dispersed residual), averaged over the 10 ticks before the frame (ICD §6.2; each RK4 stage uses its own ω and ω̇, so the mean stays exact), plus white noise `σ = N/√T` (`T` = 10 ms), a turn-on bias drawn once from `N(0, bias_instability)` per axis, and a bias random walk `b += N(0, q √T)` per frame. On the pad it reads `(0, 0, +9.81)`. | `[sensors.imu]` in vehicle.toml (N, bias instability); random walk `q` in the scenario |
+| GNSS (per receiver) | Antenna position `r + R r_ant` and velocity `v + R (ω × r_ant)` of the receiver's antenna (`antenna_body_m`) measured at `rate_hz` (10 Hz) on ticks that are multiples of 100, plus white noise and the receiver's dispersed bias; delivered the receiver's `latency_s` later (vehicle.toml, 50 ms each; a scenario `[sensors.gnss] latency_s` applies to every receiver). `gnss_fix_count` increments per delivered fix; `gnss_valid` is false until the first one, and while the latest epoch brought no fix. | `[sensors.gnss]`; `first_fix_s` (and optionally `latency_s`) in the scenario |
+| Altimeter (per unit) | Sampled at `rate_hz` (100 Hz: every frame, `altimeter_time_met_us` = the frame's MET) on ticks that are multiples of `1000 / rate_hz`; `altimeter_count` increments per sample. Slant range along body −z from the unit's mount (`mount_body_m`) to the plane z = 0 (every pad is on it): `h_mount / cos(tilt)` plus white noise and the dispersed bias, clamped at 0. Invalid (`altimeter_valid = false`, range = `max_range_m`) beyond `max_range_m`, when the beam is more than `max_incidence_rad` (30°) from vertical or points up, or on a dropout (probability `dropout_probability` per sample in range, own seeded stream). Validity is decided on the true range, before noise and bias, so a reading just inside `max_range_m` can come out slightly above it. | `[sensors.altimeter]` |
 | Chamber pressure | `p_max · T / T_max` plus white noise (not clamped: reads noise around 0 with the engine off). | `chamber_pressure_max_pa`, `[sensors.chamber_pressure]` |
 | Gimbal resolver | Actual gimbal angles plus white noise. | `[sensors.gimbal_resolver] sigma_rad` (scenario, default 1e-4 rad) |
+| Leg switches | One per leg, in the order of the leg layout: closed while the leg is compressed by more than `closure_compression_m` (2 mm; about 10 mm on the pad). | `[sensors.legs]` |
+
+## Sensor faults
+
+The scenario's `[[faults]]` table (or `hs-sim --faults <file>`, repeatable,
+which appends a table to the scenario and to its hash) injects the faults of
+docs/fdir.md section 6: the per-unit faults of 6.1, the leg-switch faults of
+6.2 and the common GNSS drift of 6.4. The module documentation of
+[`sim/src/faults.rs`](../../sim/src/faults.rs) is the reference for the keys;
+in short:
+
+| `kind` | The faulty sample | Keys |
+|---|---|---|
+| `value` | each selected component replaced by `value`: the out-of-range and non-finite words (`1e300`, `nan`, `inf`, a negative range) | `value` |
+| `stuck` | frozen at the unit's output of the first faulty sample | |
+| `bias` | plus a constant step | `magnitude` |
+| `ramp` | plus `magnitude × min(t / ramp_s, 1)`, `t` since onset (slow drift to a final offset) | `magnitude`, `ramp_s` |
+| `drift` | plus `rate × t`, without end | `rate` |
+| `noise` | plus white noise of `magnitude` (1σ), from the fault's own stream (noise growth) | `magnitude` |
+| `dropout` | no sample: valid off, count frozen (an IMU or altimeter holds its last values, a receiver delivers no fix); with `probability`, each sample is lost with that probability | `probability` |
+| `closed`, `open` | a leg switch held closed or open (stuck; a short `duration_s` gives a spurious closure) | |
+
+* **Where.** `sensor` (`imu`, `gnss`, `altimeter`, `leg`), `unit` (`"A"`,
+  `"B"`, `"C"` or a leg index; `"all"` for every unit), `quantity` (`gyro`,
+  `accel`; `position`, `velocity`; `range`; absent: all of the sensor's),
+  `axis` (one component; absent: all three). Vectors are world E, N, U for a
+  receiver and the unit's own axes for an IMU.
+* **When.** `after` = `"start"` (default), `"liftoff"`, a flight mode as fsw
+  commands it (`"HOVER"`, `"DIVERT"`, `"TERMINAL_DESCENT"`, ...) or
+  `"below_height"` (the base descending through `height_m`); the onset is
+  that event plus `onset_s`, and the fault lasts `duration_s` (absent: to
+  the end). An event that never comes leaves the fault unarmed.
+* **What it touches.** A fault acts on its unit's sample alone, after the
+  unit's model. The unit's noise streams are drawn as if there were no
+  fault, so the trajectory under the built-in controller, every other unit
+  and the unit itself after the fault ends are bit-identical to the
+  fault-free flight (`sim/tests/faults.rs` checks this for every kind on
+  every unit). A receiver's fault acts on the fixes measured from its onset,
+  which arrive one latency later. An altimeter under a physical fault stays
+  clamped at 0; a `value` is reported as given. A leg index beyond the
+  vehicle's `leg_count` is refused.
+* **`unit = "all"`** gives every unit the same fault law, each with its own
+  draws: a `drift` or `bias` on every receiver is common-mode (C1); a
+  `noise` or an intermittent `dropout` is independent from unit to unit.
+* **Several faults on one unit.** The additive kinds (`bias`, `ramp`,
+  `drift`, `noise`) stack: their offsets add, in table order. A `value`,
+  `stuck` or `dropout` decides the sample alone, so a table in which one of
+  them can act on a component of a unit's sample together with any other
+  fault is refused at load time, and so is `closed` with `open` on one leg.
+  Two windows from the same event (`after`, and `height_m`) are compared;
+  from different events they are taken to overlap, since which comes first
+  is known only in flight. Ids, when given, must be unique.
+* **Seeding.** Fault `i` of the table draws (noise, intermittent dropout)
+  for unit `u` from its own stream `rng::stream::fault(i, u)` of the
+  sensor-noise seed. No fault's draws depend on another fault or on another
+  unit, and appending a fault (as `--faults` does) moves no other draw;
+  inserting one before a `noise` or intermittent `dropout` entry moves that
+  entry's draws.
+* **Recorded.** `summary.json` lists each fault under `faults` (id, sensor,
+  unit, kind, quantity, trigger, `onset_met_s` and `end_met_s`, `null` when
+  it never armed or never ended); a run without faults has no `faults` key.
+
+The named cases of docs/fdir.md section 6 are tables in
+[`sim/scenarios/faults/`](../../sim/scenarios/faults), one file per case
+(S1–S14, L1–L5, C1); `cases.toml` lists each with the scenario, the fsw
+sequence and the mission it flies on, and marks the named cases of section
+6.5. A case runs by appending its table to the scenario: `hs-sim --faults`,
+or a Monte Carlo `scenario_toml`. Two need an fsw sequence the SIL campaign
+provides: S3 (an abort after the fault) and C1 (a 60 s hover, flown with
+`--duration-s 120`).
 
 ## Built-in standalone controller
 

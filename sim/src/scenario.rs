@@ -50,6 +50,9 @@ pub struct Scenario {
     /// `[dispersions]`: per-seed parameter dispersions (off by default).
     #[serde(default)]
     pub dispersions: crate::dispersion::DispersionParams,
+    /// `[[faults]]`: sensor faults (none by default; [`crate::faults`]).
+    #[serde(default)]
+    pub faults: Vec<crate::faults::FaultSpec>,
     /// The landing pads (`config/site.toml`, ICD section 11): the built-in
     /// copy until [`Scenario::with_site`] binds the file the run uses.
     #[serde(skip, default = "hs_site::SiteConfig::baseline")]
@@ -301,8 +304,10 @@ impl Default for ImuParams {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct GnssParams {
-    /// Delay from the measurement instant to the fix being available [s].
-    pub latency_s: f64,
+    /// Delay from the measurement instant to the fix being available [s],
+    /// for every receiver; absent: each receiver's `[sensors.gnss]
+    /// latency_s` of vehicle.toml.
+    pub latency_s: Option<f64>,
     /// MET of the first fix [s] (time to first fix).
     pub first_fix_s: f64,
 }
@@ -310,7 +315,7 @@ pub struct GnssParams {
 impl Default for GnssParams {
     fn default() -> Self {
         Self {
-            latency_s: 0.05,
+            latency_s: None,
             first_fix_s: 0.0,
         }
     }
@@ -611,9 +616,13 @@ impl Scenario {
         self.dispersions.validate()?;
         ensure!(self.sensors.noise_scale >= 0.0, "noise_scale must be >= 0");
         ensure!(
-            self.sensors.gnss.latency_s >= 0.0,
+            self.sensors
+                .gnss
+                .latency_s
+                .is_none_or(|l| l >= 0.0 && l.is_finite()),
             "gnss latency must be >= 0"
         );
+        crate::faults::validate_all(&self.faults)?;
         ensure!(
             self.contact.stiffness_npm > 0.0,
             "contact stiffness must be > 0"
@@ -684,6 +693,23 @@ impl Scenario {
         Ok(())
     }
 
+    /// The checks that need the vehicle: every leg fault names a leg of
+    /// its layout.
+    pub fn check_vehicle(&self, v: &crate::config::VehicleConfig) -> Result<()> {
+        for (i, f) in self.faults.iter().enumerate() {
+            if let (crate::faults::Sensor::Leg, crate::faults::Units::One(leg)) = (f.sensor, f.unit)
+            {
+                ensure!(
+                    leg < v.geometry.leg_count as usize,
+                    "faults[{i}] ({}): leg {leg} is not a leg of the {}-leg layout",
+                    f.id,
+                    v.geometry.leg_count
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Simulated duration in physics ticks.
     pub fn duration_ticks(&self) -> u64 {
         (self.scenario.duration_s * f64::from(crate::PHYSICS_RATE_HZ)).round() as u64
@@ -726,7 +752,12 @@ mod tests {
     fn bundled_scenarios_fit_the_nav_filter() {
         let nav = hs_navcfg::NavConfig::baseline();
         let s = Scenario::hover();
-        assert!(s.sensors.gnss.latency_s <= nav.fusion.max_gnss_latency_s);
+        let v = crate::config::VehicleConfig::baseline();
+        for u in 0..crate::config::SENSOR_UNITS {
+            assert!(
+                crate::sensors::gnss_latency_s(&v, &s.sensors, u) <= nav.fusion.max_gnss_latency_s
+            );
+        }
         assert_eq!(initial_yaw_rad(&s.initial), nav.alignment.initial_yaw_rad);
     }
 

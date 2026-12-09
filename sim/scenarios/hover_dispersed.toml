@@ -102,3 +102,4 @@ gnss_position_bias_vertical_m = { sigma = 0.5, bound = 1.5 }     # [m]
 altimeter_bias_m = { sigma = 0.02, bound = 0.06 }                # [m]
 chamber_pressure_bias_pa = { sigma = 1.0e4, bound = 3.0e4 }      # [Pa] 0.5 % of full scale
 gimbal_resolver_bias_rad = { sigma = 5.0e-4, bound = 1.5e-3 }    # [rad] per axis
+imu_misalignment_rad = { sigma = 3.0e-4, bound = 5.0e-4 }        # [rad] per axis, IMUs B and C only (A is the reference): pairs stay within the 2 mrad residual of docs/fdir.md 3.3

@@ -16,7 +16,8 @@
 //! | [`dynamics`] | forces, moments, ground contact, RK4 |
 //! | [`engine`] | ignition, throttle lag, gimbal servo and limits |
 //! | [`wind`] | steady wind, Gauss-Markov gusts, Dryden turbulence |
-//! | [`sensors`] | IMU, GNSS, altimeter, chamber pressure, gimbal resolver |
+//! | [`sensors`] | IMU, GNSS, altimeter (three units each), leg switches, chamber pressure, gimbal resolver |
+//! | [`faults`] | per-unit sensor faults, leg-switch faults, common GNSS drift |
 //! | [`monitor`] | liftoff, touchdown, crash detection, flight statistics |
 //! | [`sim`] | one simulated run, stepped tick by tick |
 //! | [`control`] | `FlightComputer` trait, built-in controller, scripted profile |
@@ -31,6 +32,7 @@ pub mod control;
 pub mod dispersion;
 pub mod dynamics;
 pub mod engine;
+pub mod faults;
 pub mod lockstep;
 pub mod math;
 pub mod monitor;

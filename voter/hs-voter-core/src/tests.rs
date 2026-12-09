@@ -890,6 +890,69 @@ fn a_ground_command_is_stamped_held_and_acked() {
     assert_eq!(h.sent_of::<CommandStamp>(0).len(), 1);
 }
 
+#[test]
+fn an_ack_releases_only_the_stamp_it_names() {
+    let mut h = H::afap();
+    h.frame(0);
+    h.answer_all(0);
+    // Two ground commands, stamps n and n + 1, both for frame 20.
+    h.v.on_ground(h.now, &[0x18u8, 0x20, 0xC0, 0x00, 0x00, 0x1F, 1], &mut h.io);
+    h.v.on_ground(h.now, &[0x18u8, 0x20, 0xC0, 0x01, 0x00, 0x1F, 2], &mut h.io);
+    let s = h.sent_of::<CommandStamp>(1);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[1].stamp_seq, s[0].stamp_seq + 1);
+    for k in [0, 2] {
+        for st in &s {
+            h.v.on_replica(h.now, k, &stamp_ack(k, st.stamp_seq), &mut h.io);
+        }
+    }
+    // B acks n twice (a late duplicate): n + 1 stays held for B.
+    h.v.on_replica(h.now, 1, &stamp_ack(1, s[0].stamp_seq), &mut h.io);
+    h.v.on_replica(h.now, 1, &stamp_ack(1, s[0].stamp_seq), &mut h.io);
+    h.frame(10);
+    h.answer_all(10);
+    h.frame(20);
+    assert_eq!(
+        h.frames_to(1),
+        [0, 10],
+        "frame 20 held: B has not acked n + 1"
+    );
+    h.advance(20_000);
+    let again = h.sent_of::<CommandStamp>(1);
+    assert_eq!(again.len(), 3, "n + 1 repeated, n not");
+    assert_eq!(again[2], s[1]);
+    h.v.on_replica(h.now, 1, &stamp_ack(1, s[1].stamp_seq), &mut h.io);
+    assert_eq!(h.frames_to(1), [0, 10, 20]);
+}
+
+#[test]
+fn an_ack_releases_only_the_control_it_names() {
+    let mut h = H::afap();
+    h.frame(0);
+    h.answer_all(0);
+    // X1 then X5: B exits (control 1 to A and C), then A exits (control 2 to C).
+    h.v.on_exit(h.now, 1, &mut h.io);
+    h.v.on_exit(h.now, 0, &mut h.io);
+    let c: Vec<ReplicaControl> = h.sent_of(2);
+    assert_eq!(c.len(), 2);
+    assert_eq!((c[0].control_seq, c[1].control_seq), (1, 2));
+    // C acks control 1 twice: control 2 stays held, and is repeated.
+    h.v.on_replica(h.now, 2, &control_ack(2, 1), &mut h.io);
+    h.v.on_replica(h.now, 2, &control_ack(2, 1), &mut h.io);
+    h.frame(10);
+    assert_eq!(
+        h.frames_to(2),
+        [0],
+        "frame 10 held: C has not acked control 2"
+    );
+    h.advance(20_000);
+    let again: Vec<ReplicaControl> = h.sent_of(2);
+    assert_eq!(again.len(), 3);
+    assert_eq!(again[2], c[1]);
+    h.v.on_replica(h.now, 2, &control_ack(2, 2), &mut h.io);
+    assert_eq!(h.frames_to(2), [0, 10]);
+}
+
 // ------------------------------------------------------------- telemetry
 
 #[test]

@@ -178,7 +178,8 @@ struct Rig {
 };
 
 [[nodiscard]] double off_pad_m(const Rig& rig, std::uint8_t pad_id) {
-  const Pad* pad = testing::repo_site().pad(pad_id);
+  const SiteConfig site = testing::repo_site();  // outlives the pad it hands out
+  const Pad* pad = site.pad(pad_id);
   return std::hypot(rig.plant->position().x - pad->position_m.x,
                     rig.plant->position().y - pad->position_m.y);
 }

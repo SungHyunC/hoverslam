@@ -74,9 +74,11 @@ isolate = []
 modes = { forbid = ["ABORT", "DESCENT"] }
 faults = { allow = [] }
 
-[S9]   # receiver B 4 m east from power-on: isolated by the calibration, LAUNCH refused
+[S9]   # receiver B 4 m east from power-on: over the 3 m east position threshold, so the
+       # cross-comparison isolates it (0.65 s) before the calibration can (2 s of stationary
+       # epochs with all three receivers); the calibration never completes, LAUNCH refused
 class = "REFUSED"
-isolate = ["GNSS B CALIBRATION"]
+isolate = ["GNSS B CROSS_COMPARE"]
 modes = { forbid = ["ASCENT"] }
 faults = { allow = ["SENSOR_REDUNDANCY_LOW"] }
 
@@ -101,14 +103,16 @@ latency_s = 0.05
 modes = { forbid = ["ABORT"] }
 faults = { allow = [] }
 
-[S13]  # S5 on receiver A, then a 0.1 m/s east ramp on B from DIVERT: the tie-break
-       # isolates B once the filter agrees with A, or GNSS_DISAGREE aborts; either lands
-class = "SAFE"
+[S13]  # S5 on receiver A, then a 0.1 m/s east ramp on B from DIVERT: GNSS_DISAGREE waits
+       # for the tie-break's decision time (0.7 s, FDIR-7), so the tie-break isolates B first
+       # if B passes the threshold at all (in DIVERT then DIVERT_ABANDONED 6, GNSS down to
+       # one unit); on seed 1 B stays under it and the vehicle lands on target
+class = "ON_TARGET"
 isolate = ["GNSS A CROSS_COMPARE"]
 isolate_optional = ["GNSS B TIE_BREAK"]
 latency_s = 0.5
-modes = { forbid = [] }
-faults = { allow = ["GNSS_DISAGREE"] }
+modes = { forbid = ["ABORT"] }
+faults = { allow = ["DIVERT_ABANDONED", "SENSOR_REDUNDANCY_LOW"] }
 
 [S14]  # S3 on IMU A in HOVER, then a 0.5 m/s^2 accelerometer bias on IMU B 3 s into
        # DIVERT: IMU_DISAGREE, abort with an arrest, lands
@@ -116,7 +120,9 @@ class = "SAFE_ELSEWHERE"
 isolate = ["IMU A CROSS_COMPARE"]
 latency_s = 0.1
 modes = { require = ["ABORT"] }
-faults = { require = ["IMU_DISAGREE"], allow = [] }
+# The arrest flies the backup after IMU_DISAGREE (section 4.3); the main filter, on two
+# disagreeing IMUs, then trips the monitor (5 s later on seed 1) and NAV_INVALID for 0.3 s.
+faults = { require = ["IMU_DISAGREE"], allow = ["NAV_MONITOR", "NAV_INVALID"] }
 
 [L1]   # leg 0 closes for 20 ms in HOVER: below the debounce, nothing changes
 class = "ON_TARGET"

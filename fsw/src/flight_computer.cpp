@@ -148,6 +148,7 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       touchdown_(config.touchdown),
       stall_(config.touchdown),
       arrest_(config.abort),
+      height_rule_(config.abort),
       impact_(config.touchdown, vehicle),
       legs_(config.legs, vehicle.leg_count),
       judge_(config.touchdown, config.legs),
@@ -552,6 +553,24 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // arrests the horizontal velocity first (AbortArrest; control() flies it).
   // Limited to the stage-1 demands (the hover hold's tilt, the stage-1 descent rate limit)
   // without the IMU and after ENGINE_PRESSURE or ATTITUDE_LIMIT (AbortArrest).
+  // The lower-height rule (docs/fdir.md section 4.3): DESCENT and ABORT fly the lower of the
+  // GNSS and altimeter heights once they disagree beyond the gate, above the commit height.
+  // Every change of its offset re-bases the guidance reference, so it moves the target and not
+  // the sink rate. A new descent starts it afresh; other modes fly the estimate.
+  const bool land_here = mode == FlightMode::kAbort || mode == FlightMode::kDescent;
+  if (!land_here || entered || crashed_) {
+    height_rule_.reset();
+  }
+  double flown = height;
+  if (land_here && !crashed_) {
+    const double offset_before = height_rule_.offset();
+    const std::optional<double> gnss_h =
+        new_fix ? gnss_base_height_m(sensed, nav.attitude, vehicle_) : std::nullopt;
+    const double offset = height_rule_.update(
+        gnss_h, altimeter_base_height_m(sensed, nav.attitude, vehicle_), height);
+    guidance_.rebase(offset - offset_before);
+    flown = height + offset;
+  }
   const bool arrest_limit = imu_degraded_ || faults_.active(msgs::FaultCode::kEnginePressure) ||
                             faults_.active(msgs::FaultCode::kAttitudeLimit);
   const bool arresting =
@@ -560,7 +579,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
                      arrest_limit);
   guidance_.set_arrest(arresting, arrest_.limited());
   guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
-                                   modes_.target_altitude_m(), height, vz, nav.position_m, dt);
+                                   modes_.target_altitude_m(), flown, vz, nav.position_m, dt);
   if (is_land_at_mode(mode)) {
     land_cmd_ =
         land_at_.update(mode == FlightMode::kTerminalDescent, met_s, nav.position_m,
@@ -780,7 +799,8 @@ void FlightComputer::control(double dt) noexcept {
   // the altimeter and GNSS (with the thrust model as the estimator's prediction input).
   const double cos_tilt = std::max(body_z_in_world(nav.attitude).z, 0.5);
   const VerticalOutput v = vertical_.update(
-      guidance_out_.height_ref_m, guidance_out_.vz_ref_mps, guidance_out_.az_ref_mps2, height_m(),
+      guidance_out_.height_ref_m, guidance_out_.vz_ref_mps, guidance_out_.az_ref_mps2,
+      flown_height_m(),
       nav.velocity_mps.z, mass_kg_, cos_tilt, guidance_out_.integrate, dt);
   output_.engine_on = guidance_out_.engine_on;
   output_.throttle = v.throttle;

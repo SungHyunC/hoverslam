@@ -469,7 +469,7 @@ struct StateAccess {
     fields(v, fc.vertical_.integral_, a.previous_, a.trim_, a.bias_est_rad_, a.torque_est_nm_,
            a.rate_est_radps_, a.observing_, a.integrate_trim_, fc.land_at_.tracker_.integral_);
   }
-  /// 11. Guidance: references, the abort arrest, LAND_AT and the divert (state, active plan, the plan taken,
+  /// 11. Guidance: references, the abort arrest, the lower-height rule, LAND_AT and the divert (state, active plan, the plan taken,
   /// the pending request and its handoff cycle).
   template <typename V, typename F>
   static void guidance_state(V& v, F& fc) noexcept {
@@ -477,6 +477,8 @@ struct StateAccess {
     fields(v, g.height_ref_, g.vz_ref_, g.az_ref_, g.hold_, g.arresting_, g.arrest_limited_,
            fc.guidance_out_, fc.land_cmd_);
     fields(v, fc.arrest_.active_, fc.arrest_.limited_, fc.arrest_.start_met_s_);
+    auto& h = fc.height_rule_;
+    fields(v, h.diffs_, h.count_, h.next_, h.mean_, h.engaged_, h.committed_, h.offset_);
     auto& l = fc.land_at_;
     fields(v, l.terminal_duration_s_, l.active_, l.terminal_started_, l.pad_id_, l.pad_,
            l.plan_id_, l.next_plan_id_, l.arrived_s_, l.time_to_go_s_, l.height_ref_, l.vz_ref_,
@@ -529,7 +531,7 @@ struct StateAccess {
   //     CascadedEstimator vehicle_, config_; VerticalController and PlanTracker config_, g0_,
   //     max_thrust_n_, throttle_min_, throttle_max_; AttitudeController config_,
   //     gimbal_limit_rad_, gimbal_rate_limit_radps_, lever_z_m_; HorizontalController (all
-  //     configuration: it keeps no state); Guidance config_, abort_; AbortArrest,
+  //     configuration: it keeps no state); Guidance config_, abort_; AbortArrest, AbortHeightRule,
   //     GroundStallDetector, TouchdownDetector config_; ImpactMonitor config_, legs_;
   //     LegSensors config_, leg_count_; TouchdownJudge touchdown_, legs_;
   //     LandAtGuidance config_, g0_; DivertGuidance config_, initial_latency_s_, lookahead_s_;
@@ -543,7 +545,7 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 1157800>());
+  static_assert(pinned<FlightComputer, 1158400>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());
@@ -580,9 +582,10 @@ struct StateAccess {
   static_assert(pinned<AttitudeController, 160>());
   static_assert(pinned<HorizontalController, 24>());
   static_assert(pinned<guidance::PlanTracker, 136>());
-  static_assert(pinned<Guidance, 200>());
+  static_assert(pinned<Guidance, 224>());
   static_assert(pinned<GuidanceOutput, 56>());
-  static_assert(pinned<AbortArrest, 80>());
+  static_assert(pinned<AbortArrest, 104>());
+  static_assert(pinned<AbortHeightRule, 528>());
   static_assert(pinned<GroundStallDetector, 80>());
   static_assert(pinned<LegSensors, 96>());
   static_assert(pinned<TouchdownJudge, 128>());

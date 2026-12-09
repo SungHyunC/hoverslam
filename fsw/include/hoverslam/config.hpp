@@ -223,6 +223,12 @@ struct AbortConfig {
   double arrest_max_tilt_rad = 0.28;     ///< Tilt the arrest may command (~16 deg).
   double arrest_descent_speed_mps = 1.0;    ///< Largest descent rate while arresting.
   double arrest_descent_accel_mps2 = 2.0;   ///< Rate limit on the descent reference meanwhile.
+  /// The lower-height rule (docs/fdir.md section 4.3, AbortHeightRule): the window of new fixes
+  /// over which GNSS minus altimeter height is averaged...
+  int height_disagree_fixes = 10;
+  double height_disagree_gate_m = 4.0;  ///< ...the gate on that mean...
+  /// ...and the bound of the rule: below this flown height the source never changes (FDIR-14).
+  double commit_height_m = 8.0;
 };
 
 /// Fault detection thresholds ([faults]).

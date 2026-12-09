@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 
+#include "hoverslam/abort_height.hpp"
 #include "hoverslam/command_handler.hpp"
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
@@ -116,6 +117,11 @@ class FlightComputer {
   [[nodiscard]] const NavState& nav() const noexcept { return estimator_.state(); }
   [[nodiscard]] const NavEstimator& estimator() const noexcept { return estimator_; }
   [[nodiscard]] double height_m() const noexcept;
+  /// The height guidance and the vertical controller fly: height_m(), lowered by the
+  /// lower-height rule in DESCENT and ABORT (AbortHeightRule, docs/fdir.md section 4.3).
+  [[nodiscard]] double flown_height_m() const noexcept {
+    return height_m() + height_rule_.offset();
+  }
   [[nodiscard]] double mass_kg() const noexcept { return mass_kg_; }
   /// Planner work units done in the last cycle (0 outside DIVERT, and with the planner
   /// thread, which does the work outside the cycle).
@@ -216,6 +222,7 @@ class FlightComputer {
   TouchdownDetector touchdown_;
   GroundStallDetector stall_;  ///< Touchdown on a stalled descent (height estimate biased high).
   AbortArrest arrest_;         ///< Arrest before DESCENT and ABORT descend from a moving state.
+  AbortHeightRule height_rule_;  ///< The lower-height rule of DESCENT and ABORT.
   ImpactMonitor impact_;
   LegSensors legs_;
   TouchdownJudge judge_;

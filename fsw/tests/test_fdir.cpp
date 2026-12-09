@@ -75,13 +75,17 @@ struct Rig {
   FrameFault fault;  ///< Applied to every frame before fsw steps on it.
 
   explicit Rig(bool managed = true, std::vector<SequenceEntry> entries = {},
-               const std::function<void(FswConfig&)>& tune = {})
+               const std::function<void(FswConfig&)>& tune = {},
+               const std::function<void(PlantOptions&)>& plant_tune = {})
       : sequence(std::move(entries)) {
     if (tune) {
       tune(config);
     }
     PlantOptions options;
     options.noise = true;
+    if (plant_tune) {
+      plant_tune(options);
+    }
     plant = std::make_unique<Plant>(vehicle, options);
     nav::Params p = testing::repo_nav_params(vehicle);
     p.management.enabled = managed;
@@ -140,11 +144,13 @@ struct Rig {
     return fc->estimator().management().gnss_calibrated;
   }
 
-  /// ARM, wait for NOMINAL and the calibration, LAUNCH to 20 m, then `hover_s` in HOVER.
+  /// ARM, wait for NOMINAL and (management on) the calibration, LAUNCH to 20 m, then
+  /// `hover_s` in HOVER.
   void climb_and_hover(double hover_s = 3.0) {
     run_for(1.0);
     ASSERT_EQ(send(command(++seq, msgs::CommandOpcode::kArm)).kind, msgs::EventKind::kCmdAck);
-    ASSERT_TRUE(run_until([&] { return nominal() && calibrated(); }, 30.0));
+    ASSERT_TRUE(run_until(
+        [&] { return nominal() && (calibrated() || !fc->estimator().managed()); }, 30.0));
     ASSERT_EQ(send(launch(++seq)).kind, msgs::EventKind::kCmdAck);
     ASSERT_TRUE(run_until([&] { return fc->mode() == FlightMode::kHover; }, 30.0));
     run_for(hover_s);
@@ -855,6 +861,7 @@ TEST(FusedFrame, UnitAReadingLyingOverInTheArrestCutsNothing) {
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
   EXPECT_EQ(rig.fc->mode(), FlightMode::kLanded);
 }
+
 
 
 }  // namespace

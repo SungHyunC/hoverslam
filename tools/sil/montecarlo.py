@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import gzip
 import hashlib
 import json
 import math
@@ -50,6 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hs_sil  # noqa: E402
 
 SCHEMA = "hoverslam.montecarlo/1"
+BASELINE_SCHEMA = "hoverslam.montecarlo-baseline/1"
 RESULTS_LOG = "results.jsonl"
 CONFIDENCE = 0.95
 # Ports: a flight with a relay uses hs-sim's base and hs-fsw's base 200 above it.
@@ -61,8 +63,8 @@ OUTCOMES = {
     ON_TARGET: "landed on target inside the bounds",
     DEGRADED: "landed safely, degraded (missed the bounds, aborted, fallback descent, fault raised)",
     CRASH: "hard landing or crash (vehicle lost, or touchdown outside the vehicle limits)",
-    TIMEOUT: "timeout (no touchdown in the scenario's duration, fsw stopped answering, or wall clock)",
-    TOOL: "tool failure (runner, relay or telemetry; not a vehicle outcome)",
+    TIMEOUT: "timeout (no touchdown in the scenario's duration)",
+    TOOL: "tool failure (runner, relay, telemetry or a host stall; not a vehicle outcome)",
 }
 VEHICLE_OUTCOMES = (ON_TARGET, DEGRADED, CRASH, TIMEOUT)
 
@@ -186,8 +188,13 @@ def _duration(rng: FlightRng, entry: dict[str, Any]) -> float | None:
     return None if permanent else d
 
 
+def _num(x: float) -> str:
+    """A drawn value as an argument, at its full precision (draws are rounded to 1e-6)."""
+    return f"{x:.6f}"
+
+
 def _relay_duration(d: float | None) -> str:
-    return "inf" if d is None else f"{d:g}"
+    return "inf" if d is None else _num(d)
 
 
 def _draw_receiver_jump(rng: FlightRng, entry: dict[str, Any]) -> dict[str, Any]:
@@ -221,7 +228,7 @@ def _draw_gnss_outage(rng: FlightRng, entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def _vec(v: Sequence[float]) -> str:
-    return ",".join(f"{c:g}" for c in v)
+    return ",".join(_num(c) for c in v)
 
 
 register(FaultKind(
@@ -232,7 +239,7 @@ register(FaultKind(
     draw=_draw_receiver_jump,
     inject=lambda p: Injection(
         relay_args=("--gnss-offset", _vec(p["offset_m"]), "--duration-s", _relay_duration(p["duration_s"]),
-                    "--after-hover-s", f"{p['onset_s']:g}"),
+                    "--after-hover-s", _num(p["onset_s"])),
         onset_after_hover_s=p["onset_s"]),
     detects=("NAV_INVALID", "GNSS_LOST"),
 ))
@@ -242,8 +249,8 @@ register(FaultKind(
     params=("onset_s", "magnitude_m", "ramp_s"),
     draw=_draw_receiver_ramp,
     inject=lambda p: Injection(
-        relay_args=("--gnss-offset", _vec(p["offset_m"]), "--ramp-s", f"{p['ramp_s']:g}", "--duration-s", "inf",
-                    "--after-hover-s", f"{p['onset_s']:g}"),
+        relay_args=("--gnss-offset", _vec(p["offset_m"]), "--ramp-s", _num(p["ramp_s"]), "--duration-s", "inf",
+                    "--after-hover-s", _num(p["onset_s"])),
         onset_after_hover_s=p["onset_s"]),
     detects=("NAV_INVALID", "GNSS_LOST"),
 ))
@@ -254,8 +261,8 @@ register(FaultKind(
     options=(("permanent_fraction", 0.0), ("negative_fraction", 0.5)),
     draw=_draw_altimeter_offset,
     inject=lambda p: Injection(
-        relay_args=("--altimeter-offset", f"{p['offset_m']:g}", "--duration-s", _relay_duration(p["duration_s"]),
-                    "--after-hover-s", f"{p['onset_s']:g}"),
+        relay_args=("--altimeter-offset", _num(p["offset_m"]), "--duration-s", _relay_duration(p["duration_s"]),
+                    "--after-hover-s", _num(p["onset_s"])),
         onset_after_hover_s=p["onset_s"]),
     detects=("NAV_INVALID", "ALTIMETER_INVALID"),
 ))
@@ -267,7 +274,7 @@ register(FaultKind(
     draw=_draw_gnss_outage,
     inject=lambda p: Injection(
         relay_args=("--gnss-outage", "--duration-s", _relay_duration(p["duration_s"]),
-                    "--after-hover-s", f"{p['onset_s']:g}"),
+                    "--after-hover-s", _num(p["onset_s"])),
         onset_after_hover_s=p["onset_s"]),
     detects=("GNSS_LOST", "NAV_INVALID"),
 ))
@@ -293,6 +300,7 @@ class Campaign:
     max_tool_failures: int
     timeout_s: float
     raw: dict[str, Any]
+    baseline: Path | None = None  # [gate] baseline: committed outcome class of every flight
 
 
 def load_campaign(path: Path) -> Campaign:
@@ -338,8 +346,8 @@ def load_campaign(path: Path) -> Campaign:
     if sorted(set(o) - {"success"}) or not success or any(s not in VEHICLE_OUTCOMES for s in success):
         raise ValueError(f"[outcome] success must list vehicle outcomes of {list(VEHICLE_OUTCOMES)}")
     g = dict(data.get("gate") or {})
-    if sorted(set(g) - {"min_success_lower_bound", "max_tool_failures"}):
-        raise ValueError("[gate] keys: min_success_lower_bound, max_tool_failures")
+    if sorted(set(g) - {"min_success_lower_bound", "max_tool_failures", "baseline"}):
+        raise ValueError("[gate] keys: min_success_lower_bound, max_tool_failures, baseline")
     lb = g.get("min_success_lower_bound")
     if lb is not None and not (isinstance(lb, (int, float)) and 0.0 <= lb <= 1.0):
         raise ValueError("[gate] min_success_lower_bound must be in [0, 1]")
@@ -358,6 +366,7 @@ def load_campaign(path: Path) -> Campaign:
         max_tool_failures=int(g.get("max_tool_failures", 0)),
         timeout_s=float(c.get("timeout_s", 120.0)),
         raw=data,
+        baseline=Path(g["baseline"]) if g.get("baseline") else None,
     )
 
 
@@ -423,6 +432,7 @@ def parse_flights(text: str, total: int) -> list[int]:
 TOOL_FAILURE_PREFIXES = (
     "runner error", "interrupted", "not run", "no summary.json", "no execution-time statistics",
     "fsw events:", "fault relay", "bounds: none for scenario", "host stall",
+    "hs-fsw still running after hs-sim ended",  # the flight is over; a slow host or a tool fault
 )
 
 
@@ -598,26 +608,125 @@ def group_stats(records: Sequence[dict[str, Any]], success: Sequence[str]) -> di
     return out
 
 
+# fsw's phases of a precision landing, in report order; others (ABORT, ...) follow by name.
+PHASES = ("HOVER", "DIVERT", "TERMINAL_DESCENT")
+
+
+def _applied(r: dict[str, Any]) -> bool:
+    return bool((r.get("injection") or {}).get("applied"))
+
+
 def campaign_stats(records: Sequence[dict[str, Any]], success: Sequence[str]) -> dict[str, Any]:
-    kinds = sorted({r["fault"]["kind"] for r in records if r.get("fault")})
-    return {
-        "overall": group_stats(records, success),
-        "per_kind": {k: group_stats([r for r in records if r.get("fault") and r["fault"]["kind"] == k], success)
-                     for k in kinds},
-    }
+    """Overall over every flight; per fault kind and per phase at onset over the flights whose
+    fault was applied (touched a measurement before the first touchdown), tool failures kept
+    with their kind; the faults that were not applied as a group of their own."""
+    faulted = [r for r in records if r.get("fault")]
+    out: dict[str, Any] = {"overall": group_stats(records, success), "per_kind": {}}
+    if not faulted:
+        return out
+    counted = [r for r in faulted if _applied(r) or r["outcome"] == TOOL]
+    not_applied = [r for r in faulted if not _applied(r) and r["outcome"] != TOOL]
+    for k in sorted({r["fault"]["kind"] for r in faulted}):
+        s = group_stats([r for r in counted if r["fault"]["kind"] == k], success)
+        if "detection" in s:
+            s["detection"]["not_applied"] = sum(1 for r in not_applied if r["fault"]["kind"] == k)
+        out["per_kind"][k] = s
+    applied = [r for r in faulted if _applied(r) and r["outcome"] != TOOL]
+    def phase(r: dict[str, Any]) -> str:
+        return str((r.get("injection") or {}).get("phase") or "unknown")
+
+    seen = {phase(r) for r in applied}
+    phases = [p for p in PHASES if p in seen] + sorted(seen - set(PHASES))
+    out["per_phase"] = {p: group_stats([r for r in applied if phase(r) == p], success) for p in phases}
+    out["not_applied"] = group_stats(not_applied, success)
+    return out
 
 
-def gate(campaign: Campaign, stats: dict[str, Any], min_lb: float | None) -> list[str]:
-    """Failure texts of the campaign gate (empty: pass)."""
-    failures = []
+def flights_for_bound(min_lb: float, confidence: float = CONFIDENCE) -> int:
+    """The fewest flights whose lower bound can reach min_lb at all (every flight a success):
+    (1 - confidence)^(1/n) >= min_lb. 299 for 0.99 at 95 %."""
+    if min_lb <= 0.0:
+        return 1
+    if min_lb >= 1.0:
+        return math.inf  # type: ignore[return-value]
+    n = math.ceil(math.log(1.0 - confidence) / math.log(min_lb))
+    while (1.0 - confidence) ** (1.0 / n) < min_lb:
+        n += 1
+    return n
+
+
+def load_baseline(path: Path) -> dict[int, str]:
+    """Flight number -> outcome class of a committed baseline (write_baseline's format)."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("schema") != BASELINE_SCHEMA:
+        raise ValueError(f"{path}: schema {data.get('schema')!r} is not {BASELINE_SCHEMA!r}")
+    flights = hs_sil.parse_seeds(data["flights"])
+    out = {k: data["default"] for k in flights}
+    for outcome, ks in data["exceptions"].items():
+        for k in ks:
+            if k not in out:
+                raise ValueError(f"{path}: flight {k} outside {data['flights']}")
+            out[k] = outcome
+    return out
+
+
+def baseline_document(campaign: Campaign, records: dict[int, dict[str, Any]], flights: Sequence[int]
+                      ) -> dict[str, Any]:
+    """The committed baseline: the outcome class of each flight, the most common one as the default."""
+    outcomes = {k: records[k]["outcome"] for k in flights}
+    default = max(VEHICLE_OUTCOMES, key=lambda o: sum(1 for v in outcomes.values() if v == o))
+    exceptions: dict[str, list[int]] = {}
+    for k in sorted(outcomes):
+        if outcomes[k] != default:
+            exceptions.setdefault(outcomes[k], []).append(k)
+    lo, hi = min(flights), max(flights)
+    if sorted(flights) != list(range(lo, hi + 1)):
+        raise ValueError("a baseline needs a contiguous range of flights")
+    return {"schema": BASELINE_SCHEMA, "campaign": campaign.name, "flights": f"{lo}-{hi}",
+            "default": default, "exceptions": exceptions}
+
+
+def baseline_changes(baseline: dict[int, str], records: dict[int, dict[str, Any]], flights: Sequence[int]
+                     ) -> list[str]:
+    """Every flown flight of the baseline whose class changed, a lost success first in the text.
+    Tool failures are not compared (the tool-failure gate counts them)."""
+    changes = []
+    for k in flights:
+        if k not in baseline or k not in records or records[k]["outcome"] == TOOL:
+            continue
+        was, now = baseline[k], records[k]["outcome"]
+        if was != now:
+            changes.append(f"flight {k}: {was} -> {now}")
+    return changes
+
+
+def gate(campaign: Campaign, stats: dict[str, Any], min_lb: float | None,
+         changes: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+    """(failure texts, notes) of the campaign gate; no failures: pass.
+
+    The lower bound is judged only when enough flights were flown for it to reach min_lb at all
+    (a dispatch of a subset); otherwise a note says so. Any class change against the baseline fails.
+    """
+    failures: list[str] = []
+    notes: list[str] = []
     o = stats["overall"]
     if o["counts"][TOOL] > campaign.max_tool_failures:
         failures.append(f"{o['counts'][TOOL]} tool failure(s) > {campaign.max_tool_failures}")
     if min_lb is not None:
+        need = flights_for_bound(min_lb)
         lb = o["success_lower_bound"]
-        if lb is None or lb < min_lb:
+        if o["vehicle_flights"] < need:
+            notes.append(f"lower-bound gate skipped: {o['vehicle_flights']} flight(s) flown, {need} needed "
+                         f"for a {_pct(min_lb)} bound even with every flight a success")
+        elif lb is None or lb < min_lb:
             failures.append(f"success lower bound {_pct(lb)} < {_pct(min_lb)}")
-    return failures
+    if changes:
+        lost = [c for c in changes if c.split(": ", 1)[1].split(" -> ")[0] in campaign.success
+                and c.split(" -> ")[1] not in campaign.success]
+        failures.append(f"{len(changes)} flight(s) changed class against the baseline"
+                        + (f", {len(lost)} of them a lost success" if lost else "")
+                        + ": " + "; ".join(changes[:20]) + (" ..." if len(changes) > 20 else ""))
+    return failures, notes
 
 
 # ---------------------------------------------------------------------------------------------
@@ -628,9 +737,10 @@ def _pct(x: float | None, digits: int = 2) -> str:
     return "n/a" if x is None else f"{100.0 * x:.{digits}f} %"
 
 
-def refly_command(campaign_path: str, flight: int) -> str:
+def refly_command(campaign_path: str, flight: int, port_base: int | None = None) -> str:
+    ports = "" if port_base is None else f"--port-base {port_base} "
     return (f"scripts/montecarlo.sh --campaign {shlex.quote(campaign_path)} --flights {flight} "
-            f"--out out/montecarlo/refly-{flight}")
+            f"{ports}--out out/montecarlo/refly-{flight}")
 
 
 def _fault_text(r: dict[str, Any]) -> str:
@@ -638,14 +748,14 @@ def _fault_text(r: dict[str, Any]) -> str:
     if not f:
         return "none"
     p = f["params"]
-    parts = [f"onset {p['onset_s']:.2f} s after HOVER"]
+    parts = [f"onset {_num(p['onset_s'])} s after HOVER"]
     if "offset_m" in p:
         off = p["offset_m"]
-        parts.append(f"offset {_vec(off) if isinstance(off, list) else f'{off:g}'} m")
+        parts.append(f"offset {_vec(off) if isinstance(off, list) else _num(off)} m")
     if "ramp_s" in p:
-        parts.append(f"ramp {p['ramp_s']:g} s")
+        parts.append(f"ramp {_num(p['ramp_s'])} s")
     if "duration_s" in p:
-        parts.append("permanent" if p["duration_s"] is None else f"for {p['duration_s']:g} s")
+        parts.append("permanent" if p["duration_s"] is None else f"for {_num(p['duration_s'])} s")
     return f"{f['kind']} ({', '.join(parts)})"
 
 
@@ -692,8 +802,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         + (f"; the one-sided {CONFIDENCE:.0%} Clopper-Pearson lower bound must be at least "
            f"{_pct(report['gate']['min_success_lower_bound'])}" if report["gate"]["min_success_lower_bound"] is not None
            else "")
-        + f"; at most {cfg['max_tool_failures']} tool failure(s).",
+        + f"; at most {cfg['max_tool_failures']} tool failure(s)"
+        + ("; no flight may change class against the baseline" if report["gate"].get("baseline") else "") + ".",
         "",
+        *[f"* {n}" for n in report["gate"].get("notes", [])],
+        *([""] if report["gate"].get("notes") else []),
         *([f"{report['retried']} flight(s) were flown again after a tool failure; the last attempt counts.", ""]
           if report.get("retried") else []),
         "## Outcomes",
@@ -703,19 +816,37 @@ def render_markdown(report: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|---:|---:|---|---:|---:|",
         _row("**all**", o, success),
         *[_row(k, s, success) for k, s in stats["per_kind"].items()],
+        *([_row("*not applied*", stats["not_applied"], success)] if stats.get("not_applied", {}).get("flights")
+          else []),
         "",
         *[f"* **{k}**: {v}" for k, v in OUTCOMES.items()],
         "",
-        "Success fractions and bounds exclude tool failures. Safe landing = on target or degraded.",
+        "Success fractions and bounds exclude tool failures. Safe landing = on target or degraded."
+        + (" The fault-kind rows count only the faults applied: those that touched a measurement before the "
+           "first touchdown. *Not applied* (an onset after touchdown, or no measurement touched) are in the "
+           "**all** row only." if stats.get("per_phase") is not None else ""),
         "",
     ]
+    if stats.get("per_phase"):
+        lines += [
+            "## By phase at onset",
+            "",
+            "fsw's flight mode when the applied fault began (its last MODE_CHANGE at or before the onset).",
+            "",
+            "| Phase | Flights | On target | Degraded | Crash | Timeout | Tool failure | Success | "
+            "Success, 95 % lower bound | Safe landing, 95 % lower bound |",
+            "|---|---:|---:|---:|---:|---:|---:|---|---:|---:|",
+            *[_row(p, s, success) for p, s in stats["per_phase"].items()],
+            "",
+        ]
     det_rows = [(k, s["detection"]) for k, s in stats["per_kind"].items() if "detection" in s]
     if det_rows:
         lines += [
             "## Fault detection",
             "",
             "Latency from the injected onset (the relay's fault start, MET) to fsw's first FAULT_RAISED "
-            "of a code that detects the kind; over the flights whose fault touched at least one measurement.",
+            "of a code that detects the kind; over the flights whose fault was applied (touched a measurement "
+            "before the first touchdown).",
             "",
             "| Fault kind | Detected by | Applied (not applied) | Detected | Latency min / median / p95 / max | "
             "Raised before onset |",
@@ -802,14 +933,55 @@ def _append(path: Path, record: dict[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+# Wall-clock artefacts of the host, not of the flight: a flight with overruns is bit-identical
+# to one without (docs/sil.md), so the stored records and reasons leave them out.
+_HOST_FAULTS = ("LOOP_OVERRUN",)
+
+
 def _metrics_subset(m: dict[str, Any]) -> dict[str, Any]:
     keys = ("landing_miss_m", "fsw_miss_m", "touchdown_vertical_mps", "touchdown_lateral_mps", "touchdown_tilt_deg",
-            "final_mode", "mode_sequence", "fsw_faults_raised", "propellant_used_kg", "overruns", "sim_time_s",
-            "end", "touchdown_position_m")
-    return {k: m.get(k) for k in keys if k in m}
+            "touchdown_count", "final_mode", "mode_sequence", "fsw_faults_raised", "propellant_used_kg",
+            "sim_time_s", "end", "touchdown_position_m")
+    out = {k: m.get(k) for k in keys if k in m}
+    if out.get("fsw_faults_raised"):
+        out["fsw_faults_raised"] = [f for f in out["fsw_faults_raised"] if f not in _HOST_FAULTS]
+    return out
 
 
-def make_record(plan: dict[str, Any], result: dict[str, Any], campaign_path: str, digest: str) -> dict[str, Any]:
+def _touchdown(td: dict[str, Any] | None) -> dict[str, Any] | None:
+    keys = ("met_s", "vertical_speed_mps", "lateral_speed_mps", "tilt_rad", "position_error_m")
+    return None if not td else {k: td.get(k) for k in keys if td.get(k) is not None}
+
+
+def touchdowns(summary: dict[str, Any] | None) -> dict[str, Any]:
+    """The first and the worst touchdown of summary.json, and the count. hs-sim reports
+    `first_touchdown` and `worst_touchdown` (the largest speeds and tilt over every contact);
+    an older summary has only the latest, which is both when there was one contact."""
+    if not summary:
+        return {"touchdown_count": None, "first_touchdown": None, "worst_touchdown": None}
+    count = summary.get("touchdown_count")
+    latest = summary.get("touchdown")
+    first = summary.get("first_touchdown") or (latest if count in (None, 1) else None)
+    worst = summary.get("worst_touchdown") or (latest if count in (None, 1) else None)
+    return {"touchdown_count": count, "first_touchdown": _touchdown(first), "worst_touchdown": _touchdown(worst)}
+
+
+def phase_at(events: Sequence[dict[str, Any]], met_s: float | None, touchdown_met_s: float | None) -> str | None:
+    """fsw's flight mode at `met_s` (its last MODE_CHANGE at or before), or LANDED from the
+    first touchdown on (the truth's, which fsw learns a few cycles later)."""
+    if met_s is None:
+        return None
+    if touchdown_met_s is not None and met_s >= touchdown_met_s:
+        return "LANDED"
+    mode = None
+    for e in events:
+        if e.get("kind") == "MODE_CHANGE" and float(e["met_s"]) <= met_s + 1e-9:
+            mode = e.get("mode_to")
+    return mode
+
+
+def make_record(plan: dict[str, Any], result: dict[str, Any], campaign_path: str, digest: str,
+                port_base: int | None = None) -> dict[str, Any]:
     run_dir = Path(result.get("dir") or "")
     summary = None
     summary_path = run_dir / "sim" / "summary.json"
@@ -826,30 +998,41 @@ def make_record(plan: dict[str, Any], result: dict[str, Any], campaign_path: str
         "sim_seed": plan["sim_seed"],
         "fault": plan["fault"],
         "outcome": outcome,
-        "reasons": reasons,
+        "reasons": [r for r in reasons if not any(h in r for h in _HOST_FAULTS)],
         "metrics": _metrics_subset(result.get("metrics") or {}),
-        "refly": refly_command(campaign_path, plan["flight"]),
+        "refly": refly_command(campaign_path, plan["flight"], port_base),
     }
+    rec.update(touchdowns(summary))
     if plan["fault"]:
         relay = result.get("relay") or {}
         inj = injection_of(plan)
         onset = relay.get("fault_start_met_s") if inj and inj.relay_args else (inj.onset_met_s if inj else None)
         touched = sum(int(relay.get(k) or 0) for k in ("fixes_modified", "fixes_dropped", "altimeter_modified"))
+        events = read_events(run_dir / hs_sil.EVENT_LOG) if result.get("dir") else []
+        td_met = (rec["first_touchdown"] or {}).get("met_s")
+        phase = phase_at(events, onset, td_met)
+        # Applied: the fault touched a measurement while the vehicle was still airborne. An onset
+        # at or after the first touchdown cannot change the flight; such flights stay out of the
+        # per-kind and per-phase statistics.
+        airborne = onset is not None and (td_met is None or onset < td_met)
         rec["injection"] = {
             "hover_entry_met_s": relay.get("hover_entry_met_s"),
             "onset_met_s": onset,
-            "applied": touched > 0 if inj and inj.relay_args else onset is not None,
+            "phase": phase,
+            "applied": airborne and (touched > 0 if inj and inj.relay_args else True),
             "measurements_touched": touched if inj and inj.relay_args else None,
         }
-        events = read_events(run_dir / hs_sil.EVENT_LOG) if result.get("dir") else []
         rec["detection"] = detection(events, FAULT_KINDS[plan["fault"]["kind"]].detects, onset)
     return rec
 
 
 def prune(run_dir: Path, keep_truth: bool) -> None:
-    """Delete the bulky outputs of a flight: the truth log unless kept."""
-    if not keep_truth:
-        (run_dir / "sim" / "truth.csv").unlink(missing_ok=True)
+    """Delete the bulky outputs of a flight: the truth log unless kept, and then gzipped."""
+    truth = run_dir / "sim" / "truth.csv"
+    if keep_truth and truth.is_file():
+        with truth.open("rb") as src, gzip.open(truth.with_name("truth.csv.gz"), "wb", compresslevel=6) as dst:
+            shutil.copyfileobj(src, dst)
+    truth.unlink(missing_ok=True)
 
 
 def build_specs(campaign: Campaign, plans: Sequence[dict[str, Any]], out: Path, relay: Path | None
@@ -874,13 +1057,18 @@ def build_specs(campaign: Campaign, plans: Sequence[dict[str, Any]], out: Path, 
 
 
 def build_report(campaign: Campaign, campaign_path: str, records: dict[int, dict[str, Any]], wanted: Sequence[int],
-                 min_lb: float | None, command: str, wall_s: float, jobs: int) -> dict[str, Any]:
+                 min_lb: float | None, command: str, wall_s: float, jobs: int,
+                 baseline: dict[int, str] | None = None) -> dict[str, Any]:
     flown = [records[k] for k in wanted if k in records]
     stats = campaign_stats(flown, campaign.success)
     missing = len(wanted) - len(flown)
-    failures = gate(campaign, stats, min_lb)
+    changes = [] if baseline is None else baseline_changes(baseline, records, wanted)
+    failures, notes = gate(campaign, stats, min_lb, changes)
     if missing:
         failures.append(f"{missing} flight(s) not flown")
+    if baseline is not None:
+        compared = sum(1 for k in wanted if k in baseline and k in records and records[k]["outcome"] != TOOL)
+        notes.append(f"baseline `{campaign.baseline}`: {compared} flight(s) compared, {len(changes)} changed class")
     return {
         "schema": SCHEMA,
         "config": {
@@ -904,7 +1092,9 @@ def build_report(campaign: Campaign, campaign_path: str, records: dict[int, dict
         "wall_time_s": wall_s,
         "missing": missing,
         "retried": sum(1 for r in flown if r.get("attempt", 1) > 1),
-        "gate": {"min_success_lower_bound": min_lb, "failures": failures},
+        "gate": {"min_success_lower_bound": min_lb, "failures": failures, "notes": notes,
+                 "baseline": None if campaign.baseline is None else str(campaign.baseline),
+                 "baseline_changes": changes},
         "stats": stats,
         "flights": flown,
     }
@@ -935,6 +1125,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="fly a flight that ends in a tool failure again, up to this many times (default: 3)")
     p.add_argument("--plan-only", action="store_true", help="print the flights' draws as JSON lines and exit")
     p.add_argument("--report-only", action="store_true", help="write the report from results.jsonl, fly nothing")
+    p.add_argument("--baseline", type=Path, default=None,
+                   help="compare every flight's class with this baseline (default: the campaign's [gate] baseline)")
+    p.add_argument("--no-baseline", action="store_true", help="do not compare with a baseline")
+    p.add_argument("--write-baseline", type=Path, default=None,
+                   help="write the flights' classes as a new baseline here (instead of comparing)")
     return p
 
 
@@ -949,6 +1144,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"montecarlo: {args.campaign}: {e}", file=sys.stderr)
         return hs_sil.EXIT_USAGE
     campaign_path = args.campaign.as_posix()
+    if args.baseline is not None:
+        campaign = dataclasses.replace(campaign, baseline=args.baseline)
+    if args.no_baseline or args.write_baseline is not None:
+        campaign = dataclasses.replace(campaign, baseline=None)
+    baseline = None
+    if campaign.baseline is not None:
+        try:
+            baseline = load_baseline(campaign.baseline)
+        except (OSError, ValueError, KeyError) as e:
+            print(f"montecarlo: baseline {campaign.baseline}: {e}", file=sys.stderr)
+            return hs_sil.EXIT_USAGE
     plans = {k: draw_flight(campaign, k) for k in wanted}
     if args.plan_only:
         for k in wanted:
@@ -1008,7 +1214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def on_result(result: dict[str, Any]) -> None:
             plan = by_label[result["name"]]
-            rec = make_record(plan, result, campaign_path, digest)
+            rec = make_record(plan, result, campaign_path, digest, args.port_base)
             rec["wall_time_s"] = (result.get("metrics") or {}).get("wall_time_s")
             rec["attempt"] = attempt[0]
             _append(log_path, rec)
@@ -1041,7 +1247,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"montecarlo: flying {len(batch)} tool failure(s) again", file=sys.stderr, flush=True)
             attempt[0] += 1
     report = build_report(campaign, campaign_path, records, wanted, min_lb, command,
-                          time.monotonic() - started, args.jobs)
+                          time.monotonic() - started, args.jobs, baseline)
+    if args.write_baseline is not None and not interrupted:
+        unusable = [k for k in wanted if k not in records or records[k]["outcome"] == TOOL]
+        if unusable:
+            print(f"montecarlo: no baseline written: flights {unusable[:10]} not flown or tool failures",
+                  file=sys.stderr)
+            return hs_sil.EXIT_FAILED
+        try:
+            doc = baseline_document(campaign, records, wanted)
+        except ValueError as e:
+            print(f"montecarlo: no baseline written: {e}", file=sys.stderr)
+            return hs_sil.EXIT_USAGE
+        args.write_baseline.parent.mkdir(parents=True, exist_ok=True)
+        args.write_baseline.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        print(f"montecarlo: wrote the baseline {args.write_baseline}", file=sys.stderr)
     (out / "results.json").write_text(json.dumps(report, indent=2, default=_json_default) + "\n", encoding="utf-8")
     md = render_markdown(report)
     (out / "results.md").write_text(md, encoding="utf-8")

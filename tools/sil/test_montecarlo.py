@@ -8,6 +8,8 @@ exercised by scripts/montecarlo.sh (the weekly montecarlo workflow).
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import math
 import sys
@@ -133,7 +135,15 @@ class SamplerTest(unittest.TestCase):
         plan = {"flight": 1, "sim_seed": 5, "fault": {"kind": "receiver_jump", "params": {
             "onset_s": 3.5, "magnitude_m": 5.0, "duration_s": None, "offset_m": [3.0, 0.0, -4.0]}}}
         self.assertEqual(mc.injection_of(plan).relay_args,
-                         ("--gnss-offset", "3,0,-4", "--duration-s", "inf", "--after-hover-s", "3.5"))
+                         ("--gnss-offset", "3.000000,0.000000,-4.000000", "--duration-s", "inf",
+                          "--after-hover-s", "3.500000"))
+        # Full precision: the values the relay gets are the drawn ones (rounded to 1e-6), not 6 digits.
+        plan["fault"]["params"].update(onset_s=17.479491, offset_m=[-3.16553, 9.097275, -11.851583])
+        args = mc.injection_of(plan).relay_args
+        self.assertEqual(args[1], "-3.165530,9.097275,-11.851583")
+        self.assertEqual(args[5], "17.479491")
+        for x in (17.479491, -11.851583, 0.000001, 123.456789):
+            self.assertEqual(float(mc._num(x)), x)
         specs = mc.build_specs(campaign(), [plan], Path("unused"), Path("/bin/relay"))
         self.assertEqual(specs[0].name, "flight-00001")
         self.assertEqual(specs[0].relay[0], str(Path("/bin/relay")))
@@ -148,6 +158,53 @@ GOLDEN_FLIGHT_1 = {
         "onset_s": 17.479491, "magnitude_m": 15.27223, "ramp_s": 39.257879,
         "offset_m": [-3.16553, 9.097275, -11.851583]}},
 }
+
+
+# One golden draw per fault kind of the repository's relay campaign (its first flight of each
+# kind), with the relay arguments it becomes, and a hash of `--plan-only --flights 1-1000` of
+# both campaigns: every draw the weekly workflow flies. A change here changes the flights.
+GOLDEN_PER_KIND = {
+    "gnss_outage": (
+        {"flight": 1, "sim_seed": 1673718726, "fault": {"kind": "gnss_outage", "params": {
+            "onset_s": 4.799186, "duration_s": 6.972246}}},
+        ("--gnss-outage", "--duration-s", "6.972246", "--after-hover-s", "4.799186")),
+    "receiver_jump": (
+        {"flight": 2, "sim_seed": 1525607448, "fault": {"kind": "receiver_jump", "params": {
+            "onset_s": 3.405797, "magnitude_m": 19.123482, "duration_s": 8.858896,
+            "offset_m": [16.439591, -1.489422, -9.655517]}}},
+        ("--gnss-offset", "16.439591,-1.489422,-9.655517", "--duration-s", "8.858896", "--after-hover-s", "3.405797")),
+    "altimeter_offset": (
+        {"flight": 4, "sim_seed": 767501947, "fault": {"kind": "altimeter_offset", "params": {
+            "onset_s": 13.922813, "magnitude_m": 6.017295, "duration_s": None, "offset_m": 6.017295}}},
+        ("--altimeter-offset", "6.017295", "--duration-s", "inf", "--after-hover-s", "13.922813")),
+    "receiver_ramp": (
+        {"flight": 7, "sim_seed": 974729008, "fault": {"kind": "receiver_ramp", "params": {
+            "onset_s": 8.218645, "magnitude_m": 7.345156, "ramp_s": 26.832138,
+            "offset_m": [1.687763, 6.027222, -3.843874]}}},
+        ("--gnss-offset", "1.687763,6.027222,-3.843874", "--ramp-s", "26.832138", "--duration-s", "inf",
+         "--after-hover-s", "8.218645")),
+}
+GOLDEN_PLAN_SHA256 = {
+    "precision_nominal": "0338bd853cc5d46507fa74d9fc729edc4641608d6d4a926763338a2e7d187765",
+    "precision_relay_faults": "28e63bc918d345908569bb3b4316eafa3aa0452ba637dfd75babdbb63df348b6",
+}
+
+
+class GoldenCampaignTest(unittest.TestCase):
+    def test_one_golden_draw_per_kind(self) -> None:
+        c = mc.load_campaign(REPO / "tools/sil/campaigns/precision_relay_faults.toml")
+        self.assertEqual(set(GOLDEN_PER_KIND), set(mc.FAULT_KINDS))
+        for kind, (plan, relay_args) in GOLDEN_PER_KIND.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(mc.draw_flight(c, plan["flight"]), plan)
+                self.assertEqual(mc.injection_of(plan).relay_args, relay_args)
+
+    def test_plan_of_the_weekly_campaigns(self) -> None:
+        for name, digest in GOLDEN_PLAN_SHA256.items():
+            c = mc.load_campaign(REPO / f"tools/sil/campaigns/{name}.toml")
+            # The bytes `montecarlo.py --plan-only --flights 1-1000` prints.
+            text = "".join(json.dumps(mc.draw_flight(c, k), sort_keys=True) + "\n" for k in range(1, 1001))
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), digest, name)
 
 
 class CampaignFileTest(unittest.TestCase):
@@ -278,6 +335,7 @@ class ClassifierTest(unittest.TestCase):
         # flight, and its LOCKSTEP_LOST event trips the fault gate. Still the host, not the vehicle.
         self.check(result("host stall: hs-fsw lost lockstep (exit 4)",
                           "fsw event: FAULT_RAISED LOCKSTEP_LOST at MET 39.20 s (value 2)"), sim_summary(), mc.TOOL)
+        self.check(result("hs-fsw still running after hs-sim ended"), sim_summary(), mc.TOOL)
         # hs-sim hit the wall-clock limit: the host was slow, the flight is bounded in sim time.
         reasons = self.check(result("hs-sim timed out", "no summary.json"), None, mc.TOOL)
         self.assertTrue(reasons[0].startswith("host stall"))
@@ -319,10 +377,109 @@ class DetectionAndStatsTest(unittest.TestCase):
         c = campaign()
         records = [{"outcome": mc.ON_TARGET, "fault": None}] * 99 + [{"outcome": mc.CRASH, "fault": None}]
         stats = mc.campaign_stats(records, (mc.ON_TARGET,))
-        self.assertEqual(mc.gate(c, stats, 0.95), [])
-        self.assertEqual(len(mc.gate(c, stats, 0.96)), 1)
+        self.assertEqual(mc.gate(c, stats, 0.95), ([], []))
+        self.assertEqual(len(mc.gate(c, stats, 0.96)[0]), 1)
         stats = mc.campaign_stats(records + [{"outcome": mc.TOOL, "fault": None}], (mc.ON_TARGET,))
-        self.assertIn("tool failure", mc.gate(c, stats, None)[0])
+        self.assertIn("tool failure", mc.gate(c, stats, None)[0][0])
+
+    def test_gate_on_a_subset(self) -> None:
+        # A 0.99 bound needs 299 flights even with no failure: fewer is a note, not a failure.
+        self.assertEqual(mc.flights_for_bound(0.99), 299)
+        self.assertEqual(mc.flights_for_bound(0.80), 14)
+        self.assertGreaterEqual(0.05 ** (1 / 299), 0.99)
+        self.assertLess(0.05 ** (1 / 298), 0.99)
+        c = campaign()
+        one = mc.campaign_stats([{"outcome": mc.ON_TARGET, "fault": None}], (mc.ON_TARGET,))
+        failures, notes = mc.gate(c, one, 0.99)
+        self.assertEqual(failures, [])
+        self.assertIn("299 needed", notes[0])
+        full = mc.campaign_stats([{"outcome": mc.ON_TARGET, "fault": None}] * 299, (mc.ON_TARGET,))
+        self.assertEqual(mc.gate(c, full, 0.99), ([], []))
+
+    def test_baseline(self) -> None:
+        c = campaign()
+        records = {k: {"flight": k, "outcome": mc.ON_TARGET} for k in range(1, 11)}
+        records[4]["outcome"] = mc.CRASH
+        records[7]["outcome"] = mc.DEGRADED
+        doc = mc.baseline_document(c, records, list(range(1, 11)))
+        self.assertEqual(doc["default"], mc.ON_TARGET)
+        self.assertEqual(doc["exceptions"], {mc.CRASH: [4], mc.DEGRADED: [7]})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "b.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            base = mc.load_baseline(path)
+        self.assertEqual(base, {k: r["outcome"] for k, r in records.items()})
+        self.assertEqual(mc.baseline_changes(base, records, range(1, 11)), [])
+        now = {k: dict(r) for k, r in records.items()}
+        now[2]["outcome"] = mc.DEGRADED  # a success lost (on-target campaign)
+        now[4]["outcome"] = mc.ON_TARGET  # better, but still a change of class
+        now[5]["outcome"] = mc.TOOL  # not compared: the tool-failure gate counts it
+        changes = mc.baseline_changes(base, now, range(1, 11))
+        self.assertEqual(changes, ["flight 2: on_target -> degraded", "flight 4: crash -> on_target"])
+        nominal = dataclasses.replace(c, success=(mc.ON_TARGET,))
+        stats = mc.campaign_stats(list(now.values()), (mc.ON_TARGET,))
+        failures, _ = mc.gate(nominal, stats, None, changes)
+        self.assertEqual(len(failures), 2)  # the tool failure, and the changes
+        self.assertIn("2 flight(s) changed class against the baseline, 1 of them a lost success", failures[1])
+        # Only the flights flown are compared: a dispatch of a subset.
+        self.assertEqual(mc.baseline_changes(base, now, [1, 3]), [])
+
+    def test_repository_baselines_match_their_campaigns(self) -> None:
+        for path in sorted((REPO / "tools/sil/campaigns").glob("*.toml")):
+            c = mc.load_campaign(path)
+            self.assertIsNotNone(c.baseline, path)
+            base = mc.load_baseline(REPO / c.baseline)
+            self.assertEqual(sorted(base), list(range(1, c.flights + 1)), path)
+
+    def test_onset_after_touchdown_is_not_applied(self) -> None:
+        events = [{"kind": "MODE_CHANGE", "mode_to": "HOVER", "met_s": 10.0},
+                  {"kind": "MODE_CHANGE", "mode_to": "DIVERT", "met_s": 20.0},
+                  {"kind": "MODE_CHANGE", "mode_to": "TERMINAL_DESCENT", "met_s": 30.0},
+                  {"kind": "MODE_CHANGE", "mode_to": "LANDED", "met_s": 40.1}]
+        self.assertEqual(mc.phase_at(events, 15.0, 40.0), "HOVER")
+        self.assertEqual(mc.phase_at(events, 20.0, 40.0), "DIVERT")
+        self.assertEqual(mc.phase_at(events, 39.99, 40.0), "TERMINAL_DESCENT")
+        self.assertEqual(mc.phase_at(events, 40.0, 40.0), "LANDED")  # the truth's touchdown, before fsw knows
+        self.assertEqual(mc.phase_at(events, 5.0, None), None)
+
+        def rec(kind: str, outcome: str, applied: bool, phase: str) -> dict:
+            return {"outcome": outcome, "fault": {"kind": kind, "params": {}},
+                    "injection": {"applied": applied, "phase": phase},
+                    "detection": {"detected": False, "latency_s": None, "before_onset": []}}
+
+        records = [rec("receiver_jump", mc.DEGRADED, True, "DIVERT"),
+                   rec("receiver_jump", mc.CRASH, True, "TERMINAL_DESCENT"),
+                   rec("receiver_jump", mc.ON_TARGET, False, "LANDED"),
+                   rec("gnss_outage", mc.ON_TARGET, True, "DIVERT"),
+                   rec("gnss_outage", mc.TOOL, False, None)]
+        stats = mc.campaign_stats(records, (mc.ON_TARGET, mc.DEGRADED))
+        self.assertEqual(stats["overall"]["flights"], 5)
+        jump = stats["per_kind"]["receiver_jump"]
+        self.assertEqual((jump["flights"], jump["successes"], jump["vehicle_flights"]), (2, 1, 2))
+        self.assertEqual((jump["detection"]["applied"], jump["detection"]["not_applied"]), (2, 1))
+        self.assertEqual(stats["per_kind"]["gnss_outage"]["counts"][mc.TOOL], 1)
+        self.assertEqual(list(stats["per_phase"]), ["DIVERT", "TERMINAL_DESCENT"])
+        self.assertEqual(stats["per_phase"]["DIVERT"]["successes"], 2)
+        self.assertEqual(stats["not_applied"]["flights"], 1)
+
+    def test_touchdowns(self) -> None:
+        first = {"met_s": 40.0, "vertical_speed_mps": 1.4, "lateral_speed_mps": 0.1, "tilt_rad": 0.01,
+                 "position_error_m": 0.2, "vertical_ok": True}
+        last = dict(first, met_s=41.0, vertical_speed_mps=0.3)
+        worst = {"vertical_speed_mps": 1.4, "lateral_speed_mps": 0.1, "tilt_rad": 0.01}
+        t = mc.touchdowns({"touchdown": last, "first_touchdown": first, "worst_touchdown": worst,
+                           "touchdown_count": 2})
+        self.assertEqual(t["touchdown_count"], 2)
+        self.assertEqual(t["first_touchdown"]["met_s"], 40.0)
+        self.assertNotIn("vertical_ok", t["first_touchdown"])
+        self.assertEqual(t["worst_touchdown"]["vertical_speed_mps"], 1.4)
+        # An older summary with only the latest: that is the first and the worst of a single contact...
+        t = mc.touchdowns({"touchdown": last, "touchdown_count": 1})
+        self.assertEqual((t["first_touchdown"]["met_s"], t["worst_touchdown"]["met_s"]), (41.0, 41.0))
+        # ...and unknown after a bounce.
+        t = mc.touchdowns({"touchdown": last, "touchdown_count": 2})
+        self.assertIsNone(t["first_touchdown"])
+        self.assertEqual(mc.touchdowns(None)["touchdown_count"], None)
 
 
 class ResumeLogTest(unittest.TestCase):
@@ -361,8 +518,14 @@ class ResumeLogTest(unittest.TestCase):
         md = mc.render_markdown(report)
         self.assertIn("--flights 2", md)
         self.assertIn("why \\| it failed", md)
-        self.assertIn("**Gate: FAIL**", md)
+        self.assertIn("**Gate: PASS**", md)
+        self.assertIn("lower-bound gate skipped: 3 flight(s) flown, 5 needed", md)
         self.assertEqual(len(mc.summary_table(report)), 3)
+        records[1]["outcome"] = mc.CRASH
+        report = mc.build_report(c, "c.toml", records, [1, 2, 3], 0.5, "cmd", 1.0, 1,
+                                 baseline={1: mc.ON_TARGET, 2: mc.CRASH, 3: mc.DEGRADED})
+        self.assertIn("**Gate: FAIL** (1 flight(s) changed class against the baseline, 1 of them a lost success: "
+                      "flight 1: on_target -> crash)", mc.render_markdown(report))
 
 
 if __name__ == "__main__":

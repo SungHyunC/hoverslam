@@ -235,7 +235,7 @@ format the replay tools write, are specified in nav.md section 10.
 | fsw: receives `SensorFrame(m)` with `m` < last tick | Drop and count as stale. |
 | fsw: receives `SensorFrame(m)` with `m` > last + 10 | Process it, and raise a lockstep-gap warning event (frames were skipped; should not happen on loopback). |
 | sim: receives `ActuatorCommand` whose tick is not the outstanding `n` | Drop and count. |
-| fsw: no packet from sim for 2 s after the handshake | Raise `LOCKSTEP_LOST`, command engine off in its last output, send a fault event, exit code 4. |
+| fsw: no packet from sim for 2 s after the handshake | Raise `LOCKSTEP_LOST`, command engine off in its last output, send a fault event, exit code 4. Unchanged in both pacings; in afap SIL only a stalled host silences the sim, so the SIL tools score this exit as a host stall (docs/sil.md, Monte Carlo). |
 | Real-time mode: `ActuatorCommand(n)` arrives after the 10 ms frame deadline | Still used (lockstep is never broken); the sim counts a deadline miss. fsw independently counts overruns against its 10 ms budget. |
 
 ### 6.4 Shutdown

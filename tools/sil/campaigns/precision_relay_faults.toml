@@ -65,3 +65,4 @@ success = ["on_target", "degraded"]
 [gate]
 min_success_lower_bound = 0.80      # first run: 869 of 1000 safe, bound 85.01 % (docs/sil.md, "Monte Carlo")
 max_tool_failures = 0
+baseline = "tools/sil/campaigns/baselines/precision_relay_faults.json"  # every flight's class; any change fails

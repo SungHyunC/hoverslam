@@ -30,3 +30,4 @@ success = ["on_target"]
 [gate]
 min_success_lower_bound = 0.99      # first run: 1000 of 1000 on target, bound 99.70 % (docs/sil.md, "Monte Carlo")
 max_tool_failures = 0
+baseline = "tools/sil/campaigns/baselines/precision_nominal.json"  # every flight's class; any change fails

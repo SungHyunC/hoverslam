@@ -400,7 +400,7 @@ scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml
 | `[faults]` | `model` | `"none"`, or `"one_per_flight"`: one fault per flight, its kind drawn from `[[faults.kinds]]` by `weight` |
 | `[[faults.kinds]]` | `kind`, `weight`, ranges | a registered fault kind (below) and its ranges, each `[lo, hi]` drawn uniformly; `onset_s` is counted from fsw's entry into HOVER |
 | `[outcome]` | `success` | the outcome classes that count as success (default `["on_target"]`) |
-| `[gate]` | `min_success_lower_bound`, `max_tool_failures` | the campaign fails when the success lower bound is below the first or the tool failures exceed the second (default 0) |
+| `[gate]` | `min_success_lower_bound`, `max_tool_failures`, `baseline` | the campaign fails when the success lower bound is below the first, the tool failures exceed the second (default 0), or a flight's class differs from the committed `baseline` (Gate, below) |
 
 Every draw of flight *k* comes from one generator seeded with (campaign seed, *k*):
 Python's `random.Random` seeded with a string, which hashes it with SHA-512, and only its
@@ -411,9 +411,12 @@ flights, the subset flown, the job count or the order: `--flights 1-500` flies t
 half of a 1000-flight campaign exactly, and `--flights k` re-flies flight *k* by itself
 (the reports print that command). With the flights' determinism (Determinism, above), a
 flight re-flown on another host or by CI gives the same bytes. `--plan-only` prints the
-draws without flying. `test_montecarlo.py` pins the first flight of a test campaign, so a
-change to the generator or the draw order shows up as a test failure, not as silently
-different flights.
+draws without flying. `test_montecarlo.py` pins the first flight of a test campaign, the
+first flight of each fault kind of `precision_relay_faults` with the relay arguments it
+becomes, and a SHA-256 of `--plan-only --flights 1-1000` of both campaigns, so a change to
+the generator, the draw order or the arguments shows up as a test failure, not as silently
+different flights. Drawn values reach the relay at their full precision (six decimals, as
+drawn), and the report prints them the same way.
 
 ### Running and resuming
 
@@ -427,8 +430,19 @@ port base 52000 lost 996 of 1000 flights to "address already in use", and one at
 lost 3 of 500 to the same.
 
 A flight that ends in a tool failure is flown again at once, up to `--tool-retries` times
-(default 1): the flight is deterministic, so the retry is the same flight, and the report
-says how many were retried. Only the last attempt counts.
+(default 3): the flight is deterministic, so the retry is the same flight, and the report
+says how many were retried. Only the last attempt counts, so a host stall (Host stalls,
+below) is a tool failure only when it persists.
+
+**Host stalls.** Campaigns fly in afap pacing, and lockstep has wall-clock timeouts: hs-sim
+retransmits an unanswered `SensorFrame` every 20 ms, 5 times, and fsw gives up after 2 s
+without a frame (`docs/icd.md` section 6.3). A late answer never changes the flight (fsw
+re-sends its cached command and never re-runs GNC, and its LOOP_OVERRUN warning drives no
+command), but giving up did: on a loaded host, flights ended as `fsw_timeout`, or fsw's
+LOCKSTEP_LOST exit failed a finished flight. In afap pacing hs-sim now ends such a run as
+`host_stall` (exit 1, `SimShutdown(SIM_ERROR)`; real-time pacing keeps `FSW_TIMEOUT` and
+exit 4), and `hs_sil` names it, and an fsw exit 4, "host stall", a tool failure. So a stall
+can only cost a retry, never change a flight's class.
 
 Each finished flight is appended to `<out>/results.jsonl` at once (and synced). Ctrl-C stops
 the campaign cleanly (exit 130) and the rerun of the same command flies only the flights
@@ -440,10 +454,12 @@ but never mixed with flights of other code. `--retry-tool-failures` flies tool f
 again; `--report-only` rewrites the report from the file.
 
 Per flight it keeps `flights/flight-NNNNN/` (commands, logs, `events.csv`, `relay.json`,
-`sim/summary.json`), and `sim/truth.csv` only for flights that did not succeed
+`sim/summary.json`), and `sim/truth.csv.gz` only for flights that did not succeed
 (`--keep-truth failed|all|none`). The report is `results.md`, `results.json` (every
-flight's draws, outcome, reasons, metrics, injection and detection) and `summary.md`, the
-one-row table for the README.
+flight's draws, outcome, reasons, metrics, the touchdown count with the first and the worst
+touchdown, injection and detection) and `summary.md`, the one-row table for the README.
+LOOP_OVERRUN and fsw's overrun count are left out of the records: they measure the host,
+and a flight with overruns is bit-identical to one without.
 
 ### Outcomes
 
@@ -454,8 +470,8 @@ Each flight gets one class, from hs-sim's `summary.json` (the truth) and fsw's e
 | `on_target` | touched down inside the vehicle limits and passed every check: the simulator's verdict (TP-1's landing zone and the 1.0 m precision score) and, with `bounds`, the per-run bounds, no ABORT, the mode sequence from LAND_AT and no fault raised but LOOP_OVERRUN (Precision-landing bounds, above) |
 | `degraded` | touched down intact inside the vehicle limits but not on target: an abort into the fallback descent, a landing off the pad, a bound missed, a fault raised, or fsw's own HARD_IMPACT on a touchdown the truth calls in limits |
 | `crash` | the vehicle was lost (hard touchdown, tip-over, gear failure, body strike, out of bounds), or touched down outside the vehicle limits |
-| `timeout` | no touchdown: the scenario's duration ran out, fsw stopped answering, or hs-sim hit the wall-clock limit |
-| `tool_failure` | the tools, not the vehicle: no `summary.json`, a runner error, the relay failed, or fsw's event stream arrived incomplete on a flight that landed intact (the gate cannot be judged). Kept out of the statistics |
+| `timeout` | no touchdown: the scenario's duration ran out |
+| `tool_failure` | the tools or the host, not the vehicle: no `summary.json`, a runner error, the relay failed, a host stall (`host_stall`, fsw's LOCKSTEP_LOST, or hs-sim hitting the wall-clock limit), or fsw's event stream arrived incomplete on a flight that landed intact (the gate cannot be judged). Flown again; kept out of the statistics |
 
 A crash or a timeout stays one even when the telemetry was incomplete. The median bounds of
 `precision_bounds.toml` are campaign-level regression bounds for CI's fixed seeds and are
@@ -463,21 +479,27 @@ not applied.
 
 ### Statistics
 
-Overall and per fault kind: the counts per class, the success fraction *k*/*n* over the
-vehicle outcomes (tool failures excluded), and its one-sided 95 % Clopper-Pearson lower
+Overall, per fault kind and per phase at onset: the counts per class, the success fraction
+*k*/*n* over the vehicle outcomes (tool failures excluded), and its one-sided 95 % Clopper-Pearson lower
 bound: the *p* with P(X ≥ *k* | *n*, *p*) = 0.05 for X ~ Binomial(*n*, *p*), that is
 I_p(*k*, *n* − *k* + 1) = 0.05 with the regularized incomplete beta function (0 for *k* =
 0, 0.05^(1/*n*) for *k* = *n*). The same bound is given for safe landings (on target or
 degraded). With *n* = 1000 and no failure the bound is 99.70 %; each failure lowers it by
 about 0.15 points (999: 99.53 %, 995: 98.95 %).
 
+A fault is *applied* when it touched at least one measurement before the first touchdown
+(the truth's, `first_touchdown` of `summary.json`). The per-kind and per-phase rows count
+only applied faults; a flight whose onset came at or after touchdown is still a flight of
+the campaign and stays in the overall row, and the report lists those flights as *not
+applied*. The phase is fsw's flight mode at the onset, its last MODE_CHANGE event at or
+before it: HOVER, DIVERT or TERMINAL_DESCENT on the precision landing.
+
 Detection latency, for kinds that name the fsw faults that detect them: from the injected
 onset (the relay's `fault_start_met_s`, the MET of fsw's HOVER entry plus the drawn onset)
 to fsw's first FAULT_RAISED of one of those faults at or after it. A GNSS fix reaches fsw
 the receiver latency (0.05 s) after it is measured, so a GNSS fault cannot be detected in
-less. Flights whose fault touched no measurement (an onset after touchdown) are counted as
-not applied and left out; a detecting fault raised before the onset is counted as a false
-alarm.
+less. Flights whose fault was not applied are left out; a detecting fault raised before the
+onset is counted as a false alarm.
 
 ### Fault kinds
 
@@ -526,6 +548,22 @@ jobs, one per campaign of [`tools/sil/campaigns/`](../tools/sil/campaigns), 1000
 each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
 `results.md` into the job summary, uploads the campaign directory as
 `montecarlo-<campaign>` and fails on its gate.
+
+**The gate.** The headline is the success lower bound against the campaign's threshold. A
+bound of *b* needs at least ln 0.05 / ln *b* flights even when every one succeeds (299 for
+0.99, 14 for 0.80); a run of fewer, such as a dispatch of a subset or `--flights 1`, skips
+the bound with a note in the report instead of failing. Next to it, every flight is compared
+with the campaign's committed baseline ([`tools/sil/campaigns/baselines/`](../tools/sil/campaigns/baselines)):
+the outcome class of flights 1-1000 as the last full local run gave them. Any flight flown
+whose class differs fails the job, a success lost as much as a crash that became a degraded
+landing, so a change cannot trade one flight for another under an unchanged bound. Tool
+failures are not compared (`max_tool_failures` counts them). After a change that moves
+flights on purpose, fly the full campaign and rewrite the baseline in the same PR:
+
+```sh
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --jobs 4 \
+  --write-baseline tools/sil/campaigns/baselines/precision_relay_faults.json
+```
 
 **The gate thresholds, from the first run** (below; the flights CI flies are the same
 flights, bit-identical): `precision_nominal` 0.99, so the job fails from the fifth flight

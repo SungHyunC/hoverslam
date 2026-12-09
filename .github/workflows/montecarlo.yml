@@ -3,10 +3,13 @@ name: Monte Carlo SIL
 # Weekly Monte Carlo campaigns (tools/sil/montecarlo.py, docs/sil.md "Monte Carlo"), not per
 # push: each campaign flies 1000 SIL flights. Each campaign is its own job on a 4-core runner
 # with 4 flights in parallel; the gate fails the job when the one-sided 95 % Clopper-Pearson
-# lower bound of the success fraction drops below the campaign's [gate] threshold, or on any
-# tool failure. Every flight is bit-identical to the same flight on the development host
-# (docs/sil.md, "Determinism"), so a failed flight re-flies locally with the command the
-# report gives.
+# lower bound of the success fraction drops below the campaign's [gate] threshold, when any
+# flight changes outcome class against the campaign's committed baseline, or on any tool
+# failure that persists after the retries (a host stall is one). Every flight is bit-identical
+# to the same flight on the development host (docs/sil.md, "Determinism"), so a failed flight
+# re-flies locally with the command the report gives. A dispatch of a subset compares the
+# flights flown with the baseline and skips the lower bound when too few flights could reach it
+# (299 for a 0.99 bound); the report says so.
 
 on:
   schedule:
@@ -66,7 +69,7 @@ jobs:
         with:
           name: montecarlo-${{ matrix.campaign }}
           # results.*, summary.md and, per flight, the summary, events, logs and commands; the
-          # truth logs only of the flights that did not succeed (montecarlo.py --keep-truth).
+          # truth logs, gzipped, only of the flights that did not succeed (montecarlo.py --keep-truth).
           path: out/montecarlo/${{ matrix.campaign }}
           if-no-files-found: error
           retention-days: 90

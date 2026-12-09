@@ -22,6 +22,7 @@ add_executable(hs_fsw_tests
   test_msgs_golden.cpp
   test_msgs_wire.cpp
   test_nav_filter.cpp
+  test_nav_management.cpp
   test_udp_transport.cpp)
 target_include_directories(hs_fsw_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(hs_fsw_tests PRIVATE hs_fsw_core hs_msgs GTest::gtest_main

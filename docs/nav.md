@@ -1540,9 +1540,13 @@ and `b_h` are the biases of the fused measurement.
   section (fdir.md section 9) run the management-off vector too.
 * **true**: everything below. The Python reference
   ([`tools/nav/mm_ref.py`](../tools/nav/mm_ref.py), normative where this text
-  is ambiguous) and hs-nav ([`crates/hs-nav/src/management.rs`](../crates/hs-nav/src/management.rs),
-  `ManagedNavFilter`, run by hs-nav-replay) implement it; fsw refuses such a
-  file (exit code 2) until its port lands (fdir.md section 9), so that no
+  is ambiguous), hs-nav ([`crates/hs-nav/src/management.rs`](../crates/hs-nav/src/management.rs),
+  `ManagedNavFilter`, run by hs-nav-replay) and fsw
+  ([`fsw/src/nav/management.cpp`](../fsw/src/nav/management.cpp),
+  `ManagedFilter`, run by hs-fsw-nav-replay) implement it. Each replays every
+  case of `reference_vector_mm.json` with every management record identical
+  and bit-identical filter records (FDIR-2), and the cross-check of section
+  10.3 requires the three to write the same management records.
   tool flies the stage-2 path on a file that asks for management.
 
 Vectors in the frame are unit-major: unit `u` (A = 0), axis `i` at index

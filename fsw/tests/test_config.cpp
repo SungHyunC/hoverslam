@@ -238,6 +238,21 @@ TEST(NavConfig, LoadsSharedFileAndMatchesDefaults) {
                    defaults.process.altimeter_bias_random_walk_m_rts);
 }
 
+// fsw implements measurement management (docs/nav.md section 12): it loads
+// management.enabled = true. The shipped nav.toml keeps it off.
+TEST(NavConfig, AcceptsManagementEnabled) {
+  const std::string base = read_file(testing::repo_path("config/nav.toml"));
+  NavConfig shipped;
+  ASSERT_FALSE(load_nav_config(testing::repo_path("config/nav.toml"), shipped).has_value());
+  EXPECT_FALSE(shipped.management.enabled);
+  const std::string text = std::regex_replace(base, std::regex("enabled = false"), "enabled = true");
+  ASSERT_NE(text, base);
+  NavConfig n;
+  const auto error = load_nav_config(write_temp("nav.toml", text), n);
+  ASSERT_FALSE(error.has_value()) << *error;
+  EXPECT_TRUE(n.management.enabled);
+}
+
 TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
   const std::string base = read_file(testing::repo_path("config/nav.toml"));
   const auto rejects = [&](const std::string& from, const std::string& to,
@@ -262,7 +277,6 @@ TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
   rejects("initial_yaw_rad = 0.0 ", "initial_yaw_rad = 4.0 ", "out of range");
   rejects("schema_version = 3 ", "schema_version = 2 ", "out of range");
   rejects("schema_version = 3 ", "schema_version = 4 ", "out of range");
-  rejects("enabled = false", "enabled = true", "not implemented in this build");
   rejects("enabled = false", "enabled = 1", "must be a boolean");
   rejects("threshold_m = 0.25 ", "threshold_m = 0.0 ", "out of range");
   rejects("isolate_fixes = 3 ", "isolate_fixes = 1001 ", "out of range");

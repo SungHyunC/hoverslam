@@ -378,6 +378,7 @@ repository's `.clang-tidy`.
 | Modes | `flight_mode_machine.hpp` | State machine below. It is pure logic and emits one MODE_CHANGE per transition. |
 | Flight estimator | `nav_estimator.hpp` | `NavEstimator`: the navigation filter and the backup on every frame, the source selection, the filter's step timing. |
 | Navigation filter | `nav/nav_filter.hpp`, `nav/matrix.hpp` | The 19-state error-state EKF of docs/nav.md (`nav::NavFilter`) and the fixed-size matrix code it is written in. |
+| Measurement management | `nav/management.hpp` | `nav::ManagedFilter`: the filter behind the measurement management of the three units of each sensor (docs/nav.md section 12), the port of `tools/nav/mm_ref.py`; with `management.enabled = false`, the filter on unit A. |
 | Backup estimator | `estimator.hpp` | `StateEstimator` interface plus the stage-1 `CascadedEstimator`, with innovation gates. |
 | Replay | `nav/replay_files.hpp`, `nav/replay_tool.hpp` | Sensor replay log and nav output file formats (docs/nav.md §10) and `hs-fsw-nav-replay`. Not used in flight. |
 | Guidance | `guidance.hpp` | Reference height, vertical speed and acceleration per mode, the hold point, and touchdown detection. |
@@ -728,6 +729,14 @@ steps two estimators on every SensorFrame and gives the cycle one of them as its
   [docs/nav.md](../nav.md): the primary;
 * the **backup**, the stage-1 `CascadedEstimator`, independent of the filter and taking
   nothing from it.
+
+Both read one sample of each sensor kind. With `nav.toml` `management.enabled = false` (the
+shipped setting) that is unit A of the SensorFrame, as in stage 2. With `true`, the
+measurement management of docs/nav.md section 12 (`nav::ManagedFilter`) checks the three
+units of each kind, isolates a failed one and fuses the rest into one frame, which the
+filter and the backup both read (docs/fdir.md FDIR-3): an implausible or isolated unit's
+sample reaches neither. The backup takes the fused altimeter sample only on the frame that
+fused it, and the legs, chamber pressure and gimbal from the packet.
 
 ### Navigation filter
 
@@ -1181,6 +1190,7 @@ telemetry it saw as JSON (`--out`) and can record the frames fsw received (`--re
 | Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` (including `wait_nav_nominal`) |
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
 | Navigation filter | `NavReference.*` (every frame of the reference vector per nav.md §8.3; two runs bit-identical), `NavAgreement.*` (the §8.3 rules), `NavFilter.*` (configuration, alignment and status, frames that are not newer, IMU hold, late and replaced measurements), `ReplayFiles.*`, `ReplayTool.*`, `hs_fsw_nav_replay.help` |
+| Measurement management | `ManagementReference.*` (every case of `reference_vector_mm.json`: every management record identical, the filter's records per nav.md §8.3, FDIR-2), `ManagementOff.*` (management off is the stage-2 filter bit for bit, FDIR-1), `ClosedLoop.ManagementExcludesTheAbsurdGyroSample`, `ClosedLoop.TheBackupReadsTheFusedFrame` (FDIR-3), `NavConfig.AcceptsManagementEnabled` |
 | Backup estimator | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating, innovation gates with and without the IMU |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*` (with `Guidance.ArrestHoldsTheVehicleAndSlowsTheDescent`), `AbortArrest.*`, `Touchdown.*`, `GroundStallDetector.*` against small plant models |
 | FDIR | `FaultMonitorTest.*` (including NAV_INVALID), `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
@@ -1197,6 +1207,9 @@ The `ClosedLoop.*` flights cover:
 - short IMU dropouts
 - sensor faults in hover: a receiver jump for 3 s and for good, an altimeter offset
   (NAV_INVALID, the fallback descent, the NAV_RESET rate limit)
+- with measurement management on: a 1e300 rad/s gyro sample in one unit and in all three
+  (excluded: no NAV_INVALID, a landing), and a biased gyro unit isolated while another
+  unit's samples are NaN (the backup reads only the fused frame)
 - an engine failure that must not be reported LANDED
 - the arrest from the largest divert speed, 7.6 m/s (tilt, propellant, touchdown), from a
   hover and while sinking; limited to the hover limits after ENGINE_PRESSURE (the pressure

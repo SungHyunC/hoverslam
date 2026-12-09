@@ -25,7 +25,9 @@
 #include "hoverslam/flight_computer.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/sensor_units.hpp"
 #include "support/plant.hpp"
 #include "support/repo_config.hpp"
 
@@ -975,6 +977,176 @@ TEST_F(ClosedLoop, ANonFiniteFilterEstimateIsFlownAsNavInvalid) {
       EXPECT_LT(r.touchdown_lateral_mps, vehicle.max_touchdown_lateral_mps);
     }
   }
+}
+
+/// The repository's navigation parameters with measurement management on (docs/nav.md
+/// section 12). The plant's units B and C carry unit A's sample: management refers them to
+/// unit A's mounts, and the GNSS calibration on the pad takes out the antennas' offsets.
+nav::Params managed_nav_params(const VehicleConfig& vehicle) {
+  nav::Params p = testing::repo_nav_params(vehicle);
+  p.management.enabled = true;
+  return p;
+}
+
+bool finite3(const std::array<double, 3>& v) {
+  return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+// docs/fdir.md 9.2 (fsw nav), the stage-2 case of ANonFiniteFilterEstimateIsFlownAsNavInvalid
+// with management on: the 1e300 rad/s gyro sample is beyond the gyro's range (section 12.2),
+// so management excludes it, in one unit or in all three, and neither the filter nor the
+// backup ever reads it. The flight goes on as if nothing had happened: no NAV_INVALID, no
+// abort, a landing.
+TEST_F(ClosedLoop, ManagementExcludesTheAbsurdGyroSample) {
+  for (const bool every_unit : {false, true}) {
+    const char* const name = every_unit ? "gyro 1e300 rad/s in A, B and C, management on"
+                                        : "gyro 1e300 rad/s in unit C, management on";
+    SCOPED_TRACE(name);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 42;
+    Plant plant(vehicle, options);
+    FlightComputer fc(vehicle, config, managed_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    bool inject = false;     // the next frame carries the sample
+    bool injected = false;   // the frame fsw just stepped on carried it
+    bool checked = false;
+    bool always_finite = true;
+    bool backup_finite = true;
+    std::array<msgs::UnitHealth, 3> health{};
+    bool fused_imu = true;
+    const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+      always_finite = always_finite && f.estimator().estimate_finite();
+      backup_finite = backup_finite && finite3(f.estimator().backup_input().imu_angular_rate_radps);
+      if (injected) {
+        injected = false;
+        checked = true;
+        health = f.estimator().management().health.at(0);
+        fused_imu = f.estimator().management().fused.imu_valid;
+      }
+      if (!checked && !inject && f.mode() == FlightMode::kHover &&
+          p.time_s() - f.modes().mode_entry_met_s() >= 2.0) {
+        inject = true;
+      }
+    };
+    const FrameHook frame_hook = [&](msgs::SensorFrame& frame, const Plant&,
+                                     const FlightComputer&) {
+      if (!inject) {
+        return;
+      }
+      inject = false;
+      injected = true;
+      for (std::size_t u = every_unit ? 0 : 2; u < 3; ++u) {
+        frame.imu_angular_rate_radps.at(3 * u) = 1e300;
+      }
+    };
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook, frame_hook);
+    print(name, r);
+    ASSERT_TRUE(checked);
+    // The sample is implausible: its unit (or every unit) IMPLAUSIBLE, not isolated (one
+    // sample of implausible_isolate_frames).
+    for (std::size_t u = 0; u < 3; ++u) {
+      const bool spiked = every_unit || u == 2;
+      EXPECT_EQ(health.at(u), spiked ? msgs::UnitHealth::kImplausible : msgs::UnitHealth::kOk)
+          << "unit " << u;
+    }
+    // One unit: the median of the other two is the fused sample. All three: no IMU sample in
+    // that frame, which the filter holds over (docs/nav.md section 3.1).
+    EXPECT_EQ(fused_imu, !every_unit);
+    EXPECT_TRUE(always_finite);
+    EXPECT_TRUE(backup_finite);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kNavInvalid), 0);
+    for (const auto& kind : fc.estimator().management().health) {
+      for (const msgs::UnitHealth h : kind) {
+        EXPECT_NE(h, msgs::UnitHealth::kIsolated);
+      }
+    }
+    EXPECT_FALSE(r.aborted);
+    EXPECT_TRUE(r.landed);
+    expect_soft_touchdown(r);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+  }
+}
+
+// FDIR-3 (docs/fdir.md): with management on, the backup's input is the fused frame, so it
+// never sees an invalid or an isolated unit's sample. In hover unit B's gyro takes a 0.05 rad/s
+// bias (management isolates it by cross-comparison, section 12.4), and every 50th frame unit
+// C's specific force is NaN (implausible, excluded, never isolated). Every frame the backup's
+// IMU sample is the fused one, and its rate is unit A's: the median of A, B and C (A and C carry
+// the same sample), then the mean of A and C or A alone, never B's.
+TEST_F(ClosedLoop, TheBackupReadsTheFusedFrame) {
+  PlantOptions options;
+  options.noise = true;
+  options.seed = 42;
+  Plant plant(vehicle, options);
+  FlightComputer fc(vehicle, config, managed_nav_params(vehicle), sequence, testing::repo_site());
+  msgs::SensorFrame seen;  // the frame fsw stepped on last
+  bool faulty = false;
+  int frames = 0;
+  int nan_frames = 0;
+  int checked = 0;
+  int mismatches = 0;
+  int imu_frames = 0;
+  const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+    if (frames == 0) {
+      return;  // the first frame is the plant's own, before frame_hook
+    }
+    const SensorSample& in = f.estimator().backup_input();
+    const nav::ManagementRecord& m = f.estimator().management();
+    ++checked;
+    const bool same_imu = in.imu_valid == m.fused.imu_valid &&
+                          (!in.imu_valid || (in.imu_angular_rate_radps ==
+                                                 m.fused.imu_angular_rate_radps &&
+                                             in.imu_specific_force_mps2 ==
+                                                 m.fused.imu_specific_force_mps2));
+    const bool same_gnss = in.gnss_valid == m.fused.gnss_valid &&
+                           in.gnss_fix_count == m.fused.gnss_fix_count &&
+                           in.gnss_position_m == m.fused.gnss_position_m;
+    // The rate is unit A's, never unit B's biased one.
+    const bool unit_a_rate =
+        !in.imu_valid ||
+        in.imu_angular_rate_radps == unit_vector(seen.imu_angular_rate_radps, 0);
+    const bool finite = !in.imu_valid || (finite3(in.imu_angular_rate_radps) &&
+                                          finite3(in.imu_specific_force_mps2));
+    if (!(same_imu && same_gnss && unit_a_rate && finite)) {
+      ++mismatches;
+    }
+    imu_frames += in.imu_valid ? 1 : 0;
+    if (!faulty && f.mode() == FlightMode::kHover &&
+        p.time_s() - f.modes().mode_entry_met_s() >= 1.0) {
+      faulty = true;
+    }
+  };
+  const FrameHook frame_hook = [&](msgs::SensorFrame& frame, const Plant&,
+                                   const FlightComputer& f) {
+    ++frames;
+    if (faulty) {
+      frame.imu_angular_rate_radps.at(3) += 0.05;
+      // C's NaN samples once B is out: with B live, A and B alone would fuse to their mean.
+      if (frames % 50 == 0 &&
+          f.estimator().management().health.at(0).at(1) == msgs::UnitHealth::kIsolated) {
+        frame.imu_specific_force_mps2.at(6) = std::numeric_limits<double>::quiet_NaN();
+        ++nan_frames;
+      }
+    }
+    seen = frame;
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook, frame_hook);
+  print("unit B gyro bias, unit C NaN samples, management on", r);
+  const nav::ManagementRecord& m = fc.estimator().management();
+  EXPECT_GT(nan_frames, 10);
+  EXPECT_GT(checked, 1000);
+  EXPECT_EQ(imu_frames, checked);  // never two NaN frames in a row: A and C always fuse
+  EXPECT_EQ(mismatches, 0);
+  // Unit B isolated by cross-comparison, C never (the SENSOR_ISOLATED event reaches telemetry
+  // with the fault work of docs/fdir.md 9.2, fsw FDIR).
+  EXPECT_EQ(m.health.at(0).at(1), msgs::UnitHealth::kIsolated);
+  EXPECT_EQ(m.isolation.at(0).at(1), msgs::IsolationReason::kCrossCompare);
+  EXPECT_NE(m.health.at(0).at(2), msgs::UnitHealth::kIsolated);
+  EXPECT_EQ(m.set_status.at(0), msgs::SensorSetStatus::kDuplex);
+  EXPECT_FALSE(r.aborted);
+  EXPECT_TRUE(r.landed);
+  expect_soft_touchdown(r);
 }
 
 TEST_F(ClosedLoop, OutOfLimitsImpactIsNotReportedLanded) {

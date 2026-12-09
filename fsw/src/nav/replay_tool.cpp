@@ -23,6 +23,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/exit_code.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav/replay_files.hpp"
 
@@ -279,21 +280,31 @@ ExitCode run_replay(std::span<const std::string_view> args, std::ostream& out,
   std::vector<std::uint8_t> output(encoded_header.begin(), encoded_header.end());
   output.reserve(kReplayHeaderSize + (log.frames.size() * kNavRecordSize));
   stats.step_us.reserve(log.frames.size());
-  // The filter keeps 15 kB of fixed-size state; keep it off the stack.
-  const auto filter = std::make_unique<NavFilter>(params);
+  // The filter behind measurement management (docs/nav.md section 12; with management off,
+  // NavFilter on unit A, bit for bit) keeps fixed-size state of some 0.5 MB: off the stack.
+  const auto filter = std::make_unique<ManagedFilter>(params);
   std::optional<std::uint64_t> last_met;
   std::optional<std::uint64_t> first_nominal_us;
-  for (const Frame& frame : log.frames) {
-    if (last_met.has_value() && frame.met_us <= *last_met) {
+  for (std::size_t k = 0; k < log.packets.size(); ++k) {
+    const msgs::PacketMeta& meta = log.metas[k];
+    if (last_met.has_value() && meta.met_us <= *last_met) {
       ++stats.ignored;
     } else {
-      last_met = frame.met_us;
+      last_met = meta.met_us;
     }
     const Clock::time_point t0 = Clock::now();
-    const Record& record = filter->step(frame);
+    const Record& record = filter->step(log.packets[k], meta);
     stats.step_us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
     if (!first_nominal_us.has_value() && record.status == msgs::NavStatus::kNominal) {
       first_nominal_us = record.met_us;
+    }
+    // Management's events, as tools/nav/replay_ref.py words them.
+    for (const ManagementEvent& e : filter->management().frame_events()) {
+      std::ostringstream line;  // the default float format: printf's %g, Python's :g
+      line << "management at met " << meta.met_us << " us: " << msgs::to_string(e.code) << ' '
+           << e.value;
+      stats.warnings.push_back(line.str());
+      err << "hs-fsw-nav-replay: warning: " << stats.warnings.back() << '\n';
     }
     const auto bytes = encode_record(record);
     output.insert(output.end(), bytes.begin(), bytes.end());

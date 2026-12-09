@@ -51,9 +51,13 @@ struct SensorLogHeader {
   std::uint64_t scenario_hash = 0;
 };
 
-/// A decoded sensor replay log: the header and one Frame per record, in file order.
+/// A decoded sensor replay log: the header and, per record in file order, the decoded
+/// SensorFrame packet and its header (every unit, for measurement management) and unit A's
+/// single-unit Frame (make_frame).
 struct SensorLog {
   SensorLogHeader header;
+  std::vector<msgs::SensorFrame> packets;
+  std::vector<msgs::PacketMeta> metas;
   std::vector<Frame> frames;
   bool truncated = false;  ///< The last record was cut off (the recorder was stopped).
 };

@@ -12,8 +12,9 @@ the unchanged filter. When the set of units of a kind changes it widens the filt
 With nav.toml management.enabled = false the filter reads unit A only and the result is the
 stage-2 filter's, bit for bit: ManagedNavFilter then just passes navfiles.unit_view(frame).
 
-Only this Python reference implements management so far; crates/hs-nav and fsw refuse
-management.enabled = true until their ports land (docs/fdir.md section 9). Every operation
+This Python reference and fsw (fsw/src/nav/management.cpp) implement management;
+crates/hs-nav refuses management.enabled = true until its port lands (docs/fdir.md section
+9). Every operation
 is spelled out in docs/nav.md section 12, and section 12.12 lists every carried state with its
 initial value, so that the ports can be bit-identical.
 """

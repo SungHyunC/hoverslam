@@ -454,12 +454,14 @@ jobs:
             config: ""
           - pass: variant
             config: --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml
+          # The management vector's cases (docs/nav.md section 12.9) with management on:
+          # Python and fsw's C++; Rust refuses management.enabled = true until its port.
           - pass: default
             logs: hover
-            checks: --vector --conformance
+            checks: --vector --vector-mm --management-pending rust --conformance
           - pass: variant
             logs: hover
-            checks: --vector
+            checks: --vector --vector-mm --management-pending rust
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

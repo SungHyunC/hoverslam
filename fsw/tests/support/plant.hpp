@@ -93,6 +93,9 @@ class Plant {
     f.imu_specific_force_mps2 = force.to_array();
     f.imu_angular_rate_radps = rate.to_array();
     f.imu_valid = imu_valid_;
+    // A new IMU sample in every frame, as the simulator counts them (measurement management
+    // takes a sample whose count has not moved for a repeat, docs/nav.md section 12.2).
+    f.imu_count = static_cast<std::uint32_t>(tick_ / kDivider) + 1U;
 
     // GNSS at its own rate: a fix measured every 1/rate_hz, at multiples of the period, that
     // first appears gnss_latency_ticks later with its measurement time (ICD 6.2).

@@ -333,12 +333,14 @@ struct StateAccess {
     fields(v, fc.vertical_.integral_, a.previous_, a.trim_, a.bias_est_rad_, a.torque_est_nm_,
            a.rate_est_radps_, a.observing_, a.integrate_trim_, fc.land_at_.tracker_.integral_);
   }
-  /// 11. Guidance: references, LAND_AT and the divert (state, active plan, the plan taken,
+  /// 11. Guidance: references, the abort arrest, LAND_AT and the divert (state, active plan, the plan taken,
   /// the pending request and its handoff cycle).
   template <typename V, typename F>
   static void guidance_state(V& v, F& fc) noexcept {
     auto& g = fc.guidance_;
-    fields(v, g.height_ref_, g.vz_ref_, g.az_ref_, g.hold_, fc.guidance_out_, fc.land_cmd_);
+    fields(v, g.height_ref_, g.vz_ref_, g.az_ref_, g.hold_, g.arresting_, g.arrest_limited_,
+           fc.guidance_out_, fc.land_cmd_);
+    fields(v, fc.arrest_.active_, fc.arrest_.limited_, fc.arrest_.start_met_s_);
     auto& l = fc.land_at_;
     fields(v, l.terminal_duration_s_, l.active_, l.terminal_started_, l.pad_id_, l.pad_,
            l.plan_id_, l.next_plan_id_, l.arrived_s_, l.time_to_go_s_, l.height_ref_, l.vz_ref_,
@@ -357,11 +359,11 @@ struct StateAccess {
       }
     }
   }
-  /// 12. The touchdown detector and the ImpactMonitor.
+  /// 12. The touchdown detector, the ground-stall detector and the ImpactMonitor.
   template <typename V, typename F>
   static void touchdown(V& v, F& fc) noexcept {
     auto& i = fc.impact_;
-    fields(v, fc.touchdown_.count_, i.leg_count_, i.contact_, i.sink_max_, i.released_max_,
+    fields(v, fc.touchdown_.count_, fc.stall_.held_s_, i.leg_count_, i.contact_, i.sink_max_, i.released_max_,
            i.recent_, i.recent_count_, i.recent_next_);
   }
   /// 13. The propellant estimate.

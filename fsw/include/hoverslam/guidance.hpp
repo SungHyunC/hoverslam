@@ -94,6 +94,7 @@ class Guidance {
 /// vehicle than the stage-1 ABORT did, the hover hold's tilt and the stage-1 descent rate limit
 /// (FlightComputer::control, Guidance::land_here).
 class AbortArrest {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit AbortArrest(const AbortConfig& config) noexcept : config_(config) {}
 
@@ -131,6 +132,7 @@ class AbortArrest {
 /// 0.35-0.9 m high on the ground kept the engine running for a minute in the stage-3
 /// relay-fault campaign.
 class GroundStallDetector {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit GroundStallDetector(const TouchdownConfig& config) noexcept : config_(config) {}
   void reset() noexcept { held_s_ = 0.0; }

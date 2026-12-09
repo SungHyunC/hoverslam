@@ -1,6 +1,6 @@
 # L3: Leg 2's switch stuck open.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: ASCENT entry, effect at touchdown.
 # docs/fdir.md section 6: at touchdown the others give two closed; lands as nominal.
 

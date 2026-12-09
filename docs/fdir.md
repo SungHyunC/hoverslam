@@ -993,7 +993,7 @@ gate at MET 26.7 s, and the relay onset counted from `HOVER` entry at MET
 
 | Case | Phase | Relay fault | Stage 2 | With F1-F3 |
 |---|---|---|---|---|
-| R6-DIVERT | `DIVERT` (MET 22.2 s, 18-19 m, v_h 4.5 m/s, sinking about 6 m/s) | GNSS outage of 8 s, 9.2 s after `HOVER` | 0 of 3: `GNSS_LOST`, lateral 1.93-1.96 m/s | 3 of 3: lateral 0.02-0.04, vertical 0.51-0.52 m/s |
+| R6-DIVERT | `DIVERT` (MET 21.8 s, v_h about 4.5 m/s) | GNSS outage of 8 s, 8.8 s after `HOVER` (was 9.2 s) | 1 of 3: `GNSS_LOST`, seeds 1 and 3 lateral 0.70 and 1.24 m/s | 3 of 3: lateral 0.06-0.13 m/s (management off), 0.01-0.09 (on) |
 | R2z-DIVERT | `DIVERT` | receiver offset (15, 0, −8) m for good, 9.2 s after `HOVER` | 0 of 3: tip-over, 8.8-9.8 m/s vertical | 3 of 3: lateral 0.01-0.04 m/s |
 | R3-TERMINAL | `TERMINAL_DESCENT`, below commit (MET 27.5 s, about 7 m) | altimeter +8 m for good, 14.5 s after `HOVER` | 3 of 3 | 3 of 3 |
 
@@ -1001,8 +1001,18 @@ R2 as section 6.6 has it, (15, 0, +8) m, does not discriminate: its upward
 offset cannot trip the tip-over check, and it lands 3 of 3 on both builds.
 The downward offset is the one every class-V crash had. R3-TERMINAL passes
 on both builds too. It is the regression guard for FDIR-14 and fails under
-an altimeter-first rule. #30 adds these cases to `sil-faults`.
-The SIL PR moves them into `sil-fdir`.
+an altimeter-first rule. #30 added these cases to `sil-faults`; the SIL PR
+moved them into `sil-fdir`, which flies them as defined here: the stage-2
+precision sequence, management off.
+
+R6-DIVERT was re-timed in the SIL PR. At 9.2 s after `HOVER` it no longer
+told the builds apart: with the planner thread the vehicle is slower at
+the onset, and fsw without #30's arrest landed it 3 of 3 (0.17 to 0.28 m from the abort start). A sweep of the onset on
+main without #30 (29c2aeb) found 8.8 s, where two of three seeds touch down
+at 0.70 and 1.24 m/s lateral, over the 0.5 m/s limit, and main lands all
+three. On the managed sequence (`LAUNCH` after the GNSS calibration) no onset
+from 0.5 to 12 s after `DIVERT` and no outage of 1.7, 3 or 8 s told them
+apart, which is why the abort cases keep the stage-2 timeline.
 
 ## 5. Triplex flight software
 
@@ -1568,7 +1578,7 @@ Carlo of section 7 draws them in every phase.
 | Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when #30 and #26 have merged (4.2) |
 | Fault-free control | 1000 | as sensor-fault | none | simplex, management on | weekly | FDIR-4: 0 isolations, 0 stage-3 faults |
 | Triplex | 500 | precision, dispersed | one draw from X1-X4 | triplex | weekly | 500 of 500 safe, `truth.csv` identical |
-| `sil-fdir` sample | 29 | as each case's row in section 6 | S1-S14, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex, management on | per push | every flight safe; the mode and fault gate; the NEES check |
+| `sil-fdir` sample | 29 | as each case's row in section 6 | S1-S14, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check |
 
 **Onsets cover every phase.** The runner flies the fault-free flight of the
 seed first. It draws the phase uniformly among `ASCENT`/`HOVER`, `DIVERT`,
@@ -1647,10 +1657,10 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
-| `sil-fdir` | 29 flights of about 3 s each, management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
+| `sil-fdir` | 29 flights of about 3 s each (C1 about 6 s), the catalogue cases with management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
 | `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
-| `sil-faults` | the three abort cases of 4.5 until `sil-fdir` takes them over (9 flights) | under 30 s more |
-| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in the faults cells | each cell stays under 3 min |
+| `sil-faults` | none: the three abort cases of 4.5 moved to `sil-fdir` (9 flights fewer) | under 30 s less |
+| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 28 logs, S2 excepted, nav.md section 10.3) | each cell stays under 3 min |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |
 
 The new jobs run beside the existing ones and are shorter than the current

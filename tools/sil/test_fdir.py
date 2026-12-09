@@ -1,0 +1,135 @@
+"""Unit tests of tools/sil/fdir_classes.py and tools/sil/sil_fdir.py's case tables (no flights).
+
+    python3 -m unittest discover -s tools/sil -p test_fdir.py -v
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fdir_classes as fc  # noqa: E402
+import sil_fdir  # noqa: E402
+
+
+def summary(**over):
+    s = {
+        "end": {"kind": "landed"},
+        "pass": {"vehicle_intact": True, "touchdown_ok": True, "landing_position_ok": True,
+                 "precision_landing_ok": True},
+        "flight": {"liftoff_met_s": 3.0},
+        "touchdown": {"met_s": 40.0},
+        "touchdowns": [{"met_s": 40.0}],
+        "landing": {"miss_distance_m": 0.1, "target_pad_name": "TP-1"},
+    }
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(s.get(k), dict):
+            s[k] = {**s[k], **v}
+        else:
+            s[k] = v
+    return s
+
+
+def mode(met, to):
+    return {"kind": "MODE_CHANGE", "met_s": met, "mode_to": to}
+
+
+NOMINAL = [mode(3.0, "ASCENT"), mode(13.0, "HOVER"), mode(28.0, "TERMINAL_DESCENT"), mode(40.02, "LANDED")]
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_on_target(self):
+        self.assertEqual(fc.classify(summary(), NOMINAL)[0], fc.ON_TARGET)
+
+    def test_safe_elsewhere(self):
+        cls, why = fc.classify(summary(**{"pass": {"precision_landing_ok": False},
+                                          "landing": {"miss_distance_m": 48.2, "target_pad_name": "TP-1"}}),
+                               NOMINAL)
+        self.assertEqual(cls, fc.SAFE_ELSEWHERE)
+        self.assertIn("48.20 m", why[0])
+
+    def test_hard_contact(self):
+        self.assertEqual(fc.classify(summary(**{"pass": {"touchdown_ok": False}}), NOMINAL)[0], fc.HARD_LANDING)
+
+    def test_lost(self):
+        s = summary(end={"kind": "vehicle_lost", "loss": "tip_over"}, **{"pass": {"vehicle_intact": False}})
+        self.assertEqual(fc.classify(s, NOMINAL)[0], fc.LOST)
+        s["end"]["loss"] = "hard_touchdown"
+        self.assertEqual(fc.classify(s, NOMINAL)[0], fc.HARD_LANDING)
+
+    def test_fsw_impact_is_hard(self):
+        code = fc.hs_sil.INFO_CODES.index("HARD_IMPACT")
+        ev = NOMINAL + [{"kind": "INFO", "code": code, "met_s": 40.1}]
+        self.assertEqual(fc.classify(summary(), ev)[0], fc.HARD_LANDING)
+
+    def test_false_landed(self):
+        ev = NOMINAL[:-1] + [mode(39.5, "LANDED")]
+        self.assertEqual(fc.classify(summary(), ev)[0], fc.FALSE_LANDED)
+        ev = NOMINAL[:-1] + [mode(39.97, "LANDED")]  # within the margin
+        self.assertEqual(fc.classify(summary(), ev)[0], fc.ON_TARGET)
+
+    def test_refused(self):
+        s = summary(touchdown=None, touchdowns=[], flight={"liftoff_met_s": None})
+        ev = [{"kind": "CMD_NACK", "code": 7, "met_s": 2.0}]
+        self.assertEqual(fc.classify(s, ev)[0], fc.REFUSED)
+        self.assertEqual(fc.classify(s, [])[0], fc.TIMEOUT)
+
+    def test_timeout_without_landed(self):
+        self.assertEqual(fc.classify(summary(), NOMINAL[:-1])[0], fc.TIMEOUT)
+
+    def test_invalid_run(self):
+        self.assertEqual(fc.classify(None, None)[0], fc.INVALID_RUN)
+        self.assertEqual(fc.classify(summary(end={"kind": "host_stall"}), NOMINAL)[0], fc.INVALID_RUN)
+        self.assertEqual(fc.classify(summary(), NOMINAL, ["relay: exit 1"])[0], fc.INVALID_RUN)
+        # The simulator's truth decides a loss even when a tool failed.
+        lost = summary(end={"kind": "vehicle_lost", "loss": "tip_over"}, **{"pass": {"vehicle_intact": False}})
+        self.assertEqual(fc.classify(lost, None, ["no events"])[0], fc.LOST)
+
+    def test_every_class_mapped(self):
+        self.assertEqual(set(fc.MC_CLASS), set(fc.CLASSES))
+        self.assertTrue(set(fc.SAFE) <= set(fc.CLASSES))
+
+
+class EventsTest(unittest.TestCase):
+    def test_modes_and_faults(self):
+        ev = NOMINAL + [{"kind": "FAULT_RAISED", "fault": "GNSS_LOST"}, {"kind": "FAULT_RAISED", "fault": "GNSS_LOST"},
+                        {"kind": "FAULT_RAISED", "fault": "NAV_INVALID"}]
+        self.assertEqual(fc.modes_entered(ev), ["ASCENT", "HOVER", "TERMINAL_DESCENT", "LANDED"])
+        self.assertEqual(fc.first_mode_entry(ev, "HOVER"), 13.0)
+        self.assertIsNone(fc.first_mode_entry(ev, "ABORT"))
+        self.assertEqual(fc.faults_raised(ev), ["GNSS_LOST", "NAV_INVALID"])
+
+    def test_decode_isolation(self):
+        self.assertEqual(fc.decode_isolation(122), {"reason": "CROSS_COMPARE", "kind": "GNSS", "unit": "C"})
+        self.assertEqual(fc.decode_isolation(210), {"reason": "IMPLAUSIBLE", "kind": "IMU", "unit": "A"})
+        self.assertEqual(fc.decode_isolation(321.0), {"reason": "TIE_BREAK", "kind": "GNSS", "unit": "B"})
+        self.assertEqual(fc.decode_isolation(421), {"reason": "CALIBRATION", "kind": "GNSS", "unit": "B"})
+
+
+class CasesTest(unittest.TestCase):
+    def test_the_29_flights(self):
+        cases = sil_fdir.load_cases()
+        ids = [c["id"] for c in cases]
+        catalogue = [f"S{i}" for i in range(1, 15)] + [f"L{i}" for i in range(1, 6)] + ["C1"]
+        self.assertTrue(set(catalogue) <= set(ids), set(catalogue) - set(ids))
+        flights = sum(len(c["seeds"]) for c in cases)
+        self.assertEqual(flights, 29)
+        for c in cases:
+            self.assertIn(c["class"], ("SAFE", *fc.CLASSES), c["id"])
+            for iso in c.get("isolate", []) + c.get("isolate_optional", []):
+                kind, unit, reason = iso.split()
+                self.assertIn(kind, fc.KINDS.values(), c["id"])
+                self.assertIn(unit, fc.UNITS, c["id"])
+                self.assertIn(reason, fc.REASONS.values(), c["id"])
+            if c["id"].startswith("R"):
+                self.assertFalse(c["management"], c["id"])
+                self.assertEqual(tuple(c["seeds"]), sil_fdir.ABORT_SEEDS)
+            else:
+                self.assertTrue(c["management"], c["id"])
+                self.assertEqual(list(c["seeds"]), [1])
+
+
+if __name__ == "__main__":
+    unittest.main()

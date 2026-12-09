@@ -1,0 +1,32 @@
+# The abort mission of docs/fdir.md section 6: the precision landing with management on
+# (config/sequences/precision_landing_managed.toml, against
+# sim/scenarios/precision_landing.toml) with a ground ABORT 4 s into DIVERT. LAND_AT at
+# T+16 s starts DIVERT; the ABORT at T+20 s ends it, and fsw flies the fallback descent (the arrest, then the stage-1 descent
+# where the vehicle stopped, docs/fdir.md section 4.2) and lands off the target pad.
+#
+# Flown by the sil-fdir case S3 (a gyro bias step on IMU B 1 s into ABORT) and by the
+# weekly campaigns' ABORT onsets (tools/sil/campaigns/, docs/sil.md "Stage-3 campaigns").
+
+[[command]]
+met_us = 1_000_000          # [us] T+1 s
+cmd_seq = 1
+opcode = "ARM"
+
+[[command]]
+met_us = 2_000_000          # [us] T+2 s, held until NOMINAL and calibrated
+cmd_seq = 2
+opcode = "LAUNCH"
+target_altitude_m = 20.0    # [m] above the pad
+hover_duration_s = 30.0     # [s] LAND_AT ends the hover first
+wait_nav_nominal = true
+
+[[command]]
+met_us = 16_000_000         # [us] T+16 s, in HOVER
+cmd_seq = 3
+opcode = "LAND_AT"
+pad_id = 2                  # TP-1
+
+[[command]]
+met_us = 20_000_000         # [us] T+20 s, 4 s into DIVERT
+cmd_seq = 4
+opcode = "ABORT"

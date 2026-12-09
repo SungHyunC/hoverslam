@@ -1,7 +1,7 @@
 # S5: Receiver C off by (15, 0, 8) m, for good.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
-# Onset: HOVER, 0.5 s after its entry (HOVER lasts about 1 s before LAND_AT at MET 14 s).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
+# Onset: HOVER, 0.5 s after its entry (HOVER lasts about 2 s before LAND_AT at MET 16 s with management on).
 # docs/fdir.md section 6: cross-comparison, 4 epochs (0.3 to 0.4 s), masked before; LAND_AT lands on the target pad.
 
 [[faults]]

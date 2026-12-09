@@ -291,6 +291,8 @@ class RunSpec:
     label: str | None = None
     # hs-sim --scenario for this run only (a generated copy); default Tools.scenario.
     scenario: Path | None = None
+    # hs-fsw --sequence for this run only; default Tools.sequence.
+    sequence: Path | None = None
     # A man-in-the-middle on the lockstep link: the hs-fsw-fault-relay executable and its
     # fault options (fsw/tests/fault_relay.cpp). fly() adds the port bases, --out and
     # --telemetry-forward. hs-sim then uses the slot's port base and hs-fsw the base
@@ -1151,7 +1153,7 @@ def fly(
         str(tools.fsw),
         "--vehicle", str(tools.vehicle),
         "--config", str(tools.fsw_config),
-        "--sequence", str(tools.sequence),
+        "--sequence", str(spec.sequence or tools.sequence),
         "--port-base", str(fsw_base),
         *spec.fsw_args,
     ]

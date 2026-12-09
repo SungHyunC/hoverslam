@@ -1,0 +1,198 @@
+# What each flight of the per-push sil-fdir sample must show (docs/fdir.md sections 4.5, 6
+# and 7.1; tools/sil/sil_fdir.py). The fault tables, scenarios and sequences of the
+# catalogue cases are in sim/scenarios/faults/cases.toml; the three abort cases are the
+# relay cases of fsw/tests/sil_faults.py. Every flight is simplex with measurement
+# management on (config/nav.toml with [management] enabled = true).
+#
+# Per case:
+#   class      the outcome class required (docs/fdir.md 7.2): "ON_TARGET",
+#              "SAFE_ELSEWHERE", "REFUSED", or "SAFE" (either of the first two)
+#   isolate    the isolations measurement management must make, "KIND UNIT REASON"
+#              (the replay of the flight's own sensor log, tools/sil/fdir_classes.py), in
+#              any order; no other unit may be isolated. [] = none
+#   latency_s  the largest time from the fault's onset (summary.json "faults") to the
+#              first isolation listed, with margin over docs/fdir.md section 6.1
+#   modes      require: modes fsw must enter; forbid: modes it must never enter
+#   faults     require: faults fsw must raise; allow: faults it may raise. Any other
+#              FAULT_RAISED fails the case (LOOP_OVERRUN, a host measurement, is always
+#              allowed)
+#   monitor_s  C1 only: monitor bit 0 set within this many seconds of the onset
+#
+# Every flight must also be safe (ON_TARGET or SAFE_ELSEWHERE, or REFUSED for the pad
+# cases) and, after any IMU isolation, pass the NEES check of section 7.1.
+
+[S1]   # one 1e300 gyro sample, IMU C, HOVER: excluded in its frame, never isolated
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S2]   # IMU A returns 1e300 from 3 s into ASCENT: implausible, 3 frames (30 ms)
+class = "ON_TARGET"
+isolate = ["IMU A IMPLAUSIBLE"]
+latency_s = 0.05
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S3]   # IMU B gyro bias step 1 s into the commanded ABORT: cross-comparison, 60 ms
+class = "SAFE_ELSEWHERE"
+isolate = ["IMU B CROSS_COMPARE"]
+latency_s = 0.1
+modes = { require = ["ABORT"] }
+faults = { allow = [] }
+
+[S4]   # IMU C lost mid-divert: no sample, never isolated; the divert continues on two
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S5]   # receiver C off by (15, 0, 8) m, 0.5 s into HOVER: 4 epochs, 0.3-0.4 s
+class = "ON_TARGET"
+isolate = ["GNSS C CROSS_COMPARE"]
+latency_s = 0.5
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S6]   # receiver A ramp to (15, 0, 8) m over 60 s from HOVER: about 12.4 s
+class = "ON_TARGET"
+isolate = ["GNSS A CROSS_COMPARE"]
+latency_s = 14.0
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S7]   # receiver B ramp over 20 s from DIVERT: about 4.4 s
+class = "ON_TARGET"
+isolate = ["GNSS B CROSS_COMPARE"]
+latency_s = 6.0
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S8]   # receiver A without fix from DIVERT: no sample, GNSS fuses two
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S9]   # receiver B 4 m east from power-on: isolated by the calibration, LAUNCH refused
+class = "REFUSED"
+isolate = ["GNSS B CALIBRATION"]
+modes = { forbid = ["ASCENT"] }
+faults = { allow = ["SENSOR_REDUNDANCY_LOW"] }
+
+[S10]  # altimeter A 8 m long from TERMINAL_DESCENT: 5 samples, 0.05 s
+class = "ON_TARGET"
+isolate = ["ALTIMETER A CROSS_COMPARE"]
+latency_s = 0.1
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S11]  # altimeter B 0.4 m short from 0.8 m: 11 samples, 0.11 s; the legs confirm touchdown
+class = "ON_TARGET"
+isolate = ["ALTIMETER B CROSS_COMPARE"]
+latency_s = 0.2
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[S12]  # altimeter C NaN 2 s into DESCENT (hover mission): implausible, 3 samples
+class = "ON_TARGET"
+isolate = ["ALTIMETER C IMPLAUSIBLE"]
+latency_s = 0.05
+modes = { forbid = ["ABORT"] }
+faults = { allow = [] }
+
+[S13]  # S5 on receiver A, then a 0.1 m/s east ramp on B from DIVERT: the tie-break
+       # isolates B once the filter agrees with A, or GNSS_DISAGREE aborts; either lands
+class = "SAFE"
+isolate = ["GNSS A CROSS_COMPARE"]
+isolate_optional = ["GNSS B TIE_BREAK"]
+latency_s = 0.5
+modes = { forbid = [] }
+faults = { allow = ["GNSS_DISAGREE"] }
+
+[S14]  # S3 on IMU A in HOVER, then a 0.5 m/s^2 accelerometer bias on IMU B 3 s into
+       # DIVERT: IMU_DISAGREE, abort with an arrest, lands
+class = "SAFE_ELSEWHERE"
+isolate = ["IMU A CROSS_COMPARE"]
+latency_s = 0.1
+modes = { require = ["ABORT"] }
+faults = { require = ["IMU_DISAGREE"], allow = [] }
+
+[L1]   # leg 0 closes for 20 ms in HOVER: below the debounce, nothing changes
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[L2]   # leg 1 stuck closed from 2 s after liftoff: disqualified, LEG_SENSOR_FAULT
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { require = ["LEG_SENSOR_FAULT"], allow = [] }
+
+[L3]   # leg 2 stuck open from ASCENT: the others give two closed; lands as nominal
+class = "ON_TARGET"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { allow = [] }
+
+[L4]   # legs 0, 1 and 3 stuck open: TOUCHDOWN_DISAGREE after 0.5 s; lands
+class = "SAFE"
+isolate = []
+modes = { forbid = ["ABORT", "DESCENT"] }
+faults = { require = ["TOUCHDOWN_DISAGREE"], allow = [] }
+
+[L5]   # leg 3 open on the pad: OPEN_ON_PAD, LAUNCH refused
+class = "REFUSED"
+isolate = []
+modes = { forbid = ["ASCENT"] }
+faults = { allow = ["LEG_SENSOR_FAULT"] }
+
+[C1]   # every receiver drifts 0.05 m/s east from 9 s after liftoff (60 s hover): monitor
+       # bit 0 within 50 s; lands within the limits, about 0.3 x the drift off its start
+class = "SAFE"
+isolate = []
+monitor_s = 50.0
+modes = { forbid = ["ABORT"] }
+faults = { require = ["NAV_MONITOR"], allow = [] }
+
+# The per-push abort cases of section 4.5, moved here from sil-faults: relay faults
+# (hs-fsw-fault-relay, common-mode: every unit alike) on seeds 1-3. They fly as section 4.5
+# defines them: the stage-2 precision sequence (LAUNCH at T+2 s, LAND_AT at T+14 s), so
+# management off, the onset counted from fsw's HOVER entry (MET 12.98 s). Management sees
+# three agreeing units under a relay fault (section 6.6), so it would change nothing but
+# the timeline, and the timeline is what makes R6 discriminate.
+#   relay        the relay's fault options
+#   after_hover  the onset after fsw's HOVER entry [s]
+# Each must land within the limits at every contact.
+
+[R6-DIVERT]  # GNSS outage of 8 s in DIVERT, from MET 21.8 s: the divert abandoned, GNSS_LOST,
+             # the arrest, the descent. Since #29's planner timing the outage at #30's 9.2 s
+             # lands on every build; at 8.8 s fsw before #30 touches down at 0.70 and 1.24 m/s
+             # lateral on seeds 1 and 3 (limit 0.5), main at 0.06-0.13 m/s. No onset in
+             # DIVERT discriminates with the managed sequence's longer hover (swept 0.5-12 s
+             # after DIVERT, outages of 1.7, 3 and 8 s).
+relay = ["--gnss-outage", "--duration-s", "8"]
+after_hover = 8.8
+class = "SAFE"
+isolate = []
+modes = { require = ["ABORT"] }
+faults = { require = ["GNSS_LOST"], allow = ["NAV_INVALID"] }
+
+[R2z-DIVERT]  # receiver offset (15, 0, -8) m for good in DIVERT (the downward offset of
+              # every class-V crash: before #30 the tip-over check cut the engine in the air)
+relay = ["--gnss-offset", "15,0,-8", "--duration-s", "inf"]
+after_hover = 9.2
+class = "SAFE"
+isolate = []
+modes = { require = ["ABORT"] }
+faults = { allow = ["NAV_INVALID", "GNSS_LOST", "GNSS_DISAGREE"] }
+
+[R3-TERMINAL]  # altimeter 8 m long for good, 0.8 s into TERMINAL_DESCENT at about 7 m,
+               # below commit: the regression guard of FDIR-14 (an altimeter-first rule fails it)
+relay = ["--altimeter-offset", "8", "--duration-s", "inf"]
+after_hover = 14.5
+class = "SAFE"
+isolate = []
+modes = { forbid = [] }
+faults = { allow = ["NAV_INVALID", "ALTIMETER_INVALID", "ALTIMETER_DISAGREE"] }

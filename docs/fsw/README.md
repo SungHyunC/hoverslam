@@ -115,12 +115,15 @@ before the thread the filter step took 27.8 to 30.7 µs on average, p99 55 to 78
   frames 373 to 377 on the flights and at frame 282 on the vector. This was measured before
   #15, on 20 logs: the 10 hover flights, 9 of the fault flights and the vector.
 
-**Sensor faults** (`scripts/sil-faults.sh`, the CI job `sil-faults`: eleven cases on seeds 1
+**Sensor faults** (`scripts/sil-faults.sh`, the CI job `sil-faults`: eight cases on seeds 1
 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames fsw
 receives, `fsw/tests/sil_faults.py`). Seven are in hover, on the hover demo from 2 s into
-HOVER; four are on the precision-landing mission, named by their phase: two in DIVERT,
-9.2 s after HOVER began (8.2 s after `LAND_AT`, the vehicle at divert speed), and two in
-TERMINAL_DESCENT, 14.5 s after HOVER began. A jump, the altimeter offset
+HOVER; one is on the precision-landing mission in TERMINAL_DESCENT, 14.5 s after HOVER
+began. The table below also has the three abort cases of docs/fdir.md section 4.5 as they
+were measured here, with the onset 9.2 s after HOVER began in DIVERT (8.2 s after `LAND_AT`,
+the vehicle at divert speed) and 14.5 s in TERMINAL_DESCENT. They now fly in the CI job
+`sil-fdir` (`tools/sil/sil_fdir.py`), the DIVERT outage 8.8 s after HOVER began, where fsw
+without the arrest of #30 crashes (docs/fdir.md section 4.5). A jump, the altimeter offset
 and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
 the gated backup to touchdown (docs/icd.md section 9.1). The 60 s ramp is not caught while
 it matters: the filter takes the drift into its receiver bias estimate `b_p` and stays
@@ -171,7 +174,7 @@ resets, and landed 0.55 to 0.70 m from the abort start. The 60 s ramp was caught
 12.7 s after its onset, early in the descent; the vehicle then followed the backup 0.92 to
 1.15 m from the abort start, at 0.20 to 0.25 m/s laterally.
 
-All 33 flights end LANDED within the touchdown limits, and no fallback descent switches
+All 33 flights (as measured, with the three abort cases) end LANDED within the touchdown limits, and no fallback descent switches
 back to the filter: after the 3 s jump the filter is valid again 2.9 s after it became
 `INVALID` and is reported so, but the descent stays on the backup. Before the fallback was
 held to touchdown (on the 15-state filter), the descent went back to the filter whenever it

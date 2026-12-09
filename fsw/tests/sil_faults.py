@@ -19,26 +19,13 @@ and, not in the default set (--cases altimeter-under-read; CI flies it in a step
                              0.8 m on the way down (issue #18's case): fsw must not cut the
                              engine above the ground (docs/fdir.md section 3.8, FDIR-11)
 
-The last four fly the LAND_AT mission (config/sequences/precision_landing.toml,
+The last one flies the LAND_AT mission (config/sequences/precision_landing.toml,
 sim/scenarios/precision_landing.toml: HOVER at MET 12.98 s, LAND_AT at 14.0 s, the terminal
-gate at about 26.7 s) with the onset in the phase their name gives. They are the regression
-cases of the stage-3 relay-fault campaign's crash classes (docs/fsw/README.md, "Abort" and
-"Touchdown assessment"):
+gate at about 26.7 s) with the onset 14.5 s after HOVER entry, 0.8 s into TERMINAL_DESCENT at
+about 7 m. The three abort cases of docs/fdir.md section 4.5 (R6 in DIVERT, R2 with the vertical
+part downward in DIVERT, R3 in TERMINAL_DESCENT) moved to tools/sil/sil_fdir.py.
 
-    divert-gnss-outage-8s              R6: no fix for 8 s from 9.2 s after HOVER entry, in
-                                       DIVERT at about 18 m, 4.5 m/s horizontally, sinking 6 m/s
-                                       (the abort from divert speed: lateral crashes before
-                                       the arrest)
-    divert-receiver-jump-down-permanent  R2 with the vertical part downward: (15, 0, -8) m from
-                                       9.2 s after HOVER entry for good (the raw-GNSS tip-over
-                                       check cut the engine in the air before it needed the
-                                       other sensors to agree)
-    terminal-altimeter-plus-8m         R3: the altimeter 8 m long from 14.5 s after HOVER
-                                       entry, 0.8 s into TERMINAL_DESCENT at about 7 m (below
-                                       the gate: the abort keeps the backup's gated height and
-                                       lands; a regression guard of that path, it lands without
-                                       the stalled-descent touchdown too)
-    terminal-altimeter-plus-30cm       the altimeter 0.3 m long from the same moment: NAV_INVALID,
+    terminal-altimeter-plus-30cm       the altimeter 0.3 m long from then on: NAV_INVALID,
                                        ABORT on GNSS heights that read high, so the descent
                                        stalls on the ground and only the stalled-descent
                                        touchdown stops the engine (without it the engine ran on
@@ -107,11 +94,6 @@ CASES = {
         ["--gnss-offset", "15,0,8", "--ramp-s", "60", "--duration-s", "inf"], "hover", 2.0),
     "gnss-outage-3s": (["--gnss-outage", "--duration-s", "3"], "hover", 2.0),
     "gnss-outage-8s": (["--gnss-outage", "--duration-s", "8"], "hover", 2.0),
-    "divert-gnss-outage-8s": (["--gnss-outage", "--duration-s", "8"], "precision", 9.2),
-    "divert-receiver-jump-down-permanent": (
-        ["--gnss-offset", "15,0,-8", "--duration-s", "inf"], "precision", 9.2),
-    "terminal-altimeter-plus-8m": (
-        ["--altimeter-offset", "8", "--duration-s", "inf"], "precision", 14.5),
     "terminal-altimeter-plus-30cm": (
         ["--altimeter-offset", "0.3", "--duration-s", "inf"], "precision", 14.5),
     "altimeter-under-read": (

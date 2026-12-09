@@ -1,6 +1,6 @@
 # C1: Every receiver drifts together at 0.05 m/s east.
 #
-# Mission: hover (60 s hover) (sim/scenarios/hover_dispersed.toml; fsw sequence: a hover sequence with hover_duration_s = 60, flown with --duration-s 120 (SIL PR)).
+# Mission: hover (60 s hover) (sim/scenarios/hover_dispersed.toml; fsw sequence: config/sequences/hover_60s.toml, flown with hs-sim --duration-s 120).
 # Onset: HOVER, 9 s after liftoff.
 # docs/fdir.md section 6: no cross-comparison can catch it; monitor bit 0 within 50 s of onset, LAND_AT refused once set; lands within the limits.
 

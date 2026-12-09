@@ -1,0 +1,18 @@
+# The 60 s hover of docs/fdir.md section 6.4 (C1, the common GNSS drift, and the weekly
+# common-drift campaign): the hover demo (config/sequences/hover_demo.toml) with
+# hover_duration_s = 60, against sim/scenarios/hover_dispersed.toml flown with
+# hs-sim --duration-s 120 (the scenario's 90 s would end the run in the hover).
+# fsw climbs to 20 m, hovers 60 s, descends and lands where it took off.
+
+[[command]]
+met_us = 1_000_000          # [us] T+1 s
+cmd_seq = 1
+opcode = "ARM"
+
+[[command]]
+met_us = 2_000_000          # [us] T+2 s
+cmd_seq = 2
+opcode = "LAUNCH"
+target_altitude_m = 20.0    # [m] above the pad
+hover_duration_s = 60.0     # [s]
+wait_nav_nominal = true     # LAUNCH needs NOMINAL (docs/icd.md 8.1); normally from T+1 s

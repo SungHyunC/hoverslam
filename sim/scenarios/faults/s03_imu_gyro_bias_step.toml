@@ -1,6 +1,6 @@
 # S3: IMU B gyro bias step of 0.05 rad/s about body x.
 #
-# Mission: abort (sim/scenarios/precision_landing.toml; fsw sequence: the precision sequence with a ground ABORT 4 s into DIVERT (SIL PR)).
+# Mission: abort (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_abort.toml, a ground ABORT 4 s into DIVERT).
 # Onset: ABORT, 1 s after its entry (armed only if the flight aborts).
 # docs/fdir.md section 6: cross-comparison, 60 ms, masked before; the abort lands.
 

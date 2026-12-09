@@ -1,6 +1,6 @@
 # L2: Leg 1's switch stuck closed.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: ASCENT, from 2 s after liftoff.
 # docs/fdir.md section 6: STUCK_CLOSED after the debounce, at once if above 1 m: LEG_SENSOR_FAULT; lands on the other legs.
 

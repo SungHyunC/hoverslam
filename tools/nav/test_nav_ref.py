@@ -266,18 +266,24 @@ class Pieces(unittest.TestCase):
         dispersed scenarios draw the biases (section 3.4): a change to one needs the other."""
         with open(ROOT / "config" / "nav.toml", "rb") as f:
             align = tomllib.load(f)["alignment"]
-        drawn = []
+        drawn, unbiased = [], []
         for path in sorted((ROOT / "sim" / "scenarios").glob("*.toml")):
             with open(path, "rb") as f:
                 d = tomllib.load(f).get("dispersions", {})
             if not d.get("enabled") or "gnss_position_bias_horizontal_m" not in d:
                 continue
-            drawn.append(path.stem)
             h = d["gnss_position_bias_horizontal_m"]["sigma"]
             v = d["gnss_position_bias_vertical_m"]["sigma"]
+            if h == v == 0.0:
+                # The receiver-bias dispersion turned off on purpose (precision_landing_gnss_unbiased,
+                # fdir.md case S9c): no bias is drawn, so there is no prior to match.
+                unbiased.append(path.stem)
+                continue
+            drawn.append(path.stem)
             self.assertEqual(align["gnss_bias_sigma_m"], [h, h, v], path.name)
             self.assertEqual(align["altimeter_bias_sigma_m"], d["altimeter_bias_m"]["sigma"], path.name)
         self.assertIn("hover_dispersed", drawn)
+        self.assertEqual(unbiased, ["precision_landing_gnss_unbiased"])
 
     def test_nav_toml_validation(self):
         """Section 9.2, the same checks as crates/hs-navcfg and fsw's loader."""

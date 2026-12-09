@@ -281,7 +281,7 @@ def render(r: dict[str, Any]) -> str:
                      f"fault flight, {st['filter_steps']} for the filter step, against a {st['budget']}-byte budget.")
     for a in t.get("allocations", []):
         lines.append(f"Allocations, {a['test']}: {a['allocations']} in {a['cycles']} cycles.")
-    lines += ["", "## Sensor faults (7 cases x seeds 1-3)", "",
+    lines += ["", f"## Sensor faults ({len(r['faults'] or {})} cases x seeds 1-3)", "",
               "| Case | Flights landed | Final mode | Faults raised | Touchdown down / lateral max | "
               "Abort start to touchdown | Fault start to touchdown |", "|---|---|---|---|---|---|---|"]
     for name, c in (r["faults"] or {}).items():

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """SIL sensor-fault cases: hs-sim and hs-fsw with hs-fsw-fault-relay between them.
 
-Each case flies the hover demo (config/sequences/hover_demo.toml, sim/scenarios/hover.toml)
-and injects a sensor fault 2 s into HOVER through the relay (fsw/tests/fault_relay.cpp):
+The first seven cases fly the hover demo (config/sequences/hover_demo.toml,
+sim/scenarios/hover.toml) and inject a sensor fault 2 s into HOVER through the relay
+(fsw/tests/fault_relay.cpp):
 
     receiver-jump-3s         every GNSS fix measured in a 3 s window is off by (15, 0, 8) m
     receiver-jump-permanent  the same offset for the rest of the flight
@@ -11,6 +12,25 @@ and injects a sensor fault 2 s into HOVER through the relay (fsw/tests/fault_rel
     receiver-ramp-60s        the same over 60 s (a slow drift: longer than the flight)
     gnss-outage-3s           no GNSS fix measured in a 3 s window reaches fsw
     gnss-outage-8s           the same for 8 s
+
+The last three fly the LAND_AT mission (config/sequences/precision_landing.toml,
+sim/scenarios/precision_landing.toml: HOVER at MET 12.98 s, LAND_AT at 14.0 s, the terminal
+gate at about 26.7 s) with the onset in the phase their name gives. They are the regression
+cases of the stage-3 relay-fault campaign's crash classes (docs/fsw/README.md, "Abort" and
+"Touchdown assessment"):
+
+    divert-gnss-outage-8s              R6: no fix for 8 s from 9.2 s after HOVER entry, in
+                                       DIVERT at about 18 m, 4.5 m/s horizontally, sinking 6 m/s
+                                       (the abort from divert speed: lateral crashes before
+                                       the arrest)
+    divert-receiver-jump-down-permanent  R2 with the vertical part downward: (15, 0, -8) m from
+                                       9.2 s after HOVER entry for good (the raw-GNSS tip-over
+                                       check cut the engine in the air before it needed the
+                                       other sensors to agree)
+    terminal-altimeter-plus-8m         R3: the altimeter 8 m long from 14.5 s after HOVER
+                                       entry, 0.8 s into TERMINAL_DESCENT at about 7 m (below
+                                       the gate: the abort keeps the backup's gated height and
+                                       lands)
 
 The jumps, the altimeter and the 20 s ramp make the navigation filter INVALID; fsw aborts
 into the fallback descent on the gated backup estimator and stays on it until touchdown
@@ -54,14 +74,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# The missions: (sequence, scenario).
+MISSIONS = {
+    "hover": ("config/sequences/hover_demo.toml", "sim/scenarios/hover.toml"),
+    "precision": ("config/sequences/precision_landing.toml", "sim/scenarios/precision_landing.toml"),
+}
+# Per case: the relay's fault arguments, the mission, and the onset after HOVER entry [s].
 CASES = {
-    "receiver-jump-3s": ["--gnss-offset", "15,0,8", "--duration-s", "3"],
-    "receiver-jump-permanent": ["--gnss-offset", "15,0,8", "--duration-s", "inf"],
-    "altimeter-plus-8m": ["--altimeter-offset", "8", "--duration-s", "inf"],
-    "receiver-ramp-20s": ["--gnss-offset", "15,0,8", "--ramp-s", "20", "--duration-s", "inf"],
-    "receiver-ramp-60s": ["--gnss-offset", "15,0,8", "--ramp-s", "60", "--duration-s", "inf"],
-    "gnss-outage-3s": ["--gnss-outage", "--duration-s", "3"],
-    "gnss-outage-8s": ["--gnss-outage", "--duration-s", "8"],
+    "receiver-jump-3s": (["--gnss-offset", "15,0,8", "--duration-s", "3"], "hover", 2.0),
+    "receiver-jump-permanent": (["--gnss-offset", "15,0,8", "--duration-s", "inf"], "hover", 2.0),
+    "altimeter-plus-8m": (["--altimeter-offset", "8", "--duration-s", "inf"], "hover", 2.0),
+    "receiver-ramp-20s": (
+        ["--gnss-offset", "15,0,8", "--ramp-s", "20", "--duration-s", "inf"], "hover", 2.0),
+    "receiver-ramp-60s": (
+        ["--gnss-offset", "15,0,8", "--ramp-s", "60", "--duration-s", "inf"], "hover", 2.0),
+    "gnss-outage-3s": (["--gnss-outage", "--duration-s", "3"], "hover", 2.0),
+    "gnss-outage-8s": (["--gnss-outage", "--duration-s", "8"], "hover", 2.0),
+    "divert-gnss-outage-8s": (["--gnss-outage", "--duration-s", "8"], "precision", 9.2),
+    "divert-receiver-jump-down-permanent": (
+        ["--gnss-offset", "15,0,-8", "--duration-s", "inf"], "precision", 9.2),
+    "terminal-altimeter-plus-8m": (
+        ["--altimeter-offset", "8", "--duration-s", "inf"], "precision", 14.5),
 }
 ABORT = 7  # FlightMode.ABORT in truth.csv's mode column (interface/messages.toml)
 SENSOR_LOG_HEADER = 64  # bytes (docs/nav.md section 10.1)
@@ -92,25 +125,27 @@ def run_case(args: argparse.Namespace, case: str, seed: int, slot: int) -> dict:
         stale.unlink(missing_ok=True)
     sim_base = args.port_base + 400 * slot
     fsw_base = sim_base + 200
+    fault_args, mission, after_hover_s = CASES[case]
+    sequence, scenario = MISSIONS[mission]
     fsw_cmd = [
         str(args.fsw),
         "--vehicle", str(ROOT / "config/vehicle.toml"),
         "--config", str(ROOT / "fsw/config/fsw.toml"),
-        "--sequence", str(ROOT / "config/sequences/hover_demo.toml"),
+        "--sequence", str(ROOT / sequence),
         "--port-base", str(fsw_base),
     ]
     relay_cmd = [
         str(args.relay),
         "--sim-port-base", str(sim_base),
         "--fsw-port-base", str(fsw_base),
-        "--after-hover-s", "2",
+        "--after-hover-s", f"{after_hover_s:g}",
         "--out", str(run_dir / "relay.json"),
         "--record", str(run_dir / "relay-records.bin"),
-        *CASES[case],
+        *fault_args,
     ]
     sim_cmd = [
         str(args.sim),
-        "--scenario", str(ROOT / "sim/scenarios/hover.toml"),
+        "--scenario", str(ROOT / scenario),
         "--vehicle", str(ROOT / "config/vehicle.toml"),
         "--seed", str(seed),
         "--pacing", "afap",

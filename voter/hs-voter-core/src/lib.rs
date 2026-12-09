@@ -1155,11 +1155,13 @@ impl Voter {
         let mask = self.isolated_mask();
         let apply = self.next_tick;
         let mut recorded = false;
+        // One instruction, one sequence number on every live replica: the replicas hash the
+        // last one applied (docs/fdir.md section 5.3), so it must not depend on the channel.
+        self.control_seq += 1;
         for j in 0..CHANNELS {
             if !self.channels[j].live() {
                 continue;
             }
-            self.control_seq += 1;
             let control = ReplicaControl {
                 control_seq: self.control_seq,
                 channel: channel_id(j),

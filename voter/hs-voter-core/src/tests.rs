@@ -400,6 +400,8 @@ fn a_different_command_is_isolated_at_once() {
         assert_eq!(c[0].isolated_mask, 0b010);
         assert_eq!(c[0].isolated_apply_tick, 10);
         assert_eq!(c[0].channel, channel_id(k));
+        // The same instruction number on every replica: it is part of their digest.
+        assert_eq!(c[0].control_seq, 1);
     }
     // A state change sends a VoterStatus.
     assert_eq!(
@@ -446,7 +448,7 @@ fn the_control_holds_the_next_frame_until_acked_and_is_repeated() {
     let c: Vec<ReplicaControl> = h.sent_of(0);
     assert_eq!(c.len(), 2, "repeated after 20 ms");
     assert_eq!(c[0], c[1], "the same control, the same isolation tick");
-    h.v.on_replica(h.now, 1, &control_ack(1, c[0].control_seq + 1), &mut h.io);
+    h.v.on_replica(h.now, 1, &control_ack(1, c[0].control_seq), &mut h.io);
     assert_eq!(h.frames_to(1), [0, 10], "B acked: frame 10 goes");
     h.v.on_replica(h.now, 0, &control_ack(0, c[0].control_seq), &mut h.io);
     assert_eq!(h.frames_to(0), [0, 10]);
@@ -480,6 +482,7 @@ fn a_crash_is_isolated_at_once_and_a_second_leaves_single() {
     assert_eq!(h.status().last_vote, VoteResult::Single);
     let c: Vec<ReplicaControl> = h.sent_of(2);
     assert_eq!(c.last().unwrap().isolated_mask, 0b011);
+    assert_eq!(c.last().unwrap().control_seq, 2);
     // Answers from an isolated channel are ignored.
     let before = h.v.stats().ignored;
     h.answer(0, 10, 0.1, ST);

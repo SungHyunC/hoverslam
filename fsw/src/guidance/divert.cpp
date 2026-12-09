@@ -2,38 +2,47 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/guidance/plan_worker.hpp"
 #include "hoverslam/linalg.hpp"
 
 namespace hoverslam::guidance {
 namespace {
 
-/// Time margin added to the computed planning latencies (one extra cycle each).
-constexpr int kLatencyMarginCycles = 1;
 /// Shortest time of flight a re-plan searches.
 constexpr double kMinReplanTfS = 0.5;
+
+/// The configuration with its handoff cycles and re-plan evaluations in range.
+DivertConfig sanitized(DivertConfig c) noexcept {
+  c.first_plan_handoff_cycles = std::max(c.first_plan_handoff_cycles, 1);
+  c.replan_handoff_cycles = std::max(c.replan_handoff_cycles, 1);
+  // The planner runs at least 2 golden-section evaluations (PdgPlanner).
+  c.replan_evaluations =
+      std::clamp(c.replan_evaluations, 1, std::max(c.search.golden_evaluations, 2));
+  return c;
+}
 
 }  // namespace
 
 DivertGuidance::DivertGuidance(const DivertConfig& config) noexcept
-    : config_(config), planner_(config.limits, config.weights, config.search) {
-  config_.units_per_cycle = std::max(config_.units_per_cycle, 1);
-  if (config_.first_plan_units_per_cycle <= 0) {
-    config_.first_plan_units_per_cycle = config_.units_per_cycle;
-  }
-  // Worst-case planning time in cycles, from the planner's work bound: a search for the
-  // first plan, a window search for a re-plan.
-  const PdgSearchSettings& s = planner_.settings();
-  const int first = config_.first_plan_units_per_cycle;
-  const int search_cycles = (s.max_units() + first - 1) / first;
-  config_.replan_evaluations = std::clamp(config_.replan_evaluations, 1, s.golden_evaluations);
-  const int solve_cycles =
-      (planner_.max_units_for(config_.replan_evaluations) + config_.units_per_cycle - 1) /
-      config_.units_per_cycle;
-  initial_latency_s_ = static_cast<double>(search_cycles + kLatencyMarginCycles) * config_.cycle_s;
-  lookahead_s_ = static_cast<double>(solve_cycles + kLatencyMarginCycles) * config_.cycle_s;
+    : config_(sanitized(config)),
+      worker_(config.limits, config.weights, config.search),
+      // The fixed handoff latencies: the plan starts where the loop takes it.
+      initial_latency_s_(static_cast<double>(config_.first_plan_handoff_cycles) *
+                         config_.cycle_s),
+      lookahead_s_(static_cast<double>(config_.replan_handoff_cycles) * config_.cycle_s) {}
+
+std::int64_t DivertGuidance::cycle_index(double now_s) const noexcept {
+  return std::llround(now_s / config_.cycle_s);
+}
+
+void DivertGuidance::post(const PlanRequest& request, double now_s, int handoff_cycles) noexcept {
+  worker_.post(request);
+  due_cycle_ = cycle_index(now_s) + handoff_cycles;
+  outstanding_ = true;
 }
 
 void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
@@ -42,12 +51,13 @@ void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
   phase_ = DivertPhase::kPlanning;
   hold_ = hold_position_m;
   has_active_ = false;
-  has_pending_ = false;
   replanning_ = false;
   has_completed_ = false;
   replans_ = 0;
   replans_rejected_ = 0;
-  PdgInput in;
+  overruns_ = 0;
+  PlanRequest r;
+  PdgInput& in = r.input;
   in.position_m = hold_position_m;
   in.velocity_mps = Vec3{};
   // Hovering in wind holds a tilt: the plan's rate limit starts from that horizontal thrust.
@@ -57,14 +67,15 @@ void DivertGuidance::begin(const Vec3& hold_position_m, double mass_kg,
   in.target_position_m = target_position_m;
   in.target_velocity_mps = target_velocity_mps;
   first_start_s_ = now_s + initial_latency_s_;
-  planner_.request(in, first_start_s_);
+  r.t0_s = first_start_s_;
+  post(r, now_s, config_.first_plan_handoff_cycles);
 }
 
 void DivertGuidance::cancel() noexcept {
-  planner_.cancel();
+  worker_.cancel();
+  outstanding_ = false;
   phase_ = DivertPhase::kIdle;
   has_active_ = false;
-  has_pending_ = false;
   replanning_ = false;
   has_completed_ = false;
 }
@@ -80,44 +91,44 @@ DivertStatus DivertGuidance::update(double now_s, const Vec3& position_m, const 
     return st;
   }
 
-  // 1. Planner work, bounded per cycle.
-  if (planner_.busy()) {
-    const int budget = phase_ == DivertPhase::kPlanning ? config_.first_plan_units_per_cycle
-                                                        : config_.units_per_cycle;
-    const bool done = planner_.step(budget);
-    st.units = planner_.last_step_units();
-    if (done) {
+  // 1. The handoff: at its fixed cycle, the request's plan is taken and starts now.
+  if (outstanding_ && cycle_index(now_s) >= due_cycle_) {
+    outstanding_ = false;
+    replanning_ = false;
+    if (worker_.take(wait_for_plans_, last_)) {
       has_completed_ = true;
-      const PdgPlan& p = planner_.plan();
-      if (p.feasible) {
-        pending_ = p;
-        has_pending_ = true;
+      st.units = worker_.threaded() ? 0 : last_.units;
+      if (last_.feasible) {
+        active_ = last_;
+        has_active_ = true;
+        if (phase_ == DivertPhase::kPlanning) {
+          phase_ = DivertPhase::kTracking;
+          next_replan_s_ = now_s + config_.replan_period_s;
+        }
+        st.plan_started = true;
       } else if (!has_active_) {
         phase_ = DivertPhase::kFailed;
         st.failed = true;
-        st.reasons = p.reasons;
+        st.reasons = last_.reasons;
       } else {
         ++replans_rejected_;
         st.replan_rejected = true;
-        st.reasons = p.reasons;
+        st.reasons = last_.reasons;
       }
-      replanning_ = false;
+    } else {
+      // Planner overrun (real-time pacing): the plan would start late from a stale state, so
+      // the request is abandoned. Without a plan the divert fails; with one it is kept.
+      worker_.cancel();
+      ++overruns_;
+      st.planner_overrun = true;
+      if (!has_active_) {
+        phase_ = DivertPhase::kFailed;
+        st.failed = true;
+      }
     }
   }
 
-  // 2. A finished plan takes over at its start time.
-  if (has_pending_ && now_s >= pending_.t0_s) {
-    active_ = pending_;
-    has_active_ = true;
-    has_pending_ = false;
-    if (phase_ == DivertPhase::kPlanning) {
-      phase_ = DivertPhase::kTracking;
-      next_replan_s_ = now_s + config_.replan_period_s;
-    }
-    st.plan_started = true;
-  }
-
-  // 3. Reference.
+  // 2. Reference.
   st.reference.position_m = hold_;
   st.reference.velocity_mps = Vec3{};
   st.reference.thrust_accel_mps2 = Vec3{0.0, 0.0, g0};
@@ -133,15 +144,15 @@ DivertStatus DivertGuidance::update(double now_s, const Vec3& position_m, const 
     st.time_to_go_s = std::max(t.tf_s - tau, 0.0);
     if (tau >= t.tf_s) {
       phase_ = DivertPhase::kArrived;
-      has_pending_ = false;
-      planner_.cancel();
+      worker_.cancel();
+      outstanding_ = false;
       replanning_ = false;
     }
   }
 
-  // 4. Re-plan.
-  if (phase_ == DivertPhase::kTracking && !replanning_ && !has_pending_ &&
-      now_s >= next_replan_s_ && st.time_to_go_s - lookahead_s_ > config_.replan_min_time_to_go_s) {
+  // 3. Re-plan.
+  if (phase_ == DivertPhase::kTracking && !replanning_ && now_s >= next_replan_s_ &&
+      st.time_to_go_s - lookahead_s_ > config_.replan_min_time_to_go_s) {
     schedule_replan(now_s, position_m, velocity_mps, mass_kg);
     next_replan_s_ = now_s + config_.replan_period_s;
   }
@@ -158,7 +169,9 @@ void DivertGuidance::schedule_replan(double now_s, const Vec3& position_m, const
   const PdgSample a = t.sample(tau_now, g0);
   const PdgSample b = t.sample(tau_start, g0);
   // The state at the re-plan start: today's estimate carried along the active plan.
-  PdgInput in = active_.input;
+  PlanRequest r;
+  PdgInput& in = r.input;
+  in = active_.input;
   in.position_m = position_m + (b.position_m - a.position_m);
   in.velocity_mps = velocity_mps + (b.velocity_mps - a.velocity_mps);
   in.mass_kg = mass_kg - (a.mass_kg - b.mass_kg);
@@ -170,9 +183,13 @@ void DivertGuidance::schedule_replan(double now_s, const Vec3& position_m, const
   in.glide_slope_from_s = below_cone ? config_.replan_glide_recovery_s : 0.0;
   const double tf_left = t.tf_s - tau_start;
   const double lo = std::max(tf_left - config_.replan_tf_back_s, kMinReplanTfS);
-  planner_.request_window(in, now_s + lookahead_s_, lo, lo + config_.replan_tf_window_s,
-                          config_.replan_evaluations,
-                          config_.replan_solve_at_time_left ? tf_left : 0.0);
+  r.t0_s = now_s + lookahead_s_;
+  r.window = true;
+  r.tf_lo_s = lo;
+  r.tf_hi_s = lo + config_.replan_tf_window_s;
+  r.evaluations = config_.replan_evaluations;
+  r.anchor_tf_s = config_.replan_solve_at_time_left ? tf_left : 0.0;
+  post(r, now_s, config_.replan_handoff_cycles);
   replanning_ = true;
   ++replans_;
 }

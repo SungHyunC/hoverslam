@@ -185,21 +185,27 @@ LandAtCommand LandAtGuidance::update(bool terminal, double now_s, const Vec3& po
   if (!terminal) {
     const DivertStatus st = divert_.update(now_s, position_m, velocity_mps, mass_kg);
     cmd.units = st.units;
+    cmd.plan_wait_ns = divert_.last_wait_ns();
+    if (st.planner_overrun) {
+      cmd.planner_overrun = st.failed ? 1 : 2;  // the first plan, or a re-plan
+    }
     if (st.plan_started) {
       plan_id_ = next_plan_id_++;
     }
     if (st.failed) {
       const PdgPlan* p = divert_.last_completed();
       const bool solver = p == nullptr || (p->reasons & kSolverReasons) != 0;
-      cmd.abandon = solver ? AbandonReason::kSolverFailure : AbandonReason::kInfeasible;
+      if (st.planner_overrun) {
+        cmd.abandon = AbandonReason::kPlannerOverrun;
+      } else {
+        cmd.abandon = solver ? AbandonReason::kSolverFailure : AbandonReason::kInfeasible;
+      }
     }
     ref = st.reference;
-    // Before the first plan flies: until it starts, plus its time of flight once solved.
+    // Before the first plan flies: the time until it starts.
     double to_gate = st.time_to_go_s;
     if (!divert_.has_plan()) {
-      const PdgPlan* pending = divert_.pending_plan();
-      to_gate = pending != nullptr ? std::max(pending->t0_s - now_s, 0.0) + pending->trajectory.tf_s
-                                   : std::max(divert_.first_plan_start_s() - now_s, 0.0);
+      to_gate = std::max(divert_.first_plan_start_s() - now_s, 0.0);
     }
     time_to_go_s_ = to_gate + terminal_duration_s_;
     if (st.phase == DivertPhase::kArrived) {

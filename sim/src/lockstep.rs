@@ -34,6 +34,10 @@ pub mod port_offset {
     pub const GROUND_TRUTH: u16 = 110;
 }
 
+/// Retransmissions of a SensorFrame before fsw is declared dead, as fast as
+/// possible: 100 transmissions of 20 ms, the 2 s fsw allows the sim.
+pub const AFAP_MAX_RETRANSMITS: u32 = 99;
+
 /// Wall-clock pacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,7 +86,11 @@ pub struct LinkConfig {
 }
 
 impl LinkConfig {
-    /// ICD defaults for `port_base`.
+    /// ICD defaults for `port_base`. As fast as possible, fsw may hold one
+    /// cycle's command while its divert planner finishes a plan (the handoff
+    /// waits for it, docs/fsw/guidance.md), so fsw is declared dead only after
+    /// about 2 s of silence, as fsw itself declares the sim lost (ICD 6.3); in
+    /// real time after the last of 5 retransmissions (~120 ms).
     pub fn new(port_base: u16, pacing: Pacing, seed: u64) -> Self {
         Self {
             port_base,
@@ -91,7 +99,10 @@ impl LinkConfig {
             hello_interval: Duration::from_millis(100),
             handshake_timeout: Duration::from_secs(10),
             command_timeout: Duration::from_millis(20),
-            max_retransmits: 5,
+            max_retransmits: match pacing {
+                Pacing::Realtime => 5,
+                Pacing::Afap => AFAP_MAX_RETRANSMITS,
+            },
             shutdown_interval: Duration::from_millis(100),
             shutdown_attempts: 10,
             stop: None,

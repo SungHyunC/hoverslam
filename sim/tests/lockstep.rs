@@ -21,7 +21,9 @@ use hs_msgs::{
 use hs_sensorlog::{SensorLogHeader, SensorLogReader, SensorLogWriter};
 use hs_sim::config::VehicleConfig;
 use hs_sim::control::ScriptedProfile;
-use hs_sim::lockstep::{encode_command, HandshakeError, LinkConfig, LockstepLink, Pacing};
+use hs_sim::lockstep::{
+    encode_command, HandshakeError, LinkConfig, LockstepLink, Pacing, AFAP_MAX_RETRANSMITS,
+};
 use hs_sim::runner::{run, EndReason, RunOptions, SensorSink};
 use hs_sim::scenario::{Scenario, ScriptStep};
 
@@ -383,12 +385,17 @@ fn silent_fsw_times_out_after_retransmissions() {
     let (end, _, link, log) = lockstep_run(52_600, b, Pacing::Afap, 5.0, Duration::from_millis(20));
     assert_eq!(end, EndReason::FswTimeout { tick: 300 });
     assert_eq!(end.exit_code(), 4);
-    // The dead fsw forces all 5 retransmissions of frame 300 (a slow host may
-    // add retransmissions of earlier frames, which fsw then answered).
-    assert!(link.stats.retransmissions >= 5, "{:?}", link.stats);
+    // The dead fsw forces all the afap retransmissions of frame 300 (a slow host
+    // may add retransmissions of earlier frames, which fsw then answered).
+    assert!(
+        link.stats.retransmissions >= u64::from(AFAP_MAX_RETRANSMITS),
+        "{:?}",
+        link.stats
+    );
     assert_eq!(link.stats.commands_received, 30);
-    // At least 6 transmissions x 20 ms passed before giving up.
-    assert!(t0.elapsed() >= Duration::from_millis(120));
+    // At least 100 transmissions x 20 ms passed before giving up: as fast as
+    // possible, fsw may hold a cycle while its planner finishes (about 2 s).
+    assert!(t0.elapsed() >= Duration::from_millis(2000));
     assert_eq!(log.shutdown, Some((ShutdownReason::FswTimeout, 300)));
 }
 

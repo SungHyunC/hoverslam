@@ -13,12 +13,14 @@
 //             proportional to height, touchdown_speed_mps for the last metre) while the same
 //             tracker, its wind integrator carried over from DIVERT, nulls the horizontal
 //             error over the pad centre.
-//   abandon   the first plan infeasible, the solver failing, or the gate not reached within
+//   abandon   the first plan infeasible, the solver failing, the first plan not ready at its
+//             handoff cycle (real-time pacing), or the gate not reached within
 //             gate_timeout_s of the plan's end: abandon() reports why (DIVERT_ABANDONED).
 //
 // Everything is fixed-size; no allocation, no exceptions.
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 #include "hoverslam/guidance/divert.hpp"
@@ -58,6 +60,7 @@ enum class AbandonReason : std::uint8_t {
   kSolverFailure = 2,  ///< The first plan's solver failed or its input was invalid.
   kNavDegraded = 3,    ///< nav_status DEGRADED (decided by the flight computer).
   kGateTimeout = 4,    ///< The gate was not captured within gate_timeout_s.
+  kPlannerOverrun = 5,  ///< The first plan was not ready at its handoff cycle (real time).
 };
 
 struct LandAtCommand {
@@ -66,7 +69,13 @@ struct LandAtCommand {
   double max_tilt_rad = 0.0;  ///< Tilt limit for the attitude controller.
   bool at_gate = false;       ///< DIVERT: the gate is captured (-> TERMINAL_DESCENT).
   AbandonReason abandon = AbandonReason::kNone;
-  int units = 0;  ///< Planner work units done this cycle.
+  int units = 0;  ///< Planner work units done in this cycle (inline planning only).
+  /// Wall time this cycle blocked for its plan at a handoff (as-fast-as-possible pacing), ns;
+  /// a statistic, never used in a decision.
+  std::int64_t plan_wait_ns = 0;
+  /// A plan was not ready at its handoff cycle (PLANNER_OVERRUN; real-time pacing only):
+  /// 1 the first plan, 2 a re-plan; 0 none.
+  int planner_overrun = 0;
 };
 
 /// Up to 20 base-centre points of the trajectory being flown (GuidancePlan, icd.md 7).
@@ -117,6 +126,14 @@ class LandAtGuidance {
   [[nodiscard]] bool plan_points(PlanPoints& out) const noexcept;
 
   [[nodiscard]] const DivertGuidance& divert() const noexcept { return divert_; }
+  /// The planner thread and the handoff mode (DivertGuidance).
+  bool start_planner_thread(std::size_t stack_bytes, int nice_increment) noexcept {
+    return divert_.start_planner_thread(stack_bytes, nice_increment);
+  }
+  void stop_planner_thread() noexcept { divert_.stop_planner_thread(); }
+  void set_wait_for_plans(bool wait) noexcept { divert_.set_wait_for_plans(wait); }
+  /// Tests only: PlanWorker::hold_for_test (a planner overrun on demand).
+  void hold_planner_for_test(bool held) noexcept { divert_.worker_for_test().hold_for_test(held); }
   [[nodiscard]] const LandAtConfig& config() const noexcept { return config_; }
   /// Propellant the active plan still burns from `now_s` to its end (its mass profile), kg;
   /// false without an active plan.

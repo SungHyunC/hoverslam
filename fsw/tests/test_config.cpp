@@ -367,8 +367,10 @@ TEST(FswConfig, DefaultsMatchTheShippedFile) {
   EXPECT_DOUBLE_EQ(file.divert.max_lateral_jerk_mps3, defaults.divert.max_lateral_jerk_mps3);
   EXPECT_DOUBLE_EQ(file.divert.thrust_lead_s, defaults.divert.thrust_lead_s);
   EXPECT_DOUBLE_EQ(file.divert.tracker_max_tilt_rad, defaults.divert.tracker_max_tilt_rad);
-  EXPECT_EQ(file.divert.units_per_cycle, defaults.divert.units_per_cycle);
-  EXPECT_EQ(file.divert.first_plan_units_per_cycle, defaults.divert.first_plan_units_per_cycle);
+  EXPECT_EQ(file.divert.first_plan_handoff_cycles, defaults.divert.first_plan_handoff_cycles);
+  EXPECT_EQ(file.divert.replan_handoff_cycles, defaults.divert.replan_handoff_cycles);
+  EXPECT_EQ(file.divert.planner_stack_kib, defaults.divert.planner_stack_kib);
+  EXPECT_EQ(file.divert.planner_nice, defaults.divert.planner_nice);
   EXPECT_DOUBLE_EQ(file.divert.replan_period_s, defaults.divert.replan_period_s);
   EXPECT_DOUBLE_EQ(file.divert.launch_pad_margin_m, defaults.divert.launch_pad_margin_m);
   EXPECT_DOUBLE_EQ(file.estimator.gnss_gate_chi2, defaults.estimator.gnss_gate_chi2);
@@ -393,14 +395,14 @@ TEST(FswConfig, DivertCrossChecks) {
     const char* to;
     const char* says;
   };
-  // Tilt order: plan < tracker < ATTITUDE_LIMIT (faults.max_tilt_rad 0.35); planner work per
-  // cycle within half the cycle budget at kPlannerUnitBoundUs (12 units).
+  // Tilt order: plan < tracker < ATTITUDE_LIMIT (faults.max_tilt_rad 0.35); each plan handoff
+  // late enough for the plan's work bound at kPlannerUnitBoundUs (at least 25 and 7 cycles).
   for (const Bad& b :
        {Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.36", "ATTITUDE_LIMIT"},
         Bad{"tracker_max_tilt_rad = 0.28", "tracker_max_tilt_rad = 0.17", "plan_max_tilt_rad"},
-        Bad{"first_plan_units_per_cycle = 12", "first_plan_units_per_cycle = 13",
-            "units_per_cycle"},
-        Bad{"units_per_cycle = 4 ", "units_per_cycle = 40 ", "units_per_cycle"}}) {
+        Bad{"first_plan_handoff_cycles = 25", "first_plan_handoff_cycles = 24",
+            "handoff_cycles"},
+        Bad{"replan_handoff_cycles = 10 ", "replan_handoff_cycles = 6 ", "handoff_cycles"}}) {
     FswConfig c;
     const std::string text = std::regex_replace(base, std::regex(b.from), b.to);
     ASSERT_NE(text, base) << b.from;
@@ -410,8 +412,10 @@ TEST(FswConfig, DivertCrossChecks) {
   }
   FswConfig ok;
   ASSERT_FALSE(load_fsw_config(testing::repo_path("fsw/config/fsw.toml"), ok).has_value());
-  EXPECT_LE(ok.divert.first_plan_units_per_cycle * kPlannerUnitBoundUs,
-            0.5 * ok.executive.cycle_budget_s * 1e6);
+  EXPECT_GE(ok.divert.first_plan_handoff_cycles * ok.executive.cycle_budget_s,
+            kFirstPlanMaxUnits * kPlannerUnitBoundUs * 1e-6);
+  EXPECT_GE(ok.divert.replan_handoff_cycles * ok.executive.cycle_budget_s,
+            kReplanMaxUnits * kPlannerUnitBoundUs * 1e-6);
 }
 
 TEST(FswConfig, ThePlanThrustBandMustFitTheEngine) {

@@ -103,8 +103,22 @@ class FlightComputer {
   [[nodiscard]] const NavEstimator& estimator() const noexcept { return estimator_; }
   [[nodiscard]] double height_m() const noexcept;
   [[nodiscard]] double mass_kg() const noexcept { return mass_kg_; }
-  /// Planner work units done in the last cycle (0 outside DIVERT).
+  /// Planner work units done in the last cycle (0 outside DIVERT, and with the planner
+  /// thread, which does the work outside the cycle).
   [[nodiscard]] int planner_units() const noexcept { return land_cmd_.units; }
+  /// Wall time the last cycle blocked for its divert plan at a handoff, ns (as-fast-as-
+  /// possible pacing only; the executive leaves it out of the cycle's execution time).
+  [[nodiscard]] std::int64_t plan_wait_ns() const noexcept { return land_cmd_.plan_wait_ns; }
+
+  /// Starts the divert planner's thread (init only; docs/fsw/guidance.md, "Planner thread
+  /// and handoff"), with the [divert] stack and niceness. False if it cannot be created.
+  bool start_planner_thread() noexcept;
+  void stop_planner_thread() noexcept { land_at_.stop_planner_thread(); }
+  /// True (the default): a plan handoff waits for its plan (as-fast-as-possible pacing).
+  /// False: a plan not ready at its handoff cycle is a planner overrun (real-time pacing).
+  void set_wait_for_plans(bool wait) noexcept { land_at_.set_wait_for_plans(wait); }
+  /// Tests only: PlanWorker::hold_for_test (a planner overrun on demand).
+  void hold_planner_for_test(bool held) noexcept { land_at_.hold_planner_for_test(held); }
   [[nodiscard]] std::uint32_t cycles() const noexcept { return cycles_; }
   [[nodiscard]] const GuidanceOutput& guidance_output() const noexcept { return guidance_out_; }
   [[nodiscard]] const FaultMonitor& faults() const noexcept { return faults_; }

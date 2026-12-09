@@ -211,61 +211,131 @@ The numbers in this section are **measurements on one development host** (WSL2 o
 unit time has to be measured again. What is bounded is the work: units per cycle and units
 per plan.
 
-The fsw cycle is 10 ms; a stage-1 cycle takes about 30 µs. The planner runs inside the
-cycle with a fixed number of units per cycle, so it never adds more than that many units'
-worth of time to any cycle: **12** (`first_plan_units_per_cycle`) for the first plan, while
-DIVERT holds the hover and nothing else is being planned, and **4** (`units_per_cycle`)
-for re-plans while a plan is flown. `GuidancePdg.WorkUnitAndPerCycleTimesAreBoundedAndReported`
-times every unit of 116 complete plans (the 16 reference cases and 100 random ones). The
-unit sequence is deterministic, so it runs three times and keeps each unit's fastest time,
-which removes preemption by the host OS; the raw maximum is printed too.
+The fsw cycle is 10 ms; a stage-1 cycle takes about 30 µs. The planner does not run in the
+cycle: it has its own thread (Planner thread and handoff, below), and the loop only posts a
+request and later takes the result, each in a few µs. What sizes the handoff is the time a
+plan can take, which is bounded through the work: units per plan and the time per unit.
+`GuidancePdg.WorkUnitAndPerCycleTimesAreBoundedAndReported` times every unit of 116 complete
+plans (the 16 reference cases and 100 random ones). The unit sequence is deterministic, so it
+runs three times and keeps each unit's fastest time, which removes preemption by the host
+OS; the raw maximum is printed too.
 
 | Measured on the development host | Mean | Median | p99 | Max |
 |---|---|---|---|---|
 | One unit (a problem build or one interior-point iteration) | 179 µs | 179 µs | 195 µs | 279 µs |
 | One start unit (problem build and the solver's initial point; 965 of 20,499) | | 193 µs | 209 µs | 257 µs |
 | One iteration unit (19,534) | | 179 µs | 192 µs | 279 µs |
-| Added to a cycle while a plan is in progress (4 units) | 708 µs | | 748 µs | 849 µs |
-| Whole guidance step per cycle in the closed-loop flights (divert manager + tracker, every cycle, planning or not; wall clock) | 55–59 µs | | 850–1,120 µs | 2.2–3.4 ms |
+| 4 units back to back (the in-loop re-plan rate before the planner thread) | 708 µs | | 748 µs | 849 µs |
 
 The unit times vary by about 5 % between runs on this host (171–179 µs median). The raw
-unit maximum, with preemption, was 0.7–1.4 ms in these runs and up to 5.7 ms in others, and
-the closed-loop maxima are wall clock with the same preemption; that is the host, not the
-code (the same unit's fastest of three runs is never above 0.3 ms). The test asserts the work, which does not depend on the host: a `step(n)` does at
-most n units (unit by unit and in cycles of 4), a plan at most 615, and the unit sequence is
+unit maximum, with preemption, was 0.7–1.4 ms in these runs and up to 5.7 ms in others;
+that is the host, not the code (the same unit's fastest of three runs is never above
+0.3 ms). The test asserts the work, which does not depend on the host: a `step(n)` does at
+most n units (unit by unit and in groups of 4), a plan at most 615, and the unit sequence is
 the same on every repeat. The time is bounded only through the **median** fastest-of-three
 time of each kind of unit, start and iteration, in release builds, against the 400 µs unit
 the config check assumes (`kPlannerUnitBoundUs`, below): a unit's work depends only on the
 problem's dimensions, so the median is its compute time (193 and 179 µs here, about 2 times
 below), and a shared runner that preempts a few units does not move it. The median is per
 kind because only about 1 unit in 21 starts a solve: the overall median is an iteration's,
-and a start unit made 3 times slower (531 µs) passed it; it fails the per-kind bound. The slowest 4-unit cycle, which was the bound
-before (under 5 ms) and once read 5.08 ms on a loaded host, is the host's scheduling: it is
-printed, not asserted.
+and a start unit made 3 times slower (531 µs) passed it; it fails the per-kind bound.
 
-Planning latency follows from the work bound, not from how fast a given solve converges:
-the first plan starts ⌈615/12⌉ + 1 = 53 cycles (**0.53 s**) after the divert begins, and a
-re-plan (4 solves, no probes, 164 units) starts 42 cycles (0.42 s) after it is requested.
-The latency is fixed, so the plan start time is known in advance and the state at that time
-can be predicted.
-
-**Room for the navigation filter.** The config check (`check_fsw_against_vehicle`) requires
-`first_plan_units_per_cycle` × 400 µs ≤ half the cycle budget, so at most 12 units at a
-stated unit time of 400 µs: the planner is meant to take at most 4.8 ms of the 10 ms cycle, and the other half is left for the
-stage-1 step (about 30 µs) and the stage-2 navigation filter. On a processor with a slower
-unit, the unit count per cycle has to come down and the first-plan latency goes up with it.
 The 400 µs is a design value, not a measured bound: the worst fastest-of-three unit here was
 0.29 ms on a quiet host, while an independent run on the same kind of host under a load
 average of 17–30 measured a 238 µs mean and up to 0.4–0.87 ms per unit. A shared,
 non-real-time host cannot bound it; the flight processor's unit time has to be measured
-there, and `first_plan_units_per_cycle` revisited once the navigation filter's cost is
-known. On this host the 19-state filter's step costs 27.8–30.7 µs on average and at most
-0.21 ms in the 18 `sil-precision` runs, whose slowest cycle, the first-plan cycle, takes at
-most 3.8 ms (docs/fsw/README.md).
-Measured in the SIL flights (below; whole fsw cycle, SensorFrame in to ActuatorCommand out),
-the slowest cycle of each run is reported with its MET, mode and planner units in the exit
-summary (`CycleStats`), so a slow cycle can be told apart: a first-plan cycle (DIVERT,
-12 units) or a host stall (any mode, few units).
+there, and the handoff cycles revisited with it.
+
+The slowest cycle of each SIL run is reported with its MET, mode and planner units in the
+exit summary (`CycleStats`), and the planner thread's own numbers in the line after it
+(plans, abandoned requests, overruns, the longest first plan and re-plan from post to
+completion, handoff waits, the stack's high-water mark).
+
+### Planner thread and handoff
+
+The planner (`PlanWorker`, `guidance/plan_worker.hpp`) runs in its own thread, created at
+init with its own stack (`planner_stack_kib`, 256 KiB, allocated and painted there) and a
+lower priority than the loop (niceness +`planner_nice`, 1; why 1, below). After init nothing allocates,
+in either thread (`NoAllocation.ThePlannerThreadAllocatesNothingAfterInit`). The rules below
+are the contract between the loop and the planner; a replicated flight computer whose
+replicas are voted by exact match can rely on them.
+
+1. **Cycle grid.** A cycle's index is n = round(MET / 10 ms) of the `SensorFrame` it
+   processes. The handoff is defined on n only, never on wall time.
+2. **Post at cycle N.** The divert manager builds a request only from cycle N's inputs (the
+   hold point and mass at `begin()`, or the state predicted K cycles ahead along the active
+   plan for a re-plan) and posts it. The plan's start time is fixed at posting:
+   t0 = MET(N) + K × 10 ms. Posting abandons any request still outstanding.
+3. **Take at cycle N + K.** In cycle N + K, before the reference is computed, the loop takes
+   the result; a feasible plan becomes active in that cycle, an infeasible first plan ends the
+   divert, an infeasible re-plan is rejected and the active plan kept. K = 25 for the first
+   plan (`first_plan_handoff_cycles`, 0.25 s) and K = 10 for a re-plan (`replan_handoff_cycles`,
+   0.10 s). A request is taken at most once. A request cancelled first (LAND_AT abandoned,
+   ABORT, the plan's end) is never taken.
+4. **The result depends only on the request.** The planner is deterministic and keeps no state
+   from one request to the next (no warm start; the solver starts from its initial point
+   every solve). The thread decides only when the work is done, never what it computes: the
+   threaded plan is the inline plan bit for bit
+   (`PlanWorker.TheThreadGivesTheInlinePlansBitForBit`,
+   `PlanWorker.ADivertFliesTheSameThreadedAndInline`), also when a request was abandoned
+   mid-solve before it (`PlanWorker.OnlyTheLastRequestIsTaken`). The planner's internal
+   `PdgPlan::id` counts completed solves and may differ after an abandoned request; nothing
+   fsw outputs uses it (the telemetry's plan id is LAND_AT's own count of adopted plans).
+5. **As fast as possible: wait.** With `SimHello` pacing `AS_FAST_AS_POSSIBLE` the take
+   blocks until the result is there. The flight is then the same on every host and every
+   run, whatever the solve time. The wait is not part of the cycle's execution time (no
+   LOOP_OVERRUN), and the sim keeps retransmitting the frame for up to about 2 s meanwhile
+   (icd.md §6.3).
+6. **Real time: never wait.** With `REALTIME` pacing a result not there at N + K is a
+   **planner overrun**: the request is abandoned (the thread stops within one unit of work),
+   PLANNER_OVERRUN (fault 10, WARNING, value 1 for the first plan and 2 for a re-plan) is
+   raised in the next cycle and clears 1 s after the last one. A first plan's overrun ends
+   DIVERT with DIVERT_ABANDONED reason 5 and the vehicle descends where it is (DESCENT); a
+   re-plan's keeps the active plan, and the next re-plan is posted on its usual schedule
+   (`LandAt.AFirstPlanNotReadyAtItsHandoffAbandonsTheDivert`,
+   `LandAt.AReplanNotReadyAtItsHandoffKeepsTheActivePlan`, `PlanWorker.OverrunsInRealTime`).
+   This is the one place where the host's speed can change an output, and it is a fault:
+   replicas that disagree there disagree because one of them overran.
+7. **No wall clock in a decision.** The worker reads the clock only for statistics (solve and
+   wait times).
+
+**Choosing K.** K must cover the worst plan on the flight processor, so it follows from the
+work bound and the configured unit time, not from the typical solve: K ≥ ⌈units × 400 µs /
+10 ms⌉, checked at startup (`check_fsw_against_vehicle`, `FswConfig.DivertCrossChecks`). The
+first plan's bound is 615 units (246 ms): K = 25. A re-plan's is 4 solves × 41 units = 164
+(65.6 ms): at least 7; the shipped K is 10, for the margin a shared host needs (below). The
+time from post to completion measured on the development host (x86-64, the release build):
+
+| Where | First plan | Re-plan | Units (most) |
+|---|---|---|---|
+| 18 `sil-precision` runs one at a time, afap, load average ≈ 3 | 32–46 ms | 16–25 ms | 187 |
+| The same 18, 4 at a time, afap, load average ≈ 15 | 44–165 ms | 20–33 ms | 187 |
+| 4 real-time flights, load average ≈ 21 from other work, niceness 1 | 135–148 ms | 47–55 ms | 184 |
+
+The worst first plan measured (165 ms) is 0.67 of K = 25. With K = 7 a re-plan left 15 ms
+over the slowest measured one, and in real time on the loaded host one re-plan of 4 flights
+overran (a dropped re-plan, the active plan kept); K = 10 leaves 45 ms. The longer lookahead
+costs little: the state is predicted 0.10 s ahead along the active plan instead of 0.07 s.
+The thread's stack high-water mark is 10,328 of 262,144 bytes in every run.
+
+**Why niceness 1.** The thread runs below the loop so that a solve never delays a cycle,
+but on a shared host it competes with every other process too. At niceness +10, with other
+work holding the load average near 15, all 4 real-time flights abandoned the first plan
+(PLANNER_OVERRUN, DIVERT_ABANDONED reason 5): the thread did not finish 0.25 s of work in
+0.25 s while the processes at niceness 0 ran. At +1 the same 4 flights at a load average of
+about 21 had no overrun (first plan at most 148 ms, re-plan 55 ms); at 0, no overrun either
+(44 and 22 ms). A flight computer with a real-time scheduler gives the thread a fixed
+priority below the loop instead; the niceness is the host's approximation.
+
+Before the thread the planner ran inside the loop at 12 units per cycle for the first plan
+and 4 for re-plans, with latencies of 53 cycles (0.53 s) and 42 cycles (0.42 s). The thread
+gives the first plan the whole processor between cycles instead of 12 units per cycle, so
+its latency drops to 0.25 s and the re-plans start from a state 0.10 s ahead instead of
+0.42 s; the cycle no longer carries planner work. On the 18 `sil-precision` runs flown one
+at a time (load average ≈ 3) the slowest cycle went from 2.25–4.18 ms (median 3.07 ms, the
+first-plan cycle in DIVERT in all 18) to 0.18–0.59 ms (median 0.28 ms, in ASCENT, LANDED,
+TERMINAL_DESCENT, HOVER or ARMED; none in DIVERT), the mean from 87–111 µs to 40–53 µs and
+p99 from 0.74–1.08 ms to 94–158 µs (docs/fsw/README.md).
 
 On this host the budget is met with a large margin, so the E-guidance fallback the design
 allowed for was not needed and was not built.
@@ -277,7 +347,8 @@ law while the first plan is computed.
 `DivertGuidance` runs a divert:
 
 1. **Hold.** On `begin()` the vehicle holds its current point while the first plan is
-   computed (0.53 s), and that plan starts from the hold point at rest, at the fixed latency,
+   computed in the planner thread (0.25 s, the first plan's handoff, below), and that plan
+   starts from the hold point at rest, at the fixed latency,
    with the mass reduced by the hover propellant over the latency and with the hover's
    horizontal thrust as the rate limit's starting point (the thrust that holds the point
    against the wind). The hover is held until the plan is ready: in the closed-loop flights
@@ -415,8 +486,9 @@ loop's bandwidth.
 | Glide slope | `glide_slope_rad` | 10° | |
 | Thrust-direction rate | `max_lateral_jerk_mps3` | 2 m/s³ | the attitude loop's turn rate (below) |
 | Horizontal thrust lead | `thrust_lead_s` | 0.7 s | the attitude loop's lag (below) |
-| Planner work | `units_per_cycle` | 4 units per cycle | re-plans; 0.7 ms mean added per cycle |
-| First-plan work | `first_plan_units_per_cycle` | 12 units per cycle | 0.53 s latency; at most 12 × 400 µs = 4.8 ms per cycle at the stated unit time, half the cycle |
+| First-plan handoff | `first_plan_handoff_cycles` | 25 cycles | K for the first plan: 0.25 s latency; covers its 615-unit work bound at 400 µs per unit (Planner thread and handoff, below) |
+| Re-plan handoff | `replan_handoff_cycles` | 10 cycles | K for a re-plan: 0.10 s lookahead; its 164-unit bound at 400 µs per unit needs 7, the rest is margin for a loaded host |
+| Planner thread | `planner_stack_kib`, `planner_nice` | 256 KiB, +1 | the thread's own stack (allocated and painted at init) and its niceness above the loop's |
 | Re-plan period | `replan_period_s` | 2 s | |
 | Gate | `gate_height_m`, `gate_radius_m`, `gate_speed_mps` | 8 m above the pad; within 1 m and 0.5 m/s | DIVERT → TERMINAL_DESCENT |
 | Gate timeout | `gate_timeout_s` | 10 s after the plan ends | else DIVERT_ABANDONED (4) |
@@ -428,8 +500,8 @@ loop's bandwidth.
 The configuration is checked against the vehicle at startup and refused otherwise
 (`check_fsw_against_vehicle`, `FswConfig.DivertCrossChecks`, `FswConfig.ThePlanThrustBandMustFitTheEngine`):
 the plan's throttle band inside the engine's, `plan_max_tilt_rad` < `tracker_max_tilt_rad` <
-the 0.35 rad (20°) ATTITUDE_LIMIT fault, and `first_plan_units_per_cycle` and
-`units_per_cycle` × 400 µs within half the cycle budget.
+the 0.35 rad (20°) ATTITUDE_LIMIT fault, and each handoff's K × 10 ms at least its work
+bound × 400 µs (615 units for the first plan, 164 for a re-plan).
 
 **Why 0.42.** The lowest plan thrust sets how light a vehicle can still descend: a plan
 can only accelerate downward while T_min cos θ < m g. At 0.45 (9000 N) that stops at
@@ -451,21 +523,28 @@ limits from `land_at_config`: the 0.42–0.85 plan band and the 875 kg floor), o
 
 | Configuration | Max tracking error | Arrival speed at the gate | Hold error after arrival | Max tilt |
 |---|---|---|---|---|
-| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.28 / 1.17 m | 0.18 / 0.21 m/s | 0.24 / 0.23 m | 15.3° / 14.4° |
-| No rate limit | 2.92 / 2.73 m | 0.42 / 0.64 m/s | 0.39 / 0.67 m | 15.9° / 15.9° |
-| No thrust lead | 1.29 / 1.24 m | 0.41 / 0.38 m/s | 0.70 / 0.70 m | 15.5° / 14.6° |
-| Plan tilt 12° | 1.61 / 1.52 m | 0.24 / 0.15 m/s | 1.01 / 0.89 m | 15.6° / 14.9° |
-| Plan tilt 16° (no margin) | 2.76 / 2.63 m | 0.69 / 0.66 m/s | 0.37 / 0.30 m | 16.2° / 16.0° |
+| Shipped (rate limit 2 m/s³, lead 0.7 s, plan tilt 10°) | 1.27 / 1.17 m | 0.18 / 0.16 m/s | 0.25 / 0.26 m | 15.4° / 14.4° |
+| No rate limit | 2.67 / 2.52 m | 0.51 / 0.51 m/s | 0.43 / 0.49 m | 15.7° / 15.7° |
+| No thrust lead | 1.28 / 1.23 m | 0.41 / 0.38 m/s | 0.72 / 0.73 m | 15.5° / 14.6° |
+| Plan tilt 12° | 1.61 / 1.51 m | 0.11 / 0.03 m/s | 0.17 / 0.14 m | 15.6° / 14.9° |
+| Plan tilt 16° (no margin) | 2.32 / 2.20 m | 1.01 / 0.78 m/s | 0.60 / 0.76 m | 19.6° / 16.0° |
+
+These are flown with the planner thread's handoff (first plan 0.25 s, re-plans 0.10 s after
+their state; before it 0.53 s and 0.42 s). With the fresher re-plans the 12° plan no longer
+overshoots the gate (hold error 0.80–0.90 m before), and the 16° plan's re-plans are no
+longer rejected (one per flight before); what still shows the missing margin there is the
+arrival speed and, in the noisy flight, a 19.6° tilt.
 
 * **Thrust-direction rate limit, 2 m/s³** (`WithoutTheJerkLimitThePlanCannotBeFollowed`):
   without it the optimum swings the thrust faster than the vehicle can turn; the tracking
-  error more than doubles and the vehicle reaches the gate 2.3–3.0 times as fast.
+  error doubles and the vehicle reaches the gate 2.8–3.2 times as fast.
 * **0.7 s horizontal thrust lead** (`WithoutTheThrustLeadTheVehicleOvershootsTheGate`):
-  without it the braking tilt comes late; the arrival speed is about twice as high and the
+  without it the braking tilt comes late; the arrival speed is 2.3–2.4 times as high and the
   vehicle overshoots the gate by about 3 times as much.
 * **10° plan tilt under a 16° tracker tilt** (`ThePlanNeedsTiltMarginBelowTheTracker`): with
   less margin the tracker has no tilt left to correct the lag; at 16° the tracking error
-  more than doubles and one re-plan per flight is rejected.
+  grows by 1.8–1.9 times and the vehicle reaches the gate 4.9–5.6 times as fast (the test
+  requires 1.5 and 3 times).
 
 **What the filter changed.** These numbers were first measured on the stage-1 estimator,
 which flew stage 2 until the navigation filter replaced it (docs/fsw/README.md,
@@ -473,8 +552,9 @@ Estimation). On the filter the shipped configuration holds the gate better (hold
 0.23–0.24 m, was 0.58 m) and arrives slightly faster (0.18–0.21 m/s, was 0.12–0.13 m/s).
 The workarounds still matter, but less: without the rate limit or the lead the arrival is
 1.8–3.0 times as fast rather than three to four times (the tests now require 1.5 times),
-and the 16° plan peaks at 16.0–16.2° instead of 17.8–18.5°, so that test checks the
-rejected re-plan instead of the tilt beyond 17°. From the 15-state filter to the 19-state
+and the 16° plan peaked at 16.0–16.2° instead of 17.8–18.5°, so that test checked a
+rejected re-plan instead of the tilt beyond 17° (with the planner thread, the arrival speed;
+above). From the 15-state filter to the 19-state
 one, the shipped and no-lead rows moved by at most 0.03 m and 0.01 m/s; the ablated plans
 are more sensitive (a no-rate-limit flight now arrives at 0.64 m/s against 0.45 m/s, a 12°
 flight at 0.15 m/s against 0.50 m/s).
@@ -486,7 +566,7 @@ TERMINAL_DESCENT. Mode rules and telemetry are in docs/icd.md §7–§9 and docs
 
 ### Accepting LAND_AT
 
-The command is acked or nacked in the cycle it arrives, but the first plan takes 0.53 s, so
+The command is acked or nacked in the cycle it arrives, but the first plan takes 0.25 s, so
 the acceptance check (`check_target`) uses **necessary conditions only** (bounds that every
 feasible trajectory satisfies, so it never refuses a target the full plan could reach), plus
 one policy rule that the planner applies identically. A target it passes may still be
@@ -549,16 +629,18 @@ a 0.2–0.4 s band around 12.2 s, between two of the upward probes; the planner 
 
 ### DIVERT
 
-1. Hold the hover while the first plan is computed (12 units per cycle, 0.53 s); status
-   NONE, no plan id. `time_to_go_s` counts down to the plan's start plus its flight.
+1. Hold the hover while the first plan is computed (in the planner thread, taken at the
+   handoff 25 cycles on: 0.25 s); status NONE, no plan id. `time_to_go_s` counts down to the plan's start plus its flight.
 2. Fly the plan to the gate, 8 m above the pad at rest, re-planning every 2 s (above). The
    attitude controller's tilt limit is the tracker's 16° in DIVERT and TERMINAL_DESCENT.
 3. Gate captured (plan ended, within 1 m horizontally of the gate, slower than 0.5 m/s):
    → TERMINAL_DESCENT.
 4. Abandon → DESCENT with DIVERT_ABANDONED and the reason in the value: 1 the first plan
    is infeasible, 2 its solver failed or its input was invalid, 3 nav DEGRADED (decided by
-   the flight computer), 4 the gate is not captured within 10 s of the plan's end. A
-   rejected re-plan is not an abandon: the active plan is kept. DESCENT starts from the
+   the flight computer), 4 the gate is not captured within 10 s of the plan's end, 5 the
+   first plan was not ready at its handoff cycle (real-time pacing; PLANNER_OVERRUN). A
+   rejected re-plan, or one not ready at its handoff, is not an abandon: the active plan is
+   kept. DESCENT starts from the
    measured state, so the vehicle stops and lands where it is.
 5. **PROPELLANT_LOW** ends DIVERT in DESCENT (icd.md §9). In DIVERT it is evaluated against
    what the divert still needs: reserve + the active plan's propellant left (from its mass
@@ -664,11 +746,16 @@ carried on with the gimbal trim it learned in stage 1 and its observer running),
 
 | Flight | Plan tf / propellant | Flown propellant | Arrival miss (horizontal / vertical) | Arrival speed | Max tilt | Hold error, 3 s after | Re-plans (rejected) | Throttle-saturated cycles |
 |---|---|---|---|---|---|---|---|---|
-| Noise-free | 11.07 s / 49.7 kg | 54.8 kg | 0.18 m / 0.08 m | 0.21 m/s | 15.2° | 0.25 m | 4 (0) | 163 |
-| Sensor noise, 3.6 m/s wind | 11.08 s / 49.7 kg | 54.8 kg | 0.18 m / 0.09 m | 0.18 m/s | 15.3° | 0.24 m | 4 (0) | 157 |
-| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.01 s / 49.3 kg | 55.6 kg | 0.03 m / 0.08 m | 0.24 m/s | 14.3° | 0.16 m | 4 (0) | 49 |
-| 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.44 s / 42.7 kg | 47.0 kg | 0.32 m / 0.02 m | 0.17 m/s | 15.6° | 0.33 m | 4 (0) | 17 |
-| The same to TP-1 (40, 30) m | 11.44 s / 42.7 kg | 47.0 kg | 0.25 m / 0.02 m | 0.16 m/s | 15.1° | 0.25 m | 4 (0) | 17 |
+| Noise-free | 11.07 s / 49.8 kg | 54.9 kg | 0.23 m / 0.14 m | 0.16 m/s | 15.3° | 0.27 m | 4 (0) | 222 |
+| Sensor noise, 3.6 m/s wind | 11.08 s / 49.8 kg | 54.9 kg | 0.20 m / 0.15 m | 0.18 m/s | 15.4° | 0.25 m | 4 (0) | 223 |
+| Diagonal (−35, 35) m, thrust −3 %, Isp −2 %, wind | 11.01 s / 49.4 kg | 55.6 kg | 0.13 m / 0.06 m | 0.15 m/s | 14.3° | 0.14 m | 4 (0) | 94 |
+| 200 kg loaded (935 kg at the divert), 50 m east, noise, wind | 11.44 s / 42.8 kg | 47.0 kg | 0.32 m / 0.05 m | 0.15 m/s | 15.5° | 0.33 m | 4 (0) | 22 |
+| The same to TP-1 (40, 30) m | 11.44 s / 42.8 kg | 47.0 kg | 0.25 m / 0.05 m | 0.16 m/s | 15.0° | 0.25 m | 4 (0) | 22 |
+
+The table is flown with the planner thread's handoff. Before it (first plan 0.53 s, re-plans
+0.42 s after their state) the misses were 0.03–0.32 m / 0.02–0.09 m, the arrival speed
+0.16–0.24 m/s and the throttle-saturated cycles 17–163; the plans themselves moved by at
+most 0.1 kg.
 
 The tests require less than 1 m horizontal and 0.5 m vertical miss, 0.5 m/s, 17° (the
 ATTITUDE_LIMIT fault is at 20°), 1.5 m hold error, at least one re-plan, and propellant
@@ -680,7 +767,7 @@ the trim learns (a 0.003 mrad trim moved the diagonal flight from 55.5 to 57.5 k
 re-plan sensitivity described under Re-plan. With that fixed the trim changes no number in
 the table by more than 0.01 m or 0.1°. On the stage-1 estimator, which these tests flew before the navigation filter replaced it, the horizontal
 arrival miss was 0.49–0.75 m and the arrival speed 0.13–0.21 m/s; on the 19-state filter the
-miss is 0.03–0.32 m and the hold error after arrival 0.16–0.33 m (was 0.51–0.75 m). **The throttle
+miss is 0.13–0.32 m and the hold error after arrival 0.14–0.33 m (was 0.51–0.75 m). **The throttle
 saturates**, every cycle of it at the
 engine's 0.40 minimum and none at the top: the plan's 0.42 floor leaves only 0.02 (400 N)
 for the tracker, so when the plan sits at its floor (the start of the plan, braking the
@@ -696,8 +783,9 @@ fourth re-plan of the diagonal case settled on an arrival 1.06 s later instead o
 0.56 m/s and flew 58.7 kg against the first plan's 49.3 kg (+19 %), and the test was bounded
 at 0.6 m/s and +20 %. The cause was a solve failing at a knife edge, not the cost (Re-plan,
 "Re-plan sensitivity", with the 100-draw study). The diagonal case is now bounded like the
-others, at 0.5 m/s and +15 %: it arrives at 0.24 m/s with 55.6 kg (+13 %), and so do all
-100 of its perturbed draws within 0.15–0.31 m/s and 55.5–55.6 kg.
+others, at 0.5 m/s and +15 %: it arrives at 0.15 m/s with 55.6 kg (+13 %), and the
+test's 10 perturbed draws at 0.15–0.17 m/s with 55.6 kg (before the planner thread all 100
+draws of the study arrived within 0.15–0.31 m/s and 55.5–55.6 kg).
 
 **LAND_AT through the flight computer** (`LandAt.*`, `fsw/tests/test_land_at.cpp`): the
 complete flight computer on the test plant, ARM, LAUNCH to 20 m, 3 s of HOVER, LAND_AT TP-1
@@ -706,19 +794,24 @@ base centre to the pad centre at touchdown.
 
 | Flight | Miss | Gate miss | Touchdown down / lateral | Propellant (LAND_AT to touchdown) | First plan | Hover drift meanwhile | LAND_AT to touchdown | Max tilt | Gate arrival moved (re-plans) |
 |---|---|---|---|---|---|---|---|---|---|
-| Noise-free | 0.04 m | 0.18 m | 0.51 / 0.04 m/s | 91.2 kg | 0.52 s | 0.00 m | 20.9 s | 14.5° | +1.17 s (4) |
-| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.16 m | 0.21 m | 0.50 / 0.05 m/s | 92.4 kg | 0.52 s | 0.02 m | 20.7 s | 14.3° | +1.17 s (4) |
-| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.03 m | 0.24 m | 0.53 / 0.06 m/s | 90.3 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
-| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.07 m | 0.15 m | 0.50 / 0.05 m/s | 92.2 kg | 0.52 s | 0.01 m | 20.7 s | 14.5° | +1.17 s (4) |
-| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.15 m | 0.18 m | 0.53 / 0.04 m/s | 90.4 kg | 0.52 s | 0.01 m | 21.0 s | 14.6° | +1.17 s (4) |
-| TP-1 back to LP-1, noise-free | 0.03 m | 0.37 m | 0.51 / 0.05 m/s | 80.4 kg | 0.52 s | 0.00 m | 21.1 s | 14.3° | +1.17 s (4) |
+| Noise-free | 0.03 m | 0.23 m | 0.52 / 0.03 m/s | 90.2 kg | 0.24 s | 0.00 m | 20.6 s | 14.5° | +1.17 s (4) |
+| Noise, 3.0 m/s wind, thrust −3 %, Isp −2 % | 0.15 m | 0.27 m | 0.50 / 0.05 m/s | 91.3 kg | 0.24 s | 0.01 m | 20.5 s | 14.4° | +1.17 s (4) |
+| Noise, 3.6 m/s wind, thrust +3 %, Isp +2 % | 0.04 m | 0.25 m | 0.53 / 0.04 m/s | 89.2 kg | 0.24 s | 0.01 m | 20.7 s | 14.6° | +1.17 s (4) |
+| Noise, 4.0 m/s wind, thrust −3 %, Isp −2 % | 0.05 m | 0.25 m | 0.50 / 0.05 m/s | 91.0 kg | 0.24 s | 0.00 m | 20.4 s | 14.5° | +1.17 s (4) |
+| Noise, 3.5 m/s wind, thrust +3 %, Isp +2 % | 0.14 m | 0.23 m | 0.53 / 0.05 m/s | 89.3 kg | 0.24 s | 0.01 m | 20.8 s | 14.6° | +1.17 s (4) |
+| TP-1 back to LP-1, noise-free | 0.02 m | 0.36 m | 0.51 / 0.04 m/s | 79.1 kg | 0.24 s | 0.00 m | 20.8 s | 13.4° | +1.17 s (4) |
+
+These flights use the planner thread's handoff (the first plan 0.25 s after LAND_AT, counted
+here from the ack's cycle, so 0.24 s; re-plans 0.10 s after their state). Before it the first
+plan took 0.52 s, the flights 20.7–21.1 s and 80.4–92.4 kg (now 20.4–20.8 s and
+79.1–91.3 kg), with touchdown misses of 0.03–0.16 m and gate misses of 0.15–0.37 m.
 
 The tests require a landing on the pad without HARD_IMPACT through DIVERT and
 TERMINAL_DESCENT, miss < 1 m each and median < 0.3 m, touchdown within the `vehicle.toml`
 limits, tilt < 17°, the first plan within 0.6 s and less than 0.3 m of drift meanwhile.
 These flights run with the gimbal trim on, on the 19-state filter. The gate miss is
-0.15–0.37 m (on the stage-1 estimator 0.52–1.03 m), the touchdown miss 0.03–0.16 m
-(0.01–0.12 m) and the touchdown's lateral speed 0.04–0.06 m/s (0.05–0.14 m/s). Every
+0.23–0.36 m (on the stage-1 estimator 0.52–1.03 m), the touchdown miss 0.02–0.15 m
+(0.01–0.12 m) and the touchdown's lateral speed 0.03–0.05 m/s (0.05–0.14 m/s). Every
 flight's re-plans move the arrival +1.17 s over four. On `main` the 3.6 m/s flight settled
 on a later arrival (+1.93 s; Re-plan, "Re-plan sensitivity"): 0.10 m, gate 0.38 m,
 0.09 m/s lateral, 91.1 kg and 21.2 s against 0.03 m, 0.24 m, 0.06 m/s, 90.3 kg and 21.0 s
@@ -803,7 +896,7 @@ bias seed by seed.
 (`hover_dispersed.toml` scores a landing on the launch pad, so the sim marks the
 `divert_demo` runs FAIL; they are scored here from truth.) The late diverts reach the
 reserve-intact landing without PROPELLANT_LOW; two of them touch down harder (Limits). The
-40 runs on the 19-state filter were flown 4 at a time (the crosswind on an otherwise idle
+40 runs on the 19-state filter (before the planner thread) were flown 4 at a time (the crosswind on an otherwise idle
 host, the others while other work kept the host at a load average of 5–6): no run had an
 overrun, and the slowest cycle was the first-plan cycle right after LAND_AT (DIVERT, 12
 planner units, 2.4–3.7 ms) in 39 of them and an ASCENT cycle of 9.0 ms, a host stall, in
@@ -828,8 +921,14 @@ docs/fsw/README.md.
 
 * **Discretization.** 20 intervals; the last is vertical. Constraints hold at the nodes
   (glide slope) or over each interval (thrust, tilt), not between nodes for the glide slope.
-* **Fixed latency.** The first plan starts 0.53 s after the divert begins, whatever the
-  problem; the vehicle hovers meanwhile.
+* **Fixed latency.** The first plan starts 0.25 s after the divert begins, whatever the
+  problem; the vehicle hovers meanwhile. K is sized for the work bound at 400 µs per unit,
+  not for the typical plan (Planner thread and handoff).
+* **In real time an overrun is possible, and it ends the divert.** If the planner thread
+  does not finish by the handoff (a processor slower than 400 µs per unit, or starved by
+  something else), the first plan's overrun abandons the target and lands where the vehicle
+  is, and a re-plan's leaves the active plan in place. Replicas that vote on exact outputs
+  then disagree in that cycle; K is what keeps it from happening on a healthy processor.
 * **Necessary-only acceptance.** LAND_AT is acked on necessary conditions and the
   below-cone rule; a target that passes can still be found infeasible by the full plan, and
   then ends in DIVERT_ABANDONED.
@@ -873,6 +972,6 @@ docs/fsw/README.md.
 * **The lead and gains are tuned** to this vehicle's attitude loop (inertia, gimbal limits
   and rates). A different vehicle needs them re-tuned.
 * **Timing is measured on a non-real-time host** (WSL2 on a 16-core desktop); the bound per
-  cycle is in units, and the unit time on the flight processor has to be measured there.
-  The configuration assumes 400 µs per unit.
+  plan is in units, and the unit time on the flight processor has to be measured there.
+  The configuration assumes 400 µs per unit, and the handoff cycles K follow from it.
 * **No altitude-dependent terrain.** The glide slope is a cone over the target point only.

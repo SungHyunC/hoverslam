@@ -99,6 +99,10 @@ void FaultMonitor::update(const FaultInputs& in, EventQueue& events) noexcept {
            in.airborne && in.imu_ok && in.tilt_rad > config_.max_tilt_rad, 0.0, kDefaultClearS, dt,
            Severity::kCritical, static_cast<float>(in.tilt_rad), events);
   evaluate(FaultCode::kLoopOverrun, in.overrun, 0.0, 1.0, dt, Severity::kWarning, 0.0F, events);
+  // A warning: the divert's own response has already been taken (the request abandoned; a
+  // first plan's overrun ends DIVERT through DIVERT_ABANDONED).
+  evaluate(FaultCode::kPlannerOverrun, in.planner_overrun != 0, 0.0, 1.0, dt, Severity::kWarning,
+           static_cast<float>(in.planner_overrun), events);
   evaluate(FaultCode::kPropellantLow,
            in.propellant_check && in.propellant_kg < in.propellant_needed_kg, 0.0, 1.0e9, dt,
            Severity::kWarning, static_cast<float>(in.propellant_kg), events);

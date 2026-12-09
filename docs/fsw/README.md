@@ -65,13 +65,17 @@ Without host preemption the costs are lower. `NavFilter::step` was run over the 
 average and 54.5 µs at most; the other steps take 24.4 µs and 29.0 µs (on the 15-state
 filter 25.8 and 26.8 µs, and 12.3 and 13.8 µs).
 
-**Cycle budget with the planner** (the 18 runs of the `sil-precision` CI job, one at a time
-on the same idle host: LAND_AT to TP-1 at 14 s, so the planner's units run inside the
-cycles of DIVERT; guidance.md): cycle mean 78.7 to 86.6 µs, p99 759 to 832 µs, p99.9 2.19
-to 2.41 ms and max 2.25 to 3.84 ms against the 10 ms budget, 0 overruns. In every run the
-slowest cycle is the first-plan cycle right after LAND_AT (DIVERT, 12 planner units). The
-filter step there: mean 27.8 to 30.7 µs, p99 55 to 78 µs, at most 210 µs; with a GNSS update
-52.4 to 58.3 µs on average.
+**Cycle budget with the planner** (the 18 runs of the `sil-precision` CI job, one at a time,
+afap, on the development host at a load average of about 3: LAND_AT to TP-1 at 14 s;
+guidance.md, Planner thread and handoff): cycle mean 40 to 53 µs, p99 94 to 158 µs, p99.9
+140 to 326 µs and max 183 to 592 µs (median 277 µs) against the 10 ms budget, 0 overruns.
+The planner runs in its own thread, so no cycle carries planner work and the slowest cycle
+is in ASCENT, LANDED, TERMINAL_DESCENT, HOVER or ARMED, never DIVERT. Flown the same way
+before the thread (planner units inside the DIVERT cycles): mean 87 to 111 µs, p99 744 to
+1080 µs, p99.9 2.13 to 3.11 ms and max 2.25 to 4.18 ms (median 3.07 ms), the slowest cycle
+the first-plan cycle right after LAND_AT (DIVERT, 12 planner units) in all 18. On an idle
+host before the thread the filter step there took 27.8 to 30.7 µs on average, p99 55 to
+78 µs, at most 210 µs; with a GNSS update 52.4 to 58.3 µs on average.
 
 **Navigation filter against the reference** (docs/nav.md section 8.3):
 
@@ -439,11 +443,12 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   the gate included (`TARGET_UNREACHABLE`, value: the reason bits). An accepted `LAND_AT` ends the climb or hover and its timer and enters DIVERT. A
   `Command` with an undefined opcode is nacked `UNKNOWN_OPCODE` by the executive.
 * **DIVERT** holds the hover where `LAND_AT` was accepted until the first plan is ready
-  (0.53 s), then flies it, re-planning every 2 s, to a gate 8 m above the pad.
+  (0.25 s: the planner thread's handoff, guidance.md), then flies it, re-planning every 2 s,
+  to a gate 8 m above the pad.
   → TERMINAL_DESCENT when the vehicle is within 1 m of the gate and slower than 0.5 m/s.
   → DESCENT with `DIVERT_ABANDONED` when the first plan is infeasible (1) or failed (2),
-  `nav_status` is DEGRADED (3), or the gate is not captured within 10 s of the plan's end
-  (4); with `PROPELLANT_DESCENT` on PROPELLANT_LOW, which in DIVERT compares the propellant
+  `nav_status` is DEGRADED (3), the gate is not captured within 10 s of the plan's end
+  (4), or in real time the first plan is not ready at its handoff (5, with PLANNER_OVERRUN); with `PROPELLANT_DESCENT` on PROPELLANT_LOW, which in DIVERT compares the propellant
   with reserve + the active plan's propellant left + the terminal descent from the gate. → ABORT on an abort fault or
   `nav_status` INVALID. DESCENT starts from the measured state, so the vehicle stops and
   lands where it is.
@@ -472,7 +477,7 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
 
 **Limits of stage 2**
 
-* **IMU loss in DIVERT ends off the pad, usually in a hard landing.** Without the IMU there
+* **IMU loss in DIVERT ends off the pad, often in a hard landing.** Without the IMU there
   is no measured attitude: the gimbal holds the trim while samples are missing, and after
   IMU_INVALID the attitude comes only from the actuator-model dead reckoning and the slow
   GNSS-driven observer (Estimation). That is enough to keep a descent from a hover upright
@@ -480,17 +485,21 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   velocity, so the ABORT descent reaches the ground still moving sideways (the review
   measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s).
   `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
-  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.8 s after LAND_AT). Lost 9, 6 and 3 s
-  before it, in DIVERT, the vehicle lands hard 47.93, 17.09 and 1.65 m from TP-1. Lost 3 and
-  5 s after it, settled over the pad, it lands 0.32 and 0.10 m from the centre (on `main`,
-  where this flight's re-plans took a later arrival and TERMINAL_DESCENT began 13.6 s after
-  LAND_AT: 34.17, 12.21, 2.04, 0.44 and 0.22 m; on the 15-state filter 47.55, 17.29, 1.77,
-  0.29 and 0.08 m). From the
+  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.5 s after LAND_AT). Lost 9 s before it, in
+  DIVERT, the vehicle lands hard (1.42 m/s lateral) 46.66 m from TP-1; lost 6 and 3 s before
+  it, it touches down at 0.47 and 0.33 m/s lateral, under the HARD_IMPACT limit, but 16.72
+  and 1.87 m from TP-1, off the pad. Lost 3 and 5 s after it, settled over the pad, it lands
+  0.05 and 0.11 m from the centre. Before the planner thread (first plan 0.53 s, re-plans
+  0.42 s after their state; TERMINAL_DESCENT 12.8 s after LAND_AT) all three DIVERT losses
+  were hard landings, 47.93, 17.09 and 1.65 m from TP-1 (0.97 and 0.67 m/s lateral for the
+  last two), and the TERMINAL_DESCENT ones 0.32 and 0.10 m (on the 15-state filter 47.55,
+  17.29, 1.77, 0.29 and 0.08 m). Which side of the 0.5 m/s limit a DIVERT loss lands on
+  depends on the speed at the loss; none lands on the pad. From the
   last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
   divert: touchdowns there measured up to 0.66 m/s lateral on the 15-state filter, and either
   outcome occurs. A
   redundant IMU (or an attitude source independent of it) is stage-3 work; until then an
-  IMU loss mid-divert is a hard landing.
+  IMU loss mid-divert lands off the pad, often hard.
 * **IMU loss with a lateral CoM offset is shown up to 20 mm only.** With the IMU-free model
   seeded from the trim, a loss in HOVER, DESCENT or LAND_AT's TERMINAL_DESCENT lands in all 45
   flights up to 20 mm (seeds 1–3, see "IMU loss with a lateral CoM offset" above), but the

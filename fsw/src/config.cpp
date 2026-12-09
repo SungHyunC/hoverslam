@@ -367,8 +367,10 @@ void read_fsw(Section& root, FswConfig& c) {
   dv.number("max_lateral_jerk_mps3", c.divert.max_lateral_jerk_mps3, 0.01);
   dv.number("thrust_lead_s", c.divert.thrust_lead_s, 0.0, 5.0);
   dv.number("tracker_max_tilt_rad", c.divert.tracker_max_tilt_rad, 0.01, 0.5);
-  dv.integer("units_per_cycle", c.divert.units_per_cycle, 1, 1000);
-  dv.integer("first_plan_units_per_cycle", c.divert.first_plan_units_per_cycle, 1, 1000);
+  dv.integer("first_plan_handoff_cycles", c.divert.first_plan_handoff_cycles, 1, 1000);
+  dv.integer("replan_handoff_cycles", c.divert.replan_handoff_cycles, 1, 1000);
+  dv.integer("planner_stack_kib", c.divert.planner_stack_kib, 64, 8192);
+  dv.integer("planner_nice", c.divert.planner_nice, 0, 19);
   dv.number("replan_period_s", c.divert.replan_period_s, 0.1);
   dv.number("launch_pad_margin_m", c.divert.launch_pad_margin_m, 0.0);
   dv.finish();
@@ -400,12 +402,19 @@ std::optional<std::string> check_divert(const FswConfig& c) {
   if (d.tracker_max_tilt_rad >= c.faults.max_tilt_rad) {
     return "divert.tracker_max_tilt_rad must be below faults.max_tilt_rad (ATTITUDE_LIMIT)";
   }
-  const double half_budget_us = 0.5 * c.executive.cycle_budget_s * 1e6;
-  const int max_units = static_cast<int>(half_budget_us / kPlannerUnitBoundUs);
-  if (d.units_per_cycle > max_units || d.first_plan_units_per_cycle > max_units) {
-    return "divert.units_per_cycle and divert.first_plan_units_per_cycle must be at most " +
-           std::to_string(max_units) + " (half the cycle budget at " +
-           std::to_string(static_cast<int>(kPlannerUnitBoundUs)) + " us per unit)";
+  // The handoff must leave the planner its whole work bound at the stated unit time.
+  const auto min_cycles = [&c](int units) {
+    return static_cast<int>(std::ceil(units * kPlannerUnitBoundUs * 1e-6 /
+                                      c.executive.cycle_budget_s));
+  };
+  if (d.first_plan_handoff_cycles < min_cycles(kFirstPlanMaxUnits) ||
+      d.replan_handoff_cycles < min_cycles(kReplanMaxUnits)) {
+    return "divert.first_plan_handoff_cycles and divert.replan_handoff_cycles must be at least " +
+           std::to_string(min_cycles(kFirstPlanMaxUnits)) + " and " +
+           std::to_string(min_cycles(kReplanMaxUnits)) + " (the plans' work bounds, " +
+           std::to_string(kFirstPlanMaxUnits) + " and " + std::to_string(kReplanMaxUnits) +
+           " units, at " + std::to_string(static_cast<int>(kPlannerUnitBoundUs)) +
+           " us per unit)";
   }
   return std::nullopt;
 }

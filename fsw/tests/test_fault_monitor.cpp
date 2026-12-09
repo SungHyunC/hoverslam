@@ -125,6 +125,26 @@ TEST_F(FaultMonitorTest, NavInvalidFollowsTheFilterStatusAndAborts) {
   EXPECT_EQ(e[2].kind, msgs::EventKind::kFaultRaised);
 }
 
+TEST_F(FaultMonitorTest, PlannerOverrunIsAWarningRaisedAtOnceAndClearedAfterASecond) {
+  FaultInputs in = nominal();
+  in.planner_overrun = 2;  // a re-plan (1: the first plan)
+  run(in, 1);
+  EXPECT_TRUE(monitor.active(FaultCode::kPlannerOverrun));
+  EXPECT_FALSE(monitor.abort_required());
+  EXPECT_FALSE(monitor.blocks_flight_commands());
+  run(nominal(), 99);  // 0.99 s without an overrun: still raised
+  EXPECT_TRUE(monitor.active(FaultCode::kPlannerOverrun));
+  run(nominal(), 2);
+  EXPECT_FALSE(monitor.active(FaultCode::kPlannerOverrun));
+  const auto e = drain();
+  ASSERT_EQ(e.size(), 2U);
+  EXPECT_EQ(e[0].kind, msgs::EventKind::kFaultRaised);
+  EXPECT_EQ(e[0].fault, FaultCode::kPlannerOverrun);
+  EXPECT_EQ(e[0].severity, msgs::Severity::kWarning);
+  EXPECT_FLOAT_EQ(e[0].value, 2.0F);
+  EXPECT_EQ(e[1].kind, msgs::EventKind::kFaultCleared);
+}
+
 TEST_F(FaultMonitorTest, NoneIsNeverActive) {
   run(nominal(), 1);
   EXPECT_FALSE(monitor.active(FaultCode::kNone));

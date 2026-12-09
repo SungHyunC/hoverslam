@@ -536,6 +536,54 @@ TEST(NoAllocation, GuidancePlanningReplanningAndTrackingAllocateNothing) {
   EXPECT_NE(bad_reasons & guidance::kPdgInvalidInput, 0);
 }
 
+TEST(NoAllocation, ThePlannerThreadAllocatesNothingAfterInit) {
+  // The thread and its stack are created at init (start_planner_thread); after that neither
+  // the loop's handoffs nor the planner thread's solves allocate (the hook counts every thread).
+  using guidance::DivertConfig;
+  using guidance::DivertGuidance;
+  using guidance::DivertPhase;
+  const VehicleConfig v = testing::repo_vehicle();
+  DivertConfig cfg;
+  cfg.limits.g0_mps2 = v.g0_mps2;
+  cfg.limits.isp_s = v.isp_s;
+  cfg.limits.thrust_min_n = 0.45 * v.max_thrust_n;
+  cfg.limits.thrust_max_n = 0.85 * v.max_thrust_n;
+  cfg.limits.min_final_mass_kg = v.dry_mass_kg + v.propellant_reserve_kg;
+  auto divert = std::make_unique<DivertGuidance>(cfg);
+  ASSERT_TRUE(divert->start_planner_thread(256U * 1024U, 10));
+  const Vec3 start{0.0, 0.0, 23.0};
+  double mass = v.dry_mass_kg + v.propellant_reserve_kg + 120.0;
+
+  g_allocations = 0;
+  g_counting = true;
+  for (int flight = 0; flight < 2; ++flight) {
+    // The second flight is cancelled while its first plan is being solved.
+    divert->begin(start, mass, Vec3{40.0, 10.0, 11.0}, Vec3{}, 0.0);
+    Vec3 pos = start;
+    Vec3 vel{};
+    double t = 0.0;
+    for (int cycles = 0; cycles < 3000 && divert->phase() != DivertPhase::kArrived; ++cycles) {
+      if (flight == 1 && cycles == 5) {
+        divert->cancel();
+        break;
+      }
+      const guidance::DivertStatus st = divert->update(t, pos, vel, mass);
+      pos = st.reference.position_m;
+      vel = st.reference.velocity_mps * 1.01;
+      mass = std::min(mass, st.reference.mass_kg);
+      t += 0.01;
+    }
+  }
+  divert->stop_planner_thread();
+  g_counting = false;
+  const std::size_t allocations = g_allocations.load();
+  const guidance::PlanWorkerStats s = divert->worker().stats();
+  std::printf("[no-alloc planner thread] %zu allocations, %d plans, %d abandoned, re-plans %d\n",
+              allocations, s.solved, s.abandoned, divert->replans());
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_GE(s.solved, 3);
+}
+
 // --- Stack use ---------------------------------------------------------------------------------
 
 /// The stack one GNC cycle may use. A LAND_AT flight's cycles, and a fault flight's, use about

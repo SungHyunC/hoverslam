@@ -43,7 +43,7 @@ struct PdgSearchSettings {
   double tilt_tol_rad = 0.005;
 
   /// Units a plan can take at most.
-  [[nodiscard]] int max_units() const noexcept {
+  [[nodiscard]] constexpr int max_units() const noexcept {
     return (golden_evaluations + upward_probes) * (1 + max_iterations_per_solve);
   }
 };

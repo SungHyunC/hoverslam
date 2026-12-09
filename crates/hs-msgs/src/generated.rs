@@ -8,7 +8,7 @@ use crate::wire::{
 /// `meta.protocol_version` of interface/messages.toml.
 pub const PROTOCOL_VERSION: u16 = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0xC216957F884C03A4;
+pub const SCHEMA_HASH: u64 = 0xB3B40E936094675C;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -507,11 +507,13 @@ pub enum FaultCode {
     PropellantLow = 8,
     /// nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID.
     NavInvalid = 9,
+    /// In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan.
+    PlannerOverrun = 10,
 }
 
 impl FaultCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 10] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow, Self::NavInvalid];
+    pub const ALL: [Self; 11] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow, Self::NavInvalid, Self::PlannerOverrun];
 
     /// Wire value.
     pub const fn to_repr(self) -> u16 {
@@ -531,6 +533,7 @@ impl FaultCode {
             7 => Some(Self::LockstepLost),
             8 => Some(Self::PropellantLow),
             9 => Some(Self::NavInvalid),
+            10 => Some(Self::PlannerOverrun),
             _ => None,
         }
     }
@@ -548,6 +551,7 @@ impl FaultCode {
             Self::LockstepLost => "LOCKSTEP_LOST",
             Self::PropellantLow => "PROPELLANT_LOW",
             Self::NavInvalid => "NAV_INVALID",
+            Self::PlannerOverrun => "PLANNER_OVERRUN",
         }
     }
 }

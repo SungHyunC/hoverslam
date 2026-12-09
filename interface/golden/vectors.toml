@@ -2,7 +2,7 @@
 # Golden packets from msggen's reference encoder (CRC included), checked by
 # fsw/tests/test_msgs_golden.cpp and crates/hs-msgs/tests/golden.rs.
 
-schema_hash = "0xC216957F884C03A4"
+schema_hash = "0xB3B40E936094675C"
 
 [SimHello]
 apid = 0x010
@@ -65,7 +65,7 @@ apid = 0x101
 seq_count = 2477
 tick = 283686952306191
 met_us = 723685415333072921
-bytes = "0901c9ad002a000102030405060f0a0b0c0d0e0f10199e9fa099040102030004050606ff0401060000000b4403466645d0"
+bytes = "0901c9ad002a000102030405060f0a0b0c0d0e0f10199e9fa099040102030002050606ff0401060000000b44034666856b"
 
 [GuidancePlan]
 apid = 0x102

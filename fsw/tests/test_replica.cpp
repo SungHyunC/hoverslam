@@ -132,11 +132,15 @@ TEST(ReplicaDigest, EverySingleObjectChangeMovesTheDigest) {
   }
 }
 
-// The golden digest: every registered scalar set to a value fixed by its position, hashed to a
-// pinned value. It changes exactly when a field list changes (a field added, dropped or moved,
-// or its type changed), never with the configuration or the flight: update it deliberately,
-// with the registry (docs/fdir.md section 5.3).
+// The golden digest: every registered scalar set to a value fixed by its byte offset in the
+// flight computer, hashed to a pinned value. It changes when a field list changes (a field
+// added, dropped or moved, or its type changed) or the layout does, never with the
+// configuration or the flight: update it deliberately, with the registry and the pinned sizes
+// (docs/fdir.md section 5.3). Pinned for the CI toolchain, as the sizes are (replica.cpp).
 TEST(ReplicaDigest, GoldenDigestPinsTheFieldLists) {
+#if !(defined(__x86_64__) && defined(__GLIBCXX__))
+  GTEST_SKIP() << "the golden digest is pinned for x86-64 with libstdc++";
+#endif
   Rig rig;
   for (std::size_t object = 0; object < kStateObjects.size(); ++object) {
     fill_object(object, rig.fc);
@@ -146,7 +150,7 @@ TEST(ReplicaDigest, GoldenDigestPinsTheFieldLists) {
   r.last_control_seq = 2;
   r.isolated_mask = 4;
   r.seq_counts = {1, 2, 3, 4, 5, 6, 7};
-  EXPECT_EQ(state_digest(rig.fc, r), 0x16F0218EDC2D3459ULL)
+  EXPECT_EQ(state_digest(rig.fc, r), 0xDC251EECA2E5B28EULL)
       << "a digest field list changed: if on purpose, pin the new value here";
 }
 

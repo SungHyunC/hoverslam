@@ -145,15 +145,20 @@ class FlipVisitor {
   bool done_ = false;
 };
 
-/// Sets every scalar to a value fixed by its position and every message to its default: the
-/// golden digest then depends only on the field lists (tests/test_replica.cpp).
+/// Sets every scalar to a value fixed by its byte offset in the flight computer, and every
+/// message to its default: the golden digest (tests/test_replica.cpp) then depends on which
+/// members the field lists hash, in which order and at which type, and on nothing else. The
+/// value follows the member, not its place in a list, so two swapped fields move the digest.
 class FillVisitor {
  public:
+  explicit FillVisitor(const FlightComputer& fc) noexcept
+      : base_(std::bit_cast<std::uintptr_t>(&fc)) {}
+
   template <typename T>
   void scalar(T& x) noexcept {
     using U = std::remove_const_t<T>;
     if constexpr (!std::is_const_v<T>) {
-      const std::uint64_t k = ++count_;
+      const std::uint64_t k = std::bit_cast<std::uintptr_t>(&x) - base_;
       if constexpr (std::is_same_v<U, bool>) {
         x = (k & 1U) != 0;
       } else if constexpr (std::is_floating_point_v<U>) {
@@ -174,7 +179,7 @@ class FillVisitor {
   }
 
  private:
-  std::uint64_t count_ = 0;
+  std::uintptr_t base_;
 };
 
 /// Every double and float finite.
@@ -537,7 +542,7 @@ std::size_t object_words(std::size_t index, FlightComputer& fc) noexcept {
 }
 
 void fill_object(std::size_t index, FlightComputer& fc) noexcept {
-  FillVisitor v;
+  FillVisitor v(fc);
   StateAccess::object(index, v, fc, nullptr);
 }
 

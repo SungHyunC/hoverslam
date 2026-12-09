@@ -31,6 +31,7 @@
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav_estimator.hpp"
 #include "hoverslam/sensor_units.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -48,6 +49,7 @@ struct CycleTiming {
                                                     const FswConfig& config) noexcept;
 
 class FlightComputer {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   /// `nav` configures the navigation filter (nav::make_params). `sequence` entries must
   /// outlive the flight computer (they are read, never copied). `site` is copied (its pads
@@ -122,6 +124,14 @@ class FlightComputer {
   /// True (the default): a plan handoff waits for its plan (as-fast-as-possible pacing).
   /// False: a plan not ready at its handoff cycle is a planner overrun (real-time pacing).
   void set_wait_for_plans(bool wait) noexcept { land_at_.set_wait_for_plans(wait); }
+  /// Real-time triplex: the voter's PLAN_TAKE / PLAN_LATE for a handoff in the next step
+  /// (docs/fdir.md section 5.3).
+  void set_handoff_decision(guidance::DivertGuidance::HandoffDecision d) noexcept {
+    land_at_.set_handoff_decision(d);
+  }
+  /// Triplex: the voter isolated the channels in `mask` (CHANNEL_ISOLATED, a warning that
+  /// never blocks a command; docs/fdir.md section 5.5).
+  void channel_isolated(std::uint8_t mask) noexcept;
   /// Tests only: PlanWorker::hold_for_test (a planner overrun on demand).
   void hold_planner_for_test(bool held) noexcept { land_at_.hold_planner_for_test(held); }
   [[nodiscard]] std::uint32_t cycles() const noexcept { return cycles_; }

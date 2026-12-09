@@ -99,6 +99,7 @@ class Window {
   [[nodiscard]] double mean(std::size_t i) const noexcept;
 
  private:
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
   std::array<Vector<M>, kMaxWindow> entries_{};
   std::size_t head_ = 0;
   std::size_t size_ = 0;
@@ -114,6 +115,7 @@ class EventList {
   }
 
  private:
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
   std::array<ManagementEvent, kMaxFrameEvents> events_{};
   std::size_t size_ = 0;
 };
@@ -172,6 +174,7 @@ class KindManager {
   }
 
  private:
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
   struct PairResult {
     bool miss = false;
     double stat = 0.0;
@@ -219,6 +222,7 @@ class EpochAssembler {
             std::array<std::optional<V>, kManagedUnits>& values) noexcept;
 
  private:
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
   struct Pending {
     std::uint64_t t = 0;
     V value{};
@@ -260,6 +264,7 @@ class ManagedFilter {
   [[nodiscard]] const Frame& fused() const noexcept { return record_.fused; }
 
  private:
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
   using ImuKind = KindManager<6, 0>;
   using GnssKind = KindManager<6, 3>;
   using AltKind = KindManager<1, 1>;

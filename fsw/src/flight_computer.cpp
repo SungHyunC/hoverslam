@@ -200,6 +200,17 @@ void FlightComputer::nack_unknown_opcode(std::uint32_t cmd_seq, std::uint8_t raw
                          msgs::CommandSource::kUplink, NackReason::kUnknownOpcode);
 }
 
+void FlightComputer::channel_isolated(std::uint8_t mask) noexcept {
+  // Raised once; a later isolation (a second channel) reports the new mask in its own event.
+  if (faults_.active(msgs::FaultCode::kChannelIsolated)) {
+    events_.fault(msgs::FaultCode::kChannelIsolated, true, msgs::Severity::kWarning,
+                  static_cast<float>(mask));
+  } else {
+    faults_.set(msgs::FaultCode::kChannelIsolated, true, static_cast<float>(mask), events_,
+                msgs::Severity::kWarning);
+  }
+}
+
 void FlightComputer::set_fault(msgs::FaultCode code, bool active, float value) noexcept {
   faults_.set(code, active, value, events_);
 }

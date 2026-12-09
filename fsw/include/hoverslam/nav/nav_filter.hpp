@@ -22,6 +22,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/matrix.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam::nav {
 
@@ -259,6 +260,7 @@ void propagate_one(const Params& params, State& x, Covariance& p, const Vector<3
                                     double& h, double& lo) noexcept;
 
 class NavFilter {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   /// Gated updates one step can make: one epoch is fused per step (section 4.2), with at
   /// most one GNSS position and one altimeter update.

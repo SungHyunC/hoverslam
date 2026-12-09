@@ -357,6 +357,10 @@ void read_fsw(Section& root, FswConfig& c) {
   ex.number("shutdown_linger_s", c.executive.shutdown_linger_s, 0.0, 5.0);
   ex.finish();
 
+  Section replica = root.sub("replica");
+  replica.number("lockstep_timeout_s", c.replica.lockstep_timeout_s, 0.01);
+  replica.finish();
+
   Section est = root.sub("estimator");
   est.number("attitude_correction_tau_s", c.estimator.attitude_correction_tau_s, 0.01);
   est.number("accel_gate_mps2", c.estimator.accel_gate_mps2, 0.0);

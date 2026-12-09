@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "hoverslam/app.hpp"
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -111,6 +112,43 @@ TEST(App, HandshakeTimeoutExitsThree) {
       "--vehicle", vehicle, "--config", config, "--port-base", port, "--handshake-timeout", "0.2"};
   EXPECT_EQ(hoverslam::run(args, out, err), ExitCode::kHandshakeTimeout) << err.str();
   EXPECT_NE(out.str().find("exit 3"), std::string::npos) << out.str();
+}
+
+TEST(App, VoterPidNeedsReplicaAndAPositivePid) {
+  std::ostringstream out;
+  std::ostringstream err;
+  const std::string vehicle = repo("config/vehicle.toml");
+  const std::string config = repo("fsw/config/fsw.toml");
+  const std::array<std::string_view, 7> alone{"--vehicle",   vehicle, "--config", config,
+                                              "--voter-pid", "1234",  "--dry-run"};
+  EXPECT_EQ(hoverslam::run(alone, out, err), ExitCode::kUsage);
+  EXPECT_NE(err.str().find("--voter-pid needs --replica"), std::string::npos) << err.str();
+  const std::array<std::string_view, 4> zero{"--replica", "0", "--voter-pid", "0"};
+  EXPECT_EQ(hoverslam::run(zero, out, err), ExitCode::kUsage);
+}
+
+// A replica whose voter is not its parent (the voter died between fork and startup) exits
+// before it opens a port (docs/fdir.md 5.1). Run in a child: the replica path also arms the
+// parent-death signal, which the test process itself must not carry.
+TEST(App, AReplicaWhoseVoterIsGoneExitsAtOnce) {
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::string vehicle = repo("config/vehicle.toml");
+    const std::string config = repo("fsw/config/fsw.toml");
+    const std::string self = std::to_string(::getpid());  // Not the parent.
+    const std::array<std::string_view, 8> args{"--vehicle", vehicle, "--config",    config,
+                                               "--replica", "0",     "--voter-pid", self};
+    const ExitCode code = hoverslam::run(args, out, err);
+    const bool named = err.str().find("is no longer the parent") != std::string::npos;
+    ::_exit(code == ExitCode::kError && named ? 0 : 1);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 }  // namespace

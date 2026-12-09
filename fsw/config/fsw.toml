@@ -11,6 +11,12 @@ handshake_timeout_s = 30.0      # [s] wait for SimHello, then exit 3 (docs/icd.m
 lockstep_timeout_s = 2.0        # [s] sim silence after the handshake, then exit 4 (6.3)
 shutdown_linger_s = 0.3         # [s] keep answering repeated SimShutdown before exiting
 
+[replica]
+# Triplex replica mode (hs-fsw --replica k, docs/fdir.md 5.4): sim silence before LOCKSTEP_LOST.
+# Longer than the voter's 5 s omission timeout: a replica may wait that long for its next
+# frame while another one stalls; hs-sim gives up after 15 s in triplex.
+lockstep_timeout_s = 20.0       # [s]
+
 [estimator]
 attitude_correction_tau_s = 5.0 # [s] complementary-filter time constant for the gravity tilt fix
 accel_gate_mps2 = 0.3           # [m/s^2] correct only while | |f| - g0 | is below this

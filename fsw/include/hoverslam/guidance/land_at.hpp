@@ -28,6 +28,7 @@
 #include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam::guidance {
 
@@ -87,6 +88,7 @@ struct PlanPoints {
 };
 
 class LandAtGuidance {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   LandAtGuidance(const LandAtConfig& config, double max_thrust_n, double throttle_min,
                  double throttle_max) noexcept;
@@ -138,6 +140,9 @@ class LandAtGuidance {
   }
   void stop_planner_thread() noexcept { divert_.stop_planner_thread(); }
   void set_wait_for_plans(bool wait) noexcept { divert_.set_wait_for_plans(wait); }
+  void set_handoff_decision(DivertGuidance::HandoffDecision d) noexcept {
+    divert_.set_handoff_decision(d);
+  }
   /// Tests only: PlanWorker::hold_for_test (a planner overrun on demand).
   void hold_planner_for_test(bool held) noexcept { divert_.worker_for_test().hold_for_test(held); }
   [[nodiscard]] const LandAtConfig& config() const noexcept { return config_; }

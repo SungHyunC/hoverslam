@@ -12,6 +12,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/event_queue.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -59,13 +60,15 @@ struct FaultInputs {
 };
 
 class FaultMonitor {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   FaultMonitor(const FaultConfig& config, double settle_time_s) noexcept;
 
   void update(const FaultInputs& in, EventQueue& events) noexcept;
 
   /// Raises or clears a fault immediately (executive-detected faults such as LOCKSTEP_LOST).
-  void set(msgs::FaultCode code, bool active, float value, EventQueue& events) noexcept;
+  void set(msgs::FaultCode code, bool active, float value, EventQueue& events,
+           msgs::Severity severity = msgs::Severity::kCritical) noexcept;
 
   [[nodiscard]] bool active(msgs::FaultCode code) const noexcept;
   /// TelemetryState.active_faults: bit (code - 1) per active fault.

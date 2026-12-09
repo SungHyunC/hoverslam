@@ -11,6 +11,7 @@
 
 #include "hoverslam/event_queue.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -32,6 +33,7 @@ struct CommandOutcome {
 };
 
 class CommandHandler {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   static constexpr std::size_t kQueueCapacity = 8;
 

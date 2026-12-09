@@ -1,0 +1,36 @@
+# hs-voter timing (docs/fdir.md sections 5 and 10). Strict: every key is
+# required and an unknown key is an error.
+
+[voter]
+# As fast as possible: a live replica silent this long after a frame is an
+# omission if a hang was injected on it (--injected-hang), a host stall
+# (exit code 7) otherwise. hs-sim gives up after 15 s in triplex, a replica
+# after 20 s ([replica] lockstep_timeout_s), so the voter decides first.
+omission_timeout_s = 5.0
+# Real time: a replica whose answer to frame n has not arrived this many
+# frames (10 ms each) after the first answer to frame n is an omission.
+lag_limit_frames = 5
+# Real time: a replica waiting for its own plan on a PLAN_TAKE has this long
+# from the first answer to the handoff frame (FDIR-18).
+plan_wait_limit_s = 1.0
+# An unanswered frame, stamp or control is sent again after this long.
+link_retransmit_s = 0.020
+# The fsw cycle: the real-time vote deadline, and the LOOP_OVERRUN threshold
+# the voter applies to ReplicaStatus.exec_time_us.
+cycle_budget_s = 0.010
+# The voter's own share of the cycle, taken off the deadline.
+voter_share_s = 0.001
+# After SimShutdown, the wait for every live replica's FswShutdownAck.
+shutdown_wait_s = 0.5
+
+[rejoin]
+# Re-integration by replay (section 5.8): live_from_tick is set this many
+# frames ahead once the replay is within it of the live tick ...
+# Reserved, unused: hs-voter has no --rejoin yet (FDIR-20 open).
+margin_frames = 10
+# ... and moved at most this often before REJOIN_FAILED.
+# Reserved, unused, as margin_frames.
+max_moves = 10
+# Preallocated recording of every input sent (MB). A 120 s flight needs
+# about 5.5 MB; a longer one disables re-integration instead of allocating.
+recording_mb = 12

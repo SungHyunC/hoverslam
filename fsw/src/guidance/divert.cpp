@@ -95,7 +95,9 @@ DivertStatus DivertGuidance::update(double now_s, const Vec3& position_m, const 
   if (outstanding_ && cycle_index(now_s) >= due_cycle_) {
     outstanding_ = false;
     replanning_ = false;
-    const bool taken = worker_.take(wait_for_plans_, last_);
+    // Real-time triplex: the voter's stamped decision, so every replica takes the same branch.
+    const bool taken = decision_ != HandoffDecision::kLate &&
+                       worker_.take(wait_for_plans_ || decision_ == HandoffDecision::kTake, last_);
     st.wait_ns = worker_.last_wait_ns();
     if (taken) {
       has_completed_ = true;

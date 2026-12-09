@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "crates/hs-nav", "tools/msggen", "tools/nav-replay", "tools/guidance-ref", "sim", "ground"]
+members = ["crates/hs-msgs", "crates/hs-site", "crates/hs-navcfg", "crates/hs-sensorlog", "crates/hs-nav", "tools/msggen", "tools/nav-replay", "tools/guidance-ref", "sim", "ground", "voter/hs-voter-core", "voter/hs-voter"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ hs-navcfg = { path = "crates/hs-navcfg" }
 hs-sensorlog = { path = "crates/hs-sensorlog" }
 hs-nav = { path = "crates/hs-nav" }
 hs-sim = { path = "sim" }
+hs-voter-core = { path = "voter/hs-voter-core" }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

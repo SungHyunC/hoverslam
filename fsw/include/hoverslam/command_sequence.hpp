@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -29,6 +30,7 @@ struct SequenceEntry {
 
 /// Walks a loaded sequence in MET order. Holds a view; the entries must outlive it.
 class SequenceCursor {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   SequenceCursor() = default;
   explicit SequenceCursor(std::span<const SequenceEntry> entries) noexcept : entries_(entries) {}

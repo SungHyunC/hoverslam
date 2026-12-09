@@ -18,6 +18,7 @@
 
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/linalg.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam::guidance {
 
@@ -46,6 +47,7 @@ struct TrackerOutput {
 };
 
 class PlanTracker {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   PlanTracker(const TrackerConfig& config, double g0_mps2, double max_thrust_n, double throttle_min,
               double throttle_max) noexcept

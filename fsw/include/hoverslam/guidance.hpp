@@ -20,6 +20,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -34,6 +35,7 @@ struct GuidanceOutput {
 };
 
 class Guidance {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit Guidance(const GuidanceConfig& config, const AbortConfig& abort = {}) noexcept
       : config_(config), abort_(abort) {}
@@ -92,6 +94,7 @@ class Guidance {
 /// vehicle than the stage-1 ABORT did, the hover hold's tilt and the stage-1 descent rate limit
 /// (FlightComputer::control, Guidance::land_here).
 class AbortArrest {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit AbortArrest(const AbortConfig& config) noexcept : config_(config) {}
 
@@ -129,6 +132,7 @@ class AbortArrest {
 /// 0.35-0.9 m high on the ground kept the engine running for a minute in the stage-3
 /// relay-fault campaign.
 class GroundStallDetector {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit GroundStallDetector(const TouchdownConfig& config) noexcept : config_(config) {}
   void reset() noexcept { held_s_ = 0.0; }
@@ -143,6 +147,7 @@ class GroundStallDetector {
 /// Touchdown: base height below `height_m` and |vz| below `speed_mps` for `confirm_cycles`
 /// consecutive cycles while descending (DESCENT or ABORT).
 class TouchdownDetector {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit TouchdownDetector(const TouchdownConfig& config) noexcept : config_(config) {}
   void reset() noexcept { count_ = 0; }
@@ -187,6 +192,7 @@ class TouchdownDetector {
 /// * sink rate: the largest estimated sink rate in the zone, never frozen, so a fall after
 ///   a glitch is still caught.
 class ImpactMonitor {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   /// Touchdown zone: the assessment tracks the approach below this base height [m].
   static constexpr double kZoneM = 1.0;

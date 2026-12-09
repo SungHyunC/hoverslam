@@ -34,6 +34,7 @@
 
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam::guidance {
 
@@ -62,6 +63,7 @@ struct PlanWorkerStats {
 };
 
 class PlanWorker {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   PlanWorker(const PdgLimits& limits, const PdgWeights& weights,
              const PdgSearchSettings& settings) noexcept;
@@ -95,6 +97,11 @@ class PlanWorker {
   void cancel() noexcept;
   /// A request was posted and not yet taken or cancelled.
   [[nodiscard]] bool outstanding() const noexcept;
+  /// Host: take(wait = false) would succeed now (inline: a request is outstanding). Real-time
+  /// triplex reports it to the voter (ReplicaStatus.plan_ready, docs/fdir.md section 5.3).
+  [[nodiscard]] bool result_ready() const noexcept;
+  /// The request outstanding, if any (its inputs enter the replica state digest).
+  [[nodiscard]] bool pending_request(PlanRequest& out) const noexcept;
   /// Tests only: while held, the planner does not start a request, and take(wait = false)
   /// finds no result (inline too): a planner overrun on demand. Releasing lets it start.
   /// On a threaded worker, take(wait = true) while held blocks until another thread

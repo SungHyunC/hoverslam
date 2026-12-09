@@ -73,7 +73,7 @@ point after which fsw lands whatever happens (section 4.4): the gate height,
 * **The voter itself.** hs-voter is a single process. It is kept small, with
   a `no_std` core that does no allocation and has no clock reads in the
   vote, so that it can be checked exhaustively. It is not replicated
-  (section 5.1).
+  (section 5.1, "The voter's own crash or stall").
 * **Simulator and ground faults.** Lockstep loss with hs-sim stays
   `LOCKSTEP_LOST`, and an uplink loss is handled as in stage 1.
 * **Terrain.** The world is flat (icd.md section 1). Altimeters looking at
@@ -111,9 +111,9 @@ others exist in this PR.
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
 | FDIR-17 | After one channel is isolated, the loss of a second (omission, or a self-halt on a non-finite value) leaves one channel flying, with `truth.csv` still identical. A finite commission between the two left is reported as `NO_MAJORITY`. | *`sil-triplex`* [voter] |
-| FDIR-18 | A healthy replica never reaches the as-fast-as-possible omission timeout (5 s). In every CI triplex run its answer time without the planner wait stays below 100 ms, and its planner wait (`planner_wait_max_us`) below 1 s. #29 measured at most 165 ms at a load of about 15, which leaves 6 times that margin, and the timeout is 5 times the 1 s bound. In real time, every vote is forwarded by its deadline except host overruns, which are counted and isolate nobody. | *`VoterStatus` gates in `sil-triplex`* [voter] |
+| FDIR-18 | A healthy replica never reaches the as-fast-as-possible omission timeout (5 s). In every CI triplex run as fast as possible, its answer time without the planner wait stays below 100 ms, and its planner wait (`planner_wait_max_us`) below 1 s. #29 measured at most 165 ms at a load of about 15, which leaves 6 times that margin, and the timeout is 5 times the 1 s bound. In real time, every vote is forwarded by its deadline except host overruns, which are counted and isolate nobody, and a fault-free flight lands with no channel isolated. | `VoterStatus` gates in `sil-triplex` (afap); RT, the fault-free real-time flight of `sil-triplex`: the landing, no channel isolated, no omission, downlinks identical, with its answer times, deadline misses and host overruns reported, not gated; X7 [voter] |
 | FDIR-19 | A ground command reaches every replica at the same apply tick. The ground receives exactly one ack per command. | *Voter command test, with a dropped stamp* [voter] |
-| FDIR-20 | A restarted channel re-integrated by replay rejoins with a state digest equal to the majority's, and the vote stays UNANIMOUS afterwards. | *Rejoin case X6* [voter] |
+| FDIR-20 | A restarted channel re-integrated by replay rejoins with a state digest equal to the majority's, and the vote stays UNANIMOUS afterwards. | **Open, not verified.** hs-voter has no `--rejoin` yet, so X6 is not flown and the `[rejoin]` keys are reserved (5.8). *Rejoin case X6* [a later voter PR] |
 | FDIR-21 | The ground sees one telemetry stream, with no duplicates and no gap when a channel is isolated, and `VoterStatus` at 10 Hz in triplex. | *Ground test; X1 at a tick with partial telemetry* [voter, ground] |
 | FDIR-22 | The stage-2 relay faults stay as regression cases: in `HOVER` they keep their stage-2 outcome (`sil-faults`). | `sil-faults` (unchanged in this PR) |
 | FDIR-23 | Acceptance: on the weekly sensor-fault Monte Carlo (3000 flights, one random airborne fault each, section 7), the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least 99 %. | *Weekly Monte Carlo* [SIL] |
@@ -678,6 +678,32 @@ The core has no allocation and no clock: the shell passes in times and
 datagrams. The shell (`hs-voter`) does the I/O, runs the processes and
 keeps the recording of 5.8.
 
+**The replicas die with the voter.** hs-voter passes its PID to each
+replica (`--voter-pid`). At startup the replica asks the kernel for SIGKILL
+when its parent exits (`PR_SET_PDEATHSIG`), then checks that its parent is
+still that PID: a voter that died between the fork and that call has left
+the replica re-parented, and the replica exits at once (exit code 1),
+before it opens a port. If starting a later replica fails, hs-voter kills
+and reaps the ones it has started before it exits. No replica outlives its
+voter, so a crashed voter leaves no process flying a vehicle that no one
+votes for, and no ports held for the next run.
+
+**The voter's own crash or stall** is not tolerated (1.3): hs-voter is the
+triplex's single point of failure, as fsw is simplex's.
+
+* A **crash** of hs-voter kills the three replicas (above). hs-sim gets no
+  more commands, retransmits, and ends the run after its give-up (the
+  table of 5.4), as it ends a simplex run whose fsw died. The ground sees
+  telemetry stop.
+* A **stall** (the process alive, not running) is not detected from inside
+  the triplex: nothing watches the voter. hs-sim gives up the same way.
+  The replicas, which receive no frame, end with `LOCKSTEP_LOST` after
+  `[replica] lockstep_timeout_s` (20 s). The run ends as a simulator
+  give-up; no channel is isolated.
+
+Tolerating either needs a second voter, or a voter in hardware, which this
+stage does not build.
+
 Ports of replica `k` (A = 0), with `P_k = base + 120 + 10k`:
 
 | Port | Bound by | Receives |
@@ -787,14 +813,20 @@ votes it with the command and with `plan_due_tick`.
   3. the fault monitor: the active faults, persistence timers and counters,
      the latched values;
   4. the event queue and the event and telemetry sequence counters;
-  5. measurement management: everything nav.md section 12.12 lists, per
-     kind (windows, runs, latched isolations, the calibration, the pending
-     samples, the tie-break);
+  5. measurement management (`nav::ManagedFilter`): everything nav.md
+     section 12.12 lists. Per kind: the validity runs, the live entries of
+     the pair windows (oldest first), the latched isolations and reasons,
+     the health, and the tie-break's windows, unit and run. Then the
+     pending samples and last epoch times, the sample counts, the carried
+     angular rates (ω̂ of the last two frames), the fused fix and altimeter
+     sample, the calibration, the NIS windows and monitor flags, and the
+     frame's events and record (`SensorHealth`'s source);
   6. the leg sensors: debounce counters and disqualifications;
   7. the navigation filter: nominal state, covariance, the fixed-lag buffer
-     of delayed epochs (every field of every epoch), the counts, the status
-     and the divergence and recovery state;
-  8. the backup estimator;
+     of delayed epochs (every field of every epoch), the counts, the status,
+     the divergence and recovery state, and the frame's gated updates;
+  8. the backup estimator, its input sample and the fused altimeter count
+     it last read;
   9. the actuator-model dead reckoning;
   10. the controllers' integrators and the gimbal trim;
   11. guidance: the divert state, the active plan, the planner's pending
@@ -805,6 +837,19 @@ votes it with the command and with `plan_due_tick`.
   the same inputs is equal. Changing any one bit of any one registered
   object changes it. The test walks the registry and fails if an object is
   missing from it.
+* **Tripwire** (a member added to a registered class and forgotten). On the
+  CI toolchain (x86-64, libstdc++), every class the registry walks has its
+  `sizeof` pinned by a `static_assert` in `replica.cpp`, next to the
+  exclusion list of the members that stay out and why. A class that grows
+  or shrinks fails the build, with a message that names the field list to
+  update. A test fills every registered scalar with a value made from its
+  byte offset in the flight computer and checks a golden digest, so a
+  member dropped from, added to or moved within a field list, which leaves
+  the size alone, fails the test. The rule is in 9.2. **Its limit:** a new
+  member small enough to fit in a class's existing padding (a `uint32_t`
+  after the last `uint32_t` of an 8-byte-aligned class) leaves the size
+  alone and is not caught. Review, under the rule of 9.2, catches that
+  one.
 
 The digest catches a corrupted state in the cycle of the flip, before it
 reaches a command, unless the flipped word is overwritten before the hash
@@ -879,8 +924,15 @@ No timeout is involved.
   which replica waits: it is the one whose `plan_ready` was false in the
   majority's PLAN_TAKE decision. Its late answers are still compared with
   the recorded votes.
-* A later answer is compared with the recorded vote when it arrives, and a
-  difference isolates it (MISCOMPARE).
+* **A late answer** (one that arrives after its frame's vote was
+  forwarded) is never forwarded: hs-sim already has the voted command for
+  that tick. The voter compares it with the recorded vote when it arrives.
+  If it is equal, it changes nothing but the channel's answer time and lag.
+  If it differs, the channel is isolated (MISCOMPARE or
+  DIGEST_MISCOMPARE), as an on-time difference would be. A replica that is
+  late every cycle is carried by the other two until its lag reaches the
+  limit above; a whole host that is late is a host overrun, and the votes
+  go out late but correct.
 * With **no answer at all** the voter has nothing to forward, and it does
   not invent or hold a command. hs-sim retransmits and, after its own
   give-up, ends the run as it would end a simplex run with a silent fsw.
@@ -1017,6 +1069,11 @@ Because the replay follows the as-fast-as-possible rules (5.3) and the
 recorded stamps, it reproduces the original states. The rejoined replica's
 digest equals the majority's at the rejoin tick (FDIR-20).
 
+**Not built yet.** hs-voter has no `--rejoin`: an isolated channel stays
+out for the flight. `[rejoin] margin_frames` and `max_moves` in
+`voter.toml` are reserved and unused until then; `recording_mb` is used
+(the recording is kept). FDIR-20 is open.
+
 ## 6. Fault catalogue
 
 Each case gives:
@@ -1085,10 +1142,11 @@ channel:tick:message` drops one).
 | X3 | Bit flip in a region of replica C's state (`NAV_STATE`, `NAV_COVARIANCE`, `BACKUP_ESTIMATOR`, `CONTROLLER`, `GUIDANCE`), one case each | digest miscompare in the same cycle (0 frames), or EXITED if the flip made a value non-finite | isolated, or no effect if the flipped word is overwritten before the hash; `truth.csv` identical either way | `sil-triplex` |
 | X4a | One corrupted datagram, voter → replica and replica → voter | dropped on its CRC; retransmitted after 20 ms | no isolation; `truth.csv` identical | `sil-triplex` |
 | X4b | After X1, the `ReplicaControl` to replica C is dropped once | no ack: repeated after 20 ms; C gets no frame at or after `isolated_apply_tick` before its ack | no isolation of C; A and C raise `CHANNEL_ISOLATED` at the same tick; digests equal; `truth.csv` identical | `sil-triplex` |
-| X4c | A `CommandStamp` (`LAND_AT`) to replica A is dropped once | as X4b, for the stamp | every replica applies `LAND_AT` at the same tick; one ack on the ground | `sil-triplex` (FDIR-19) |
+| X4c | A `CommandStamp` to replica A is dropped once (`sil-triplex` uplinks a `NOOP` with hs-voter's `--uplink`: a second `LAND_AT` would change the flight its `truth.csv` is compared with) | as X4b, for the stamp | every replica applies the command at the same tick; one ack on the ground | `sil-triplex` (FDIR-19) |
 | X5 | X1, then a crash of a second replica | `waitpid` | one channel flies (SINGLE); `truth.csv` identical | `sil-triplex` |
-| X6 | X1 with `--rejoin` | n/a | B rejoins by replay; digest equal; UNANIMOUS after | `sil-triplex` |
-| X7 | Real time: every replica stopped together for 30 ms (the runner stops and resumes their process group) | missed deadlines, counted as host overruns | no isolation; `host_overruns` > 0 | `sil-triplex` (real time) |
+| X6 | X1 with `--rejoin` | n/a | B rejoins by replay; digest equal; UNANIMOUS after | `sil-triplex` (not flown yet: hs-voter has no `--rejoin`) |
+| X7 | Real time: every replica stopped together for 30 ms (hs-voter's `--stop-replicas tick:ms` sends SIGSTOP to the three in one `kill`, SIGCONT after 30 ms) | missed deadlines, counted as host overruns | no isolation; `host_overruns` > 0 | `sil-triplex` (real time) |
+| RT | Real time, no fault: the fault-free flight paced by hs-sim's clock | none | lands; no channel isolated; downlinks byte-identical; answer times, deadline misses and host overruns reported, not gated | `sil-triplex` (real time) |
 
 A bit flip in the high bits of a double turns it into a large or
 non-finite number. The self-halt or the digest catches it. One in the low
@@ -1234,7 +1292,7 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
 | `sil-fdir` | 29 flights of about 3 s each, management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
-| `sil-triplex` | 3 fault-free triplex flights and X1-X7 | about 2 min, in parallel |
+| `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
 | `sil-faults` | the three abort cases of 4.5 until `sil-fdir` takes them over (9 flights) | under 30 s more |
 | `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in the faults cells | each cell stays under 3 min |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |
@@ -1318,7 +1376,7 @@ Stage-2 flights, gates and the cross-check are bit-identical (FDIR-1).
 | **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | this PR |
 | **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | this PR, #30 |
 | **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | fsw nav, #30 |
-| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry and its test, the self-halt | this PR, #29 |
+| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry, its tripwire (5.3) and its test, the self-halt | this PR, #29, fsw nav (it registers nav's measurement-management state) |
 | **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | sim, fsw FDIR, voter, #26 |
 | **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | this PR |
 
@@ -1343,8 +1401,21 @@ ones. Generated files are never edited by hand: a PR that changes
 | `fsw/tests/sil_faults.py`, `.github/workflows/ci.yml` | #30 (the per-push abort cases); #26; SIL (`sil-fdir`, `sil-triplex`) | SIL | #30, #26, SIL |
 
 **Order:** #29, then this PR; #26 and #30; then sim, Rust nav,
-fsw nav, touchdown and ground in parallel; then fsw FDIR; the voter after
-fsw FDIR (it edits the same fsw files); SIL last.
+fsw nav, touchdown and ground in parallel; then the voter, with the digest
+tripwire, **before** fsw FDIR; then fsw FDIR; SIL last. The voter merged
+ahead of fsw FDIR so that fsw FDIR's new state is registered under the
+tripwire rather than after it.
+
+**The registry rule.** Every member of a class the digest registry covers
+(`fsw/src/replica.cpp`, `StateAccess`) is either in its object's field
+list or on the exclusion list there, with the reason it stays out (a
+configuration value, a host measurement, a test hook, or state hashed
+elsewhere). A PR that adds, removes or moves such a member updates the list
+in the same PR, then the class's pinned size and the golden digest in
+`fsw/tests/test_replica.cpp`. The tripwire enforces it on the CI
+toolchain: a size pin fails the build when a class changes size, and the
+golden digest, which fills every scalar from its byte offset, fails the
+test when a field list drops, adds or reorders a member.
 
 ## 10. Where each key and constant lives
 

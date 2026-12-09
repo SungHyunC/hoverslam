@@ -33,6 +33,7 @@
 #include "hoverslam/guidance/pdg_planner.hpp"
 #include "hoverslam/guidance/plan_worker.hpp"
 #include "hoverslam/linalg.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam::guidance {
 
@@ -86,6 +87,7 @@ struct DivertStatus {
 };
 
 class DivertGuidance {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit DivertGuidance(const DivertConfig& config) noexcept;
 
@@ -108,6 +110,17 @@ class DivertGuidance {
   /// False: a plan not ready at its handoff cycle is a planner overrun (real-time pacing).
   void set_wait_for_plans(bool wait) noexcept { wait_for_plans_ = wait; }
   [[nodiscard]] bool wait_for_plans() const noexcept { return wait_for_plans_; }
+  /// Real-time triplex (docs/fdir.md section 5.3): the voter's decision for a handoff in the
+  /// next update. kTake waits for the plan, kLate applies the planner-overrun response even if
+  /// the plan is ready; kHost (the default) follows wait_for_plans().
+  enum class HandoffDecision : std::uint8_t { kHost, kTake, kLate };
+  void set_handoff_decision(HandoffDecision d) noexcept { decision_ = d; }
+  /// Handoff cycle of the request outstanding (cycle_s grid), or -1 without one.
+  [[nodiscard]] std::int64_t plan_due_cycle() const noexcept {
+    return outstanding_ ? due_cycle_ : -1;
+  }
+  /// Host: the outstanding request's plan could be taken now without waiting.
+  [[nodiscard]] bool plan_ready() const noexcept { return outstanding_ && worker_.result_ready(); }
 
   /// One control cycle: planner work, plan switching, re-plan scheduling and the reference.
   [[nodiscard]] DivertStatus update(double now_s, const Vec3& position_m, const Vec3& velocity_mps,
@@ -160,6 +173,7 @@ class DivertGuidance {
   bool replanning_ = false;
   bool has_completed_ = false;
   bool wait_for_plans_ = true;
+  HandoffDecision decision_ = HandoffDecision::kHost;
   double next_replan_s_ = 0.0;
   int replans_ = 0;
   int replans_rejected_ = 0;

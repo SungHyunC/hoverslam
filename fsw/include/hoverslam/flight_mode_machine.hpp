@@ -14,6 +14,7 @@
 
 #include "hoverslam/event_queue.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -38,6 +39,7 @@ struct ModeTimings {
 };
 
 class FlightModeMachine {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit FlightModeMachine(const ModeTimings& timings) noexcept : timings_(timings) {}
 

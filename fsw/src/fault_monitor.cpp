@@ -33,7 +33,8 @@ bool FaultMonitor::active(FaultCode code) const noexcept {
   return (mask_ & bit(code)) != 0U;
 }
 
-void FaultMonitor::set(FaultCode code, bool active, float value, EventQueue& events) noexcept {
+void FaultMonitor::set(FaultCode code, bool active, float value, EventQueue& events,
+                       Severity severity) noexcept {
   const auto index = static_cast<std::size_t>(code);
   if (code == FaultCode::kNone || index >= kCount) {
     return;
@@ -46,7 +47,7 @@ void FaultMonitor::set(FaultCode code, bool active, float value, EventQueue& eve
   f.true_s = 0.0;
   f.false_s = 0.0;
   mask_ = active ? (mask_ | bit(code)) : (mask_ & ~bit(code));
-  events.fault(code, active, Severity::kCritical, value);
+  events.fault(code, active, severity, value);
 }
 
 void FaultMonitor::evaluate(FaultCode code, bool condition, double raise_s, double clear_s,

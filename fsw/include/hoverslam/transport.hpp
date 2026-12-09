@@ -15,6 +15,7 @@ namespace hoverslam {
 enum class Link : std::uint8_t {
   kLockstep = 0,  ///< Port base+0: SimHello, SensorFrame, SimShutdown from the sim.
   kUplink = 1,    ///< Port base+101: Command from the ground station.
+  kTest = 2,      ///< Replica test port P_k+3: ReplicaInjectFault (docs/fdir.md section 5.1).
 };
 
 struct Datagram {

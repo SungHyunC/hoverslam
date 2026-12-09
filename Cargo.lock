@@ -612,6 +612,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hs-voter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hs-msgs",
+ "hs-voter-core",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "hs-voter-core"
+version = "0.1.0"
+dependencies = [
+ "hs-msgs",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

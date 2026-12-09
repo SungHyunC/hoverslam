@@ -36,6 +36,11 @@ pub const TRUTH_STATE_DIVIDER: u64 = 20;
 pub enum EndReason {
     /// Landed and settled.
     Landed,
+    /// The engine was lit but the vehicle never flew (an abort before or at
+    /// liftoff): at rest on the ground with the engine off for the settle
+    /// time. No touchdown; every contact after liftoff is in
+    /// `Summary::pad_contacts`, judged against the touchdown limits.
+    SettledOnPad,
     /// Duration limit reached.
     DurationReached,
     /// Operator stop (Ctrl-C).
@@ -71,7 +76,7 @@ impl EndReason {
     /// `SimShutdown` reason for this ending.
     pub fn shutdown_reason(&self) -> ShutdownReason {
         match self {
-            Self::Landed | Self::DurationReached => ShutdownReason::Complete,
+            Self::Landed | Self::SettledOnPad | Self::DurationReached => ShutdownReason::Complete,
             Self::Operator => ShutdownReason::Operator,
             Self::FswTimeout { .. } => ShutdownReason::FswTimeout,
             Self::VehicleLost { .. } => ShutdownReason::VehicleLost,
@@ -242,6 +247,7 @@ pub fn run(
         if let Some(end) = sim.end() {
             break 'run match end.clone() {
                 PhysicsEnd::Landed => EndReason::Landed,
+                PhysicsEnd::SettledOnPad => EndReason::SettledOnPad,
                 PhysicsEnd::DurationReached => EndReason::DurationReached,
                 PhysicsEnd::Lost { loss, detail } => EndReason::VehicleLost { loss, detail },
             };
@@ -486,6 +492,10 @@ pub struct Summary {
     pub touchdown_envelope: Option<TouchdownEnvelope>,
     /// Touchdowns, bounces and hops included.
     pub touchdown_count: u32,
+    /// Contacts after liftoff before the vehicle flew (`Monitor::pad_contacts`),
+    /// each judged against the touchdown limits; absent when there were none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pad_contacts: Vec<Touchdown>,
     /// Time with `ActuatorCommand.mode == HOVER` [s].
     pub hover_time_s: f64,
     /// Propellant used [kg].
@@ -617,6 +627,7 @@ pub fn summarize(
         touchdowns: mon.touchdowns.clone(),
         touchdown_envelope: mon.touchdown_envelope,
         touchdown_count: mon.touchdown_count,
+        pad_contacts: mon.pad_contacts.clone(),
         hover_time_s,
         propellant_used_kg: sim.propellant_used_kg(),
         propellant_remaining_kg: sim.propellant_kg(),

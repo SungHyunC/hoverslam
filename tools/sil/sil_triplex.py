@@ -219,8 +219,12 @@ def fly(flight: Flight, tools: Tools, out: Path, base: int, procs: hs_sil.Proces
             procs.stop(fsw)
     rec["wall_s"] = round(time.monotonic() - t0, 2)
     try:
-        verdict = json.loads((d / "sim" / "summary.json").read_text()).get("pass") or {}
+        summary = json.loads((d / "sim" / "summary.json").read_text())
+        verdict = summary.get("pass") or {}
         rec["sim_pass"] = verdict.get("pass") is True
+        # A contact outside the touchdown limits by the simulator's truth (fdir_classes.self_report).
+        rec["truth_outside"] = (summary.get("end") or {}).get("loss") == "hard_touchdown" or bool(
+            summary.get("touchdown") and verdict.get("touchdown_ok") is not True)
         rec["sim_failed"] = sorted(k for k, ok in verdict.items() if ok is False)
     except (OSError, ValueError, AttributeError):
         rec["sim_pass"] = False

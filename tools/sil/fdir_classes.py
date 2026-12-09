@@ -99,6 +99,14 @@ def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | 
              tool_failures: Sequence[str] = ()) -> tuple[str, list[str]]:
     """(class, reasons) of one flight from the simulator's summary.json and fsw's events.
 
+    The vehicle classes are the simulator's verdict (docs/fdir.md 7.2): every contact is
+    judged through its touchdown limits, and fsw's own touchdown report (HARD_IMPACT, LANDED)
+    never sets a class; self_report() compares the two. A run that ends with the vehicle at
+    rest on the ground and the engine off (hs-sim's `landed`, or `settled_on_pad` for a
+    vehicle that never flew: an abort before or at liftoff, its contacts in `pad_contacts`
+    judged by hs-sim) is safe; TIMEOUT is a vehicle still airborne, or still under thrust,
+    at the end.
+
     tool_failures: what the runner already knows went wrong with the tools (no summary, lost
     telemetry events, a relay failure); they make the run INVALID_RUN unless the vehicle's
     own outcome is already decided by the simulator's truth (a loss or a hard contact).
@@ -120,11 +128,19 @@ def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | 
         return HARD_LANDING, ["a contact outside the touchdown limits (touchdown_envelope)"]
     if events is None:
         return INVALID_RUN, list(tool_failures) or ["no fsw events"]
-    impacts = [e for e in events if info_name(e) in IMPACT_INFO]
-    if impacts:
-        return HARD_LANDING, [f"fsw {info_name(e)} at MET {e['met_s']:.2f} s" for e in impacts]
     if tool_failures:
         return INVALID_RUN, list(tool_failures)
+    if not td and kind == "settled_on_pad":
+        top = flight.get("max_altitude_m")
+        contacts = summary.get("pad_contacts") or []
+        if flight.get("liftoff_met_s") is None:
+            where = "the feet never left the pad"
+        else:
+            where = (f"the base rose at most {top:.3f} m" if top is not None else "lifted off") + (
+                f", {len(contacts)} contact(s) after liftoff within the limits" if contacts else "")
+        if first_mode_entry(events, "LANDED") is None:
+            return TIMEOUT, [f"at rest on the pad with the engine off but fsw never reported LANDED ({where})"]
+        return SAFE_ELSEWHERE, [f"abort ended on the launch pad ({where})"]
     if not td:
         if flight.get("liftoff_met_s") is None:
             nacks = [e for e in events if e.get("kind") == "CMD_NACK"]
@@ -137,13 +153,32 @@ def classify(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | 
     first_contact = float(contacts[0]["met_s"])
     if landed is not None and landed < first_contact - FALSE_LANDED_MARGIN_S:
         return FALSE_LANDED, [f"fsw LANDED at MET {landed:.2f} s, first contact at {first_contact:.2f} s"]
+    notes: list[str] = []
     if landed is None:
-        return TIMEOUT, ["fsw never confirmed the touchdown (no LANDED)"]
+        if kind != "landed":
+            return TIMEOUT, ["fsw never confirmed the touchdown (no LANDED)"]
+        # At rest within the limits with the engine off: fsw cut it on its own impact judgement.
+        impacts = [info_name(e) for e in events if info_name(e) in IMPACT_INFO]
+        notes = ["fsw did not report LANDED" + (f" ({', '.join(impacts)})" if impacts else "")]
     if verdict.get("landing_position_ok") is True and verdict.get("precision_landing_ok") is True:
-        return ON_TARGET, []
+        return ON_TARGET, notes
     land = summary.get("landing") or {}
     return SAFE_ELSEWHERE, [f"landed {land.get('miss_distance_m', math.nan):.2f} m from "
-                            f"{land.get('target_pad_name', 'the target')}"]
+                            f"{land.get('target_pad_name', 'the target')}", *notes]
+
+
+def self_report(summary: dict[str, Any] | None, events: Sequence[dict[str, Any]] | None) -> dict[str, bool] | None:
+    """fsw's touchdown report against the simulator's verdict (reported, never a gate):
+    `fsw_hard_impact` fsw raised HARD_IMPACT; `truth_outside` a contact outside the touchdown
+    limits by the simulator's truth. None without a summary or events."""
+    if summary is None or events is None:
+        return None
+    end = summary.get("end") or {}
+    td = summary.get("touchdown")
+    truth_outside = end.get("loss") == "hard_touchdown" or bool(
+        td and (summary.get("pass") or {}).get("touchdown_ok") is not True)
+    return {"fsw_hard_impact": any(info_name(e) == "HARD_IMPACT" for e in events),
+            "truth_outside": truth_outside}
 
 
 # ---------------------------------------------------------------------------------------------

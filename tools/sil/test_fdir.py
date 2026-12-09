@@ -61,10 +61,41 @@ class ClassifyTest(unittest.TestCase):
         s["end"]["loss"] = "hard_touchdown"
         self.assertEqual(fc.classify(s, NOMINAL)[0], fc.HARD_LANDING)
 
-    def test_fsw_impact_is_hard(self):
+    def test_fsw_impact_never_sets_the_class(self):
+        # fsw's HARD_IMPACT on its estimate, no LANDED; the truth at rest within the limits: the
+        # simulator's verdict decides (7.2), and the self-report records the disagreement.
         code = fc.hs_sil.INFO_CODES.index("HARD_IMPACT")
-        ev = NOMINAL + [{"kind": "INFO", "code": code, "met_s": 40.1}]
-        self.assertEqual(fc.classify(summary(), ev)[0], fc.HARD_LANDING)
+        ev = NOMINAL[:-1] + [{"kind": "INFO", "code": code, "met_s": 40.1}]
+        cls, why = fc.classify(summary(), ev)
+        self.assertEqual(cls, fc.ON_TARGET)
+        self.assertIn("HARD_IMPACT", why[0])
+        self.assertEqual(fc.self_report(summary(), ev), {"fsw_hard_impact": True, "truth_outside": False})
+        cls, _ = fc.classify(summary(**{"pass": {"precision_landing_ok": False}}), ev)
+        self.assertEqual(cls, fc.SAFE_ELSEWHERE)
+
+    def test_self_report_both_ways(self):
+        self.assertEqual(fc.self_report(summary(), NOMINAL), {"fsw_hard_impact": False, "truth_outside": False})
+        hard = summary(**{"pass": {"touchdown_ok": False}})
+        self.assertEqual(fc.self_report(hard, NOMINAL), {"fsw_hard_impact": False, "truth_outside": True})
+        lost = summary(end={"kind": "vehicle_lost", "loss": "hard_touchdown"}, touchdown=None)
+        self.assertTrue(fc.self_report(lost, NOMINAL)["truth_outside"])
+        self.assertIsNone(fc.self_report(None, NOMINAL))
+
+    def test_an_abort_that_ends_on_the_pad(self):
+        ev = [mode(2.0, "ASCENT"), mode(2.6, "ABORT"), mode(3.1, "LANDED"), mode(8.1, "IDLE")]
+        never = summary(end={"kind": "settled_on_pad"}, touchdown=None, touchdowns=[],
+                        flight={"liftoff_met_s": None, "max_altitude_m": -0.0004})
+        cls, why = fc.classify(never, ev)
+        self.assertEqual(cls, fc.SAFE_ELSEWHERE)
+        self.assertIn("never left the pad", why[0])
+        hop = summary(end={"kind": "settled_on_pad"}, touchdown=None, touchdowns=[],
+                      flight={"liftoff_met_s": 2.87, "max_altitude_m": 0.041},
+                      pad_contacts=[{"met_s": 3.2, "vertical_speed_mps": 0.6}])
+        cls, why = fc.classify(hop, ev)
+        self.assertEqual(cls, fc.SAFE_ELSEWHERE)
+        self.assertIn("1 contact(s)", why[0])
+        # At rest on the pad but fsw never LANDED: not safe.
+        self.assertEqual(fc.classify(never, ev[:2])[0], fc.TIMEOUT)
 
     def test_false_landed(self):
         ev = NOMINAL[:-1] + [mode(39.5, "LANDED")]
@@ -79,7 +110,8 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(fc.classify(s, [])[0], fc.TIMEOUT)
 
     def test_timeout_without_landed(self):
-        self.assertEqual(fc.classify(summary(), NOMINAL[:-1])[0], fc.TIMEOUT)
+        # A touchdown, but the run ended without the vehicle at rest (the engine still on).
+        self.assertEqual(fc.classify(summary(end={"kind": "duration_reached"}), NOMINAL[:-1])[0], fc.TIMEOUT)
 
     def test_invalid_run(self):
         self.assertEqual(fc.classify(None, None)[0], fc.INVALID_RUN)

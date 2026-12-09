@@ -1639,13 +1639,21 @@ which the runner reports:
 | Class | Definition | #26 class | Safe |
 |---|---|---|---|
 | ON_TARGET | `LANDED` on the target pad within the precision bounds and the touchdown limits | `on_target` | yes |
-| SAFE_ELSEWHERE | `LANDED` within the touchdown limits away from the target (abort, abandoned divert, refused `LAND_AT`) | `degraded` | yes |
+| SAFE_ELSEWHERE | `LANDED` within the touchdown limits away from the target (abort, abandoned divert, refused `LAND_AT`), or an abort before or at liftoff that ended on the launch pad: at rest, the engine off, fsw `LANDED`, every contact after liftoff judged by hs-sim (`settled_on_pad`, `pad_contacts`) | `degraded` | yes |
 | REFUSED | the fault refused `LAUNCH` on the pad (S9, L5) as required | `degraded` | yes (pad cases only) |
 | HARD_LANDING | a contact outside the limits (`HARD_IMPACT`, the simulator's verdict) | `crash` | no |
 | LOST | crash, out of bounds, or tip-over | `crash` | no |
 | FALSE_LANDED | `LANDED` reported above the ground (#18's signature) | `crash` | no |
-| TIMEOUT | the scenario ended with the vehicle still airborne | `timeout` | no |
+| TIMEOUT | the scenario ended with the vehicle still airborne, or on the ground but not at rest with the engine off | `timeout` | no |
 | INVALID_RUN | the run did not complete for a host reason: a port clash, a killed process, a host stall (5.4) | `tool_failure` | flown again, not counted; at most `max_tool_failures` |
+
+The class is the simulator's verdict. fsw's own touchdown report (`HARD_IMPACT`,
+judged on its estimate) never sets one: a vehicle that came to rest within the
+limits after fsw reported `HARD_IMPACT` (fsw then stays in `ABORT` with the
+engine off) is classed by where it landed. Each campaign reports the two
+disagreements, outside any gate: fsw reported `HARD_IMPACT` with the truth inside
+the limits, and the truth outside the limits with no `HARD_IMPACT` from fsw (the
+direction that matters).
 
 ### 7.3 The bound
 

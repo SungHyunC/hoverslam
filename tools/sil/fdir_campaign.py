@@ -504,7 +504,13 @@ def judge(campaign: Campaign, plan: dict[str, Any], flown: dict[str, Any], resul
         tool.append("host stall: hs-sim hit the wall-clock limit")
     cls, reasons = fc.classify(summary, events, tool)
     rec: dict[str, Any] = {"class": cls, "outcome": fc.MC_CLASS[cls], "reasons": reasons}
+    rec["self_report"] = fc.self_report(summary, events)
     rec.update(mc.touchdowns(summary))
+    if summary is not None:
+        rec["max_altitude_m"] = (summary.get("flight") or {}).get("max_altitude_m")
+        rec["end"] = (summary.get("end") or {}).get("kind")
+        if summary.get("pad_contacts"):
+            rec["pad_contacts"] = summary["pad_contacts"]
     events = events or []
     raised = [f for f in fc.faults_raised(events) if f not in fc.HOST_FAULTS]
     rec["faults_raised"] = raised
@@ -628,7 +634,35 @@ def campaign_stats(campaign: Campaign, records: Sequence[dict[str, Any]]) -> dic
     out["flights_with_stage3_fault"] = sum(1 for r in valid if r.get("stage3_faults"))
     out["not_applied"] = sum(1 for r in valid if r.get("applied") is False)
     out["replay_errors"] = sum(1 for r in valid if r.get("replay_error"))
+    out["self_report"] = self_report_stats(valid)
+    if campaign.type == "drift":
+        out["drift_landing_ratio"] = drift_landing_ratio(valid)
     return out
+
+
+def self_report_stats(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """fsw's touchdown report against the simulator's verdict, both ways (reported, not a gate)."""
+    sr = [(r, r["self_report"]) for r in records if r.get("self_report")]
+    return {
+        "flights": len(sr),
+        "fsw_hard_impact_truth_inside": [r["flight"] for r, s in sr if s["fsw_hard_impact"] and not s["truth_outside"]],
+        "truth_outside_no_fsw_hard_impact": [r["flight"] for r, s in sr if s["truth_outside"] and not s["fsw_hard_impact"]],
+    }
+
+
+def drift_landing_ratio(records: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """FDIR-10's second clause: the landing error over the drift accumulated from onset to the
+    first touchdown (the largest ratio, and its flight)."""
+    worst: dict[str, Any] | None = None
+    for r in records:
+        td, f, onset = r.get("first_touchdown"), r.get("fault") or {}, r.get("onset_met_s")
+        if not td or onset is None or "rate_mps" not in f or td["met_s"] <= onset:
+            continue
+        drift = f["rate_mps"] * (td["met_s"] - onset)
+        ratio = td["position_error_m"] / drift
+        if worst is None or ratio > worst["ratio"]:
+            worst = {"ratio": ratio, "flight": r["flight"], "error_m": td["position_error_m"], "drift_m": drift}
+    return worst
 
 
 def gate(campaign: Campaign, stats: dict[str, Any], full: bool) -> tuple[list[str], list[str]]:
@@ -742,6 +776,28 @@ def render_markdown(report: dict[str, Any]) -> str:
             text = "n/a" if lat is None else " / ".join(f"{lat[q]:.3f}" for q in ("min", "median", "p95", "max")) + " s"
             lines.append(f"| {k} | {d['applied']} | {d['detected']} | {text} |")
         lines.append("")
+    sr = stats["self_report"]
+    lines += [
+        "## fsw's touchdown report against the simulator's verdict",
+        "",
+        "Reported, not a gate: fsw's own HARD_IMPACT (judged on its estimate) never sets a class.",
+        "",
+        f"* fsw reported HARD_IMPACT, the truth inside the limits: {len(sr['fsw_hard_impact_truth_inside'])}"
+        + (f" (flights {', '.join(map(str, sr['fsw_hard_impact_truth_inside']))})" if sr["fsw_hard_impact_truth_inside"] else ""),
+        f"* the truth outside the limits, no fsw HARD_IMPACT: {len(sr['truth_outside_no_fsw_hard_impact'])}"
+        + (f" (flights {', '.join(map(str, sr['truth_outside_no_fsw_hard_impact']))})" if sr["truth_outside_no_fsw_hard_impact"] else ""),
+        f"* over {sr['flights']} flights",
+        "",
+    ]
+    if stats.get("drift_landing_ratio"):
+        d = stats["drift_landing_ratio"]
+        lines += [
+            "## Landing error against the drift (FDIR-10)",
+            "",
+            f"Largest landing error over the drift accumulated from onset to touchdown: {d['ratio']:.3f} "
+            f"(flight {d['flight']}: {d['error_m']:.2f} m against {d['drift_m']:.2f} m); FDIR-10 asks at most 0.3.",
+            "",
+        ]
     lines += [
         "## Isolations and stage-3 faults",
         "",
@@ -770,11 +826,13 @@ def render_markdown(report: dict[str, Any]) -> str:
 def summary_table(report: dict[str, Any]) -> list[str]:
     o = report["stats"]["overall"]
     return [
-        "| Campaign | Flights | Safe | Safe fraction | 95 % lower bound | Invalid runs | Isolations | Stage-3 faults |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Campaign | Flights | Safe | Safe fraction | 95 % lower bound | Invalid runs | Isolations | Stage-3 faults "
+        "| fsw HARD_IMPACT, truth inside | Truth outside, no fsw HARD_IMPACT |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         f"| {report['config']['name']} | {o['flights']} | {o['safe']} | {mc._pct(o['safe_fraction'])} | "
         f"{mc._pct(o['safe_lower_bound'])} | {o['counts'][fc.INVALID_RUN]} | {report['stats']['isolations']} | "
-        f"{report['stats']['stage3_faults']} |",
+        f"{report['stats']['stage3_faults']} | {len(report['stats']['self_report']['fsw_hard_impact_truth_inside'])} | "
+        f"{len(report['stats']['self_report']['truth_outside_no_fsw_hard_impact'])} |",
     ]
 
 

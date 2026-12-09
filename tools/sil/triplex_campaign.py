@@ -141,6 +141,7 @@ def stats_of(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "passed": sum(1 for r in valid if r["pass"]), "safe": safe,
             "safe_lower_bound": mc.clopper_pearson_lower(safe, n) if n else None,
             "truth_identical": sum(1 for r in valid if r.get("truth_identical")),
+            "truth_outside": [r["flight"] for r in valid if r.get("truth_outside")],
             "per_case": dict(sorted(per_case.items()))}
 
 
@@ -158,7 +159,11 @@ def render(report: dict[str, Any]) -> str:
         f"* safe (the simulator's verdict): {s['safe']} of {s['valid']}, 95 % lower bound "
         f"{mc._pct(s['safe_lower_bound'])}",
         f"* truth.csv byte-identical to the simplex flight: {s['truth_identical']} of {s['valid']}",
-        f"* passed every check: {s['passed']} of {s['valid']}; invalid runs (host): {s['invalid']}", "",
+        f"* passed every check: {s['passed']} of {s['valid']}; invalid runs (host): {s['invalid']}",
+        f"* a contact outside the touchdown limits by the simulator's truth: {len(s.get('truth_outside') or [])}"
+        + (f" (flights {', '.join(map(str, s['truth_outside']))})" if s.get("truth_outside") else "")
+        + "; fsw's own HARD_IMPACT is not recorded here (no event listener in the triplex harness; each "
+          "flight's truth.csv is the simplex flight's)", "",
         "| Case | Flights | Passed | Safe | Truth identical | Isolated | Latency min / median / p95 / max (ms) |",
         "|---|---:|---:|---:|---:|---:|---|",
     ]
@@ -244,6 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             failures = st.score(triplex, rec, flight_dir)
             out_rec = {"schema": SCHEMA, **plan, "title": case.title, "pass": not failures, "failures": failures,
                        "sim_pass": rec.get("sim_pass"), "truth_identical": rec.get("truth_identical"),
+                       "truth_outside": rec.get("truth_outside"),
                        "wall_s": rec.get("wall_s"), "reference_failures": ref_fail, **latency(plan, rec.get("voter"))}
             v = rec.get("voter") or {}
             out_rec["voter"] = {k2: v.get(k2) for k2 in ("votes", "results", "deadline_misses", "host_overruns",

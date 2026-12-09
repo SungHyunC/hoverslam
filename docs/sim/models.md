@@ -313,9 +313,23 @@ in short:
   which arrive one latency later. An altimeter under a physical fault stays
   clamped at 0; a `value` is reported as given. A leg index beyond the
   vehicle's `leg_count` is refused.
+* **`unit = "all"`** gives every unit the same fault law, each with its own
+  draws: a `drift` or `bias` on every receiver is common-mode (C1); a
+  `noise` or an intermittent `dropout` is independent from unit to unit.
+* **Several faults on one unit.** The additive kinds (`bias`, `ramp`,
+  `drift`, `noise`) stack: their offsets add, in table order. A `value`,
+  `stuck` or `dropout` decides the sample alone, so a table in which one of
+  them can act on a component of a unit's sample together with any other
+  fault is refused at load time, and so is `closed` with `open` on one leg.
+  Two windows from the same event (`after`, and `height_m`) are compared;
+  from different events they are taken to overlap, since which comes first
+  is known only in flight. Ids, when given, must be unique.
 * **Seeding.** Fault `i` of the table draws (noise, intermittent dropout)
-  from its own stream `rng::stream::FAULT_BASE + i` of the sensor-noise
-  seed.
+  for unit `u` from its own stream `rng::stream::fault(i, u)` of the
+  sensor-noise seed. No fault's draws depend on another fault or on another
+  unit, and appending a fault (as `--faults` does) moves no other draw;
+  inserting one before a `noise` or intermittent `dropout` entry moves that
+  entry's draws.
 * **Recorded.** `summary.json` lists each fault under `faults` (id, sensor,
   unit, kind, quantity, trigger, `onset_met_s` and `end_met_s`, `null` when
   it never armed or never ended); a run without faults has no `faults` key.

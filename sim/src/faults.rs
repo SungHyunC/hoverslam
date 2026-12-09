@@ -45,14 +45,26 @@
 //!   unit's own noise streams are drawn as if there were no fault, so a
 //!   fault that ends leaves the unit exactly where it would have been, and a
 //!   fault on one unit changes nothing of another. `unit = "all"` gives each
-//!   unit the same fault: with `kind = "drift"` on the receivers, the common
-//!   drift C1. A receiver's fault acts on the fixes measured from its onset,
-//!   which arrive one latency later. An altimeter reading under a physical
-//!   fault (`bias`, `ramp`, `drift`, `noise`, `stuck`) stays clamped at 0,
-//!   as the model's; a `value` is reported as given.
-//! * **Seeding.** Fault `i` of the table draws from stream
-//!   `rng::stream::FAULT_BASE + i` of the sensor-noise seed: adding a fault
-//!   never moves another draw.
+//!   unit the same fault law, with its own draws: with `kind = "drift"` on
+//!   the receivers, the common drift C1; with `noise` or an intermittent
+//!   `dropout`, independent noise or losses on each unit. A receiver's fault
+//!   acts on the fixes measured from its onset, which arrive one latency
+//!   later. An altimeter reading under a physical fault (`bias`, `ramp`,
+//!   `drift`, `noise`, `stuck`) stays clamped at 0, as the model's; a
+//!   `value` is reported as given.
+//! * **Several faults.** The additive kinds (`bias`, `ramp`, `drift`,
+//!   `noise`) stack on one sample, in table order. A `value`, `stuck` or
+//!   `dropout` decides the sample alone, so the table is refused if one of
+//!   them can act on a component of a unit's sample together with any other
+//!   fault; likewise `closed` with `open` on one leg. Windows from the same
+//!   event are compared; from different events they are taken to overlap.
+//!   Ids, when given, are unique.
+//! * **Seeding.** Fault `i` of the table draws for unit `u` from stream
+//!   `rng::stream::fault(i, u)` of the sensor-noise seed: one stream per
+//!   fault and unit, so no fault's draws depend on another fault or another
+//!   unit, and appending a fault (as `hs-sim --faults` does) never moves
+//!   another draw. The draws follow the table position: inserting an entry
+//!   before a `noise` or intermittent `dropout` moves its draws.
 
 use std::fmt;
 
@@ -258,6 +270,45 @@ impl fmt::Display for Trigger {
     }
 }
 
+impl fmt::Display for Sensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Imu => "imu",
+            Self::Gnss => "gnss",
+            Self::Altimeter => "altimeter",
+            Self::Leg => "leg",
+        })
+    }
+}
+
+impl fmt::Display for Quantity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Gyro => "gyro",
+            Self::Accel => "accel",
+            Self::Position => "position",
+            Self::Velocity => "velocity",
+            Self::Range => "range",
+        })
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Value => "value",
+            Self::Stuck => "stuck",
+            Self::Bias => "bias",
+            Self::Ramp => "ramp",
+            Self::Drift => "drift",
+            Self::Noise => "noise",
+            Self::Dropout => "dropout",
+            Self::Closed => "closed",
+            Self::Open => "open",
+        })
+    }
+}
+
 /// A number for every selected component, or one per component.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -348,19 +399,19 @@ impl FaultSpec {
         if let Units::One(u) = self.unit {
             ensure!(
                 u < s.units(),
-                "unit {u}: a {s:?} fault names unit A, B or C (0 to 2)"
+                "unit {u}: a fault on sensor \"{s}\" names unit A, B or C (0 to 2)"
             );
         }
         let leg_kind = matches!(self.kind, Kind::Closed | Kind::Open);
         ensure!(
             leg_kind == (s == Sensor::Leg),
-            "kind {:?} does not apply to sensor {s:?} (legs: closed, open)",
+            "kind \"{}\" does not apply to sensor \"{s}\" (legs: closed, open)",
             self.kind
         );
         if let Some(q) = self.quantity {
             ensure!(
                 q.sensor() == s,
-                "quantity {q:?} is not a quantity of sensor {s:?}"
+                "quantity \"{q}\" is not a quantity of sensor \"{s}\""
             );
         }
         let components = match (s, self.quantity) {
@@ -410,11 +461,11 @@ impl FaultSpec {
         };
         for (key, present) in given {
             if needs.contains(&key) {
-                ensure!(present, "kind {:?} needs {key}", self.kind);
+                ensure!(present, "kind \"{}\" needs {key}", self.kind);
             } else {
                 ensure!(
                     !present || optional.contains(&key),
-                    "{key} does not apply to kind {:?}",
+                    "{key} does not apply to kind \"{}\"",
                     self.kind
                 );
             }
@@ -433,7 +484,7 @@ impl FaultSpec {
             if matches!(s, Sensor::Imu | Sensor::Gnss) {
                 ensure!(
                     self.quantity.is_some(),
-                    "kind {:?} on sensor {s:?} needs quantity (their quantities differ in unit)",
+                    "kind \"{}\" on sensor \"{s}\" needs quantity (its quantities differ in unit)",
                     self.kind
                 );
             }
@@ -454,11 +505,100 @@ impl FaultSpec {
     }
 }
 
-/// Validates every entry of a table, naming the failing one.
+impl FaultSpec {
+    /// `faults[i]`, with the id when there is one.
+    fn label(&self, i: usize) -> String {
+        if self.id.is_empty() {
+            format!("faults[{i}]")
+        } else {
+            format!("faults[{i}] (id \"{}\")", self.id)
+        }
+    }
+
+    /// The quantities the entry touches: a `dropout` (and an entry without
+    /// `quantity`) touches every quantity of the sensor.
+    fn quantities(&self) -> Vec<Quantity> {
+        let all: &[Quantity] = match self.sensor {
+            Sensor::Imu => &[Quantity::Gyro, Quantity::Accel],
+            Sensor::Gnss => &[Quantity::Position, Quantity::Velocity],
+            Sensor::Altimeter => &[Quantity::Range],
+            Sensor::Leg => &[],
+        };
+        match self.quantity {
+            Some(q) if self.kind != Kind::Dropout => vec![q],
+            _ => all.to_vec(),
+        }
+    }
+
+    /// True if the two entries can act on one component of one unit's
+    /// sample at the same time. Windows are compared when both start from
+    /// the same event; from different events they are taken to overlap.
+    fn can_meet(&self, o: &Self) -> bool {
+        let units = match (self.unit, o.unit) {
+            (Units::One(a), Units::One(b)) => a == b,
+            _ => true,
+        };
+        let components = self.sensor == Sensor::Leg
+            || (self.quantities().iter().any(|q| o.quantities().contains(q))
+                && (self.kind == Kind::Dropout
+                    || o.kind == Kind::Dropout
+                    || self.axis.is_none()
+                    || o.axis.is_none()
+                    || self.axis == o.axis));
+        let same_event = self.after == o.after && self.height_m == o.height_m;
+        let windows = !same_event || {
+            let end = |f: &Self| f.duration_s.map_or(f64::INFINITY, |d| f.onset_s + d);
+            self.onset_s < end(o) && o.onset_s < end(self)
+        };
+        self.sensor == o.sensor && units && components && windows
+    }
+
+    /// True if the two kinds may not act on one sample together: a `value`,
+    /// `stuck` or `dropout` decides the sample alone, and a switch cannot be
+    /// both `closed` and `open`. The additive kinds (`bias`, `ramp`,
+    /// `drift`, `noise`) stack.
+    fn excludes(&self, o: &Self) -> bool {
+        let exclusive = |k: Kind| matches!(k, Kind::Value | Kind::Stuck | Kind::Dropout);
+        if self.sensor == Sensor::Leg {
+            self.kind != o.kind
+        } else {
+            exclusive(self.kind) || exclusive(o.kind)
+        }
+    }
+}
+
+/// Validates every entry of a table, naming the failing one, then the table
+/// as a whole: ids are unique, and no two entries that exclude each other
+/// ([`FaultSpec::excludes`]) can act on one sample at once.
 pub fn validate_all(specs: &[FaultSpec]) -> Result<()> {
     for (i, f) in specs.iter().enumerate() {
         if let Err(e) = f.validate() {
-            bail!("faults[{i}] ({}): {e:#}", f.id);
+            bail!("{}: {e:#}", f.label(i));
+        }
+    }
+    for (j, b) in specs.iter().enumerate() {
+        for (i, a) in specs[..j].iter().enumerate() {
+            ensure!(
+                a.id.is_empty() || a.id != b.id,
+                "{} and {}: the same id",
+                a.label(i),
+                b.label(j)
+            );
+            ensure!(
+                !(a.excludes(b) && a.can_meet(b)),
+                "{} and {}: \"{}\" and \"{}\" on {} {} can act on the same sample at once \
+                 (value, stuck and dropout act alone; closed and open exclude each other)",
+                a.label(i),
+                b.label(j),
+                a.kind,
+                b.kind,
+                a.sensor,
+                if a.unit == b.unit {
+                    a.unit.label(a.sensor)
+                } else {
+                    "the same unit".to_owned()
+                },
+            );
         }
     }
     Ok(())
@@ -474,7 +614,8 @@ struct Active {
     spec: FaultSpec,
     onset: Option<u64>,
     armed: bool,
-    rng: Rng,
+    /// One stream per unit (`noise`, intermittent `dropout`).
+    rng: [Rng; SENSOR_UNITS],
     /// Frozen output per unit and quantity slot (`stuck`).
     stuck: [[Option<[f64; 3]>; 2]; SENSOR_UNITS],
 }
@@ -533,7 +674,7 @@ impl Faults {
                 spec: spec.clone(),
                 onset: (spec.after == Trigger::Start).then(|| ticks(spec.onset_s)),
                 armed: false,
-                rng: Rng::new(seed, stream::FAULT_BASE + i as u64),
+                rng: std::array::from_fn(|u| Rng::new(seed, stream::fault(i, u))),
                 stuck: [[None; 2]; SENSOR_UNITS],
             })
             .collect();
@@ -594,7 +735,7 @@ impl Faults {
                 lost |= match f.spec.probability {
                     None => true,
                     Some(p) if p >= 1.0 => true,
-                    Some(p) => f.rng.uniform() < p,
+                    Some(p) => f.rng[unit].uniform() < p,
                 };
             }
         }
@@ -652,7 +793,7 @@ impl Faults {
                 Kind::Noise => {
                     let m = f.spec.magnitude.unwrap_or(Magnitude::Scalar(0.0));
                     for i in axes {
-                        v[i] += f.rng.normal(m.at(i));
+                        v[i] += f.rng[unit].normal(m.at(i));
                     }
                 }
                 Kind::Dropout | Kind::Closed | Kind::Open => continue,
@@ -920,6 +1061,139 @@ mod tests {
         ] {
             let e = bad(text);
             assert!(e.contains(why), "{text}: {e}");
+            // The messages name the TOML keys and values, not Rust's.
+            for debug in ["Imu", "Gnss", "Altimeter", "Leg", "Bias", "Stuck", "Open", "Gyro"] {
+                assert!(!e.contains(debug), "{text}: {e}");
+            }
         }
+        assert!(bad("sensor = \"imu\"\nunit = \"A\"\nkind = \"open\"\n")
+            .contains("kind \"open\" does not apply to sensor \"imu\""));
+    }
+
+    fn table(text: &str) -> Result<Vec<FaultSpec>> {
+        let t: FaultTable = toml::from_str(text).unwrap();
+        validate_all(&t.faults).map(|()| t.faults)
+    }
+
+    fn refused(text: &str, why: &str) {
+        let e = format!("{:#}", table(text).expect_err(text));
+        assert!(e.contains(why), "{text}\n{e}");
+    }
+
+    const LEG0: &str = "[[faults]]\nsensor = \"leg\"\nunit = 0\n";
+    const ALT_B: &str = "[[faults]]\nsensor = \"altimeter\"\nunit = \"B\"\n";
+    const IMU_A: &str = "[[faults]]\nsensor = \"imu\"\nunit = \"A\"\n";
+
+    #[test]
+    fn contradictory_faults_are_refused() {
+        // Closed and open on the same leg.
+        refused(
+            &format!("{LEG0}kind = \"closed\"\n{LEG0}kind = \"open\"\n"),
+            "faults[0] and faults[1]: \"closed\" and \"open\" on leg 0",
+        );
+        // Two values on the same unit and field at once (one with every
+        // quantity, one with the gyro).
+        refused(
+            &format!("{IMU_A}kind = \"value\"\nvalue = 1e300\n{IMU_A}kind = \"value\"\nquantity = \"gyro\"\nvalue = nan\nonset_s = 2.0\n"),
+            "\"value\" and \"value\" on imu A",
+        );
+        // Stuck with a dropout of the same unit.
+        refused(
+            &format!("{ALT_B}kind = \"stuck\"\nonset_s = 1.0\nduration_s = 5.0\n{ALT_B}kind = \"dropout\"\nonset_s = 4.0\n"),
+            "\"stuck\" and \"dropout\" on altimeter B",
+        );
+        // A value with an additive fault on the same component.
+        refused(
+            &format!("{IMU_A}kind = \"value\"\nquantity = \"gyro\"\naxis = 1\nvalue = 1e300\n{IMU_A}kind = \"bias\"\nquantity = \"gyro\"\nmagnitude = 0.1\n"),
+            "\"value\" and \"bias\"",
+        );
+        // "all" meets every unit.
+        refused(
+            &format!("{ALT_B}kind = \"stuck\"\n[[faults]]\nsensor = \"altimeter\"\nunit = \"all\"\nkind = \"value\"\nvalue = nan\n"),
+            "on altimeter the same unit",
+        );
+        // From different events the windows are taken to overlap.
+        refused(
+            &format!("{ALT_B}kind = \"stuck\"\nafter = \"HOVER\"\nduration_s = 1.0\n{ALT_B}kind = \"dropout\"\nafter = \"DIVERT\"\n"),
+            "can act on the same sample",
+        );
+        // Duplicate ids.
+        refused(
+            &format!("{ALT_B}id = \"S10\"\nkind = \"bias\"\nmagnitude = 8.0\n{IMU_A}id = \"S10\"\nkind = \"stuck\"\n"),
+            "faults[0] (id \"S10\") and faults[1] (id \"S10\"): the same id",
+        );
+    }
+
+    #[test]
+    fn compatible_faults_are_accepted() {
+        for text in [
+            // Additive kinds stack.
+            format!("{ALT_B}kind = \"bias\"\nmagnitude = 8.0\n{ALT_B}kind = \"noise\"\nmagnitude = 0.5\n"),
+            // Exclusive kinds on different units, legs, quantities or axes.
+            format!("{ALT_B}kind = \"stuck\"\n[[faults]]\nsensor = \"altimeter\"\nunit = \"C\"\nkind = \"dropout\"\n"),
+            format!("{LEG0}kind = \"closed\"\n[[faults]]\nsensor = \"leg\"\nunit = 1\nkind = \"open\"\n"),
+            format!("{IMU_A}kind = \"value\"\nquantity = \"gyro\"\nvalue = nan\n{IMU_A}kind = \"stuck\"\nquantity = \"accel\"\n"),
+            format!("{IMU_A}kind = \"value\"\nquantity = \"gyro\"\naxis = 0\nvalue = nan\n{IMU_A}kind = \"bias\"\nquantity = \"gyro\"\naxis = 2\nmagnitude = 0.1\n"),
+            // One after the other from the same event.
+            format!("{ALT_B}kind = \"stuck\"\nafter = \"HOVER\"\nduration_s = 1.0\n{ALT_B}kind = \"dropout\"\nafter = \"HOVER\"\nonset_s = 1.0\n"),
+            format!("{LEG0}kind = \"closed\"\nduration_s = 2.0\n{LEG0}kind = \"open\"\nonset_s = 2.0\n"),
+            // The same kind on a leg twice, and entries without ids.
+            format!("{LEG0}kind = \"closed\"\n{LEG0}kind = \"closed\"\nonset_s = 1.0\n"),
+        ] {
+            table(&text).unwrap_or_else(|e| panic!("{text}\n{e:#}"));
+        }
+    }
+
+    /// Stacked additive faults add up, in table order.
+    #[test]
+    fn additive_faults_stack() {
+        let specs = table(&format!(
+            "{ALT_B}kind = \"bias\"\nmagnitude = 8.0\n{ALT_B}kind = \"ramp\"\nmagnitude = -2.0\nramp_s = 2.0\n{ALT_B}kind = \"drift\"\nrate = 0.5\n"
+        ))
+        .unwrap();
+        let mut f = Faults::new(&specs, 1);
+        let mut r = [10.0];
+        assert_eq!(f.apply(1000, 1, Quantity::Range, &mut r), (true, false));
+        assert_eq!(r, [10.0 + 8.0 - 1.0 + 0.5]);
+    }
+
+    /// `unit = "all"` noise and intermittent dropout draw each unit from its
+    /// own stream: a unit's draws are those of the same fault on that unit
+    /// alone, whatever happens to the other units.
+    #[test]
+    fn all_units_draw_their_own_streams() {
+        let all = "sensor = \"gnss\"\nunit = \"all\"\nkind = \"noise\"\nquantity = \"position\"\nmagnitude = 1.0\n";
+        let solo = "sensor = \"gnss\"\nunit = \"B\"\nkind = \"noise\"\nquantity = \"position\"\nmagnitude = 1.0\n";
+        let (mut fa, mut fb) = (one(all), one(solo));
+        let mut seen = Vec::new();
+        for k in 0..50 {
+            let tick = 100 * k;
+            // A and C draw (or not, every other epoch) before B: B is unmoved.
+            let mut a = [0.0; 3];
+            if k % 2 == 0 {
+                fa.apply(tick, 0, Quantity::Position, &mut a);
+            }
+            let (mut b, mut b_solo, mut c) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+            fa.apply(tick, 1, Quantity::Position, &mut b);
+            fa.apply(tick, 2, Quantity::Position, &mut c);
+            fb.apply(tick, 1, Quantity::Position, &mut b_solo);
+            assert_eq!(b, b_solo);
+            assert_ne!(b, c);
+            seen.push(b[0]);
+        }
+        assert!(seen.iter().any(|&x| x != 0.0));
+        let drop = |u: &str| {
+            format!("sensor = \"gnss\"\nunit = \"{u}\"\nkind = \"dropout\"\nprobability = 0.5\n")
+        };
+        let (mut fa, mut fc) = (one(&drop("all")), one(&drop("C")));
+        let lost: Vec<bool> = (0..200)
+            .map(|k| {
+                fa.dropped(100 * k, Sensor::Gnss, 0);
+                let c = fa.dropped(100 * k, Sensor::Gnss, 2);
+                assert_eq!(c, fc.dropped(100 * k, Sensor::Gnss, 2));
+                c
+            })
+            .collect();
+        assert!(lost.iter().any(|&l| l) && lost.iter().any(|&l| !l));
     }
 }

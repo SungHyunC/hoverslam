@@ -4,7 +4,8 @@
 //! hs-sim --scenario sim/scenarios/hover.toml --seed 7 --standalone      # no fsw
 //! hs-sim --scenario sim/scenarios/hover.toml --pacing afap               # with hs-fsw
 //! hs-sim --pacing afap --record-sensors out/run.hssens                   # plus a sensor replay log
-//! hs-sim --scenario sim/scenarios/precision_landing.toml //!        --faults sim/scenarios/faults/s05_receiver_offset.toml             # plus a fault table
+//! hs-sim --scenario sim/scenarios/precision_landing.toml \
+//!        --faults sim/scenarios/faults/s05_receiver_offset.toml          # plus a fault table
 //! ```
 //!
 //! Exit codes follow docs/icd.md section 6.6.
@@ -137,10 +138,7 @@ fn setup(cli: &Cli) -> Result<Setup> {
             toml::from_str(&text).with_context(|| format!("in fault table {}", path.display()))?;
         scenario.faults.extend(table.faults);
         // The run's configuration includes the faults (sensor log header).
-        scenario_bytes.extend_from_slice(
-            b"
-",
-        );
+        scenario_bytes.extend_from_slice(b"\n");
         scenario_bytes.extend_from_slice(text.as_bytes());
     }
     if !cli.faults.is_empty() {
@@ -204,7 +202,8 @@ fn check_scenario_against_nav(
         let latency = hs_sim::sensors::gnss_latency_s(vehicle, &scenario.sensors, unit);
         anyhow::ensure!(
             hs_navcfg::seconds_to_us(latency) <= max_us,
-            "the GNSS latency of receiver {} ({latency} s, sensors.gnss.latency_s) exceeds the nav              filter's fusion.max_gnss_latency_s = {} s",
+            "the GNSS latency of receiver {} ({latency} s, sensors.gnss.latency_s) exceeds the nav \
+             filter's fusion.max_gnss_latency_s = {} s",
             ["A", "B", "C"][unit],
             nav.fusion.max_gnss_latency_s
         );

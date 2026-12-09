@@ -412,20 +412,14 @@ impl Draw {
         }
         let off = self.com_offset_m;
         v.geometry.com_height_above_base_m += off[2];
-        // Every sensor stays at its structural mount, the IMUs included. An
-        // IMU mount component at 0 becomes `-off` (the negation, as the
-        // stage-2 plant placed unit A, at the nominal CoM), and a component
-        // without an offset is left alone, so unit A's lever arm is bit for
-        // bit the stage-2 one.
+        // Every sensor stays at its structural mount, the IMUs included:
+        // unit A, at the nominal CoM, moves to `−off` as in stage 2.
         for i in 0..3 {
             v.engine.gimbal_point_body_m[i] -= off[i];
             for unit in 0..SENSOR_UNITS {
                 v.sensors.gnss.antenna_body_m[unit][i] -= off[i];
                 v.sensors.altimeter.mount_body_m[unit][i] -= off[i];
-                let m = &mut v.sensors.imu.mount_body_m[unit][i];
-                if off[i] != 0.0 {
-                    *m = if *m == 0.0 { -off[i] } else { *m - off[i] };
-                }
+                v.sensors.imu.mount_body_m[unit][i] -= off[i];
             }
         }
         v.engine.throttle_time_constant_s *= 1.0 + self.throttle_time_constant_fraction;

@@ -147,21 +147,31 @@ flag, sample count and measurement time, and the leg switches as
 
 ### 3.2 What the simulator provides
 
-In this PR hs-sim still models one unit of each kind, as in stage 2, and
-copies its sample into units B and C. The leg switches are real: a leg's
-switch reads closed while that leg is compressed by more than
-`[sensors.legs] closure_compression_m`. Units B and C therefore agree with A
-exactly, management would never miscompare, and stage-2 flights do not
-change. Because only unit A is simulated, IMU unit A stays at the CoM in the
-dispersed scenarios: the CoM-offset dispersion moves the antennas and the
-altimeter mounts, and not the IMU mounts, which the stub does not read.
-
-The sim PR (section 9) gives each unit:
+hs-sim simulates every unit of every kind on its own (docs/sim/models.md,
+"Sensors"). Each unit has:
 
 * its own noise stream, turn-on bias and bias random walk;
-* its own mount, misalignment, antenna lever arm and latency;
-* the per-unit faults of section 6.1;
-* the leg-switch faults of section 6.2.
+* its own mount, calibrated misalignment, antenna lever arm and latency
+  (`vehicle.toml` `[sensors.*]`, one entry per unit), with the dispersed
+  scenarios drawing each receiver's and altimeter's bias and a residual
+  misalignment of IMUs B and C.
+
+The CoM-offset dispersion moves every mount by `−c`, the IMU mounts
+included, so the offsets `d_u` between units that management uses (nav.md
+section 12.3) do not change with it. The leg switches are real: a leg's
+switch reads closed while that leg is compressed by more than
+`[sensors.legs] closure_compression_m`.
+
+Unit A is pinned to stage 2: it draws from the streams the single sensor of
+stage 2 drew from and sits where it sat. With management off, every flight
+reads unit A only and is the stage-2 flight (FDIR-1); `sim/tests/unit_a.rs`
+pins unit A's samples.
+
+The faults of section 6 are injected by the scenario's `[[faults]]` table,
+or by `hs-sim --faults <file>`, which appends one: the per-unit faults of
+section 6.1, the leg-switch faults of section 6.2 and the common drift of
+section 6.4. docs/sim/models.md, "Sensor faults", gives the keys, and
+`sim/scenarios/faults/` holds the catalogue's cases.
 
 ### 3.3 Validity and calibration
 
@@ -1020,7 +1030,7 @@ isolated.
 | S2 | IMU unit returns 1e300 (or NaN) from onset on | `ASCENT` (precision) | implausible, isolated after 3 frames (30 ms) | mission continues | `sil-fdir` |
 | S3 | IMU unit gyro bias step 0.05 rad/s (one axis) | `ABORT` (abort) | cross-comparison: 60 ms, masked before | the abort lands | `test_mm_ref` (IMU B); `sil-fdir` |
 | S4 | IMU unit lost (valid off for good) | `DIVERT`, mid-divert (precision) | no sample: takes no part from its first missed frame. Never isolated: counted unusable after one window (section 3.6) | the divert continues on two IMUs | `sil-fdir` |
-| S5 | Receiver off by (15, 0, 8) m, for good | `HOVER`, 2 s in (precision) | cross-comparison: 4 epochs, 0.3 to 0.4 s, masked before | mission continues; `LAND_AT` lands on the target pad | `test_mm_ref` (receiver C); `sil-fdir` |
+| S5 | Receiver off by (15, 0, 8) m, for good | `HOVER`, 0.5 s in (precision: `HOVER` lasts 1.01–1.04 s before `LAND_AT`) | cross-comparison: 4 epochs, 0.3 to 0.4 s, masked before | mission continues; `LAND_AT` lands on the target pad | `test_mm_ref` (receiver C); `sil-fdir` |
 | S6 | Receiver offset ramped to (15, 0, 8) m over 60 s | `HOVER` (precision); isolated in `DIVERT` | the east component passes 3 m 12 s after onset: isolated about 12.4 s after onset at 3.1 m, masked before | mission continues | `sil-fdir` |
 | S7 | The same ramped over 20 s | `DIVERT` (precision) | about 4.4 s | mission continues | `sil-fdir` |
 | S8 | Receiver without fix from onset (outage of one) | `DIVERT` (precision) | no sample. GNSS fuses two. Counted unusable after one window (0.5 s) | mission continues | `sil-fdir` |
@@ -1028,7 +1038,7 @@ isolated.
 | S10 | Altimeter reads 8 m long, for good | `TERMINAL_DESCENT` (precision) | cross-comparison: 5 samples, 0.05 s | mission continues | `test_mm_ref` (altimeter A); `sil-fdir` |
 | S11 | Altimeter reads 0.4 m short from 0.8 m base height (#18's case, one unit) | `TERMINAL_DESCENT`, last 2 s (precision) | cross-comparison: 11 samples, 0.11 s, masked before | lands within the limits; the legs confirm touchdown | `sil-fdir`; #18 closed-loop |
 | S12 | Altimeter returns NaN or a negative range beyond the margin | `DESCENT` (hover) | implausible, 3 samples | mission continues | `test_mm_ref` (altimeter C); `sil-fdir` |
-| S13 | Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B | A in `HOVER`, B at `LAND_AT` (precision) | B passes the threshold. The tie-break isolates B once the filter clearly agrees with A; until then `GNSS_DISAGREE` (abort) | lands within the limits (fail-safe): on target if the tie-break decides first, by the abort otherwise | `test_mm_ref` (tie-break, slow-ramp case); `study_tie_break.py`; `sil-fdir` |
+| S13 | Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B | A 0.5 s into `HOVER` (as S5), B at `LAND_AT` (precision) | B passes the threshold. The tie-break isolates B once the filter clearly agrees with A; until then `GNSS_DISAGREE` (abort) | lands within the limits (fail-safe): on target if the tie-break decides first, by the abort otherwise | `test_mm_ref` (tie-break, slow-ramp case); `study_tie_break.py`; `sil-fdir` |
 | S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `IMU_DISAGREE`, 60 ms | abort with an arrest, lands within the limits | `sil-fdir` |
 
 The ids are the per-push sample's names.

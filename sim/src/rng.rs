@@ -40,10 +40,17 @@ pub mod stream {
     pub const DISPERSION_BASE: u64 = 0x100;
     /// Redundant units B and C of a sensor kind: see [`unit`].
     pub const UNIT_BASE: u64 = 0x200;
-    /// Sensor faults: fault `i` of the scenario's `[[faults]]` table draws
-    /// from `FAULT_BASE + i` (noise growth, intermittent dropout; see
-    /// `crate::faults`).
+    /// Sensor faults: see [`fault`].
     pub const FAULT_BASE: u64 = 0x300;
+
+    /// The stream of fault `fault` (its index in the scenario's `[[faults]]`
+    /// table) on unit `unit` (noise growth, intermittent dropout; see
+    /// `crate::faults`): `FAULT_BASE + 4 fault + unit`, one per unit, so a
+    /// `unit = "all"` fault draws each unit's samples independently.
+    #[must_use]
+    pub const fn fault(fault: usize, unit: usize) -> u64 {
+        FAULT_BASE + 4 * fault as u64 + unit as u64
+    }
 
     /// The stream of unit `unit` (0 = A, 1 = B, 2 = C) of a per-unit sensor
     /// stream (`IMU`, `GNSS`, `ALTIMETER`, `ALTIMETER_DROPOUT`). Unit A keeps

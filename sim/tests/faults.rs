@@ -650,6 +650,67 @@ fn imu_units_read_in_their_axes_at_their_mounts() {
     assert!(worst < 1e-3 * largest, "off by {worst} (lever {largest})");
 }
 
+/// Each receiver measures at its own antenna (nav.md section 12.5): with
+/// perfect sensors, through a gimbal step that rotates the vehicle, every
+/// fix of every receiver is `p + R r_ant` and `v + R (ω × r_ant)` of the
+/// truth at its measurement tick, for its own `antenna_body_m`.
+#[test]
+fn receivers_measure_at_their_antennas() {
+    let v = VehicleConfig::baseline();
+    let s = Scenario::parse(
+        "[scenario]\nname = \"t\"\nduration_s = 10.0\n[sensors]\nnoise_scale = 0.0\n",
+    )
+    .unwrap();
+    let mut sim = Simulation::new(&v, &s, 5);
+    sim.command(ActuatorCommand {
+        engine_on: true,
+        throttle: 1.0,
+        gimbal_angle_cmd_rad: [0.04, -0.03],
+        ..Default::default()
+    });
+    let antennas = v.sensors.gnss.antenna_body_m.map(Vec3::from_array);
+    // B and C are off the axis: their lever arms differ from A's.
+    assert!((antennas[1] - antennas[0]).norm() > 0.3 && (antennas[2] - antennas[0]).norm() > 0.3);
+    let mut truth = std::collections::HashMap::new();
+    let (mut checked, mut lever) = ([0usize; 3], [0.0f64; 3]);
+    let mut last = [0u32; 3];
+    while sim.tick() < 3000 {
+        truth.insert(sim.tick(), *sim.state());
+        if sim.tick() % 10 == 0 {
+            let f = sim.sensor_frame();
+            for u in 0..3 {
+                if !f.gnss_valid[u] || f.gnss_fix_count[u] == last[u] {
+                    continue;
+                }
+                last[u] = f.gnss_fix_count[u];
+                let tick = f.gnss_time_met_us[u] / 1000;
+                let st = &truth[&tick];
+                let r = antennas[u];
+                let p = st.pos + st.q.rotate(r);
+                let vel = st.vel + st.q.rotate(st.omega.cross(r));
+                let got_p = Vec3::from_array(v3(&f.gnss_position_m, u));
+                let got_v = Vec3::from_array(v3(&f.gnss_velocity_mps, u));
+                assert!(
+                    (got_p - p).norm() < 1e-9,
+                    "receiver {u} at tick {tick}: {got_p:?} vs {p:?}"
+                );
+                assert!(
+                    (got_v - vel).norm() < 1e-9,
+                    "receiver {u} at tick {tick}: {got_v:?} vs {vel:?}"
+                );
+                // How far the antenna is from where the CoM's rotation-free
+                // translation would put it: the test has teeth.
+                lever[u] = lever[u]
+                    .max((st.q.rotate(r) - r).norm() + st.q.rotate(st.omega.cross(r)).norm());
+                checked[u] += 1;
+            }
+        }
+        sim.step();
+    }
+    assert!(checked.iter().all(|&n| n >= 20), "{checked:?}");
+    assert!(lever.iter().all(|&l| l > 1e-3), "{lever:?}");
+}
+
 /// The CoM-offset dispersion moves every IMU mount, unit A's by `−c` as
 /// in stage 2.
 #[test]

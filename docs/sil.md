@@ -735,7 +735,12 @@ splits the outcomes by phase, case and mission.
 bound is the one-sided 95 % Clopper-Pearson lower bound on the safe fraction (ON_TARGET +
 SAFE_ELSEWHERE; REFUSED in the pad campaign), judged on the full campaign only. An
 INVALID_RUN (a host failure: a port clash, a stalled host, telemetry events fsw sent that
-the runner did not receive) is flown again, up to three times, and not counted. With
+the runner did not receive) is flown again, up to three times, and not counted. An fsw
+that crashes in flight (a signal or an error exit) is LOST (`fsw_crash`), not INVALID_RUN;
+an fsw that hangs, or whose own cycle takes 2 s or more, exits 4 (`LOCKSTEP_LOST`) as a
+stalled host would and is still INVALID_RUN: the gate fails it (it reproduces on every
+retry, and `max_tool_failures` is 0), but the report names the host
+([#43](https://github.com/SungHyunC/hoverslam/issues/43)). With
 management on, hs-sim records the frames it sends and fsw's nav replay replays them with
 management on: its isolations are the flight's (FDIR-2). The detection latency of a fault
 is its onset (`summary.json` `faults`) to the first isolation of the faulted unit, to
@@ -766,8 +771,14 @@ gives.
 **Voter overhead.** [`tools/sil/voter_overhead.py`](../tools/sil/voter_overhead.py)
 (`scripts/voter-overhead.sh --seeds 1-10`) flies the precision landing in real time, simplex
 then triplex, one flight at a time, and takes the voter's added wall time per cycle as the
-difference of the median and of the largest round trip hs-sim measured (`summary.json`
-`link`: SensorFrame sent to ActuatorCommand accepted). A third flight per seed, simplex with
+difference of the medians and of the 99th percentiles of the round trip hs-sim measured
+(`summary.json` `link`: SensorFrame sent to ActuatorCommand accepted), triplex minus simplex
+of the same seed. The worst triplex round trip is given against the simplex median of the
+same seed, with each channel's largest answer (`voter.json`) and each replica's own largest
+cycle: all channels late while no replica's own cycle was is a host delay. The difference
+of the maxima is given under that name; it understates the worst cycle when the simplex
+flight had a slow cycle of its own. `--report-only --out DIR` writes the report again from
+a flown directory (a workflow artifact). A third flight per seed, simplex with
 measurement management on, gives fsw's worst cycle with management on (the largest cycle
 time of fsw's exit statistics, next to the management-off flight's). The report gives, per
 seed and over the seeds, the median, 99th percentile and largest round trip, the triplex

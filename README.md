@@ -559,17 +559,18 @@ run 48340606695) and each twin, and computes both ratios.
 
 **The voter's overhead**, in real time, 10 seeds of the precision landing, triplex against
 simplex of the same seed (`scripts/voter-overhead.sh --seeds 1-10`, the workflow's
-`voter overhead` job). The added time is the triplex statistic minus the simplex one of the
-same seed, since the two flights' cycles are not paired. The voter adds 126 µs per cycle
-at the median (104 to 167 per seed) and 148 µs at the 99th percentile (123 to 283), against
-a 10 ms frame. The largest added time is 2.52 ms (seed 10): its largest round trip is
-3.7 ms triplex against 1.2 ms simplex. All three channels' largest answers in that flight
-were late alike, 3.59 to 3.64 ms, while no replica's own cycle took over 1.05 ms (A and B
-once each, in the same `DIVERT` cycle): the host delayed all three, on the runner's 4 CPUs,
-not one late replica. In the other nine seeds each channel's largest answer is 2.56 to
-2.71 ms, but for one channel at 0.72 ms.
-22 of 36966 triplex cycles took over 2 ms, and no deadline was missed. fsw's worst cycle
-with measurement management on was 343 µs (seed 9).
+`voter overhead` job; its report recomputed from that job's artifact with
+`tools/sil/voter_overhead.py --report-only`). The added time is the triplex statistic minus
+the simplex one of the same seed, since the two flights' cycles are not paired. The voter
+adds 126 µs per cycle at the median (104 to 167 per seed) and 148 µs at the 99th percentile
+(123 to 283), against a 10 ms frame. The worst triplex round trip was 3.72 ms (seed 10),
+3.60 ms over that seed's simplex median. In that flight every channel's largest answer was
+3.59 to 3.64 ms, while no replica's own cycle took over 1.05 ms: a host delay, on the
+runner's 4 CPUs, not one late replica. It stayed well within the 10 ms frame. The
+difference of the maxima, triplex largest minus simplex largest of the same seed, is at
+most 2.52 ms (seed 10); it understates the worst cycle, because that seed's simplex flight
+had a slow cycle of its own (1.2 ms). 22 of 36966 triplex cycles took over 2 ms, and no
+deadline was missed. fsw's worst cycle with measurement management on was 343 µs (seed 9).
 
 **The long-mission height cases** (per push, CI's `sil-fdir`, 46 flights): hover to 50 m,
 60 s of hover, a height fault 0.3 s into `DESCENT` (altimeter 12 m short or 8 m long,
@@ -654,7 +655,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 116 | `cargo test -p hs-sim` |
 | Ground station | 82, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 163 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 167 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, measurement management, flight check, replay tools and cross-check (Python) | 77, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |

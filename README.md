@@ -429,61 +429,76 @@ measurement management in front of both estimators ([docs/nav.md](docs/nav.md) s
 lies, refuses `LAUNCH` until every kind is triplex, the receivers are calibrated and every
 leg reads closed, and flies a safe abort in every phase, with a lower-height rule bounded
 by the propellant above the reserve. Three fsw replicas can fly voted bit for bit by
-hs-voter. One requirement is open: a restarted replica does not rejoin yet (FDIR-20).
+hs-voter. One requirement is open: a restarted replica does not rejoin yet (FDIR-20). One
+is not met at its edge: FDIR-10's 50 s detection time ([#42](https://github.com/SungHyunC/hoverslam/issues/42), below).
 
 **Every number in this section comes from one command**, the weekly Monte Carlo workflow
 dispatched with no inputs (`gh workflow run montecarlo.yml`, [docs/sil.md](docs/sil.md),
 "Stage-3 campaigns"), with one exception labelled where it stands: the long-mission height
-cases, which fly per push in CI's `sil-fdir` job (`scripts/sil-fdir.sh`). It ran on commit
-d8f1dce (main at 50815e2 with the SIL PR; the PR's later commits change a test and this
-README) on GitHub's 4-core Ubuntu runners, sharded, 4 flights at a time per runner. Every
+cases, which fly per push in CI's `sil-fdir` job (`scripts/sil-fdir.sh`). It ran as
+workflow run 48340606695 on commit cd73c97 (main at 50815e2 with the SIL PR; the PR's
+later commits change only this README and docs/fdir.md) on GitHub's 4-core Ubuntu runners,
+sharded, 4 flights at a time per runner. Every
 flight is simplex unless named triplex, with the seed's dispersions (mass, thrust, the
 receivers' own biases, wind and turbulence), and re-flies alone and bit-identically with
 the `--flights K` its report prints.
 
-| Campaign (flights; configuration) | On target | Safe elsewhere | Not safe | Safe | 95 % lower bound (gate) |
-|---|---:|---:|---:|---:|---:|
-| Sensor faults (3000; one catalogue fault per flight on a drawn unit, onset phase drawn; management on) | 2502 | 498 | 0 | 100.00 % | 99.90 % (≥ 99 %) |
-| Second fault (300; S13, S14 and two single faults in turn; management on) | 177 | 123 | 0 | 100.00 % | 99.01 % (≥ 97 %) |
-| Relay faults (1000; one stage-2 relay fault, every unit alike; management off) | 576 | 415 | 9 | 99.10 % | 98.43 % (≥ 98 %) |
-| Fault-free control (1000; management on) | 827 | 173 | 0 | 100.00 % | 99.70 % |
-| Common GNSS drift C1 (100; 60 s hover; management on; outside the bound) | 98 | 2 | 0 | 100.00 % | 97.05 % |
-| Pad cases S9 and L5 (100; management on; must refuse `LAUNCH`) | 100 refused | | 0 | 100.00 % | 97.05 % |
-| Triplex (500; one channel fault X1-X4 at a drawn tick; three replicas, management off) | 500 safe | | 0 | 100.00 % | 99.40 % |
+| Campaign (flights; configuration) | On target | Safe elsewhere | Not safe | Safe | 95 % lower bound (gate) | fsw `HARD_IMPACT`, truth inside | Truth outside, no fsw `HARD_IMPACT` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sensor faults (3000; one catalogue fault per flight on a drawn unit, onset phase drawn; management on) | 2502 | 498 | 0 | 100.00 % | 99.90 % (≥ 99 %) | 0 | 0 |
+| Second fault (300; S13, S14 and two single faults in turn, 100 each by flight index; management on) | 168 | 132 | 0 | 100.00 % | 99.01 % (≥ 97 %) | 0 | 0 |
+| Relay faults (1000; one stage-2 relay fault, every unit alike; management off) | 577 | 423 | 0 | 100.00 % | 99.70 % (≥ 98 %) | 2 | 0 |
+| Fault-free control (1000; management on) | 827 | 173 | 0 | 100.00 % | 99.70 % | 0 | 0 |
+| Common GNSS drift C1 (100; 60 s hover; management on; outside the bound) | 98 | 2 | 0 | 100.00 % | 97.05 % | 0 | 0 |
+| Pad cases S9 and L5 (100; management on; must refuse `LAUNCH`) | 100 refused | | 0 | 100.00 % | 97.05 % | 0 | 0 |
+| Triplex (500; one channel fault X1-X4 at a drawn tick; three replicas, management off) | 500 safe | | 0 | 100.00 % | 99.40 % | not recorded | 0 |
 
 "Safe elsewhere" is a landing within the limits away from the target: every flight of the
 abort mission (a commanded `ABORT` in `DIVERT`, 498 of the sensor-fault flights and 173 of
-the control) and a fault that ends in an abort. The bound is the one-sided 95 %
-Clopper-Pearson lower bound on the safe fraction ([docs/fdir.md](docs/fdir.md) 7.3).
+the control) and a fault that ends in an abort. Every class is the simulator's verdict:
+the vehicle at rest with every contact within the touchdown limits, on or off the target
+([docs/fdir.md](docs/fdir.md) 7.2). fsw's own touchdown report never sets a class; the last
+two columns compare it with the truth, both ways, outside any gate. The second is the one
+that matters, and it is 0 everywhere. The triplex harness has no event listener, so it
+records only the truth's side. The bound is the one-sided 95 % Clopper-Pearson lower bound
+on the safe fraction ([docs/fdir.md](docs/fdir.md) 7.3).
 
 **By phase of onset**, the sensor-fault campaign was safe in every phase: `ASCENT`/`HOVER`
 484 of 484, `DIVERT` 493, `DESCENT` 508, `TERMINAL_DESCENT` 505, the last 2 s before
 touchdown 512, and `ABORT` 498 (each bound 99.38 to 99.42 %). Every one of the 15 cases
-was safe on all its 187 to 238 flights. The relay campaign was safe in all 250
-`TERMINAL_DESCENT` and 261 last-2-s onsets, 251 of 252 in `DIVERT` and 229 of 237 in
-`ASCENT`/`HOVER`.
+was safe on all its 187 to 238 flights. The relay campaign was safe in every phase:
+`ASCENT`/`HOVER` 237, `DIVERT` 252, `TERMINAL_DESCENT` 250 and the last 2 s 261.
 
 **The relay faults, against stage 2.** The stage-2 relay campaign landed 869 of 1000 on
 its first run (f488bf7), 896 after the planner thread (#29) and 1000 after the safe abort
 (#30). This campaign draws its onsets phase-first, the first second of `ASCENT` included,
-which the stage-2 one never drew. The same 9 flights are not safe on fsw before #34, before
-#39 and on main, and the classes are the strict ones:
+which the stage-2 one never drew.
 
-* 7 `TIMEOUT`: the fault (an outage, a jump or an altimeter offset) begins 0.02 to 0.5 s
-  after `LAUNCH`, before or at liftoff. fsw aborts on the pad, confirms the touchdown on the
-  stalled descent, cuts the engine and goes `LANDED`, then `IDLE`; the vehicle never rises
-  more than 4 cm. hs-sim sees no touchdown, so the run ends at its 120 s limit and the
-  runner counts it as a timeout.
-* 2 `HARD_LANDING`: a receiver offset (a jump in `DIVERT`, a slow ramp begun in `ASCENT`)
-  makes the filter `INVALID` in `DIVERT`, and the abort
-  lands on the backup estimator. fsw's own touchdown judge, on its estimate, reports
-  `HARD_IMPACT` at 0.56 and 0.61 m/s lateral; the simulator's truth is 0.47 and 0.48 m/s,
-  inside the 0.5 m/s limit, and its verdict is a good touchdown. The runner counts fsw's
-  report as a hard landing.
+**Nine relay flights changed class, not their flight.** The previous weekly run
+(48323320932, on d8f1dce) counted 9 of these 1000 flights as not safe, under classes that
+took fsw's word on two points. The flight code is the same in both runs; the
+classification changed to the simulator's verdict (docs/fdir.md 7.2), and all 9 fly
+the same:
+
+* 7, then `TIMEOUT`, now `SAFE_ELSEWHERE`: the fault (an outage, a jump or an altimeter
+  offset) begins 0.015 to 0.526 s after `ASCENT` begins, before or at liftoff. fsw aborts on
+  the pad, cuts the engine and reports `LANDED`. hs-sim saw no touchdown and ran on to its
+  120 s limit. It now ends such a run at rest on the pad (`settled_on_pad`) and judges
+  every contact after liftoff against the touchdown limits. In 4 of the 7 the feet never
+  left the pad. In the other 3 the base rose at most 4.1, 2.9 and 0.2 cm and came back at
+  0.29, 0.23 and 0.01 m/s, inside the limits.
+* 2, then `HARD_LANDING`, now `SAFE_ELSEWHERE` (580, 2.13 m from TP-1) and `ON_TARGET`
+  (797): a receiver offset (a jump in `DIVERT`, a slow ramp begun in `ASCENT`) makes the
+  filter `INVALID` in `DIVERT`, and the abort lands on the backup estimator. fsw's own
+  touchdown judge, on its estimate, reports `HARD_IMPACT` at 0.61 and 0.56 m/s lateral. The
+  simulator's truth is 0.47 and 0.48 m/s, inside the 0.5 m/s limit. These are the relay
+  row's 2 in the `HARD_IMPACT` column. The backup estimate over-reading the lateral speed
+  at touchdown is a candidate for the next stage
+  ([#41](https://github.com/SungHyunC/hoverslam/issues/41)).
 
 **The fault-free control:** 0 isolations and 0 stage-3 faults in 1000 flights (FDIR-4).
 **Isolations of a unit that was not faulted:** 0 in every campaign (1447 isolations in
-the sensor-fault campaign, 360 in the second-fault one).
+the sensor-fault campaign, 372 in the second-fault one).
 
 **The triplex campaign:** 500 of 500 safe, and in all 500 `truth.csv` is byte-identical to
 the simplex flight of the same seed. Every crash (X1, 76), hang (X2, 87) and bit flip in a
@@ -509,8 +524,8 @@ C1 over the drift campaign, S9 and S9c per push:
 | S10 | altimeter 8 m long | 190 / 190 | 0.045 / 0.049 s |
 | S11 | altimeter 0.4 m short near the ground | 174 / 189 | 0.106 / 1.612 s |
 | S12 | altimeter NaN | 238 / 238 | 0.025 / 0.029 s |
-| S13 | second receiver ramps away | 108 / 108 | 0.404 / 0.429 s |
-| S14 | second IMU accelerometer bias | 94 / 94 | 0.059 / 0.059 s |
+| S13 | second receiver ramps away | 100 / 100 | 0.399 / 0.429 s |
+| S14 | second IMU accelerometer bias | 100 / 100 | 0.059 / 0.059 s |
 | L2 | leg switch stuck closed | 150 / 188 | 0.044 / 2.213 s |
 | L4 | every leg switch stuck open | 187 / 187 | at touchdown (`TOUCHDOWN_DISAGREE`) |
 | C1 | every receiver drifts together | 88 / 100 | 42.3 / 78.5 s (monitor bit 0) |
@@ -522,22 +537,37 @@ crosses its threshold or comes into play, masked by the median until then: those
 flights not detected. C1 is caught only by the filter's monitor, at a time inversely
 proportional to the drift rate (drawn from 0.02 to 0.1 m/s): every one of the 58 flights at
 0.05 m/s or more set bit 0, in 24.6 to 52.9 s; the 12 that did not, all at 0.041 m/s or
-less, landed first. FDIR-10 asks for 50 s at 0.05 m/s: two flights at 0.051 and 0.054 m/s
-took 51.2 and 52.9 s.
+less, landed first.
+
+**FDIR-10 is not met at its edge.** It asks for bit 0 within 50 s at 0.05 m/s. 56 of the
+58 flights at 0.05 m/s or more set it within 50 s. Two set it late: 0.051 m/s at 51.2 s
+(flight 53) and 0.054 m/s at 52.9 s (flight 11). All 100 flights were safe. The
+requirement and the monitor are unchanged in this PR. The two ways out, a faster monitor or
+a time limit derived from the landing-error clause with a stated margin, are a candidate
+for the next stage ([#42](https://github.com/SungHyunC/hoverslam/issues/42)). The second clause (until bit 0, the landing
+error at most 0.3 × the drift accumulated since onset) is reported as the landing error
+over that drift at the first touchdown. Its largest ratio is 0.340 (flight 65: 0.94 m
+against 2.77 m), and 11 of the 100 flights are above 0.3. That error is measured from the
+pad, so it includes the landing error the flight has without the drift: 0.12 to 0.31 m
+for those 11 seeds flown without the fault. Measured from the fault-free landing point of
+the same seed instead, the drift moved the vehicle 0.243 to 0.251 × the drift in all 11.
+That figure is from a local re-fly, not from the workflow: the 11 flights again (their
+landing errors as in CI), and each one's fault-free twin (`tools/sil/hs_sil.py`, the same
+hs-sim seed, mission and configuration, no fault). The campaign does not fly the twins.
 
 **The voter's overhead**, in real time, 10 seeds of the precision landing, triplex against
 simplex of the same seed (`scripts/voter-overhead.sh --seeds 1-10`, the workflow's
-`voter overhead` job): the voter adds 150 µs per cycle at the median (84 to 258 per seed)
-and 280 µs at the 99th percentile, against a 10 ms frame. The largest round trip was
-7.2 ms triplex (0.9 ms simplex); 22 of 36966 triplex cycles took over 2 ms, and no
-deadline was missed. The slow cycles are of two kinds. Most are all three replicas
-answering late together, at about 2.5 to 3.3 ms, while each replica's own cycle stays
-under 0.12 ms: that fits three planners solving at once on the runner's 4 CPUs (an observation
-from earlier runs, not this one: on the 16-thread development host the largest triplex
-answer is about 0.5 ms). The 7.2 ms one
-(seed 5) is one replica's own cycle taking 7.3 ms once, the only replica cycle over
-0.12 ms in the ten flights; the other two answered and the vote went on. fsw's worst
-cycle with measurement management on was 123 µs.
+`voter overhead` job). The added time is the triplex statistic minus the simplex one of the
+same seed, since the two flights' cycles are not paired. The voter adds 126 µs per cycle
+at the median (104 to 167 per seed) and 148 µs at the 99th percentile (123 to 283), against
+a 10 ms frame. The largest added time is 2.52 ms (seed 10): its largest round trip is
+3.7 ms triplex against 1.2 ms simplex. All three channels' largest answers in that flight
+were late alike, 3.59 to 3.64 ms, while no replica's own cycle took over 1.05 ms (A and B
+once each, in the same `DIVERT` cycle): the host delayed all three, on the runner's 4 CPUs,
+not one late replica. In the other nine seeds each channel's largest answer is 2.56 to
+2.71 ms, but for one channel at 0.72 ms.
+22 of 36966 triplex cycles took over 2 ms, and no deadline was missed. fsw's worst cycle
+with measurement management on was 343 µs (seed 9).
 
 **The long-mission height cases** (per push, CI's `sil-fdir`, 46 flights): hover to 50 m,
 60 s of hover, a height fault 0.3 s into `DESCENT` (altimeter 12 m short or 8 m long,
@@ -545,6 +575,11 @@ receiver 20 or 30 m low; management off on unit A, and on with every unit alike)
 1-2: all 16 land on target with 73.1 to 79.6 kg of propellant, above the 40 kg reserve.
 
 ### What testing caught
+
+* **FDIR-10's 50 s at its edge.** The 50 s came from a 5-seed study of a 0.05 m/s drift
+  (bit 0 after 39.5 to 47.9 s), about 2 s of margin. 100 dispersed flights found two past
+  it (51.2 and 52.9 s at 0.051 and 0.054 m/s), all safe
+  ([#42](https://github.com/SungHyunC/hoverslam/issues/42)).
 
 * **The calibration window against the receivers' own biases.** The pad case S9 was first
   a 2.5 m bias, between the calibration limit (2 m) and the cross-comparison threshold
@@ -617,7 +652,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 116 | `cargo test -p hs-sim` |
 | Ground station | 82, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 156 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner, stage-2 campaign tools, the Monte Carlo runner and the stage-3 campaign tools | 160 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, measurement management, flight check, replay tools and cross-check (Python) | 77, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
@@ -633,7 +668,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | 0 | Repository, interface contract, code generator, CI | done |
 | 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind: navigation filter with sensor-bias estimation, on-board divert planning, sensor-fault campaign | done |
-| 3 | Fault tolerance ([docs/fdir.md](docs/fdir.md)): an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI (weekly; the first campaign is above) | done but one requirement: a restarted replica's rejoin (FDIR-20) is open |
+| 3 | Fault tolerance ([docs/fdir.md](docs/fdir.md)): an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI (weekly; the first campaign is above) | done but two requirements: a restarted replica's rejoin (FDIR-20) is open, and FDIR-10's detection time is not met at its edge ([#42](https://github.com/SungHyunC/hoverslam/issues/42)) |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
 
 ## Repository layout

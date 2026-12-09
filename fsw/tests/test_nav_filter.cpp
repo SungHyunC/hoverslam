@@ -787,6 +787,7 @@ TEST(ReplayTool, WritesOneRecordPerFrame) {
   const std::string site = repo_path("config/site.toml");
   const std::string nav_toml = repo_path("config/nav.toml");
   const std::string stats_path = (dir / "stats.json").string();
+  const std::string management_path = (dir / "management.jsonl").string();
   // Every run names the three configuration files: the defaults are relative to the working
   // directory (docs/nav.md section 10.3).
   const auto with_config = [&](std::initializer_list<std::string_view> rest) {
@@ -794,7 +795,8 @@ TEST(ReplayTool, WritesOneRecordPerFrame) {
     v.insert(v.end(), rest.begin(), rest.end());
     return v;
   };
-  const std::vector<std::string_view> args = with_config({"--stats", stats_path, in, out_path});
+  const std::vector<std::string_view> args =
+      with_config({"--stats", stats_path, "--management", management_path, in, out_path});
   std::ostringstream out;
   std::ostringstream err;
   ASSERT_EQ(nav::run_replay(args, out, err), ExitCode::kOk) << err.str();
@@ -811,6 +813,12 @@ TEST(ReplayTool, WritesOneRecordPerFrame) {
   EXPECT_GT(stats["step_us"]["max"].as_double(), 0.0);
   EXPECT_GE(stats["step_us"]["max"].as_double(), stats["step_us"]["p99"].as_double());
   EXPECT_FALSE(stats["warnings"][0].as_string().empty());
+  // Management off (config/nav.toml): no management block, and an empty record file
+  // (docs/nav.md section 12.9; the records themselves are cross-checked against Python's
+  // and Rust's in tools/nav/test_replay_tools.py).
+  EXPECT_EQ(stats["management"].kind(), Json::Kind::kNull);
+  EXPECT_TRUE(std::filesystem::exists(management_path));
+  EXPECT_EQ(read_text(management_path), "");
 
   const std::string bytes = read_text(out_path);
   ASSERT_EQ(bytes.size(), 64U + (150U * 1749U));

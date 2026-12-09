@@ -1148,7 +1148,7 @@ fsw/tests/sil_smoke.sh $B/hs-fsw $B/tests/hs-fsw-fake-sim . 47100 --noise
 hs-fsw --sequence config/sequences/hover_demo.toml &
 cargo run --release -p hs-sim -- --pacing afap --record-sensors out/sensors.hssens
 $B/hs-fsw-nav-replay [--vehicle V] [--site S] [--nav N] [--stats stats.json] \
-    out/sensors.hssens out/nav.hsnav
+    [--management management.jsonl] out/sensors.hssens out/nav.hsnav
 
 # Sensor faults in hover against the real simulator (a relay between sim and fsw)
 python3 fsw/tests/sil_faults.py --fsw $B/hs-fsw --sim target/release/hs-sim \
@@ -1171,12 +1171,17 @@ percentiles and the link counters, then the filter and the backup:
 §10.3 like the other replay tools. It reads a `.hssens` sensor log and the three
 configuration files (`--vehicle`, `--site`, `--nav`, each `config/<name>.toml` by default)
 and writes a `.hsnav` nav output file (implementation 1, §10.2). `--stats PATH` also writes
-its timing and final state as JSON. The output and the stats appear together, only when the
+its timing and final state as JSON (with management on, also every management event and the
+last management record); `--management PATH` writes every frame's management record as a
+JSON line, byte for byte as `replay_ref.py` and `hs-nav-replay` write it (docs/nav.md §12.9;
+an empty file with management off). The output and the stats appear together, only when the
 replay is complete (the output goes through `<output>.partial`). It refuses a log with a
 record §10.1 refuses, and warns if the log was recorded with another `vehicle.toml` or
 `site.toml`, has another schema hash, or ends in a truncated record. Exit code 0: written;
 1: the log could not be read or the output not written; 2: usage or configuration error.
-CI's nav cross-check job runs it next to the Rust and Python tools in both passes.
+CI's nav cross-check job runs it next to the Rust and Python tools in both passes, and
+requires its management records on the management vector's cases (`cpp+management`,
+`--require-management cpp`).
 
 `hs-fsw-fault-relay` (built with the tests) sits between hs-sim and hs-fsw on two port bases
 and forwards every packet, changing the GNSS position and the altimeter range of the

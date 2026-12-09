@@ -1064,9 +1064,9 @@ refuses to run (exit code 2) if one fails:
    component) is finite and > 0; the set-change sigmas and
    `set_change_misalignment_rad` are finite and ≥ 0; each
    `tie_break_separation` is in (0, 1].
-   A reader that does not implement section 12 refuses
-   `management.enabled = true` (fsw, until its port lands: "not implemented
-   in this build"); hs-navcfg accepts it, since hs-nav implements section 12.
+   hs-navcfg and fsw accept `management.enabled = true`: hs-nav and fsw
+   implement section 12. A reader that does not would refuse it (exit 2,
+   "not implemented in this build").
 
 hs-sim additionally checks the scenario against nav.toml (section 4.1: the
 GNSS latency; section 7.5: the initial yaw) and refuses a scenario that does
@@ -1158,8 +1158,8 @@ output files and reports the first frame and quantity that differ.
 
 The replay tools take `--vehicle`, `--site` and `--nav` (default
 `config/*.toml`) and `--stats PATH` (timing and final state as JSON);
-`replay_ref.py` and `hs-nav-replay` also take `--management PATH`, the
-management record of every frame as JSON lines (section 12.9; empty with
+`replay_ref.py`, `hs-nav-replay` and `hs-fsw-nav-replay` also take
+`--management PATH`, the management record of every frame as JSON lines (section 12.9; empty with
 management off). Exit
 code 0: written; 1: the log could not be read (a record section 10.1
 refuses) or the output could not be written; 2: usage or configuration error
@@ -1200,12 +1200,12 @@ NAME+management=COMMAND`, which then gets `--management PATH`, or a
 `{management}` placeholder) must also write identical management records
 (section 12.9; and, when the given configuration is the vector's, the
 vector's). A tool that refuses management on as not implemented (exit 2
-saying so: fsw's until its port lands) is reported as not ported, unless
+saying so) is reported as not ported, unless
 `--require-management NAME` names it: then that, or no management records
-from it, is a tool failure (exit 2). When fsw's port lands, CI's
-nav-crosscheck cells declare it (`cpp+management=...`) and add
-`--require-management rust --require-management cpp`, so that its records
-can never go unchecked;
+from it, is a tool failure (exit 2). CI's nav-crosscheck cells declare
+fsw's tool (`cpp+management=...`) and add `--require-management rust
+--require-management cpp`, so that no implementation's records can go
+unchecked;
 `--conformance` adds the committed logs of the section 10.1 rules
 ([`tools/nav/conformance_logs.py`](../tools/nav/conformance_logs.py)), which
 every implementation must refuse (`testdata/conformance/refuse`: a bad CRC, a
@@ -1547,7 +1547,6 @@ and `b_h` are the biases of the fused measurement.
   case of `reference_vector_mm.json` with every management record identical
   and bit-identical filter records (FDIR-2), and the cross-check of section
   10.3 requires the three to write the same management records.
-  tool flies the stage-2 path on a file that asks for management.
   Implementing this section makes fsw's estimators fault-tolerant, not fsw:
   until the fsw FDIR PR (fdir.md section 9.2), the flight computer's own
   checks (`IMU_INVALID`, `GNSS_LOST`, `ALTIMETER_INVALID`, the tip-over
@@ -1892,8 +1891,8 @@ calibration gate on the frame the still run reaches the window; a count
 first seen invalid; the tie-break persistence restarting on an epoch
 without a miscompare; and an ignored frame after an event frame.
 
-`replay_ref.py` and `hs-nav-replay` apply management when the nav.toml asks
-for it, list the management events in their `--stats`, and with
+`replay_ref.py`, `hs-nav-replay` and `hs-fsw-nav-replay` apply management
+when the nav.toml asks for it, list the management events in their `--stats`, and with
 `--management PATH` write every frame's management record as one JSON line
 (an empty file with management off); the nav output stays format 2 (the
 filter's records).
@@ -1919,8 +1918,8 @@ A non-finite float is the string `"nan"`, `"inf"` or `"-inf"`. **Records
 are compared as parsed JSON values**: an integer equals only the same
 integer (a counter written as a float differs), a float only a float of the
 same value and the same sign of zero, a string, boolean or list only its
-equal; key order, whitespace and number spelling are not significant. Both
-replay tools nevertheless write the same bytes, `json.dumps` of
+equal; key order, whitespace and number spelling are not significant. The
+three replay tools nevertheless write the same bytes, `json.dumps` of
 `MgmtRecord.to_json` (separators `", "` and `": "`, floats as Python's
 `repr`), and the cross-check reports whether they do.
 

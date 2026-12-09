@@ -466,14 +466,14 @@ jobs:
             config: ""
           - pass: variant
             config: --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml
-          # The management vector's cases (docs/nav.md section 12.9) with management on:
-          # Python and fsw's C++; Rust refuses management.enabled = true until its port.
+          # --vector adds the management vector's cases (docs/nav.md section 12.9) with
+          # management on: Python, Rust and fsw's C++ must all write the same records.
           - pass: default
             logs: hover
-            checks: --vector --vector-mm --management-pending rust --conformance
+            checks: --vector --require-management rust --require-management cpp --conformance
           - pass: variant
             logs: hover
-            checks: --vector --vector-mm --management-pending rust
+            checks: --vector --require-management rust --require-management cpp
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -505,7 +505,7 @@ jobs:
         run: |
           scripts/nav-crosscheck.sh --no-build --expect-logs ${{ matrix.expect }} ${{ matrix.checks }} \
             --jobs 4 --out out/nav-crosscheck ${{ matrix.config }} \
-            --impl "cpp=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
+            --impl "cpp+management=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
             out/nav-logs/${{ matrix.logs }} ${{ matrix.extra }}
       - name: Label the summary
         if: always()

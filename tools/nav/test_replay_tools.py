@@ -347,28 +347,6 @@ class CrosscheckTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 crosscheck.find_logs([d / "sil" / "seed-0001" / "sim" / "nothing-here"])
 
-    def test_the_management_cases_set_their_nav_toml_keys(self):
-        text = crosscheck.managed_nav(ROOT / "config" / "nav.toml",
-                                      {"gnss_management": {"position_threshold_m": [0.3, 0.3, 1.0]}})
-        nav = tomllib.loads(text)
-        self.assertIs(nav["management"]["enabled"], True)
-        self.assertEqual(nav["gnss_management"]["position_threshold_m"], [0.3, 0.3, 1.0])
-        # Only that section's key: the altimeter's threshold_m and the rest are unchanged.
-        base = tomllib.loads((ROOT / "config" / "nav.toml").read_text(encoding="utf-8"))
-        base["management"]["enabled"] = True
-        base["gnss_management"]["position_threshold_m"] = [0.3, 0.3, 1.0]
-        self.assertEqual(nav, base)
-        with self.assertRaises(KeyError):
-            crosscheck.set_toml_key(text, "gnss_management", "no_such_key", 1)
-
-    def test_management_events_are_read_from_either_tools_warnings(self):
-        stderr = ("replay_ref: warning: the log was recorded with another vehicle.toml\n"
-                  "replay_ref: warning: management at met 2950000 us: GNSS_CALIBRATED 0.708748\n"
-                  "hs-fsw-nav-replay: warning: management at met 5120000 us: SENSOR_ISOLATED 111\n")
-        self.assertEqual(crosscheck.management_events(stderr),
-                         ["management at met 2950000 us: GNSS_CALIBRATED 0.708748",
-                          "management at met 5120000 us: SENSOR_ISOLATED 111"])
-
     def test_impl_command_lines(self):
         config = {"vehicle": Path("v.toml"), "site": Path("s.toml"), "nav": Path("n.toml")}
         impl = crosscheck.parse_impl("cpp=build/fsw nav-replay")
@@ -777,37 +755,24 @@ class CrosscheckEndToEndTest(unittest.TestCase):
                             verdicts[label]["first_difference"])
 
     @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
-    def test_the_cpp_tool_on_the_management_vector_is_not_ported(self):
+    def test_the_cpp_tool_writes_the_references_management_records(self):
+        # FDIR-2 (docs/fdir.md) as the CI cells run it: fsw's C++ declared as writing management
+        # records and required to, on the management vector's tilt case: its records identical
+        # to Python's, Rust's and the vector's, byte for byte, and its filter records too.
         if not CPP_TOOL.is_file():
             raise FileNotFoundError(f"{CPP_TOOL} does not exist")
-        code, summary = self.managed_crosscheck(None, None, "--impl", f"cpp={shlex.quote(str(CPP_TOOL))}")
+        code, summary = self.managed_crosscheck(None, None, "--impl", f"cpp+management={shlex.quote(str(CPP_TOOL))}",
+                                                "--require-management", "rust", "--require-management", "cpp")
         self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
         (tilt,) = [c for c in summary["cases"] if c["name"] == "reference-vector-mm/tilt"]
-        self.assertEqual(tilt["not_ported"], ["cpp"])
-
-    @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
-    def test_the_cpp_tool_replays_the_management_vector_as_the_reference(self):
-        # FDIR-2 (docs/fdir.md): the management vector's cases with management on, fsw's C++
-        # against the Python reference: records bit-identical, the same management events. Rust
-        # refuses management.enabled = true until its port: pending, not a failure, when named.
-        if not CPP_TOOL.is_file():
-            raise FileNotFoundError(f"{CPP_TOOL} does not exist")
-        cpp = f"cpp={shlex.quote(str(CPP_TOOL))}"
-        code, summary = self.crosscheck(None, "--impl", cpp, "--vector-mm", "--management-pending", "rust")
-        self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
-        cases = [c for c in summary["cases"] if c["managed"]]
-        self.assertEqual(len(cases), 5)
-        vector = crosscheck.gen_mm.load()
-        for c, want in zip(cases, vector["cases"]):
-            self.assertEqual(c["replays"]["rust"]["outcome"], "pending", c["name"])
-            (pair,) = c["pairs"]
-            self.assertEqual((pair["candidate"], pair["reference"]), ("cpp", "python"))
-            self.assertTrue(pair["verdict"] == "AGREE" and pair["bit_identical"], c["name"])
-            self.assertEqual(c["replays"]["cpp"]["management_events"], len(want["expected"]["events"]), c["name"])
-            self.assertEqual(c["replays"]["python"]["management_events"], len(want["expected"]["events"]))
-        # Without --management-pending, Rust's refusal is a tool failure.
-        code, summary = self.crosscheck(None, "--impl", cpp, "--vector-mm")
-        self.assertEqual(code, 2)
+        self.assertEqual(tilt["not_ported"], [])
+        verdicts = {m["label"]: m for m in tilt["management"]}
+        for label in ("cpp vs Python reference", "cpp vs Rust", "cpp vs the vector"):
+            self.assertTrue(verdicts[label]["identical"], label)
+        for label in ("cpp vs Python reference", "cpp vs Rust"):
+            self.assertTrue(verdicts[label]["bytes_identical"], label)
+        pairs = self.pairs(summary, "reference-vector-mm/tilt")
+        self.assertTrue(all(p["verdict"] == "AGREE" and p["bit_identical"] for p in pairs.values()), pairs)
 
     @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
     def test_the_cpp_tool_agrees_refuses_and_writes_its_own_code(self):

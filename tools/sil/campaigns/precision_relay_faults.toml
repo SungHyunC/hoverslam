@@ -1,0 +1,68 @@
+# Monte Carlo SIL campaign (tools/sil/montecarlo.py, docs/sil.md "Monte Carlo"):
+# the stage-2 precision landing with the scenario's dispersions and one sensor fault per
+# flight, injected by hs-fsw-fault-relay between hs-sim and hs-fsw (the faults of
+# fsw/tests/sil_faults.py with drawn onset, magnitude and duration).
+#
+# The onset is drawn after fsw enters HOVER (about T+13 s; LAND_AT comes at T+14 s and the
+# touchdown on TP-1 at about T+37 s), so faults hit the hover, the divert and the terminal
+# descent. A flight succeeds when it lands safely: on target, or degraded (for example an
+# abort into the fallback descent on the backup estimator, landing off the target pad).
+#
+#   scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --jobs 4
+
+[campaign]
+name = "precision_relay_faults"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+bounds = "tools/sil/precision_bounds.toml"
+flights = 1000
+seed = 2
+timeout_s = 120.0                   # [s] wall clock per flight
+
+[dispersions]
+mode = "scenario"
+
+[faults]
+model = "one_per_flight"
+
+# Every GNSS fix measured in the window is off by magnitude_m in a random direction.
+[[faults.kinds]]
+kind = "receiver_jump"
+weight = 1.0
+onset_s = [0.0, 22.0]               # [s] after HOVER entry
+magnitude_m = [2.0, 20.0]           # [m]
+duration_s = [1.0, 10.0]            # [s]
+permanent_fraction = 0.25           # [-] of the jumps last the rest of the flight
+
+# The GNSS offset grows linearly from zero to magnitude_m over ramp_s, then stays.
+[[faults.kinds]]
+kind = "receiver_ramp"
+weight = 1.0
+onset_s = [0.0, 22.0]               # [s]
+magnitude_m = [5.0, 20.0]           # [m]
+ramp_s = [5.0, 60.0]                # [s]
+
+# Every altimeter sample in the window reads magnitude_m long or short (half each).
+[[faults.kinds]]
+kind = "altimeter_offset"
+weight = 1.0
+onset_s = [0.0, 22.0]               # [s]
+magnitude_m = [2.0, 10.0]           # [m]
+duration_s = [1.0, 10.0]            # [s]
+permanent_fraction = 0.25           # [-]
+
+# No GNSS fix measured in the window reaches fsw.
+[[faults.kinds]]
+kind = "gnss_outage"
+weight = 1.0
+onset_s = [0.0, 22.0]               # [s]
+duration_s = [1.0, 10.0]            # [s]
+permanent_fraction = 0.1            # [-]
+
+[outcome]
+success = ["on_target", "degraded"]
+
+[gate]
+min_success_lower_bound = 0.80      # first run: 869 of 1000 safe, bound 85.01 % (docs/sil.md, "Monte Carlo")
+max_tool_failures = 0
+baseline = "tools/sil/campaigns/baselines/precision_relay_faults.json"  # every flight's class; any change fails

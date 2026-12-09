@@ -27,6 +27,15 @@ pub enum CycleError {
         /// Tick of the unanswered frame.
         tick: u64,
     },
+    /// As-fast-as-possible pacing only: no answer after all retransmissions.
+    /// Without real-time deadlines a missing answer means the host stalled
+    /// (or fsw died), never a flight outcome, so the run is a tool error.
+    HostStall {
+        /// Tick of the unanswered frame.
+        tick: u64,
+        /// Wall time from the first transmission to giving up [ms].
+        waited_ms: u64,
+    },
     /// Socket error.
     Io(std::io::Error),
 }
@@ -38,6 +47,12 @@ impl std::fmt::Display for CycleError {
                 write!(
                     f,
                     "fsw did not answer SensorFrame({tick}) after all retransmissions"
+                )
+            }
+            Self::HostStall { tick, waited_ms } => {
+                write!(
+                    f,
+                    "host stall: no answer to SensorFrame({tick}) in {waited_ms} ms (afap pacing)"
                 )
             }
             Self::Io(e) => write!(f, "lockstep socket error: {e}"),

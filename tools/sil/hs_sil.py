@@ -8,10 +8,11 @@ report.md and exits non-zero if any run failed.
 
 Standard library only (Python >= 3.10), so it runs on a bare CI image.
 
-The unit of work is a RunSpec (seed plus extra simulator and fsw arguments).
-Stage 3 Monte Carlo builds on this by generating RunSpecs with dispersed
-scenario files (--sim-arg=--scenario=...) and fault-injection options, and by
-raising --jobs: every concurrent run gets its own port slot.
+The unit of work is a RunSpec (seed plus extra simulator and fsw arguments, and
+optionally its own scenario file and a fault relay between hs-sim and hs-fsw).
+The Monte Carlo runner, tools/sil/montecarlo.py, builds on this: it generates
+RunSpecs from a seeded campaign and flies them with run_campaign; every concurrent
+run gets its own port slot.
 
 Usage (normally through scripts/sil.sh, which builds the binaries first):
 
@@ -47,6 +48,8 @@ from typing import Any, Iterable, Sequence
 PORT_SLOT_STRIDE = 200
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
 
+# hs-fsw's exit code after LOCKSTEP_LOST (fsw/include/hoverslam/exit_code.hpp).
+FSW_EXIT_LOCKSTEP_TIMEOUT = 4
 # hs-fsw prints this at exit (fsw/src/app.cpp). The runner fails a run whose
 # output does not match, so a format change cannot silently drop the numbers.
 _FSW_EXIT_RE = re.compile(r"^hs-fsw: exit (?P<code>-?\d+), final mode (?P<mode>\w+)\s*$", re.M)
@@ -76,6 +79,8 @@ INFO_CODES = (
 # fsw's own out-of-limits touchdown verdict (docs/icd.md section 7.1): any of these fails a gated run.
 IMPACT_INFO = ("HARD_IMPACT", "IMPACT_SINK_RATE", "IMPACT_HORIZONTAL_SPEED", "IMPACT_TILT", "IMPACT_TIP_OVER")
 GROUND_PORT_OFFSET = 100  # fsw sends TelemetryEvent here (docs/icd.md section 2)
+RELAY_FSW_PORT_OFFSET = PORT_SLOT_STRIDE  # hs-fsw's port base above hs-sim's when a relay runs
+RELAY_RESULT = "relay.json"
 EVENT_LOG = "events.csv"
 LANDED_STATE = "fsw_landed.json"  # fsw's first LANDED TelemetryState and its base-centre estimate
 
@@ -279,10 +284,20 @@ class RunSpec:
     seed: int
     sim_args: tuple[str, ...] = ()
     fsw_args: tuple[str, ...] = ()
+    # The run directory's name; default seed-NNNN.
+    label: str | None = None
+    # hs-sim --scenario for this run only (a generated copy); default Tools.scenario.
+    scenario: Path | None = None
+    # A man-in-the-middle on the lockstep link: the hs-fsw-fault-relay executable and its
+    # fault options (fsw/tests/fault_relay.cpp). fly() adds the port bases, --out and
+    # --telemetry-forward. hs-sim then uses the slot's port base and hs-fsw the base
+    # RELAY_FSW_PORT_OFFSET above it, so the campaign's slot stride must be at least
+    # 2 * PORT_SLOT_STRIDE (run_campaign checks).
+    relay: tuple[str, ...] | None = None
 
     @property
     def name(self) -> str:
-        return f"seed-{self.seed:04d}"
+        return self.label or f"seed-{self.seed:04d}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -706,10 +721,21 @@ def evaluate(
         failures.append(f"hs-sim exit {sim_rc}" + (f" ({sim_log_tail})" if sim_log_tail else ""))
     if fsw_rc is None:
         failures.append("hs-fsw still running after hs-sim ended")
+    elif fsw_rc == FSW_EXIT_LOCKSTEP_TIMEOUT:
+        # LOCKSTEP_LOST: hs-sim was silent for 2 s. In afap pacing only a stalled host does
+        # that (docs/icd.md section 6.3); a tool error, never a flight outcome.
+        failures.append(f"host stall: hs-fsw lost lockstep (exit {fsw_rc})")
     elif fsw_rc != 0:
         failures.append(f"hs-fsw exit {fsw_rc}" + (f" ({fsw_log_tail})" if fsw_log_tail else ""))
     if summary is None:
         failures.append("no summary.json")
+    elif (summary.get("end") or {}).get("kind") == "host_stall":
+        # afap pacing: the host stalled (or fsw died) past the retransmissions;
+        # a tool error, never a flight outcome (docs/icd.md section 6.3).
+        end = summary["end"]
+        failures.append(
+            f"host stall: no answer to SensorFrame({end.get('tick')}) in {end.get('waited_ms')} ms"
+        )
     if fsw is None:
         failures.append("no execution-time statistics in hs-fsw output")
 
@@ -1112,18 +1138,30 @@ def fly(
     shutil.rmtree(sim_out, ignore_errors=True)
     (run_dir / EVENT_LOG).unlink(missing_ok=True)
     (run_dir / LANDED_STATE).unlink(missing_ok=True)
+    (run_dir / RELAY_RESULT).unlink(missing_ok=True)
+    # Without a relay both processes share the port base. With one, fsw sends telemetry to
+    # the relay (its own base + 100), which passes it on to this listener (hs-sim's base +
+    # 100, a port no process of the run binds).
+    fsw_base = port_base + (RELAY_FSW_PORT_OFFSET if spec.relay else 0)
     listener = EventListener(port_base + GROUND_PORT_OFFSET)
     fsw_cmd = [
         str(tools.fsw),
         "--vehicle", str(tools.vehicle),
         "--config", str(tools.fsw_config),
         "--sequence", str(tools.sequence),
-        "--port-base", str(port_base),
+        "--port-base", str(fsw_base),
         *spec.fsw_args,
+    ]
+    relay_cmd = None if not spec.relay else [
+        *spec.relay,
+        "--sim-port-base", str(port_base),
+        "--fsw-port-base", str(fsw_base),
+        "--out", str(run_dir / RELAY_RESULT),
+        "--telemetry-forward", str(port_base + GROUND_PORT_OFFSET),
     ]
     sim_cmd = [
         str(tools.sim),
-        "--scenario", str(tools.scenario),
+        "--scenario", str(spec.scenario or tools.scenario),
         "--vehicle", str(tools.vehicle),
         "--seed", str(spec.seed),
         "--pacing", "afap",
@@ -1133,24 +1171,33 @@ def fly(
         *(["--record-sensors", str(sim_out / SENSOR_LOG)] if tools.record_sensors else []),
         *spec.sim_args,
     ]
-    (run_dir / "commands.txt").write_text(shlex.join(fsw_cmd) + "\n" + shlex.join(sim_cmd) + "\n", encoding="utf-8")
-    with open(run_dir / "fsw.log", "wb") as fsw_log, open(run_dir / "sim.log", "wb") as sim_log:
+    (run_dir / "commands.txt").write_text(
+        "".join(shlex.join(c) + "\n" for c in (fsw_cmd, relay_cmd, sim_cmd) if c), encoding="utf-8")
+    relay_rc: int | None = None
+    with open(run_dir / "fsw.log", "wb") as fsw_log, open(run_dir / "sim.log", "wb") as sim_log, \
+            open(run_dir / "relay.log" if relay_cmd else os.devnull, "wb") as relay_log:
         sim_proc: subprocess.Popen[bytes] | None = None
         fsw_proc: subprocess.Popen[bytes] | None = None
+        relay_proc: subprocess.Popen[bytes] | None = None
         try:
             fsw_proc = procs.start(fsw_cmd, fsw_log)
+            if relay_cmd:
+                relay_proc = procs.start(relay_cmd, relay_log)
+                time.sleep(RELAY_START_S)  # bound before hs-sim says hello
             sim_proc = procs.start(sim_cmd, sim_log)
             sim_rc = _wait(sim_proc, timeout_s, procs.stopping)
             # fsw exits after the shutdown handshake (ICD 6.4); give it a moment.
             fsw_rc = _wait(fsw_proc, 10.0 if sim_rc is not None else 0.1, procs.stopping)
+            if relay_proc is not None:
+                # The relay ends 0.5 s after fsw's shutdown acknowledgement, or after 20 s of quiet.
+                relay_rc = _wait(relay_proc, 25.0 if sim_rc is not None else 0.1, procs.stopping)
             # A stop can end the pair before _wait sees it (hs-sim exits 0 on SIGINT).
             if procs.stopping.is_set():
                 raise Interrupted()
         finally:
-            if sim_proc is not None:
-                procs.stop(sim_proc)
-            if fsw_proc is not None:
-                procs.stop(fsw_proc)
+            for proc in (sim_proc, fsw_proc, relay_proc):
+                if proc is not None:
+                    procs.stop(proc)
             events = listener.close()
     write_events(run_dir / EVENT_LOG, events)
     fsw_landed = None
@@ -1171,9 +1218,25 @@ def fly(
         events=events,
         fsw_landed=fsw_landed,
     )
+    if relay_cmd:
+        relay_path = run_dir / RELAY_RESULT
+        try:
+            result["relay"] = json.loads(relay_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result["relay"] = None
+        if relay_rc != 0 or result["relay"] is None:
+            tail = _last_line(run_dir / "relay.log")
+            text = "fault relay " + ("timed out" if relay_rc is None else f"exit {relay_rc}")
+            if result["relay"] is None:
+                text += f", no {RELAY_RESULT}"
+            result["failures"].append(text + (f" ({tail})" if tail else ""))
+            result["pass"] = False
     result["port_base"] = port_base
     result["dir"] = str(run_dir)
     return result
+
+
+RELAY_START_S = 0.3  # the relay binds its ports this long before hs-sim starts
 
 
 def unscored(spec: RunSpec, reason: str) -> dict[str, Any]:
@@ -1201,8 +1264,13 @@ def run_campaign(
     criteria: Criteria,
     log: Any = sys.stderr,
     procs: ProcessGroups | None = None,
+    slot_stride: int = PORT_SLOT_STRIDE,
+    on_result: Any = None,
 ) -> dict[str, Any]:
     """Fly every spec, at most `jobs` at a time.
+
+    on_result(result) is called on the main thread as each run finishes (not for runs
+    the stop left unscored), so a caller can save results as they come.
 
     Stops early when procs.stopping is set (run_campaign_interruptible sets it on
     SIGINT/SIGTERM): no new run starts, running pairs are stopped, and the report
@@ -1210,9 +1278,11 @@ def run_campaign(
     exception inside one run becomes a failed run ("runner error: ...").
     """
     procs = procs or ProcessGroups()
+    if any(s.relay for s in specs) and slot_stride < RELAY_FSW_PORT_OFFSET + PORT_SLOT_STRIDE:
+        raise ValueError(f"runs with a relay need a slot stride of at least {RELAY_FSW_PORT_OFFSET + PORT_SLOT_STRIDE}")
     slots: queue.Queue[int] = queue.Queue()
     for i in range(jobs):
-        slots.put(port_base + i * PORT_SLOT_STRIDE)
+        slots.put(port_base + i * slot_stride)
 
     def task(spec: RunSpec) -> dict[str, Any]:
         if procs.stopping.is_set():
@@ -1239,6 +1309,8 @@ def run_campaign(
             for fut in done:
                 r = fut.result()
                 results[r["name"]] = r
+                if on_result is not None and not _unscored_by_stop(r):
+                    on_result(r)
                 status = "PASS" if r["pass"] else "FAIL (" + "; ".join(r["failures"]) + ")"
                 print(f"hs-sil: {r['name']}: {status}", file=log, flush=True)
             if procs.stopping.is_set():
@@ -1281,6 +1353,10 @@ def run_campaign(
         "campaign": {"failures": c_failures, "notes": c_notes},
         "runs": ordered,
     }
+
+
+def _unscored_by_stop(result: dict[str, Any]) -> bool:
+    return result["failures"] in (["interrupted"], ["not run (interrupted)"]) and not result["metrics"]
 
 
 def run_campaign_interruptible(*args: Any, **kwargs: Any) -> dict[str, Any]:

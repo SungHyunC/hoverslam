@@ -3,8 +3,9 @@
 Software-in-the-loop (SIL) campaigns fly the real flight software (`hs-fsw`) against the
 real simulator (`hs-sim`) in lockstep, one process pair per run, as fast as the host
 allows (afap pacing). This page covers the campaign runner, the CI jobs built on it, the
-stage-2 precision-landing bounds and how they were set, and the tools that turn campaigns
-into results tables, plots and the dashboard demo GIF.
+stage-2 precision-landing bounds and how they were set, the Monte Carlo campaigns of
+stage 3, and the tools that turn campaigns into results tables, plots and the dashboard
+demo GIF.
 
 ## Runner
 
@@ -371,6 +372,299 @@ W20. That gives σ_w = 0.6 m/s and σ_u ≈ 1.1 m/s at 20 m. (`precision_landing
 itself keeps its deliberately harsh light-turbulence W20 of 7.7 m/s on a 2.24 m/s wind,
 [sim/models.md](sim/models.md).) Keep the two files in step with `precision_landing.toml`;
 `test_stage2_tools.py` checks the sweep's generated scenarios the same way.
+
+## Monte Carlo
+
+[`tools/sil/montecarlo.py`](../tools/sil/montecarlo.py) flies a seeded campaign of SIL
+flights, each with its own dispersions and, optionally, one injected fault, and reports the
+success fraction with a confidence bound. [`scripts/montecarlo.sh`](../scripts/montecarlo.sh)
+builds hs-fsw, the fault relay and hs-sim (release, the build tree of `sil-faults`) and
+runs it:
+
+```sh
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_nominal.toml --jobs 4
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --jobs 4 --flights 1-500
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --flights 17 \
+  --out out/montecarlo/refly-17                                    # re-fly flight 17 alone
+```
+
+### Campaign file
+
+| Table | Key | Meaning |
+|---|---|---|
+| `[campaign]` | `name`, `scenario`, `sequence` | the default output directory (`out/montecarlo/<name>`), the hs-sim scenario and the fsw sequence |
+| | `bounds` | optional bounds file (`precision_bounds.toml`): its per-run bounds and mode and fault gates decide "on target" |
+| | `flights`, `seed` | number of flights and the campaign seed |
+| | `timeout_s` | wall-clock limit per flight (default 120 s) |
+| `[dispersions]` | `mode` | `"scenario"` (default): each flight draws its own hs-sim seed, from which hs-sim draws the scenario's dispersions, wind, turbulence and sensor noise; `"fixed"` with `sim_seed`: every flight flies that seed, so only the fault varies |
+| `[faults]` | `model` | `"none"`, or `"one_per_flight"`: one fault per flight, its kind drawn from `[[faults.kinds]]` by `weight` |
+| `[[faults.kinds]]` | `kind`, `weight`, ranges | a registered fault kind (below) and its ranges, each `[lo, hi]` drawn uniformly; `onset_s` is counted from fsw's entry into HOVER |
+| `[outcome]` | `success` | the outcome classes that count as success (default `["on_target"]`) |
+| `[gate]` | `min_success_lower_bound`, `max_tool_failures`, `baseline` | the campaign fails when the success lower bound is below the first, the tool failures exceed the second (default 0), or a flight's class differs from the committed `baseline` (Gate, below) |
+
+Every draw of flight *k* comes from one generator seeded with (campaign seed, *k*):
+Python's `random.Random` seeded with a string, which hashes it with SHA-512, and only its
+`random()` and `getrandbits()`, which are fixed across Python 3 versions. The hs-sim seed
+is drawn first and always, then the fault kind, then the kind's parameters in a fixed order;
+drawn values are rounded to 1e-6 before use. So flight *k* does not depend on the number of
+flights, the subset flown, the job count or the order: `--flights 1-500` flies the first
+half of a 1000-flight campaign exactly, and `--flights k` re-flies flight *k* by itself
+(the reports print that command). With the flights' determinism (Determinism, above), a
+flight re-flown on another host or by CI gives the same bytes. `--plan-only` prints the
+draws without flying. `test_montecarlo.py` pins the first flight of a test campaign, the
+first flight of each fault kind of `precision_relay_faults` with the relay arguments it
+becomes, and a SHA-256 of `--plan-only --flights 1-1000` of both campaigns, so a change to
+the generator, the draw order or the arguments shows up as a test failure, not as silently
+different flights. Drawn values reach the relay at their full precision (six decimals, as
+drawn), and the report prints them the same way.
+
+### Running and resuming
+
+Flights run through `hs_sil.run_campaign`: `--jobs N` flies N at once, each in its own port
+slot of 400 ports from `--port-base`: hs-sim uses the slot's base and, with a relay, hs-fsw
+the base + 200. Two campaigns at once on one machine need slots that do not overlap. The
+default, 30000, keeps the slots below the ephemeral port ranges, from which the system
+hands ports to any socket that sends without binding: 32768-60999 on Linux and 49152-65535
+on Windows, which WSL shares. On the development host, shared with other work, a campaign at
+port base 52000 once lost 996 of 1000 flights to "address already in use" and one at 44000
+lost 3 of 500; later runs at 52000, the base other work on that host leaves free, lost up
+to 7 of 1000 on the first attempt, all flown again (below).
+
+A flight that ends in a tool failure is flown again at once, up to `--tool-retries` times
+(default 3): the flight is deterministic, so the retry is the same flight, and the report
+says how many were retried. Only the last attempt counts, so a host stall (Host stalls,
+below) is a tool failure only when it persists.
+
+**Host stalls.** Campaigns fly in afap pacing, and lockstep has wall-clock timeouts: hs-sim
+retransmits an unanswered `SensorFrame` every 20 ms, 99 times as fast as possible (about 2 s,
+since #29 lets fsw hold a cycle for the divert planner; 5 in real time), and fsw gives up after 2 s
+without a frame (`docs/icd.md` section 6.3). A late answer never changes the flight (fsw
+re-sends its cached command and never re-runs GNC, and its LOOP_OVERRUN warning drives no
+command), but giving up did: on a loaded host, flights ended as `fsw_timeout`, or fsw's
+LOCKSTEP_LOST exit failed a finished flight. In afap pacing hs-sim now ends such a run as
+`host_stall` (exit 1, `SimShutdown(SIM_ERROR)`; real-time pacing keeps `FSW_TIMEOUT` and
+exit 4), and `hs_sil` names it, and an fsw exit 4, "host stall", a tool failure. So a stall
+can only cost a retry, never change a flight's class.
+
+**Limit: a hung planner is labelled a host stall.** Once fsw holds a cycle for the divert
+planner (#29), fsw does not bound that wait. A planner that never finishes leaves the frame
+unanswered, hs-sim gives up after about 2 s, and the run ends as `host_stall`, a tool
+failure that is flown again and, if it persists, fails the gate (`max_tool_failures`). So it
+cannot pass as a flight outcome, but the label blames the host. A deterministic hang stalls
+every attempt at the same tick (the `SensorFrame(N)` of the failure text); a real host stall
+moves. Read the same tick on every attempt as fsw, not the host.
+
+Each finished flight is appended to `<out>/results.jsonl` at once (and synced). Ctrl-C stops
+the campaign cleanly (exit 130) and the rerun of the same command flies only the flights
+not in the file; a line cut by a kill is flown again. Each line carries a digest of the
+campaign (without its flight count and gate), the scenario, sequence, bounds, vehicle and fsw
+configuration and the three executables, and a rerun refuses a file of another digest
+(`--restart` starts over). So a campaign can be extended (raise `flights` or `--flights`)
+but never mixed with flights of other code. `--retry-tool-failures` flies tool failures
+again; `--report-only` rewrites the report from the file.
+
+Per flight it keeps `flights/flight-NNNNN/` (commands, logs, `events.csv`, `relay.json`,
+`sim/summary.json`), and `sim/truth.csv.gz` only for flights that did not succeed
+(`--keep-truth failed|all|none`). The report is `results.md`, `results.json` (every
+flight's draws, outcome, reasons, metrics, the touchdown count with the first and the worst
+touchdown, injection and detection) and `summary.md`, the one-row table for the README.
+LOOP_OVERRUN and fsw's overrun count are left out of the records: they measure the host,
+and a flight with overruns is bit-identical to one without.
+
+### Outcomes
+
+Each flight gets one class, from hs-sim's `summary.json` (the truth) and fsw's events:
+
+| Class | When |
+|---|---|
+| `on_target` | touched down inside the vehicle limits and passed every check: the simulator's verdict (TP-1's landing zone and the 1.0 m precision score) and, with `bounds`, the per-run bounds, no ABORT, the mode sequence from LAND_AT and no fault raised but LOOP_OVERRUN (Precision-landing bounds, above) |
+| `degraded` | touched down intact inside the vehicle limits but not on target: an abort into the fallback descent, a landing off the pad, a bound missed, a fault raised, or fsw's own HARD_IMPACT on a touchdown the truth calls in limits |
+| `crash` | the vehicle was lost (hard touchdown, tip-over, gear failure, body strike, out of bounds), or touched down outside the vehicle limits |
+| `timeout` | no touchdown: the scenario's duration ran out |
+| `tool_failure` | the tools or the host, not the vehicle: no `summary.json`, a runner error, the relay failed, a host stall (`host_stall`, fsw's LOCKSTEP_LOST, or hs-sim hitting the wall-clock limit), or fsw's event stream arrived incomplete on a flight that landed intact (the gate cannot be judged). Flown again; kept out of the statistics |
+
+A crash or a timeout stays one even when the telemetry was incomplete. The median bounds of
+`precision_bounds.toml` are campaign-level regression bounds for CI's fixed seeds and are
+not applied.
+
+### Statistics
+
+Overall, per fault kind and per phase at onset: the counts per class, the success fraction
+*k*/*n* over the vehicle outcomes (tool failures excluded), and its one-sided 95 % Clopper-Pearson lower
+bound: the *p* with P(X ≥ *k* | *n*, *p*) = 0.05 for X ~ Binomial(*n*, *p*), that is
+I_p(*k*, *n* − *k* + 1) = 0.05 with the regularized incomplete beta function (0 for *k* =
+0, 0.05^(1/*n*) for *k* = *n*). The same bound is given for safe landings (on target or
+degraded). With *n* = 1000 and no failure the bound is 99.70 %; each failure lowers it by
+about 0.15 points (999: 99.53 %, 995: 98.95 %).
+
+A fault is *applied* when it touched at least one measurement before the first touchdown
+(the truth's, the first entry of `touchdowns` in `summary.json`). The per-kind and per-phase rows count
+only applied faults; a flight whose onset came at or after touchdown is still a flight of
+the campaign and stays in the overall row, and the report lists those flights as *not
+applied*. The phase is fsw's flight mode at the onset, its last MODE_CHANGE event at or
+before it: HOVER, DIVERT or TERMINAL_DESCENT on the precision landing.
+
+Detection latency, for kinds that name the fsw faults that detect them: from the injected
+onset (the relay's `fault_start_met_s`, the MET of fsw's HOVER entry plus the drawn onset)
+to fsw's first FAULT_RAISED of one of those faults at or after it. A GNSS fix reaches fsw
+the receiver latency (0.05 s) after it is measured, so a GNSS fault cannot be detected in
+less. Flights whose fault was not applied are left out; a detecting fault raised before the
+onset is counted as a false alarm.
+
+### Fault kinds
+
+The relay faults of `fsw/tests/sil_faults.py`, with drawn parameters (`hs-fsw-fault-relay`,
+[`fsw/tests/fault_relay.cpp`](../fsw/tests/fault_relay.cpp), between hs-sim and hs-fsw; it
+passes fsw's telemetry on to the runner with `--telemetry-forward`):
+
+| Kind | Ranges | Draws | Detected by |
+|---|---|---|---|
+| `receiver_jump` | `onset_s`, `magnitude_m`, `duration_s`; option `permanent_fraction` | the offset's direction uniform on the sphere; permanent (the rest of the flight) with that probability | NAV_INVALID, GNSS_LOST |
+| `receiver_ramp` | `onset_s`, `magnitude_m`, `ramp_s` | the direction; the offset grows from zero over `ramp_s`, then stays | NAV_INVALID, GNSS_LOST |
+| `altimeter_offset` | `onset_s`, `magnitude_m`, `duration_s`; options `permanent_fraction`, `negative_fraction` (default 0.5) | the sign; permanent with that probability | NAV_INVALID, ALTIMETER_INVALID |
+| `gnss_outage` | `onset_s`, `duration_s`; option `permanent_fraction` | permanent with that probability | GNSS_LOST, NAV_INVALID |
+
+**Registering a new kind.** A kind is a `FaultKind` passed to `register()` in
+`montecarlo.py` (or in a module that imports it before loading a campaign): its name, the
+ranges a campaign entry must give (`params`) and its optional keys (`options`), a `draw`
+function that turns the entry's ranges into the flight's parameters using only the flight's
+generator, an `inject` function that turns them into an `Injection`, and the fsw faults
+that detect it (`detects`; empty when it is not meant to be detectable). An `Injection` says
+how the fault reaches the flight, in any combination:
+
+* `relay_args`: options of the fault relay, which then sits between hs-sim and hs-fsw;
+* `sim_args`, `fsw_args`: extra arguments of hs-sim and hs-fsw;
+* `scenario_toml`: TOML appended to a copy of the scenario for this flight, written to
+  `flights/flight-NNNNN/scenario.toml` and flown instead of the campaign's scenario;
+* `onset_after_hover_s` (relay faults; the onset MET comes from `relay.json`) or
+  `onset_met_s` (the onset of a fault that is not tied to HOVER entry, for the latency).
+
+The stage-3 faults plug in there. An hs-sim sensor fault defined in the scenario TOML (a
+failed or biased redundant receiver or IMU) returns its table as `scenario_toml`, with
+`onset_met_s` from its drawn onset. A channel fault of the triplex fsw returns `fsw_args`
+for the launcher or the voter (for example which channel fails, how and when), or, for a
+fault on the link, runs its own process in the relay's place: `hs_sil.RunSpec.relay` takes
+any executable that accepts the relay's port options (`--sim-port-base`, `--fsw-port-base`,
+`--out`, `--telemetry-forward`), so a new one needs its path as an option of
+`montecarlo.py` next to `--relay`. A campaign file then names the kind in
+`[[faults.kinds]]`; a new kind changes no existing campaign's flights, since only the
+campaign's own entries are drawn from.
+
+### Weekly CI
+
+[`.github/workflows/montecarlo.yml`](../.github/workflows/montecarlo.yml) runs every Monday
+and on demand (`workflow_dispatch`, optionally with a `flights` subset), not per push: two
+jobs, one per campaign of [`tools/sil/campaigns/`](../tools/sil/campaigns), 1000 flights
+each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
+`results.md` into the job summary, uploads the campaign directory as
+`montecarlo-<campaign>` and fails on its gate.
+
+**The gate.** The headline is the success lower bound against the campaign's threshold. A
+bound of *b* needs at least ln 0.05 / ln *b* flights even when every one succeeds (299 for
+0.99, 14 for 0.80), so it is judged on the full campaign only, and skipped with a note when
+the campaign is smaller than that. A subset (a dispatch of 1-100, or `--flights 17`) is gated
+by the per-flight baseline comparison alone, and its report says so: before #29, relay
+flights 1-100 gave 83 safe of 100, a 75.6 % bound, below 0.80, though no flight changed class. Next to it, every flight is compared
+with the campaign's committed baseline ([`tools/sil/campaigns/baselines/`](../tools/sil/campaigns/baselines)):
+the outcome class of flights 1-1000 as the last full local run gave them. Any flight flown
+whose class differs fails the job, a success lost as much as a crash that became a degraded
+landing, so a change cannot trade one flight for another under an unchanged bound. Tool
+failures are not compared (`max_tool_failures` counts them). After a change that moves
+flights on purpose, fly the full campaign and rewrite the baseline in the same PR:
+
+```sh
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --jobs 4 \
+  --write-baseline tools/sil/campaigns/baselines/precision_relay_faults.json
+```
+
+**The gate thresholds, from the first run** (below; the flights CI flies are the same
+flights, bit-identical; the headline next to the baseline comparison): `precision_nominal` 0.99, so the job fails from the fifth flight
+of 1000 that is not on target (996 of 1000: 99.09 %; 995: 98.95 %); `precision_relay_faults`
+0.80, so it fails below 822 safe landings of 1000. The 0.80 was set from the first run's
+869 (47 more, about 4.4 standard deviations of the binomial count); since #29 the campaign
+lands 896, 74 more (about 7.7 standard deviations, 9.7 flights at *p* = 0.896), and the
+safe-abort PR (#30) raises the threshold. A change that redraws every flight's noise, as any
+change to the flight does, then passes the bound unless it moves the success fraction; the
+baseline comparison catches the flights it moves.
+Re-derive both after a change that moves the numbers on purpose, from a local run of the
+full campaign.
+
+### First campaign
+
+On the code of this PR rebased on main at 5bae1ba (#29: the divert planner in its own
+thread with a fixed-cycle handoff), on the development host at 4 jobs and port base 52000;
+flights 1-500 of each campaign are the first campaign, and flights 1-1000 are what the
+weekly job flies and what the baselines hold. The 1000 flights took 10.9 min (nominal) and
+10.6 min (relay) of wall time, with the host shared with other work; two nominal flights
+(476 and 479) were flown again after "address already in use" on the shared host, and
+landed on target. Against the run on f488bf7 (#27), nominal kept every flight on target,
+and the planner handoff of #29 moved 63 relay flights to another class (18 successes lost,
+45 gained: 869 safe landings became 896), so the relay baseline was rewritten from this
+run; #30 (safe abort) will rewrite it again. An earlier CI run of the workflow (run
+48193410711, on the code before #27) matched its local run flight by flight in 4.5 and
+5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside the
+jobs' 60-minute limit.
+
+| Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| `precision_nominal` (success: on target) | 1-500 | 500 | 0 | 0 | 0 | 0 | 100.00 % | 99.40 % |
+| | 1-1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % | 99.70 % |
+| `precision_relay_faults` (success: on target or degraded) | 1-500 | 68 | 385 | 47 | 0 | 0 | 90.60 % | 88.17 % |
+| | 1-1000 | 136 | 760 | 104 | 0 | 0 | 89.60 % | 87.87 % |
+
+Per fault kind, flights 1-1000:
+
+| Fault kind | Flights (applied) | On target | Degraded | Crash | Safe landing | 95 % lower bound | Detected | Detection latency min / median / p95 / max |
+|---|---:|---:|---:|---:|---|---:|---:|---|
+| `altimeter_offset` | 233 | 36 | 186 | 11 | 95.28 % | 92.31 % | 197 | 0.26 / 0.27 / 0.27 / 0.27 s |
+| `gnss_outage` | 260 | 0 | 259 | 1 | 99.62 % | 98.19 % | 260 | 0.96 / 1.01 / 1.05 / 1.06 s |
+| `receiver_jump` | 250 | 5 | 186 | 59 | 76.40 % | 71.56 % | 244 | 0.47 / 0.52 / 0.57 / 2.11 s |
+| `receiver_ramp` | 241 | 91 | 117 | 33 | 86.31 % | 82.12 % | 111 | 1.30 / 5.69 / 13.85 / 18.57 s |
+| *not applied* | 16 | 4 | 12 | 0 | 100.00 % | 82.93 % | | |
+
+By phase at onset (fsw's mode when the applied fault began):
+
+| Phase | Flights | On target | Degraded | Crash | Safe landing | 95 % lower bound |
+|---|---:|---:|---:|---:|---|---:|
+| HOVER | 45 | 2 | 36 | 7 | 84.44 % | 72.76 % |
+| DIVERT | 576 | 30 | 474 | 72 | 87.50 % | 85.00 % |
+| TERMINAL_DESCENT | 363 | 100 | 238 | 25 | 93.11 % | 90.51 % |
+
+16 faults began at or after touchdown and were not applied: flights 32, 83, 112, 132, 225,
+303, 306, 373, 415, 452, 496, 535, 592, 623, 636 and 826 (8 receiver jumps, 4 altimeter
+offsets, 3 GNSS outages, 1 receiver ramp; 4 on target, 12 degraded). No detecting fault was
+raised before an onset. The undetected altimeter offsets (36, all on target) and receiver
+ramps (130: 91 on target, 30 degraded, 9 crashed) are the small and slow ones that the
+filter absorbs.
+
+**The crashes** (flights 1-1000; no fsw change was made for them). All 104 are hard
+touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; four of them
+(550, 585, 637, 876) bounced, with 2 or 3 touchdowns:
+
+* **Faults during the divert.** In 97 the fault began after LAND_AT (fsw in DIVERT in 72,
+  in TERMINAL_DESCENT in 25), against 7 of the 45 whose fault began in HOVER. The
+  `sil-faults` cases inject only in HOVER, so the divert had not flown under a sensor fault
+  before.
+* **Lateral, 27 flights**: every crash of `altimeter_offset` (11) and `gnss_outage` (1),
+  and 11 receiver jumps and 4 ramps, all with the fault beginning in DIVERT: fsw raises
+  NAV_INVALID or GNSS_LOST, aborts, and the descent touches down at 0.50-1.99 m/s lateral
+  (limit 0.5), the vertical speed under 2 m/s. The four that bounced touched down first
+  inside the limits and then over the lateral one.
+* **Vertical, 77 flights**, all receiver jumps (48) and ramps (29), offsets with a vertical
+  component: touchdown at 2.2-16.7 m/s vertical (limit 2.0). 10 of them (9 ramps, 1 jump)
+  raised no detecting fault: fsw went to ABORT only at touchdown, on its own HARD_IMPACT and
+  IMPACT_TIP_OVER.
+
+| Fault began in | Touchdown over the limit | Flights 1-500 | Flights 501-1000 |
+|---|---|---|---|
+| DIVERT | lateral | 8 134 170 188 245 394 399 404 433 | 509 511 537 550 552 564 568 585 637 700 772 808 834 848 866 876 901 950 |
+| DIVERT | vertical | 9 16 33 47 60 71 85 89 116 147 152 165 220 221 230 254 277 294 312 408 410 414 420 425 438 442 448 | 512 542 543 546 582 671 685 710 734 790 800 823 863 911 921 940 988 991 |
+| TERMINAL_DESCENT | vertical | 3 38 50 99 140 166 215 279 455 | 530 555 565 590 619 696 702 718 737 774 779 791 836 872 903 967 |
+| HOVER | vertical | 366 449 | 563 648 654 703 946 |
+
+Each re-flies alone with `scripts/montecarlo.sh --campaign
+tools/sil/campaigns/precision_relay_faults.toml --flights K --port-base 52000 --out
+out/montecarlo/refly-K`.
 
 ## Tools
 

@@ -1,0 +1,33 @@
+# Monte Carlo SIL campaign (tools/sil/montecarlo.py, docs/sil.md "Monte Carlo"):
+# the stage-2 precision landing with the scenario's dispersions and no fault.
+#
+# Each flight draws its own hs-sim seed from (campaign seed, flight number), and hs-sim draws
+# the scenario's dispersions, wind, turbulence and sensor noise from it. A flight succeeds
+# when it lands on TP-1 inside the regression bounds of precision_bounds.toml: the
+# simulator's verdict, the per-run bounds, no ABORT, the HOVER > DIVERT > TERMINAL_DESCENT >
+# LANDED sequence and no fault raised (LOOP_OVERRUN aside).
+#
+#   scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_nominal.toml --jobs 4
+
+[campaign]
+name = "precision_nominal"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing.toml"
+bounds = "tools/sil/precision_bounds.toml"
+flights = 1000
+seed = 1
+timeout_s = 120.0                   # [s] wall clock per flight
+
+[dispersions]
+mode = "scenario"                   # a drawn hs-sim seed per flight: the scenario's own dispersions
+
+[faults]
+model = "none"
+
+[outcome]
+success = ["on_target"]
+
+[gate]
+min_success_lower_bound = 0.99      # first run: 1000 of 1000 on target, bound 99.70 % (docs/sil.md, "Monte Carlo")
+max_tool_failures = 0
+baseline = "tools/sil/campaigns/baselines/precision_nominal.json"  # every flight's class; any change fails

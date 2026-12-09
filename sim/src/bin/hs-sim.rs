@@ -405,6 +405,7 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         );
     }
     if let hs_sim::runner::EndReason::FswTimeout { .. }
+    | hs_sim::runner::EndReason::HostStall { .. }
     | hs_sim::runner::EndReason::VehicleLost { .. }
     | hs_sim::runner::EndReason::SimError { .. } = &summary.end
     {

@@ -45,6 +45,14 @@ pub enum EndReason {
         /// Unanswered frame.
         tick: u64,
     },
+    /// As-fast-as-possible pacing: fsw did not answer after all
+    /// retransmissions. A tool error, never a flight outcome (docs/icd.md 6.3).
+    HostStall {
+        /// Unanswered frame.
+        tick: u64,
+        /// Wall time from the first transmission to giving up [ms].
+        waited_ms: u64,
+    },
     /// Vehicle lost.
     VehicleLost {
         /// Classification.
@@ -67,7 +75,7 @@ impl EndReason {
             Self::Operator => ShutdownReason::Operator,
             Self::FswTimeout { .. } => ShutdownReason::FswTimeout,
             Self::VehicleLost { .. } => ShutdownReason::VehicleLost,
-            Self::SimError { .. } => ShutdownReason::SimError,
+            Self::SimError { .. } | Self::HostStall { .. } => ShutdownReason::SimError,
         }
     }
 
@@ -262,6 +270,9 @@ pub fn run(
             match fc.cycle(&frame, &truth) {
                 Ok(cmd) => sim.command(cmd),
                 Err(CycleError::FswTimeout { tick }) => break 'run EndReason::FswTimeout { tick },
+                Err(CycleError::HostStall { tick, waited_ms }) => {
+                    break 'run EndReason::HostStall { tick, waited_ms }
+                }
                 Err(CycleError::Io(e)) => {
                     break 'run EndReason::SimError {
                         detail: format!("lockstep socket: {e}"),
@@ -575,7 +586,10 @@ pub fn summarize(
         && hover_ok
         && landed_ok
         && precision_landing_ok
-        && !matches!(out.end, EndReason::FswTimeout { .. });
+        && !matches!(
+            out.end,
+            EndReason::FswTimeout { .. } | EndReason::HostStall { .. }
+        );
     Summary {
         scenario: scenario.scenario.name.clone(),
         seed,

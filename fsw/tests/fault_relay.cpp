@@ -14,12 +14,15 @@
 // last TelemetryState to a JSON file when the run ends. With --record it also writes every
 // SensorFrame it passed to fsw, once per tick, as sensor-log records (docs/nav.md section
 // 10.1, without the 64-byte header: hs-sim's log of the same run has it), because hs-sim
-// records the frames before the relay changes them. fsw/tests/sil_faults.py drives it.
+// records the frames before the relay changes them. With --telemetry-forward it also passes
+// every telemetry datagram on, unchanged, to that loopback port, so a campaign runner
+// (tools/sil/montecarlo.py) still sees fsw's whole event and state stream.
+// fsw/tests/sil_faults.py and tools/sil/montecarlo.py drive it.
 //
 //   hs-fsw --port-base B ... &
 //   hs-fsw-fault-relay --sim-port-base A --fsw-port-base B --gnss-offset 15,0,8
 //       [--altimeter-offset 8] [--ramp-s 20] [--gnss-outage] [--after-hover-s 2]
-//       [--duration-s 3] [--out relay.json] &
+//       [--duration-s 3] [--out relay.json] [--telemetry-forward PORT] &
 //   hs-sim --port-base A ...
 
 #include <algorithm>
@@ -87,6 +90,7 @@ struct Options {
   double duration_s = std::numeric_limits<double>::infinity();
   std::string out;
   std::string record;
+  std::uint16_t telemetry_forward = 0;  ///< 0: telemetry is not passed on.
   double start_timeout_s = 60.0;
   double idle_timeout_s = 20.0;
 };
@@ -255,7 +259,13 @@ class Relay {
     msgs::PacketMeta meta{};
     if (apid == msgs::SensorFrame::kApid &&
         msgs::decode(packet, frame, meta) == msgs::DecodeError::kOk) {
-      ++frames_;
+      // Count each tick once: a SensorFrame retransmitted on a slow host is the same frame.
+      const bool new_tick = !counted_any_ || meta.tick > last_counted_tick_;
+      counted_any_ = true;
+      last_counted_tick_ = std::max(last_counted_tick_, meta.tick);
+      if (new_tick) {
+        ++frames_;
+      }
       last_met_us_ = meta.met_us;
       bool changed = false;
       if (o_.gnss_outage && frame.gnss_valid && in_window(frame.gnss_time_met_us)) {
@@ -288,7 +298,9 @@ class Relay {
       if (frame.altimeter_valid && in_window(frame.altimeter_time_met_us) &&
           o_.altimeter_offset != 0.0) {
         frame.altimeter_range_m += ramp(frame.altimeter_time_met_us) * o_.altimeter_offset;
-        ++altimeter_modified_;
+        if (new_tick) {
+          ++altimeter_modified_;
+        }
         changed = true;
       }
       if (changed) {
@@ -333,11 +345,17 @@ class Relay {
   }
 
   void telemetry(std::span<std::uint8_t> packet) {
+    if (o_.telemetry_forward != 0) {
+      send_to(telemetry_, o_.telemetry_forward, packet);
+    }
     const std::optional<std::uint16_t> apid = msgs::peek_apid(packet);
     msgs::PacketMeta meta{};
     if (apid == msgs::TelemetryEvent::kApid) {
       msgs::TelemetryEvent e{};
       if (msgs::decode(packet, e, meta) == msgs::DecodeError::kOk) {
+        // Stamped with the last frame seen, not the event's own cycle: telemetry races the
+        // next SensorFrame, so relay.json's met_s may be one fsw cycle (10 ms) late. Use
+        // the event's own tick (hs_sil's event log) for timing.
         events_.push_back({static_cast<double>(last_met_us_) * 1e-6, e});
       }
     } else if (apid == msgs::TelemetryState::kApid) {
@@ -364,6 +382,8 @@ class Relay {
   std::vector<EventRecord> events_;
   std::optional<msgs::TelemetryState> last_state_;
   FILE* record_ = nullptr;
+  bool counted_any_ = false;
+  std::uint64_t last_counted_tick_ = 0;
   bool recorded_any_ = false;
   std::uint64_t last_recorded_tick_ = 0;
 };
@@ -397,6 +417,8 @@ int main(int argc, char** argv) {
       o.out = std::string(args[++i]);
     } else if (a == "--record" && more) {
       o.record = std::string(args[++i]);
+    } else if (a == "--telemetry-forward" && more) {
+      o.telemetry_forward = static_cast<std::uint16_t>(std::stoi(std::string(args[++i])));
     } else {
       ok = false;
     }
@@ -405,7 +427,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: hs-fsw-fault-relay --sim-port-base A --fsw-port-base B "
                  "[--gnss-offset X,Y,Z] [--altimeter-offset M] [--ramp-s S] [--gnss-outage] "
-                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH]\n");
+                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH] "
+                 "[--telemetry-forward PORT]\n");
     return 2;
   }
   Relay relay(o);

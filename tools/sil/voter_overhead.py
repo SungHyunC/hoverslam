@@ -87,8 +87,8 @@ def report_lines(rows: list[dict[str, Any]], command: str) -> list[str]:
         worst = [r["managed"]["exec_max_us"] for r in rows if r["managed"]["exec_max_us"] is not None]
         lines += ["", f"**Over {len(rows)} seeds.** Added per cycle: median {statistics.median(med):.0f} us "
                   f"({min(med)} to {max(med)} per seed), p99 {statistics.median(p99):.0f} us ({min(p99)} to "
-                  f"{max(p99)}). Largest round trip: triplex {tmax} us, simplex {smax} us (the difference of two "
-                  f"maxima is host noise, not the voter's cost: per seed it is in the table). Triplex cycles "
+                  f"{max(p99)}). Largest round trip: triplex {tmax} us, simplex {smax} us (per seed in the table). "
+                  f"Triplex cycles "
                   f"over 2 ms: {over} of {cyc}; deadline misses: {miss} (budget {CYCLE_BUDGET_US} us). fsw's worst "
                   f"cycle with management on: "
                   + (f"{max(worst)} us (median over the seeds {statistics.median(worst):.0f} us)." if worst else "n/a.")]

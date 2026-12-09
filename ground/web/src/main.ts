@@ -1,6 +1,6 @@
 // hoverslam ground-station dashboard: live plots, flight mode, events, link
-// statistics, the divert map, the navigation views and the command panel,
-// fed by hs-ground over WebSocket.
+// statistics, the divert map, the navigation views, the stage-3 Sensors and
+// Voter views and the command panel, fed by hs-ground over WebSocket.
 
 import "./style.css";
 
@@ -8,6 +8,7 @@ import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
 import { DivertMap } from "./map";
 import { NavPanel } from "./navview";
+import { Stage3Panel } from "./stage3view";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
 import { MetClock } from "./metclock";
 import { Series } from "./series";
@@ -127,6 +128,7 @@ $("timeline-legend").innerHTML = Object.entries(MODE_COLORS)
   .join("");
 const map = new DivertMap($("map") as HTMLCanvasElement, $("map-legend"));
 const nav = new NavPanel();
+const stage3 = new Stage3Panel();
 let pads: PadInfo[] = [];
 const attCanvas = $("att-indicator") as HTMLCanvasElement;
 drawAttitude(attCanvas, 0, 0, [0, 0]);
@@ -145,6 +147,7 @@ function clearCharts(): void {
   timeline.clear();
   map.clearTracks();
   nav.clear();
+  stage3.clear();
 }
 
 function resetData(): void {
@@ -323,7 +326,7 @@ function renderCommands(): void {
             ? `pad ${padName ? `${esc(padName)} ` : ""}#${c.pad_id ?? "?"}`
             : "";
       const lat = c.latency_ms == null ? "" : `${c.latency_ms.toFixed(1)} ms`;
-      let detail = c.nack_reason ?? "";
+      let detail = c.nack_reason ? `${c.nack_reason}${c.nack_detail ? `: ${c.nack_detail}` : ""}` : "";
       if (c.status === "TIMED_OUT") {
         detail = c.confirmed_by_telemetry ? "processed per last_cmd_seq (ack lost)" : "no ack";
       } else if (c.status === "SUPERSEDED") {
@@ -491,6 +494,14 @@ function onMessage(m: ServerMsg): void {
     case "command_error":
       setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
       break;
+    case "sensor_health":
+      stage3.onHealth(m);
+      dirty = true;
+      break;
+    case "voter":
+      stage3.onVoter(m);
+      dirty = true;
+      break;
     case "uplink":
       break;
   }
@@ -518,6 +529,7 @@ function frame(): void {
     renderState();
     timeline.draw();
     nav.frame(range);
+    stage3.frame(lastState?.rx_s ?? null);
   }
   map.draw();
   requestAnimationFrame(frame);

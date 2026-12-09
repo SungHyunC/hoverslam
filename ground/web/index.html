@@ -48,6 +48,7 @@
       <section class="panel">
         <h2>Navigation filter <span id="nav-verdict" class="verdict"></span></h2>
         <div id="nav-summary"></div>
+        <div id="nav-s3" title="SensorHealth: the filter's sensor-bias estimates, its monitors and the gimbal trim"></div>
         <table id="nav-counts"></table>
         <div id="chart-abias"></div>
         <div id="chart-gbias"></div>
@@ -55,6 +56,14 @@
       <section class="panel wide">
         <h2>Navigation error: estimate − truth, against the filter's <span class="nocaps">±3σ</span> <span id="naverr-info" class="muted"></span></h2>
         <div class="errgrid" id="errgrid"></div>
+      </section>
+      <section class="panel wide" id="sensors-panel">
+        <h2>Sensors: redundancy and measurement management <span id="sensors-info" class="muted"></span></h2>
+        <div id="sensors"></div>
+      </section>
+      <section class="panel wide" id="voter-panel" hidden>
+        <h2>Voter: triplex flight software <span id="voter-info" class="muted"></span></h2>
+        <div id="voter"></div>
       </section>
       <section class="panel">
         <h2>Events</h2>

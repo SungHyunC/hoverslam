@@ -46,6 +46,15 @@ cargo run --release -p hs-ground -- cmd launch --target-altitude 20 --hover-dura
 cargo run --release -p hs-ground -- cmd land_at --pad 2     # or LAND AT on the dashboard
 ```
 
+For the stage-3 views (Sensors, Voter), run the fake with `--stage3`
+(measurement management on) and `--triplex` (the voter's `VoterStatus`);
+the fault flags isolate GNSS receiver C and replica channel B:
+
+```sh
+cargo run --release -p hs-ground -- fake-vehicle --script --stage2 --stage3 --triplex \
+    --sensor-fault-at 8 --channel-fault-at 12
+```
+
 With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 `hs-sim` together ([`docs/demo.md`](../docs/demo.md)); `hs-ground` needs no changes.
 
@@ -56,9 +65,9 @@ With the real processes, `scripts/demo.sh` starts `hs-ground`, `hs-fsw` and
 | `hs-ground live` | Telemetry + truth receive, command uplink, dashboard. Records to `runs/hs-ground-<unix>.hsrec` and logs every command state change to `runs/hs-ground-<unix>-commands.jsonl` (`--record-dir`, `--no-record`). |
 | `hs-ground record --out f.hsrec [--duration s]` | Headless recording, no uplink, no dashboard (CI). |
 | `hs-ground replay f.hsrec [--speed 1\|4x\|max] [--exit-at-end] [--start-delay S]` | Replays a recording to the dashboard through the same decoder and link accounting; uplink disabled. `--start-delay` serves the dashboard S seconds before the first record plays (screen captures from T+0). |
-| `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`, `plans.csv`, `nav_error.csv`. Warns if the recording's schema hash differs from this build's, with the command that finds the matching build. |
+| `hs-ground export-csv f.hsrec --out-dir dir` | Writes `state.csv`, `events.csv`, `truth.csv`, `uplink.csv`, `plans.csv`, `nav_error.csv`, `sensor_health.csv`, `voter.csv`. Warns if the recording's schema hash differs from this build's, with the command that finds the matching build. |
 | `hs-ground cmd <noop\|arm\|disarm\|launch\|abort\|land_at> [--target-altitude m] [--hover-duration s] [--pad id]` | Sends a command through a running `live` station and waits for the outcome. Exit code 0 acked, 3 nacked, 4 timed out, 5 superseded or unknown, 2 refused before uplink (including busy). |
-| `hs-ground fake-vehicle [--script] [--stage2] [--nav-invalid-at s] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |
+| `hs-ground fake-vehicle [--script] [--stage2] [--nav-invalid-at s] [--stage3] [--triplex] [--sensor-fault-at s] [--channel-fault-at s] [--loss p] [--reorder p] [--drop-commands n] [--drop-acks n] [--seed n]` | Synthetic telemetry source, see below. |
 
 All modes take `--port-base` (default 47100); ports are the ICD offsets
 (+100 telemetry, +101 fsw commands, +110 truth, +180 dashboard).
@@ -165,8 +174,54 @@ the content-hashed files under `assets/` are `immutable`.
   CMD_NACK, `nack_reason` for CMD_NACK (absent in the JSON, empty in the CSV).
   An enum value this build does not define (a newer fsw) is shown as
   `UNKNOWN(n)` and counted as a decode warning; the packet is kept (ICD §7).
+  Stage-3 events carry their value decoded after a colon (JSON `detail`):
+  `SENSOR_ISOLATED` names the kind, unit and reason (value = reason × 100 +
+  kind × 10 + unit), `GNSS_CALIBRATED` the largest offset,
+  `NAV_MONITOR_CHANGE` the monitor flags, `LEG_CONTACT` the closed legs,
+  `CHANNEL_REJOINED` the channel; the faults 11 to 18 and `PLANNER_OVERRUN`
+  (10) name the worst kind, monitors, legs or channels their value encodes.
+  A `CMD_NACK` value says why the command was refused, for the reasons
+  that carry one: `TARGET_UNREACHABLE` (the planner's reason bits),
+  `NAV_NOT_READY` (the estimate's distance from the nearest pad),
+  `FAULT_ACTIVE` (the active faults) and `SENSORS_NOT_READY` (the first
+  failed check); the command history and `hs-ground cmd` show it after the
+  reason.
 
   ![Events of a SIL flight with named INFO events (events panel expanded to show all 12) and the link panel with the decode-warning count](../docs/img/dashboard-event-names.jpg)
+* **Sensors** (`SensorHealth`, 10 Hz): per kind (IMU, GNSS receiver,
+  altimeter) the set status (`TRIPLEX`, `DUPLEX`, `SIMPLEX`, `NONE`, or
+  `NOT_MANAGED` with management off); per unit the health, the isolation
+  reason, the test statistic as a bar against its threshold (1 = threshold),
+  the excluded count and, for the receivers, the calibration offset
+  (E/N/U). The legs show raw contact and disqualification per leg, and the
+  debounced closed count of the qualified legs (`[geometry] leg_count` of
+  the vehicle file; a leg fsw flags beyond it is still shown). With
+  management off (stage-2 fsw, `management.enabled = false`) a note says so;
+  legs, biases and trim stay live. A sample older than 1 s is marked stale.
+
+  ![SIL hover on the pad after landing: Sensors view with management off and the four legs' raw contact](../docs/img/dashboard-stage3-sil-sensors.jpg)
+
+  Stage-2 fsw sends raw contact only, so the debounced count reads 0 in the
+  SIL until fsw FDIR fills it; the fake shows it after landing:
+
+  ![Fake vehicle after landing: test statistics against their threshold, receiver C isolated, the four legs debounced closed](../docs/img/dashboard-stage3-fake-landed.jpg)
+* **Navigation** (extended): the GNSS bias `b_p` and the altimeter bias
+  `b_h` with their sigmas, the active monitor flags (GNSS and altimeter
+  bias and innovation monitors) and the gimbal trim, from `SensorHealth`.
+
+  ![SIL hover after landing: Navigation filter panel with the biases, monitors and gimbal trim](../docs/img/dashboard-stage3-sil-navigation.jpg)
+* **Voter** (triplex only; hidden until a `VoterStatus` arrives): per
+  channel the state, reason and isolation tick; miscompares, omissions,
+  retransmissions and rejoins; lag, maximum answer time, last stamp acked,
+  loop overruns and maximum planner wait (answer time over 100 ms and
+  planner wait over 1 s, the FDIR-18 bounds, are marked); the relayed
+  channel, the last vote and the vote counts, host overruns and the pacing.
+
+  ![Fake vehicle (--stage3 --triplex): receiver C isolated by cross-comparison, channel B isolated (EXITED), the vote DUPLEX_AGREE, and the decoded events](../docs/img/dashboard-stage3-fake-voter.jpg)
+
+  `SensorHealth` and `VoterStatus` are snapshots: the station keeps the
+  newest of each and sends it on connect instead of a backlog. Changes of
+  the set status, isolations and channel states are also logged.
 * **Link**: AOS/LOS counts, time since the last packet, loss %, rejected
   datagrams by reason (CRC, size, header, enum/bool, unknown or misrouted
   APID), decode warnings (accepted packets with `UNKNOWN(n)` enum values), lost events (`event_id` gaps) and events fsw dropped onboard, and per
@@ -240,7 +295,16 @@ divert to a gate 5 m above the pad (`DIVERT`), then 1 m/s down
 current state and the predicted touchdown. Unknown pads are nacked
 `UNKNOWN_PAD`. `--nav-invalid-at s` injects a 3 s `INVALID` episode
 (`NAV_INVALID` raised and cleared, `NAV_RESET`, ABORT if airborne). Without
-`--stage2` it behaves as before: no truth, sigmas 0, no plans. Its
+`--stage2` it behaves as before: no truth, sigmas 0, no plans. `--stage3`
+adds `SensorHealth` with measurement management on: every set `TRIPLEX`,
+test statistics below threshold with occasional exclusions, the receivers
+calibrated 20 fixes after boot (`GNSS_CALIBRATED`), legs that close below
+1 cm and count after a 5-cycle debounce (`LEG_CONTACT`).
+`--sensor-fault-at s` steps receiver C off: `SUSPECT` for 3 epochs, then
+isolated (`CROSS_COMPARE`, `SENSOR_ISOLATED`, GNSS `DUPLEX`). `--triplex`
+adds `VoterStatus` at 10 Hz and on every channel change; with
+`--channel-fault-at s` channel B crashes and is isolated (`EXITED`,
+`CHANNEL_ISOLATED`, vote `DUPLEX_AGREE`). Its
 `BOOT_COMPLETE` event says it is the fake (value −1), so the events panel
 and every recording of it read "FAKE VEHICLE".
 
@@ -253,9 +317,19 @@ and every recording of it read "FAKE VEHICLE".
 
 * Protocol 4 (stage 3 contract, docs/fdir.md): the telemetry source accepts
   `SensorHealth` (fsw, 10 Hz) and `VoterStatus` (hs-voter, triplex only) and
-  counts them in the link statistics; they are not exported to CSV or
-  shown yet (the Sensors and Voter views come with the ground PR of
-  docs/fdir.md section 9). `TelemetryEvent` names the new info codes.
+  counts them in the link statistics. `TelemetryEvent` names the new info
+  codes. The ground PR of docs/fdir.md section 9.2 adds the Sensors and
+  Voter views, the decoded event and nack values (`detail` in the JSON
+  `event` message, `nack_detail` in the command record and
+  `commands.jsonl`), the `sensor_health` and `voter` WebSocket messages,
+  and two CSV files: `sensor_health.csv` (one row per packet: set status
+  per kind; health, isolation, test statistic and excluded count per unit;
+  calibration; raw contact and disqualification of legs 0 to 7;
+  `legs_closed`; monitor flags; biases with sigmas; gimbal trim) and
+  `voter.csv` (one row per packet: the twelve per-channel fields for A, B
+  and C, then the relayed channel, the vote, the counts, pacing, the loop
+  overrun mask and host overruns). Enum columns hold names, `UNKNOWN(n)`
+  for undefined values.
 
 * Protocol 3 (stage 2): `state.csv` gains 29 columns after `events_dropped`
   (`nav_status`, the navigation sigmas and bias estimates, the six
@@ -284,7 +358,7 @@ and every recording of it read "FAKE VEHICLE".
 
 ## Tests
 
-`cargo test -p hs-ground` (116 tests, about 8 s):
+`cargo test -p hs-ground` (131 tests, about 8 s):
 
 | Area | Tests |
 |---|---|
@@ -298,9 +372,10 @@ and every recording of it read "FAKE VEHICLE".
 | End to end (UDP loopback) | Fake vehicle + station + WebSocket: NACK `INVALID_IN_MODE`, ARM ack, LAUNCH ack and climb, local refusal of bad arguments, recovery after two dropped uplinks (acked on the third transmission), timeout after four transmissions, dashboard command round trip and `command_error`, uplink refused in replay, lost ack recovered by retransmission (with a second command refused as busy meanwhile), ABORT pre-empting an outstanding command, WebSocket `Origin` check (403 cross-site), DNS rebinding (`Host: evil.test:48580` with a matching `Origin` gets 403 on `/api/command`, `/api/nav-ack`, `/api/status`, static files and `/ws`, and nothing is uplinked), `Cache-Control` on `index.html`, the SPA fallback and hashed assets, a NAV_INVALID episode still in `hello` after a reconnect more than 120 s later and after an fsw restart, cleared only by a same-origin `POST /api/nav-ack` (which writes a `nav_ack` history line), Ctrl-C-equivalent shutdown flushing every received record to the recording; a WebSocket client that lags behind a burst still receives the final state of a command. |
 | Navigation error | Error zero when estimate equals truth; pairing in either arrival order; interpolation across a lost truth sample (and none across a long gap); attitude error sign and axes (nav − truth, body frame); sigmas of 0 become null in the JSON and empty in `nav_error.csv`; bounded buffers; base-center position under tilt. |
 | Stage-2 fake | A LAND_AT divert lands within 1 m of pad 2 (40, 30) through `DIVERT` and `TERMINAL_DESCENT`; plans have increasing ids and end on the pad; every state pairs with truth and ≥ 98 % of the nine error components fall inside ±3σ; unknown pads are nacked `UNKNOWN_PAD`; an injected INVALID raises and clears `NAV_INVALID`, emits `NAV_RESET`, aborts when airborne and recovers; without `--stage2` nothing new is sent. |
+| Stage 3 | `SensorHealth` and `VoterStatus` views from a 40 s fake stream (sensor fault at 6 s, channel fault at 9 s): set status, isolation with reason and excluded count, calibration, legs debounced on the pad and open in flight, biases and trim, channel isolation with tick, vote and counts; deterministic processing and both CSV files; undefined enum values in each message (set status, health, isolation reason, channel state, channel fault, relayed channel, vote, pacing) shown as `UNKNOWN(n)` and counted as decode warnings, not rejections; the golden packets produce views. Every stage-3 event value and nack value is decoded; stage-2 event text is unchanged. |
 | Fake vehicle | Scripted hover profile on base altitude (mode sequence, overshoot < 1.5 m, ±0.5 m hover, CoM 3 m above it, lands at 0 m, 10 s of hover, lands), 50 Hz state with tick/MET, command rules, queue overflow, determinism per seed. |
 
-The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points, report whether a redraw is needed and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (a consistent Gauss-Markov filter never flagged in 20 min and a 0.7x optimistic one flagged most of the time; "no data" before 10 s and "no sigma" for stage-1 fsw; yaw never judged; INVALID samples not counted and leaving INVALID starts over; a worse verdict only after 2.5 s; the 30 s window; 10 s counter deltas across an fsw restart); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them.
+The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); `npm test` (Node 24) checks the `UNKNOWN(n)` name and color fallbacks in `src/names.ts`; `src/mapmath.ts` (tracks keep only moved points, report whether a redraw is needed and stay bounded, ignore non-finite values; the fit is north up with equal scales and a minimum span; grid steps); `src/navcheck.ts` (a consistent Gauss-Markov filter never flagged in 20 min and a 0.7x optimistic one flagged most of the time; "no data" before 10 s and "no sigma" for stage-1 fsw; yaw never judged; INVALID samples not counted and leaving INVALID starts over; a worse verdict only after 2.5 s; the 30 s window; 10 s counter deltas across an fsw restart); and `src/metclock.ts`: chart time stays monotonic (backlog overlap and reordered states are skipped) and a MET step back of more than 1 s (fsw/sim restarted under a running station) clears the charts and the mode timeline instead of garbling them; and `src/stage3.ts`: the Sensors view (set status, health, isolation, the statistic bar with the threshold at 1, excluded count, calibration, legs, the management-off note), the Navigation bias, monitor and trim block, and the Voter view (per-channel fields, vote summary, answer time and planner wait over the FDIR-18 bounds marked), each with undefined enum values shown as received in a neutral tone, and HTML escaping.
 
 ## Measured (WSL 2, Ubuntu 24.04, release build, loopback)
 
@@ -310,7 +385,7 @@ The web dashboard is type-checked (`strict`) and built in CI (`npm run build`); 
 | ARM with the first uplink dropped | acked after 512 ms on the second transmission (500 ms ack timeout) |
 | Replay of an 81 s live session (4019 records) unpaced | under 10 ms including dashboard startup |
 | Recording size | about 6.5 KiB/s at 50 Hz state plus events |
-| Dashboard bundle | 83 kB JS (35 kB gzip), uPlot for charts |
+| Dashboard bundle | 93 kB JS (38 kB gzip), uPlot for charts |
 
 ## Layout
 
@@ -323,14 +398,14 @@ ground/
     recording.rs replay.rs csv.rs            files
     station.rs server.rs                     runtime and dashboard server
     naverr.rs                                estimate minus truth
-    fake.rs fake_stage2.rs vehicle.rs        synthetic vehicle, vehicle config
+    fake.rs fake_stage2.rs fake_stage3.rs   synthetic vehicle
+    vehicle.rs                               vehicle config
   tests/               golden, replay, live (UDP end to end)
   web/                 dashboard (Vite, TypeScript strict, uPlot)
 ```
 
 ## Not yet
 
-* Fault injection beyond link impairments in the fake vehicle (stage 3).
 * Scoring of landing accuracy against truth (touchdown distance from the pad
   centre is visible on the map but not computed).
 * Authentication on the dashboard: it binds to 127.0.0.1 by default

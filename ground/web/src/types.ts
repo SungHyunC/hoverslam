@@ -133,7 +133,94 @@ export interface EventMsg extends Header {
   /** INFO only: code name (docs/icd.md 7.1); `text` already includes it. */
   code?: string;
   value: number;
+  /** `value` decoded where the ICD gives it a structure (a nack's reason
+   * detail, a stage-3 code's unit, flags or channels); `text` ends with it. */
+  detail?: string;
   /** Enum fields holding a value hs-ground does not define. */
+  unknown_enum_values: number;
+}
+
+/** One unit of a sensor kind (SensorHealth, docs/fdir.md section 8). */
+export interface SensorUnit {
+  unit: "A" | "B" | "C";
+  /** UnitHealth: NOT_MANAGED, OK, NO_SAMPLE, IMPLAUSIBLE, SUSPECT, ISOLATED. */
+  health: string;
+  /** IsolationReason; NONE while not isolated. */
+  isolation: string;
+  /** Largest pair statistic as a fraction of its threshold (1 = at it); 0 when not compared. */
+  test_statistic: number;
+  /** Samples (GNSS: fixes) not used since boot. */
+  excluded: number;
+}
+
+export interface SensorKind {
+  kind: "IMU" | "GNSS" | "ALTIMETER";
+  /** SensorSetStatus: NOT_MANAGED, TRIPLEX, DUPLEX, DUPLEX_DISAGREE, SIMPLEX, NONE. */
+  set_status: string;
+  units: SensorUnit[];
+}
+
+export interface LegState {
+  leg: number;
+  contact: boolean;
+  disqualified: boolean;
+  /** Past the vehicle's leg_count: shown only because fsw set a flag. */
+  beyond_leg_count: boolean;
+}
+
+/** SensorHealth (APID 0x103, 10 Hz). */
+export interface SensorHealthMsg extends Header {
+  type: "sensor_health";
+  management_enabled: boolean;
+  kinds: SensorKind[];
+  gnss_calibrated: boolean;
+  /** Per receiver A, B, C: E N U offset, m. */
+  gnss_calibration_m: [number, number, number][];
+  legs: LegState[];
+  legs_closed: number;
+  leg_count: number;
+  monitor_flags: number;
+  /** Names of the set monitor flags. */
+  monitors: string[];
+  gnss_bias_m: [number, number, number];
+  gnss_bias_sigma_m: [number, number, number];
+  altimeter_bias_m: number;
+  altimeter_bias_sigma_m: number;
+  gimbal_trim_rad: [number, number];
+  unknown_enum_values: number;
+}
+
+export interface VoterChannel {
+  channel: "A" | "B" | "C";
+  /** ChannelState: OFFLINE, LIVE, ISOLATED, CATCHING_UP. */
+  state: string;
+  /** ChannelFault of its last isolation; NONE if never. */
+  fault: string;
+  /** 0 if never isolated. */
+  isolated_tick: number;
+  miscompares: number;
+  omissions: number;
+  retransmissions: number;
+  rejoins: number;
+  lag_frames: number;
+  answer_time_max_us: number;
+  last_stamp_acked: number;
+  loop_overrun: boolean;
+  loop_overruns: number;
+  planner_wait_max_us: number;
+}
+
+/** VoterStatus (APID 0x140, triplex only). */
+export interface VoterMsg extends Header {
+  type: "voter";
+  channels: VoterChannel[];
+  telemetry_channel: string;
+  last_vote: string;
+  votes: number;
+  no_majority_votes: number;
+  pacing: string;
+  host_overruns: number;
+  loop_overrun_mask: number;
   unknown_enum_values: number;
 }
 
@@ -248,6 +335,9 @@ export interface CommandRecord {
   completed_s: number | null;
   latency_ms: number | null;
   nack_reason: string | null;
+  /** What the nack's value says about the reason (active faults, guidance
+   * reasons, the failed readiness check); null when it has none. */
+  nack_detail?: string | null;
   ack_met_s: number | null;
   confirmed_by_telemetry: boolean;
   /** LAND_AT pad id (0 for other opcodes). */
@@ -318,7 +408,9 @@ export type ServerMsg =
   | StatsMsg
   | CommandMsg
   | CommandErrorMsg
-  | NavEpisodesMsg;
+  | NavEpisodesMsg
+  | SensorHealthMsg
+  | VoterMsg;
 
 export interface CommandRequest {
   type: "command";

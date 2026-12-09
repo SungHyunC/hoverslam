@@ -89,8 +89,10 @@ point after which fsw lands whatever happens (section 4.4): the gate height,
 ## 2. Requirements
 
 Each requirement is numbered and tied to the test that shows it. A test
-named in *italics* is built by the PR of section 9 named in brackets. The
-others exist in this PR.
+named in *italics* was built by the PR of section 9 named in brackets.
+Every one of them has merged (section 9.2) except the later voter PR of
+FDIR-20; [SIL] is the SIL PR, which adds the per-push `sil-fdir` sample,
+the weekly campaigns and the README's stage-3 metrics.
 
 | Id | Requirement | Test |
 |---|---|---|
@@ -648,8 +650,8 @@ estimated lowest foot is below `touchdown.height_m` or `legs_required` legs
 are closed. One switch closing in the air below 1 m during an arrest
 (tilted up to `arrest_max_tilt_rad`, 16 deg) is not enough.
 
-**The interface to the leg sensor FDIR** (the fsw FDIR PR builds OPEN_ON_PAD
-and STUCK_CLOSED): `LegSensors::debounced()` gives the debounced switches as
+**The interface to the leg sensor FDIR** (OPEN_ON_PAD and STUCK_CLOSED,
+built by #39): `LegSensors::debounced()` gives the debounced switches as
 bits, armed or not; the FDIR calls `LegSensors::disqualify(mask)` in step 3
 of the cycle (fault detection), before the touchdown judgement of step 4,
 and the leg stops counting in that cycle. `legs_closed` in `SensorHealth`
@@ -1769,15 +1771,15 @@ Stage-2 flights, gates and the cross-check are bit-identical (FDIR-1).
 |---|---|---|
 | **#29** (planner thread) | the planner thread and handoff, `PLANNER_OVERRUN` = 10, `DIVERT_ABANDONED` reason 5, hs-sim's afap retransmissions (99) | merged (5bae1ba) |
 | **#26** (Monte Carlo runner) | the runner, the outcome classes and `[gate]` keys of section 7, the host-stall classification | merged (9986d12) |
-| **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | the investigation of section 4 |
-| **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | this PR |
-| **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | this PR |
-| **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | this PR |
-| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | this PR, #30 |
-| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | fsw nav, #30 |
-| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry, its tripwire (5.3) and its test, the self-halt | this PR, #29, fsw nav (it registers nav's measurement-management state) |
-| **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | sim, fsw FDIR, voter, #26 |
-| **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | this PR |
+| **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | merged (c3868a8) |
+| **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | merged (#32, 998acd7) |
+| **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | merged (#33, 3d4c045) |
+| **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | merged (#35, 0fefb0c) |
+| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | merged (#34, 9ec8427) |
+| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | merged in two parts: #38 (39b5132; faults 11 to 15, readiness, redundancy, `SensorHealth`) and #39 (50815e2; leg disqualification FDIR-12, readiness value 3, the lower-height rule with its propellant bound) |
+| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry, its tripwire (5.3) and its test, the self-halt | merged (#36, 7839c5b) |
+| **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | this PR |
+| **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | merged (#31, 6915b58) |
 
 **Shared files.** These files are edited by more than one PR. The owner
 reviews every other PR's hunks in the file and resolves conflicts there.

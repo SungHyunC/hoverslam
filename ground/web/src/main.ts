@@ -1,6 +1,6 @@
 // hoverslam ground-station dashboard: live plots, flight mode, events, link
-// statistics, the divert map, the navigation views and the command panel,
-// fed by hs-ground over WebSocket.
+// statistics, the divert map, the navigation views, the stage-3 Sensors and
+// Voter views and the command panel, fed by hs-ground over WebSocket.
 
 import "./style.css";
 
@@ -8,6 +8,7 @@ import { drawAttitude } from "./attitude";
 import { LiveChart } from "./charts";
 import { DivertMap } from "./map";
 import { NavPanel } from "./navview";
+import { Stage3Panel } from "./stage3view";
 import { Connection, defaultUrl, type ConnectionState } from "./connection";
 import { MetClock } from "./metclock";
 import { Series } from "./series";
@@ -127,6 +128,17 @@ $("timeline-legend").innerHTML = Object.entries(MODE_COLORS)
   .join("");
 const map = new DivertMap($("map") as HTMLCanvasElement, $("map-legend"));
 const nav = new NavPanel();
+const stage3 = new Stage3Panel();
+/** Station clock from the latest stats (4 Hz, also during LOS), s. */
+let stationRx: number | null = null;
+
+/** Newest receive time known: the stage-3 panels' staleness is measured
+ * against it, so a lost link makes them stale too. */
+function nowRx(): number | null {
+  const s = lastState?.rx_s ?? null;
+  if (s == null) return stationRx;
+  return stationRx == null ? s : Math.max(s, stationRx);
+}
 let pads: PadInfo[] = [];
 const attCanvas = $("att-indicator") as HTMLCanvasElement;
 drawAttitude(attCanvas, 0, 0, [0, 0]);
@@ -145,12 +157,14 @@ function clearCharts(): void {
   timeline.clear();
   map.clearTracks();
   nav.clear();
+  stage3.clear();
 }
 
 function resetData(): void {
   clearCharts();
   metClock.clear();
   lastState = null;
+  stationRx = null;
   commands.clear();
   seenEvents.clear();
   ($("events").querySelector("tbody") as HTMLElement).innerHTML = "";
@@ -266,6 +280,8 @@ function linkBadge(state: LinkState): void {
 
 function onStats(s: StatsMsg): void {
   linkBadge(s.telemetry.state);
+  stationRx = s.rx_s;
+  stage3.frame(nowRx());
   const r = s.rejected;
   const rejected = r.wrong_size + r.bad_header + r.unknown_apid + r.bad_crc + r.bad_value + r.unexpected_apid;
   const since = s.telemetry.since_last_s;
@@ -323,7 +339,7 @@ function renderCommands(): void {
             ? `pad ${padName ? `${esc(padName)} ` : ""}#${c.pad_id ?? "?"}`
             : "";
       const lat = c.latency_ms == null ? "" : `${c.latency_ms.toFixed(1)} ms`;
-      let detail = c.nack_reason ?? "";
+      let detail = c.nack_reason ? `${c.nack_reason}${c.nack_detail ? `: ${c.nack_detail}` : ""}` : "";
       if (c.status === "TIMED_OUT") {
         detail = c.confirmed_by_telemetry ? "processed per last_cmd_seq (ack lost)" : "no ack";
       } else if (c.status === "SUPERSEDED") {
@@ -491,6 +507,14 @@ function onMessage(m: ServerMsg): void {
     case "command_error":
       setCmdMsg(`${m.opcode} refused: ${m.message}`, true);
       break;
+    case "sensor_health":
+      stage3.onHealth(m);
+      dirty = true;
+      break;
+    case "voter":
+      stage3.onVoter(m);
+      dirty = true;
+      break;
     case "uplink":
       break;
   }
@@ -518,6 +542,7 @@ function frame(): void {
     renderState();
     timeline.draw();
     nav.frame(range);
+    stage3.frame(nowRx());
   }
   map.draw();
   requestAnimationFrame(frame);

@@ -174,10 +174,56 @@ pub struct Shared {
     pub commands: Vec<CommandRecord>,
     /// Latest statistics JSON.
     pub stats: Option<Arc<str>>,
+    /// Latest `SensorHealth` JSON (stage 3). It and `latest_voter` are not
+    /// kept in the backlog: their views show only the latest.
+    pub latest_health: Option<Arc<str>>,
+    /// Latest `VoterStatus` JSON; `None` until one arrives (simplex).
+    pub latest_voter: Option<Arc<str>>,
     /// Hello message JSON (rebuilt when the NAV_INVALID episodes change).
     pub hello: Option<Arc<str>>,
     /// NAV_INVALID episodes not yet acknowledged.
     pub nav_episodes: Vec<Episode>,
+    /// MET of the newest `TelemetryState`, s (to see an fsw restart).
+    pub last_state_met_s: Option<f64>,
+}
+
+/// MET step back that counts as an fsw restart, s (as the dashboard's
+/// chart clock and the NAV_INVALID latch count it).
+const RESTART_S: f64 = 1.0;
+
+impl Shared {
+    /// Keeps `json` for clients that connect later: `SensorHealth` and
+    /// `VoterStatus` as the latest snapshot, statistics as the latest,
+    /// the rest in the backlog of [`BACKLOG_SECONDS`] (`rx_s` is the
+    /// receive time). An fsw restart (MET back by more than 1 s) drops both
+    /// snapshots, so a later simplex run does not show the last run's voter.
+    pub fn store(&mut self, u: &Update, rx_s: Option<f64>, json: &Arc<str>) {
+        if let Update::State(v) = u {
+            if self
+                .last_state_met_s
+                .is_some_and(|m| v.header.met_s < m - RESTART_S)
+            {
+                self.latest_health = None;
+                self.latest_voter = None;
+            }
+            self.last_state_met_s = Some(v.header.met_s);
+        }
+        match (u, rx_s) {
+            (Update::SensorHealth(_), _) => self.latest_health = Some(json.clone()),
+            (Update::Voter(_), _) => self.latest_voter = Some(json.clone()),
+            (_, Some(t)) => {
+                self.backlog.push_back((t, json.clone()));
+                while self
+                    .backlog
+                    .front()
+                    .is_some_and(|(f, _)| t - *f > BACKLOG_SECONDS)
+                {
+                    self.backlog.pop_front();
+                }
+            }
+            (_, None) => self.stats = Some(json.clone()),
+        }
+    }
 }
 
 /// Handles for talking to a running core.
@@ -424,22 +470,10 @@ impl Core {
             Update::NavError(v) => Some(v.header.rx_s),
             Update::Uplink(v) => Some(v.header.rx_s),
             Update::Link { rx_s, .. } => Some(*rx_s),
-            Update::Stats(_) => None,
+            Update::Stats(_) | Update::SensorHealth(_) | Update::Voter(_) => None,
         };
         if let Ok(mut s) = self.shared.lock() {
-            match rx_s {
-                Some(t) => {
-                    s.backlog.push_back((t, json.clone()));
-                    while s
-                        .backlog
-                        .front()
-                        .is_some_and(|(f, _)| t - *f > BACKLOG_SECONDS)
-                    {
-                        s.backlog.pop_front();
-                    }
-                }
-                None => s.stats = Some(json.clone()),
-            }
+            s.store(u, rx_s, &json);
         }
         // No receivers is fine.
         let _ = self.out.send(json);
@@ -683,4 +717,68 @@ pub fn session_paths(dir: &std::path::Path) -> (PathBuf, PathBuf) {
         dir.join(format!("hs-ground-{stamp}.hsrec")),
         dir.join(format!("hs-ground-{stamp}-commands.jsonl")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use hs_msgs::{PacketMeta, SensorHealth, TelemetryState, VoterStatus};
+
+    use super::*;
+    use crate::vehicle::VehicleConfig;
+    use crate::view::{SensorHealthView, StateView, VoterView};
+
+    fn state(met_s: f64) -> Update {
+        let meta = PacketMeta {
+            seq_count: 0,
+            tick: (met_s * 1000.0) as u64,
+            met_us: (met_s * 1e6) as u64,
+        };
+        let s = TelemetryState {
+            attitude_est_q: [1.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        Update::State(StateView::new(
+            &s,
+            &meta,
+            Duration::ZERO,
+            &VehicleConfig::builtin(),
+        ))
+    }
+
+    fn store(sh: &mut Shared, u: &Update) {
+        sh.store(u, Some(0.0), &to_json(u));
+    }
+
+    /// `SensorHealth` and `VoterStatus` are snapshots, not backlog; an fsw
+    /// restart (MET back by more than 1 s) drops them, a reordered state
+    /// does not.
+    #[test]
+    fn snapshots_are_dropped_when_fsw_restarts() {
+        let meta = PacketMeta::default();
+        let health = Update::SensorHealth(SensorHealthView::new(
+            &SensorHealth::default(),
+            &meta,
+            Duration::ZERO,
+            4,
+        ));
+        let voter = Update::Voter(VoterView::new(
+            &VoterStatus::default(),
+            &meta,
+            Duration::ZERO,
+        ));
+        let mut sh = Shared::default();
+        store(&mut sh, &state(30.0));
+        store(&mut sh, &health);
+        store(&mut sh, &voter);
+        assert_eq!(sh.backlog.len(), 1, "snapshots are not in the backlog");
+        assert!(sh.latest_health.is_some() && sh.latest_voter.is_some());
+
+        store(&mut sh, &state(29.5));
+        assert!(sh.latest_health.is_some() && sh.latest_voter.is_some());
+
+        store(&mut sh, &state(0.02));
+        assert!(sh.latest_health.is_none() && sh.latest_voter.is_none());
+        store(&mut sh, &health);
+        assert!(sh.latest_health.is_some() && sh.latest_voter.is_none());
+    }
 }

@@ -20,7 +20,10 @@ use crate::link::{LinkMonitor, LinkStatus, LinkTransition, DEFAULT_LOS_TIMEOUT};
 use crate::naverr::{NavErrorTracker, NavErrorView};
 use crate::seq::{SeqStats, SequenceTracker};
 use crate::vehicle::VehicleConfig;
-use crate::view::{describe_event, EventView, PlanView, StateView, TruthView, UplinkView};
+use crate::view::{
+    describe_event, EventView, PlanView, SensorHealthView, StateView, TruthView, UplinkView,
+    VoterView,
+};
 
 /// Which socket a datagram came from (or went to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -28,8 +31,7 @@ use crate::view::{describe_event, EventView, PlanView, StateView, TruthView, Upl
 pub enum Source {
     /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`,
     /// `GuidancePlan`, `SensorHealth`, and in triplex the voter's `VoterStatus`
-    /// (docs/fdir.md section 5.7). The last two are counted per APID; their
-    /// dashboard views come with the stage-3 ground PR.
+    /// (docs/fdir.md section 5.7).
     Telemetry,
     /// sim truth port (+110): `TruthState`.
     Truth,
@@ -186,6 +188,10 @@ pub enum Update {
     NavError(NavErrorView),
     /// Uplinked `Command` (from a recording).
     Uplink(UplinkView),
+    /// Decoded `SensorHealth` (stage 3, 10 Hz).
+    SensorHealth(SensorHealthView),
+    /// Decoded `VoterStatus` (stage 3, triplex only).
+    Voter(VoterView),
     /// Link state change.
     Link {
         /// Which link.
@@ -225,6 +231,10 @@ pub struct Processor {
     last_plan_id: Option<u32>,
     nav_error: NavErrorTracker,
     vehicle: VehicleConfig,
+    /// Set status and isolations per sensor kind, as last logged.
+    last_sensor_states: Option<Vec<String>>,
+    /// Channel state and fault per channel, as last logged.
+    last_channel_states: Option<Vec<String>>,
 }
 
 /// How many missing event ids are remembered for late (reordered) arrivals,
@@ -323,6 +333,8 @@ impl Processor {
             events_dropped_onboard: 0,
             last_plan_id: None,
             nav_error: NavErrorTracker::new(),
+            last_sensor_states: None,
+            last_channel_states: None,
         }
     }
 
@@ -452,6 +464,49 @@ impl Processor {
             }
             AnyPacket::Command(c) => {
                 out.push(Update::Uplink(UplinkView::new(&c, &meta, rx)));
+                Some(Decoded::Other)
+            }
+            AnyPacket::SensorHealth(h) => {
+                let view = SensorHealthView::new(&h, &meta, rx, self.vehicle.leg_count);
+                // The set status and the (latched) isolations: unit health
+                // moves between OK and NO_SAMPLE with the sample timing.
+                let states: Vec<String> = view
+                    .kinds
+                    .iter()
+                    .map(|k| {
+                        let isolated: String = k
+                            .units
+                            .iter()
+                            .filter(|u| u.isolation != "NONE")
+                            .map(|u| format!(" {}:{}", u.unit, u.isolation))
+                            .collect();
+                        format!("{} {}{isolated}", k.kind, k.set_status)
+                    })
+                    .collect();
+                if self.last_sensor_states.as_ref() != Some(&states) {
+                    tracing::info!("sensor sets: {}", states.join(", "));
+                    self.last_sensor_states = Some(states);
+                }
+                out.push(Update::SensorHealth(view));
+                Some(Decoded::Other)
+            }
+            AnyPacket::VoterStatus(v) => {
+                let view = VoterView::new(&v, &meta, rx);
+                let states: Vec<String> = view
+                    .channels
+                    .iter()
+                    .map(|c| format!("{} {} {}", c.channel, c.state, c.fault))
+                    .collect();
+                if self.last_channel_states.as_ref() != Some(&states) {
+                    tracing::warn!(
+                        "voter channels: {} (vote {}, relaying {})",
+                        states.join(", "),
+                        view.last_vote,
+                        view.telemetry_channel
+                    );
+                    self.last_channel_states = Some(states);
+                }
+                out.push(Update::Voter(view));
                 Some(Decoded::Other)
             }
             _ => Some(Decoded::Other),

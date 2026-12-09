@@ -28,6 +28,8 @@ use hs_msgs::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::view::nack_detail;
+
 /// Size of an encoded `Command` packet.
 pub const COMMAND_PACKET_SIZE: usize = Command::PACKET_SIZE;
 
@@ -248,6 +250,10 @@ pub struct CommandRecord {
     pub latency_ms: Option<f64>,
     /// NACK reason name.
     pub nack_reason: Option<String>,
+    /// What the nack's `value` says about the reason (docs/icd.md section
+    /// 7.1): the active faults, the guidance reasons, the readiness check,
+    /// the distance from the pad. `None` for a reason without a detail.
+    pub nack_detail: Option<String>,
     /// MET of the ack/nack event, s.
     pub ack_met_s: Option<f64>,
     /// For timed-out commands: telemetry showed `last_cmd_seq == cmd_seq`, so
@@ -435,6 +441,7 @@ impl CommandManager {
             completed_s: None,
             latency_ms: None,
             nack_reason: None,
+            nack_detail: None,
             ack_met_s: None,
             confirmed_by_telemetry: false,
         };
@@ -493,6 +500,7 @@ impl CommandManager {
                 _ => {
                     r.status = CommandStatus::Nacked;
                     r.nack_reason = Some(e.nack_reason.to_string());
+                    r.nack_detail = nack_detail(e.nack_reason, e.value);
                 }
             }
             r.completed_s = Some(now.as_secs_f64());
@@ -512,6 +520,7 @@ impl CommandManager {
         } else {
             r.status = CommandStatus::Nacked;
             r.nack_reason = Some(e.nack_reason.to_string());
+            r.nack_detail = nack_detail(e.nack_reason, e.value);
         }
         r.ack_met_s = Some(ack_met_s);
         r.latency_ms = Some((now.as_secs_f64() - r.submitted_s) * 1e3);
@@ -671,6 +680,26 @@ mod tests {
         let r = m.on_event(&e, &PacketMeta::default(), ms(20)).unwrap();
         assert_eq!(r.status, CommandStatus::Nacked);
         assert_eq!(r.nack_reason.as_deref(), Some("UNKNOWN(200)"));
+        assert_eq!(r.nack_detail, None);
+    }
+
+    /// The nack's `value` is decoded into why the command was refused
+    /// (docs/icd.md section 7.1): here the active faults of FAULT_ACTIVE.
+    #[test]
+    fn nack_value_is_decoded() {
+        let mut m = started(0);
+        m.submit(arm(), ms(0)).unwrap();
+        let mut e = reply(EventKind::CmdNack, 1, NackReason::FaultActive);
+        e.value = (1u32 << 8) as f32; // NAV_INVALID
+        let r = m.on_event(&e, &PacketMeta::default(), ms(20)).unwrap();
+        assert_eq!(r.nack_reason.as_deref(), Some("FAULT_ACTIVE"));
+        assert_eq!(r.nack_detail.as_deref(), Some("active: NAV_INVALID"));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["nack_detail"], "active: NAV_INVALID");
+        // An ack carries none.
+        m.submit(arm(), ms(100)).unwrap();
+        let r = ack(&mut m, 2, 130).unwrap();
+        assert_eq!(r.nack_detail, None);
     }
 
     #[test]

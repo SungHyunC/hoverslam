@@ -27,6 +27,9 @@ use crate::vehicle::VehicleConfig;
 #[path = "fake_stage2.rs"]
 mod stage2;
 pub use stage2::{Stage2, Stage2Config};
+#[path = "fake_stage3.rs"]
+mod stage3;
+pub use stage3::{Stage3, Stage3Config};
 
 /// Physics ticks per fsw cycle (1 kHz physics, 100 Hz fsw).
 pub const TICKS_PER_CYCLE: u64 = 10;
@@ -155,6 +158,8 @@ pub struct FakeVehicle {
     vehicle: VehicleConfig,
     /// Truth, synthetic navigation and LAND_AT divert (`--stage2`).
     stage2: Option<Box<Stage2>>,
+    /// SensorHealth and VoterStatus (`--stage3`).
+    stage3: Option<Box<Stage3>>,
 }
 
 impl FakeVehicle {
@@ -196,6 +201,7 @@ impl FakeVehicle {
             exec_max_us: 0,
             rng: Rng::new(seed),
             stage2: None,
+            stage3: None,
         }
     }
 
@@ -436,6 +442,7 @@ impl FakeVehicle {
             out.push(self.state_packet(meta_tick, met_us));
         }
         self.stage2_packets(meta_tick, met_us, &mut out);
+        self.stage3_packets(meta_tick, met_us, &mut out);
         for _ in 0..MAX_EVENTS_PER_CYCLE {
             let Some(e) = self.pending_events.pop_front() else {
                 break;
@@ -585,7 +592,7 @@ impl FakeVehicle {
             1u32 << (FaultCode::PropellantLow.to_repr() - 1)
         } else {
             0
-        };
+        } | self.stage3_faults();
         let mut s = TelemetryState {
             mode: self.mode.into(),
             active_faults: faults,

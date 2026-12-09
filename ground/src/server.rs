@@ -5,13 +5,16 @@
 //!
 //! * server -> client: `hello`, `state`, `event`, `truth`, `uplink`, `link`
 //!   (AOS/LOS), `stats` (4 Hz), `command` (command record changed),
-//!   `command_error` (a command from this client was refused);
+//!   `command_error` (a command from this client was refused),
+//!   `sensor_health` (`SensorHealth`, 10 Hz) and `voter` (`VoterStatus`,
+//!   triplex only);
 //! * client -> server: `{"type":"command","opcode":"LAUNCH",
 //!   "target_altitude_m":20,"hover_duration_s":10}`.
 //!
 //! On connect the server sends `hello`, the telemetry backlog (last
-//! [`crate::station::BACKLOG_SECONDS`]), the latest stats and every command
-//! record, then live updates.
+//! [`crate::station::BACKLOG_SECONDS`]), the latest `sensor_health` and
+//! `voter` (these are snapshots, not kept in the backlog), the latest stats
+//! and every command record, then live updates.
 //!
 //! Every request, on every route (static files included), must carry a
 //! `Host` on the allow-list ([`Access`]): loopback names on any port, the
@@ -374,6 +377,8 @@ async fn client(mut socket: WebSocket, h: StationHandle) {
         let Ok(s) = h.shared.lock() else { return };
         let mut v: Vec<Arc<str>> = s.hello.iter().cloned().collect();
         v.extend(s.backlog.iter().map(|(_, j)| j.clone()));
+        v.extend(s.latest_health.iter().cloned());
+        v.extend(s.latest_voter.iter().cloned());
         v
     };
     for m in snapshot.into_iter().chain(command_snapshot(&h)) {

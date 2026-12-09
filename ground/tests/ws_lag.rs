@@ -25,6 +25,7 @@ fn record(status: CommandStatus) -> CommandRecord {
         completed_s: None,
         latency_ms: None,
         nack_reason: None,
+        nack_detail: None,
         ack_met_s: None,
         confirmed_by_telemetry: false,
     }

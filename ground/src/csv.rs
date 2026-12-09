@@ -5,7 +5,8 @@
 //! point) and `nav_error.csv` (navigation estimate minus truth with the
 //! filter's sigmas, one row per state that has truth; see [`crate::naverr`];
 //! `err_*` = estimate − truth = −δx of docs/nav.md §2, which
-//! `tools/nav/check_flight.py` also uses, so its errors have the other sign)
+//! `tools/nav/check_flight.py` also uses, so its errors have the other sign),
+//! `sensor_health.csv` (`SensorHealth`) and `voter.csv` (`VoterStatus`)
 //! into a directory. Rejected datagrams are
 //! counted, not exported. Enum columns hold the ICD name, or `UNKNOWN(n)` for
 //! a value this build does not define; kind-specific event columns are empty
@@ -37,6 +38,10 @@ pub struct ExportSummary {
     pub plans: u64,
     /// `nav_error.csv` rows (states paired with truth).
     pub nav_errors: u64,
+    /// `sensor_health.csv` rows (`SensorHealth`).
+    pub sensor_health: u64,
+    /// `voter.csv` rows (`VoterStatus`).
+    pub voter: u64,
     /// Records that failed to decode.
     pub rejected: u64,
     /// Undefined enum values written as `UNKNOWN(n)` (open messages).
@@ -65,6 +70,54 @@ const UPLINK_HEADER: &str =
 const NAV_ERROR_HEADER: &str = "rx_s,seq,tick,met_s,mode,nav_status,err_pos_e_m,err_pos_n_m,err_pos_u_m,err_vel_e_mps,err_vel_n_mps,err_vel_u_mps,err_att_x_rad,err_att_y_rad,err_att_z_rad,pos_sigma_e_m,pos_sigma_n_m,pos_sigma_u_m,vel_sigma_e_mps,vel_sigma_n_mps,vel_sigma_u_mps,att_sigma_x_rad,att_sigma_y_rad,att_sigma_z_rad,truth_offset_ticks";
 const PLAN_HEADER: &str = "rx_s,seq,tick,met_s,plan_id,target_pad_id,status,plan_met_s,\
 point_count,point,t_s,pos_e_m,pos_n_m,pos_u_m";
+
+/// `sensor_health.csv` header: per kind the set status, per unit its
+/// health, isolation reason, test statistic and excluded count, then the
+/// calibration, the legs, the monitors and the bias estimates.
+pub fn sensor_health_header() -> String {
+    let mut h = vec!["rx_s,seq,tick,met_s,management_enabled".to_owned()];
+    let kinds = ["imu", "gnss", "alt"];
+    h.extend(kinds.iter().map(|k| format!("{k}_set")));
+    for k in kinds {
+        for u in ["a", "b", "c"] {
+            h.push(format!(
+                "{k}_{u}_health,{k}_{u}_isolation,{k}_{u}_stat,{k}_{u}_excluded"
+            ));
+        }
+    }
+    h.push("gnss_calibrated".to_owned());
+    for u in ["a", "b", "c"] {
+        h.push(format!(
+            "gnss_cal_{u}_e_m,gnss_cal_{u}_n_m,gnss_cal_{u}_u_m"
+        ));
+    }
+    h.extend((0..8).map(|l| format!("leg{l}_contact")));
+    h.extend((0..8).map(|l| format!("leg{l}_disqualified")));
+    h.push(
+        "legs_closed,monitor_flags,gnss_bias_e_m,gnss_bias_n_m,gnss_bias_u_m,\
+gnss_bias_sigma_e_m,gnss_bias_sigma_n_m,gnss_bias_sigma_u_m,alt_bias_m,alt_bias_sigma_m,\
+gimbal_trim_x_rad,gimbal_trim_y_rad"
+            .to_owned(),
+    );
+    h.join(",")
+}
+
+/// `voter.csv` header: per channel its state and counters, then the vote.
+pub fn voter_header() -> String {
+    let mut h = vec!["rx_s,seq,tick,met_s".to_owned()];
+    for c in ["a", "b", "c"] {
+        h.push(format!(
+            "{c}_state,{c}_fault,{c}_isolated_tick,{c}_miscompares,{c}_omissions,\
+{c}_retransmissions,{c}_rejoins,{c}_lag_frames,{c}_answer_time_max_us,{c}_last_stamp_acked,\
+{c}_loop_overruns,{c}_planner_wait_max_us"
+        ));
+    }
+    h.push(
+        "telemetry_channel,last_vote,votes,no_majority_votes,pacing,loop_overrun_mask,host_overruns"
+            .to_owned(),
+    );
+    h.join(",")
+}
 
 fn join<T: std::fmt::Display>(v: &[T]) -> String {
     v.iter()
@@ -130,6 +183,8 @@ pub fn export(
     let mut uplink = open("uplink.csv", UPLINK_HEADER)?;
     let mut plans = open("plans.csv", PLAN_HEADER)?;
     let mut nav_error = open("nav_error.csv", NAV_ERROR_HEADER)?;
+    let mut health = open("sensor_health.csv", &sensor_health_header())?;
+    let mut voter = open("voter.csv", &voter_header())?;
     let mut tracker = NavErrorTracker::new();
     let mut errors = Vec::new();
     let mut sum = ExportSummary::default();
@@ -276,6 +331,74 @@ pub fn export(
                 }
                 sum.plans += 1;
             }
+            AnyPacket::SensorHealth(h) => {
+                let mut cols = vec![u8::from(h.management_enabled).to_string()];
+                cols.extend(h.set_status.iter().map(ToString::to_string));
+                let health_k = [h.imu_health, h.gnss_health, h.altimeter_health];
+                let iso = [h.imu_isolation, h.gnss_isolation, h.altimeter_isolation];
+                let stat = [
+                    h.imu_test_statistic,
+                    h.gnss_test_statistic,
+                    h.altimeter_test_statistic,
+                ];
+                let excl = [h.imu_excluded, h.gnss_excluded, h.altimeter_excluded];
+                for k in 0..3 {
+                    for u in 0..3 {
+                        cols.push(format!(
+                            "{},{},{},{}",
+                            health_k[k][u], iso[k][u], stat[k][u], excl[k][u]
+                        ));
+                    }
+                }
+                cols.push(u8::from(h.gnss_calibrated).to_string());
+                cols.push(join(&h.gnss_calibration_m));
+                cols.push(join(&h.leg_contact.map(u8::from)));
+                cols.push(join(&h.leg_disqualified.map(u8::from)));
+                cols.push(format!(
+                    "{},{},{},{},{},{},{}",
+                    h.legs_closed,
+                    h.monitor_flags,
+                    join(&h.gnss_bias_est_m),
+                    join(&h.gnss_bias_sigma_m),
+                    h.altimeter_bias_est_m,
+                    h.altimeter_bias_sigma_m,
+                    join(&h.gimbal_trim_rad),
+                ));
+                writeln!(health, "{head},{}", cols.join(","))?;
+                sum.sensor_health += 1;
+            }
+            AnyPacket::VoterStatus(v) => {
+                let mut cols = Vec::new();
+                for c in 0..3 {
+                    cols.push(format!(
+                        "{},{},{},{},{},{},{},{},{},{},{},{}",
+                        v.channel_state[c],
+                        v.channel_fault[c],
+                        v.isolated_tick[c],
+                        v.miscompares[c],
+                        v.omissions[c],
+                        v.retransmissions[c],
+                        v.rejoins[c],
+                        v.lag_frames[c],
+                        v.answer_time_max_us[c],
+                        v.last_stamp_acked[c],
+                        v.loop_overruns[c],
+                        v.planner_wait_max_us[c],
+                    ));
+                }
+                cols.push(format!(
+                    "{},{},{},{},{},{},{}",
+                    v.telemetry_channel,
+                    v.last_vote,
+                    v.votes,
+                    v.no_majority_votes,
+                    v.pacing,
+                    v.loop_overrun_mask,
+                    v.host_overruns,
+                ));
+                writeln!(voter, "{head},{}", cols.join(","))?;
+                sum.voter += 1;
+            }
             _ => sum.rejected += 1,
         }
         for e in errors.drain(..) {
@@ -290,6 +413,8 @@ pub fn export(
         &mut uplink,
         &mut plans,
         &mut nav_error,
+        &mut health,
+        &mut voter,
     ] {
         w.flush()?;
     }

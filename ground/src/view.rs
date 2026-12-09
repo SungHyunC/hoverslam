@@ -8,8 +8,9 @@
 use std::time::Duration;
 
 use hs_msgs::{
-    Command, EventKind, FaultCode, GuidancePlan, Open, PacketMeta, TelemetryEvent, TelemetryState,
-    TruthState,
+    Command, EventKind, FaultCode, GuidancePlan, InfoCode, IsolationReason, NackReason, Open,
+    PacketMeta, SensorHealth, SensorSetStatus, TelemetryEvent, TelemetryState, TruthState,
+    VoterStatus,
 };
 use serde::Serialize;
 
@@ -349,6 +350,11 @@ pub struct EventView {
     pub code: Option<String>,
     /// Numeric detail (section 7.1; 0 where none is given).
     pub value: f32,
+    /// `value` decoded, where the ICD gives it a structure (a nack's reason
+    /// detail, a stage-3 code's kind and unit, flags or channels); also the
+    /// end of `text`. See [`event_detail`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Number of enum fields holding an undefined value (shown as `UNKNOWN(n)`).
     pub unknown_enum_values: usize,
 }
@@ -397,7 +403,8 @@ impl EventFields {
 /// recording of it.
 pub const FAKE_VEHICLE_BOOT_VALUE: f32 = -1.0;
 
-/// Human-readable one-liner for an event. `value` is printed with 3 decimals.
+/// Human-readable one-liner for an event. `value` is printed with 3 decimals;
+/// where [`event_detail`] decodes it, the decoding follows after `": "`.
 pub fn describe_event(e: &TelemetryEvent) -> String {
     let v = e.value;
     if e.kind.known() == Some(EventKind::Info)
@@ -409,6 +416,15 @@ pub fn describe_event(e: &TelemetryEvent) -> String {
             e.code
         );
     }
+    let base = describe_event_base(e);
+    match event_detail(e) {
+        Some(d) => format!("{base}: {d}"),
+        None => base,
+    }
+}
+
+fn describe_event_base(e: &TelemetryEvent) -> String {
+    let v = e.value;
     match e.kind.known() {
         Some(EventKind::Info) => format!("{} (value {v:.3})", e.code),
         Some(EventKind::ModeChange) => format!("mode {} -> {}", e.mode_from, e.mode_to),
@@ -445,7 +461,454 @@ impl EventView {
             nack_reason: when(f.nack, e.nack_reason.to_string()),
             code: when(f.code, e.code.to_string()),
             value: e.value,
+            detail: event_detail(e),
             unknown_enum_values: hs_msgs::Message::unknown_enum_values(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: decoded event values, SensorHealth and VoterStatus
+// (docs/fdir.md section 8, docs/icd.md section 7.1)
+// ---------------------------------------------------------------------------
+
+/// Sensor kinds in the order of `SensorHealth`'s per-kind arrays. The
+/// `SENSOR_ISOLATED` kind number is the index + 1; kind 4 is a leg.
+pub const SENSOR_KINDS: [&str; 3] = ["IMU", "GNSS", "ALTIMETER"];
+
+/// Unit letters (sensor units and flight-software channels, A = 0).
+pub const UNIT_NAMES: [&str; 3] = ["A", "B", "C"];
+
+/// Names of the navigation-filter monitor flags, by bit (docs/nav.md
+/// section 12.8): 0 `|b_p|` beyond its limit, 1 `|b_h|` beyond its limit,
+/// 2 and 3 the windowed GNSS and altimeter innovation statistics too large.
+pub const MONITOR_FLAGS: [&str; 4] = [
+    "GNSS_BIAS",
+    "ALTIMETER_BIAS",
+    "GNSS_INNOVATIONS",
+    "ALTIMETER_INNOVATIONS",
+];
+
+/// Bits of `TARGET_UNREACHABLE`'s `value` (fsw's `PdgReason`, docs/icd.md
+/// section 7.1).
+pub const PDG_REASONS: [(u32, &str); 7] = [
+    (0x01, "invalid input"),
+    (0x02, "unreachable"),
+    (0x04, "glide slope"),
+    (0x08, "propellant"),
+    (0x10, "solver failure"),
+    (0x20, "constraint check"),
+    (0x40, "ceiling"),
+];
+
+/// An event `value` that carries an integer (a code, a mask, a count): the
+/// integer if `v` is one exactly, within the f32 integer range.
+fn as_integer(v: f32) -> Option<u32> {
+    (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 16_777_216.0).then_some(v as u32)
+}
+
+/// Unit letter for index `i` (0 = A), or `unit i` beyond C.
+fn unit_name(i: u32) -> String {
+    UNIT_NAMES
+        .get(i as usize)
+        .map_or_else(|| format!("unit {i}"), |s| (*s).to_owned())
+}
+
+/// Names of the set bits of `mask`; `names[bit]` where defined, else
+/// `BIT(n)`.
+pub fn bit_names(mask: u32, names: &[&str]) -> Vec<String> {
+    (0..32u32)
+        .filter(|b| mask & (1 << b) != 0)
+        .map(|b| {
+            names
+                .get(b as usize)
+                .map_or_else(|| format!("BIT({b})"), |s| (*s).to_owned())
+        })
+        .collect()
+}
+
+/// Names of the set monitor flags (bits of `SensorHealth.monitor_flags`).
+pub fn monitor_flag_names(flags: u32) -> Vec<String> {
+    bit_names(flags, &MONITOR_FLAGS)
+}
+
+fn list_or(items: Vec<String>, empty: &str) -> String {
+    if items.is_empty() {
+        empty.to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// Channel letters of the set bits of a channel mask (A = bit 0).
+fn channel_list(mask: u32) -> String {
+    list_or(
+        (0..32u32)
+            .filter(|b| mask & (1 << b) != 0)
+            .map(unit_name)
+            .collect(),
+        "none",
+    )
+}
+
+/// Leg indices of the set bits of a leg mask (leg k = bit k).
+fn leg_list(mask: u32) -> String {
+    list_or(
+        (0..32u32)
+            .filter(|b| mask & (1 << b) != 0)
+            .map(|b| format!("leg {b}"))
+            .collect(),
+        "none",
+    )
+}
+
+/// What a `CMD_NACK`'s `value` says about why the command was refused
+/// (docs/icd.md section 7.1, NACK reasons), or `None` where the reason has
+/// no detail in `value`.
+pub fn nack_detail(reason: Open<NackReason>, value: f32) -> Option<String> {
+    let int = as_integer(value);
+    match reason.known()? {
+        NackReason::TargetUnreachable => Some(match int {
+            Some(bits) if bits > 0 => {
+                let mut names: Vec<String> = PDG_REASONS
+                    .iter()
+                    .filter(|(b, _)| bits & b != 0)
+                    .map(|(_, n)| (*n).to_owned())
+                    .collect();
+                let rest = PDG_REASONS.iter().fold(bits, |m, (b, _)| m & !b);
+                if rest != 0 {
+                    names.push(format!("other bits 0x{rest:02X}"));
+                }
+                names.join(", ")
+            }
+            _ => format!("reasons not given (value {value})"),
+        }),
+        NackReason::NavNotReady => Some(if !value.is_finite() || value < 0.0 {
+            format!("undecodable value {value}")
+        } else if value > 0.0 {
+            format!("position estimate {value:.2} m from the nearest pad")
+        } else {
+            "navigation not NOMINAL".to_owned()
+        }),
+        NackReason::FaultActive => Some(match int {
+            Some(mask) => format!("active: {}", list_or(fault_names(mask), "none")),
+            None => format!("active faults not given (value {value})"),
+        }),
+        NackReason::SensorsNotReady => Some(match int {
+            Some(1) => "a sensor kind is not TRIPLEX".to_owned(),
+            Some(2) => "GNSS calibration not complete".to_owned(),
+            Some(3) => "a leg sensor does not read closed or is disqualified".to_owned(),
+            _ => format!("check UNKNOWN({value})"),
+        }),
+        _ => None,
+    }
+}
+
+/// `SENSOR_ISOLATED`'s `value`, `reason × 100 + kind × 10 + unit`.
+fn sensor_isolated_detail(value: f32) -> String {
+    let Some(n) = as_integer(value) else {
+        return format!("undecodable value {value}");
+    };
+    let (reason, kind, unit) = (n / 100, (n / 10) % 10, n % 10);
+    let reason = u8::try_from(reason).map_or_else(
+        |_| format!("UNKNOWN({reason})"),
+        |r| Open::<IsolationReason>::from_repr(r).to_string(),
+    );
+    let what = match kind {
+        1..=3 => format!("{} {}", SENSOR_KINDS[kind as usize - 1], unit_name(unit)),
+        4 => format!("leg {unit}"),
+        k => format!("kind UNKNOWN({k}) unit {unit}"),
+    };
+    format!("{what}, {reason}")
+}
+
+/// The decoded `value` of an event, where the ICD gives it a structure:
+/// a nack's reason detail ([`nack_detail`]), the stage-3 INFO codes 16-20
+/// and the faults 10-18 (docs/icd.md section 7.1). `None` for every other
+/// event, whose `value` is a plain number already in the text.
+pub fn event_detail(e: &TelemetryEvent) -> Option<String> {
+    let v = e.value;
+    let int = as_integer(v);
+    match e.kind.known()? {
+        EventKind::CmdNack => nack_detail(e.nack_reason, v),
+        EventKind::Info => match e.code.known()? {
+            InfoCode::SensorIsolated => Some(sensor_isolated_detail(v)),
+            InfoCode::GnssCalibrated => Some(format!("largest offset {v:.2} m")),
+            InfoCode::NavMonitorChange => Some(match int {
+                Some(f) => format!("monitors: {}", list_or(monitor_flag_names(f), "none")),
+                None => format!("undecodable flags {v}"),
+            }),
+            InfoCode::LegContact => Some(match int {
+                Some(1) => "1 leg closed".to_owned(),
+                Some(n) => format!("{n} legs closed"),
+                None => format!("undecodable count {v}"),
+            }),
+            InfoCode::ChannelRejoined => Some(match int {
+                Some(c) => format!("channel {}", unit_name(c)),
+                None => format!("undecodable channel {v}"),
+            }),
+            _ => None,
+        },
+        EventKind::FaultRaised | EventKind::FaultCleared => match e.fault.known()? {
+            FaultCode::PlannerOverrun => Some(match int {
+                Some(1) => "first plan".to_owned(),
+                Some(2) => "re-plan".to_owned(),
+                _ => format!("UNKNOWN({v})"),
+            }),
+            FaultCode::SensorRedundancyLow => Some(match int.and_then(|s| u8::try_from(s).ok()) {
+                Some(s) => format!("worst kind {}", Open::<SensorSetStatus>::from_repr(s)),
+                None => format!("undecodable status {v}"),
+            }),
+            FaultCode::NavMonitor => Some(match int {
+                Some(f) => format!("monitors: {}", list_or(monitor_flag_names(f), "none")),
+                None => format!("undecodable flags {v}"),
+            }),
+            FaultCode::LegSensorFault => Some(match int {
+                Some(m) => format!("disqualified: {}", leg_list(m)),
+                None => format!("undecodable legs {v}"),
+            }),
+            FaultCode::TouchdownDisagree => Some(format!("estimated base height {v:.2} m")),
+            FaultCode::ChannelIsolated => Some(match int {
+                Some(m) => format!("isolated: {}", channel_list(m)),
+                None => format!("undecodable channels {v}"),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One unit of a sensor kind in [`SensorHealthView`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SensorUnitView {
+    /// Unit letter, A first.
+    pub unit: &'static str,
+    /// `UnitHealth` name, or `UNKNOWN(n)`.
+    pub health: String,
+    /// `IsolationReason` name (`NONE` while not isolated), or `UNKNOWN(n)`.
+    pub isolation: String,
+    /// Largest cross-comparison statistic of a pair it belongs to, as a
+    /// fraction of its threshold (1 = at the threshold); 0 when not compared.
+    pub test_statistic: f32,
+    /// Samples (fixes for GNSS) not used since boot.
+    pub excluded: u32,
+}
+
+/// One sensor kind in [`SensorHealthView`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SensorKindView {
+    /// `IMU`, `GNSS` or `ALTIMETER`.
+    pub kind: &'static str,
+    /// `SensorSetStatus` name, or `UNKNOWN(n)`.
+    pub set_status: String,
+    /// Units A, B, C.
+    pub units: Vec<SensorUnitView>,
+}
+
+/// One leg's touchdown switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LegView {
+    /// Leg index in the `[geometry]` layout (0 first).
+    pub leg: u8,
+    /// Raw switch state of the latest `SensorFrame`.
+    pub contact: bool,
+    /// Disqualified for the rest of the flight (`LEG_SENSOR_FAULT`).
+    pub disqualified: bool,
+    /// Past the vehicle's `leg_count`: not a leg, shown only because fsw
+    /// set one of its flags.
+    pub beyond_leg_count: bool,
+}
+
+/// `SensorHealth` for display (docs/fdir.md section 8).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SensorHealthView {
+    /// Header.
+    #[serde(flatten)]
+    pub header: Header,
+    /// nav.toml `management.enabled`; false: unit A only, health reads
+    /// `NOT_MANAGED`.
+    pub management_enabled: bool,
+    /// IMU, GNSS, altimeter.
+    pub kinds: Vec<SensorKindView>,
+    /// The receivers' relative calibration on the pad is complete.
+    pub gnss_calibrated: bool,
+    /// Per receiver (A, B, C): calibration offset E N U, m.
+    pub gnss_calibration_m: [[f32; 3]; 3],
+    /// Legs 0..`leg_count`, and any later entry fsw set.
+    pub legs: Vec<LegView>,
+    /// Debounced closed legs among those not disqualified.
+    pub legs_closed: u8,
+    /// The vehicle's `leg_count` (this station's vehicle file).
+    pub leg_count: u8,
+    /// Raw monitor flags.
+    pub monitor_flags: u32,
+    /// Names of the set monitor flags ([`MONITOR_FLAGS`]; `BIT(n)` beyond).
+    pub monitors: Vec<String>,
+    /// GNSS position bias estimate b_p, E N U, m.
+    pub gnss_bias_m: [f32; 3],
+    /// 1-sigma of b_p, m.
+    pub gnss_bias_sigma_m: [f32; 3],
+    /// Altimeter range bias estimate b_h, m.
+    pub altimeter_bias_m: f32,
+    /// 1-sigma of b_h, m.
+    pub altimeter_bias_sigma_m: f32,
+    /// Learned gimbal trim about body x, y, rad.
+    pub gimbal_trim_rad: [f32; 2],
+    /// Enum fields holding an undefined value (shown as `UNKNOWN(n)`).
+    pub unknown_enum_values: usize,
+}
+
+impl SensorHealthView {
+    /// Builds the view; `leg_count` limits the legs shown (8 at most).
+    pub fn new(h: &SensorHealth, meta: &PacketMeta, rx: Duration, leg_count: u8) -> Self {
+        let health = [h.imu_health, h.gnss_health, h.altimeter_health];
+        let isolation = [h.imu_isolation, h.gnss_isolation, h.altimeter_isolation];
+        let stat = [
+            h.imu_test_statistic,
+            h.gnss_test_statistic,
+            h.altimeter_test_statistic,
+        ];
+        let excluded = [h.imu_excluded, h.gnss_excluded, h.altimeter_excluded];
+        let kinds = (0..3)
+            .map(|k| SensorKindView {
+                kind: SENSOR_KINDS[k],
+                set_status: h.set_status[k].to_string(),
+                units: (0..3)
+                    .map(|u| SensorUnitView {
+                        unit: UNIT_NAMES[u],
+                        health: health[k][u].to_string(),
+                        isolation: isolation[k][u].to_string(),
+                        test_statistic: stat[k][u],
+                        excluded: excluded[k][u],
+                    })
+                    .collect(),
+            })
+            .collect();
+        let n = h.leg_contact.len();
+        let count = usize::from(leg_count).min(n);
+        let shown = (0..n)
+            .rev()
+            .find(|&i| h.leg_contact[i] || h.leg_disqualified[i])
+            .map_or(count, |i| count.max(i + 1));
+        let c = h.gnss_calibration_m;
+        Self {
+            header: Header::new(meta, rx),
+            management_enabled: h.management_enabled,
+            kinds,
+            gnss_calibrated: h.gnss_calibrated,
+            gnss_calibration_m: [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]],
+            legs: (0..shown)
+                .map(|i| LegView {
+                    leg: i as u8,
+                    contact: h.leg_contact[i],
+                    disqualified: h.leg_disqualified[i],
+                    beyond_leg_count: i >= count,
+                })
+                .collect(),
+            legs_closed: h.legs_closed,
+            leg_count,
+            monitor_flags: h.monitor_flags,
+            monitors: monitor_flag_names(h.monitor_flags),
+            gnss_bias_m: h.gnss_bias_est_m,
+            gnss_bias_sigma_m: h.gnss_bias_sigma_m,
+            altimeter_bias_m: h.altimeter_bias_est_m,
+            altimeter_bias_sigma_m: h.altimeter_bias_sigma_m,
+            gimbal_trim_rad: h.gimbal_trim_rad,
+            unknown_enum_values: hs_msgs::Message::unknown_enum_values(h),
+        }
+    }
+}
+
+/// One flight-software channel in [`VoterView`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChannelView {
+    /// Channel letter, A first.
+    pub channel: &'static str,
+    /// `ChannelState` name, or `UNKNOWN(n)`.
+    pub state: String,
+    /// `ChannelFault` of its last isolation (`NONE` if never), or `UNKNOWN(n)`.
+    pub fault: String,
+    /// Tick of the vote that isolated it last; 0 if never.
+    pub isolated_tick: u64,
+    /// Votes in which its command or digest differed from the majority.
+    pub miscompares: u32,
+    /// Frames it did not answer within the deadline.
+    pub omissions: u32,
+    /// Frames sent to it again after 20 ms without an answer.
+    pub retransmissions: u32,
+    /// Successful re-integrations.
+    pub rejoins: u32,
+    /// Frames behind the live tick.
+    pub lag_frames: u32,
+    /// Longest wall time from fan-out to its answer, us.
+    pub answer_time_max_us: u32,
+    /// Highest `CommandStamp.stamp_seq` it acknowledged.
+    pub last_stamp_acked: u32,
+    /// Its latest cycle overran the budget (`loop_overrun_mask`).
+    pub loop_overrun: bool,
+    /// Cycles over budget since boot.
+    pub loop_overruns: u32,
+    /// Longest planner wait, us.
+    pub planner_wait_max_us: u32,
+}
+
+/// `VoterStatus` for display (docs/fdir.md sections 5.7 and 8).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VoterView {
+    /// Header.
+    #[serde(flatten)]
+    pub header: Header,
+    /// Channels A, B, C.
+    pub channels: Vec<ChannelView>,
+    /// `ChannelId` whose downlink was relayed most recently, or `UNKNOWN(n)`.
+    pub telemetry_channel: String,
+    /// `VoteResult` of the latest vote, or `UNKNOWN(n)`.
+    pub last_vote: String,
+    /// Frames voted.
+    pub votes: u32,
+    /// Votes that ended `NO_MAJORITY`.
+    pub no_majority_votes: u32,
+    /// `PacingMode` name, or `UNKNOWN(n)`.
+    pub pacing: String,
+    /// Real time: votes every live channel answered after the deadline.
+    pub host_overruns: u32,
+    /// Raw `loop_overrun_mask` (bits past C included).
+    pub loop_overrun_mask: u8,
+    /// Enum fields holding an undefined value (shown as `UNKNOWN(n)`).
+    pub unknown_enum_values: usize,
+}
+
+impl VoterView {
+    /// Builds the view.
+    pub fn new(v: &VoterStatus, meta: &PacketMeta, rx: Duration) -> Self {
+        Self {
+            header: Header::new(meta, rx),
+            channels: (0..3)
+                .map(|c| ChannelView {
+                    channel: UNIT_NAMES[c],
+                    state: v.channel_state[c].to_string(),
+                    fault: v.channel_fault[c].to_string(),
+                    isolated_tick: v.isolated_tick[c],
+                    miscompares: v.miscompares[c],
+                    omissions: v.omissions[c],
+                    retransmissions: v.retransmissions[c],
+                    rejoins: v.rejoins[c],
+                    lag_frames: v.lag_frames[c],
+                    answer_time_max_us: v.answer_time_max_us[c],
+                    last_stamp_acked: v.last_stamp_acked[c],
+                    loop_overrun: v.loop_overrun_mask & (1 << c) != 0,
+                    loop_overruns: v.loop_overruns[c],
+                    planner_wait_max_us: v.planner_wait_max_us[c],
+                })
+                .collect(),
+            telemetry_channel: v.telemetry_channel.to_string(),
+            last_vote: v.last_vote.to_string(),
+            votes: v.votes,
+            no_majority_votes: v.no_majority_votes,
+            pacing: v.pacing.to_string(),
+            host_overruns: v.host_overruns,
+            loop_overrun_mask: v.loop_overrun_mask,
+            unknown_enum_values: hs_msgs::Message::unknown_enum_values(v),
         }
     }
 }
@@ -725,5 +1188,491 @@ mod tests {
         assert_eq!(fault_names(0b1), vec!["IMU_INVALID"]);
         assert_eq!(fault_names(1 << 7), vec!["PROPELLANT_LOW"]);
         assert_eq!(fault_names(1 << 31), vec!["UNKNOWN(32)"]);
+    }
+
+    // ---- stage 3 ----
+
+    fn info(code: InfoCode, value: f32) -> TelemetryEvent {
+        TelemetryEvent {
+            kind: EventKind::Info.into(),
+            code: code.into(),
+            value,
+            ..Default::default()
+        }
+    }
+
+    fn fault(kind: EventKind, f: FaultCode, value: f32) -> TelemetryEvent {
+        TelemetryEvent {
+            kind: kind.into(),
+            fault: f.into(),
+            value,
+            ..Default::default()
+        }
+    }
+
+    fn nack(reason: NackReason, value: f32) -> TelemetryEvent {
+        TelemetryEvent {
+            kind: EventKind::CmdNack.into(),
+            cmd_opcode: hs_msgs::CommandOpcode::Launch.into(),
+            cmd_seq: 4,
+            nack_reason: reason.into(),
+            value,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stage3_info_events_are_decoded() {
+        // reason 1 (CROSS_COMPARE) x 100 + kind 2 (GNSS) x 10 + unit 2 (C).
+        let e = info(InfoCode::SensorIsolated, 122.0);
+        assert_eq!(
+            describe_event(&e),
+            "SENSOR_ISOLATED (value 122.000): GNSS C, CROSS_COMPARE"
+        );
+        let cases = [
+            (info(InfoCode::SensorIsolated, 211.0), "IMU B, IMPLAUSIBLE"),
+            (
+                info(InfoCode::SensorIsolated, 330.0),
+                "ALTIMETER A, TIE_BREAK",
+            ),
+            (info(InfoCode::SensorIsolated, 422.0), "GNSS C, CALIBRATION"),
+            (info(InfoCode::SensorIsolated, 547.0), "leg 7, STUCK_CLOSED"),
+            (info(InfoCode::SensorIsolated, 640.0), "leg 0, OPEN_ON_PAD"),
+            // A reason and a kind this build does not define.
+            (
+                info(InfoCode::SensorIsolated, 951.0),
+                "kind UNKNOWN(5) unit 1, UNKNOWN(9)",
+            ),
+            (
+                info(InfoCode::SensorIsolated, 12.5),
+                "undecodable value 12.5",
+            ),
+            (
+                info(InfoCode::GnssCalibrated, 0.4375),
+                "largest offset 0.44 m",
+            ),
+            (
+                info(InfoCode::NavMonitorChange, 5.0),
+                "monitors: GNSS_BIAS, GNSS_INNOVATIONS",
+            ),
+            (info(InfoCode::NavMonitorChange, 0.0), "monitors: none"),
+            (info(InfoCode::NavMonitorChange, 16.0), "monitors: BIT(4)"),
+            (info(InfoCode::LegContact, 1.0), "1 leg closed"),
+            (info(InfoCode::LegContact, 3.0), "3 legs closed"),
+            (info(InfoCode::ChannelRejoined, 1.0), "channel B"),
+            (info(InfoCode::ChannelRejoined, 3.0), "channel unit 3"),
+        ];
+        for (e, want) in cases {
+            assert_eq!(event_detail(&e).as_deref(), Some(want), "{e:?}");
+            let v = EventView::new(&e, &PacketMeta::default(), Duration::ZERO);
+            assert_eq!(v.detail.as_deref(), Some(want));
+            assert!(v.text.ends_with(want), "{}", v.text);
+        }
+    }
+
+    #[test]
+    fn stage2_events_keep_their_text() {
+        // Codes before stage 3 carry no decoded detail: their text is as before.
+        for code in [
+            InfoCode::HardImpact,
+            InfoCode::DivertAbandoned,
+            InfoCode::Touchdown,
+        ] {
+            let e = info(code, 2.0);
+            assert_eq!(event_detail(&e), None);
+            assert_eq!(describe_event(&e), format!("{} (value 2.000)", code.name()));
+            let json =
+                serde_json::to_value(EventView::new(&e, &PacketMeta::default(), Duration::ZERO))
+                    .unwrap();
+            assert!(json.get("detail").is_none());
+        }
+        let e = fault(EventKind::FaultRaised, FaultCode::NavInvalid, 3.0);
+        assert_eq!(
+            describe_event(&e),
+            "fault raised: NAV_INVALID (value 3.000)"
+        );
+        let e = nack(NackReason::InvalidInMode, 0.0);
+        assert_eq!(
+            describe_event(&e),
+            "nack LAUNCH #4 (UPLINK): INVALID_IN_MODE"
+        );
+    }
+
+    #[test]
+    fn stage3_faults_and_planner_overrun_are_decoded() {
+        use EventKind::{FaultCleared, FaultRaised};
+        let named: Vec<_> = FaultCode::ALL[10..].iter().map(|c| c.name()).collect();
+        assert_eq!(
+            named,
+            [
+                "PLANNER_OVERRUN",
+                "IMU_DISAGREE",
+                "GNSS_DISAGREE",
+                "ALTIMETER_DISAGREE",
+                "SENSOR_REDUNDANCY_LOW",
+                "NAV_MONITOR",
+                "LEG_SENSOR_FAULT",
+                "TOUCHDOWN_DISAGREE",
+                "CHANNEL_ISOLATED"
+            ]
+        );
+        let cases = [
+            (
+                fault(FaultRaised, FaultCode::PlannerOverrun, 1.0),
+                Some("first plan"),
+            ),
+            (
+                fault(FaultCleared, FaultCode::PlannerOverrun, 2.0),
+                Some("re-plan"),
+            ),
+            (fault(FaultRaised, FaultCode::GnssDisagree, 1.7), None),
+            (
+                fault(FaultRaised, FaultCode::SensorRedundancyLow, 4.0),
+                Some("worst kind SIMPLEX"),
+            ),
+            (
+                fault(FaultRaised, FaultCode::SensorRedundancyLow, 9.0),
+                Some("worst kind UNKNOWN(9)"),
+            ),
+            (
+                fault(FaultRaised, FaultCode::NavMonitor, 1.0),
+                Some("monitors: GNSS_BIAS"),
+            ),
+            (
+                fault(FaultRaised, FaultCode::LegSensorFault, 5.0),
+                Some("disqualified: leg 0, leg 2"),
+            ),
+            (
+                fault(FaultRaised, FaultCode::TouchdownDisagree, 0.42),
+                Some("estimated base height 0.42 m"),
+            ),
+            (
+                fault(FaultRaised, FaultCode::ChannelIsolated, 2.0),
+                Some("isolated: B"),
+            ),
+            (
+                fault(FaultCleared, FaultCode::ChannelIsolated, 5.0),
+                Some("isolated: A, C"),
+            ),
+        ];
+        for (e, want) in cases {
+            assert_eq!(event_detail(&e).as_deref(), want, "{e:?}");
+        }
+        let e = fault(FaultRaised, FaultCode::ChannelIsolated, 2.0);
+        assert_eq!(
+            describe_event(&e),
+            "fault raised: CHANNEL_ISOLATED (value 2.000): isolated: B"
+        );
+        let e = fault(FaultRaised, FaultCode::PlannerOverrun, 1.0);
+        assert_eq!(
+            describe_event(&e),
+            "fault raised: PLANNER_OVERRUN (value 1.000): first plan"
+        );
+        // A raised fault this build does not define has no detail.
+        let mut e = fault(FaultRaised, FaultCode::None, 1.0);
+        e.fault = Open::Unknown(19);
+        assert_eq!(event_detail(&e), None);
+        assert_eq!(
+            describe_event(&e),
+            "fault raised: UNKNOWN(19) (value 1.000)"
+        );
+    }
+
+    #[test]
+    fn nack_values_say_why() {
+        let fa = (1u32 << (FaultCode::NavInvalid.to_repr() - 1))
+            | (1 << (FaultCode::PropellantLow.to_repr() - 1));
+        let cases = [
+            (
+                NackReason::FaultActive,
+                fa as f32,
+                Some("active: PROPELLANT_LOW, NAV_INVALID"),
+            ),
+            (NackReason::FaultActive, 0.0, Some("active: none")),
+            (
+                NackReason::TargetUnreachable,
+                0x0C as f32,
+                Some("glide slope, propellant"),
+            ),
+            (
+                NackReason::TargetUnreachable,
+                0x81 as f32,
+                Some("invalid input, other bits 0x80"),
+            ),
+            (
+                NackReason::TargetUnreachable,
+                0.0,
+                Some("reasons not given (value 0)"),
+            ),
+            (NackReason::NavNotReady, 0.0, Some("navigation not NOMINAL")),
+            (
+                NackReason::NavNotReady,
+                12.25,
+                Some("position estimate 12.25 m from the nearest pad"),
+            ),
+            (
+                NackReason::NavNotReady,
+                f32::NAN,
+                Some("undecodable value NaN"),
+            ),
+            (
+                NackReason::NavNotReady,
+                f32::INFINITY,
+                Some("undecodable value inf"),
+            ),
+            (NackReason::NavNotReady, -2.0, Some("undecodable value -2")),
+            (
+                NackReason::SensorsNotReady,
+                1.0,
+                Some("a sensor kind is not TRIPLEX"),
+            ),
+            (
+                NackReason::SensorsNotReady,
+                2.0,
+                Some("GNSS calibration not complete"),
+            ),
+            (
+                NackReason::SensorsNotReady,
+                3.0,
+                Some("a leg sensor does not read closed or is disqualified"),
+            ),
+            (NackReason::SensorsNotReady, 7.0, Some("check UNKNOWN(7)")),
+            (NackReason::InvalidInMode, 0.0, None),
+            (NackReason::UnknownPad, 0.0, None),
+        ];
+        for (reason, value, want) in cases {
+            assert_eq!(
+                nack_detail(reason.into(), value).as_deref(),
+                want,
+                "{reason:?}"
+            );
+        }
+        assert_eq!(nack_detail(Open::Unknown(200), 3.0), None);
+        let v = EventView::new(
+            &nack(NackReason::FaultActive, fa as f32),
+            &PacketMeta::default(),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            v.text,
+            "nack LAUNCH #4 (UPLINK): FAULT_ACTIVE: active: PROPELLANT_LOW, NAV_INVALID"
+        );
+        assert_eq!(v.nack_reason.as_deref(), Some("FAULT_ACTIVE"));
+    }
+
+    fn health() -> SensorHealth {
+        use hs_msgs::UnitHealth;
+        let mut h = SensorHealth {
+            management_enabled: true,
+            set_status: [
+                SensorSetStatus::Triplex.into(),
+                SensorSetStatus::Duplex.into(),
+                SensorSetStatus::Simplex.into(),
+            ],
+            gnss_calibrated: true,
+            gnss_calibration_m: [0.1, 0.2, 0.3, 1.1, 1.2, 1.3, 2.1, 2.2, 2.3],
+            legs_closed: 3,
+            monitor_flags: 0b1001,
+            gnss_bias_est_m: [0.5, -0.25, 1.0],
+            gnss_bias_sigma_m: [0.3, 0.3, 0.6],
+            altimeter_bias_est_m: 0.02,
+            altimeter_bias_sigma_m: 0.01,
+            gimbal_trim_rad: [0.001, -0.002],
+            ..Default::default()
+        };
+        h.gnss_health[2] = UnitHealth::Isolated.into();
+        h.gnss_isolation[2] = IsolationReason::CrossCompare.into();
+        h.gnss_test_statistic = [0.2, 1.4, 0.0];
+        h.gnss_excluded = [1, 0, 57];
+        h.leg_contact[..3].fill(true);
+        h.leg_disqualified[3] = true;
+        h
+    }
+
+    #[test]
+    fn sensor_health_view() {
+        let v = SensorHealthView::new(&health(), &PacketMeta::default(), Duration::ZERO, 4);
+        assert!(v.management_enabled);
+        let kinds: Vec<_> = v
+            .kinds
+            .iter()
+            .map(|k| (k.kind, k.set_status.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("IMU", "TRIPLEX"),
+                ("GNSS", "DUPLEX"),
+                ("ALTIMETER", "SIMPLEX")
+            ]
+        );
+        let c = &v.kinds[1].units[2];
+        assert_eq!(
+            (
+                c.unit,
+                c.health.as_str(),
+                c.isolation.as_str(),
+                c.test_statistic,
+                c.excluded
+            ),
+            ("C", "ISOLATED", "CROSS_COMPARE", 0.0, 57)
+        );
+        assert_eq!(v.kinds[1].units[1].test_statistic, 1.4);
+        assert_eq!(v.kinds[0].units[0].health, "NOT_MANAGED");
+        assert_eq!(v.kinds[0].units[0].isolation, "NONE");
+        assert_eq!(v.gnss_calibration_m[1], [1.1, 1.2, 1.3]);
+        assert_eq!(v.monitors, ["GNSS_BIAS", "ALTIMETER_INNOVATIONS"]);
+        assert_eq!(v.legs.len(), 4);
+        assert!(v.legs[..3].iter().all(|l| l.contact && !l.disqualified));
+        assert!(!v.legs[3].contact && v.legs[3].disqualified);
+        assert_eq!(v.legs_closed, 3);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["kinds"][1]["units"][2]["isolation"], "CROSS_COMPARE");
+        assert_eq!(json["gnss_bias_m"][2], 1.0);
+        // Each estimate with its own sigma, not swapped.
+        assert_eq!(v.gnss_bias_m, [0.5, -0.25, 1.0]);
+        assert_eq!(v.gnss_bias_sigma_m, [0.3, 0.3, 0.6]);
+        assert_eq!((v.altimeter_bias_m, v.altimeter_bias_sigma_m), (0.02, 0.01));
+        assert_eq!(json["unknown_enum_values"], 0);
+
+        // A leg flag past leg_count is shown, marked as not a leg.
+        let mut h = health();
+        h.leg_contact[6] = true;
+        let v = SensorHealthView::new(&h, &PacketMeta::default(), Duration::ZERO, 4);
+        assert_eq!(v.legs.len(), 7);
+        assert!(v.legs[6].contact && v.legs[6].beyond_leg_count);
+        assert!(!v.legs[3].beyond_leg_count && v.legs[4].beyond_leg_count);
+    }
+
+    /// Encodes `m`, sets the `from_end`-th byte before the CRC (1 = the last
+    /// one) to `raw`, fixes the CRC and decodes it again.
+    fn with_raw_byte<M: hs_msgs::Message>(m: &M, from_end: usize, raw: u8) -> (Vec<u8>, M) {
+        use hs_msgs::crc16_ccitt_false;
+        let mut buf = vec![0u8; M::PACKET_SIZE];
+        m.encode_into(&PacketMeta::default(), &mut buf).unwrap();
+        let n = buf.len();
+        buf[n - 2 - from_end] = raw;
+        let crc = crc16_ccitt_false(&buf[..n - 2]);
+        buf[n - 2..].copy_from_slice(&crc.to_be_bytes());
+        let (d, _) = M::decode(&buf).expect("open message accepts an undefined enum value");
+        (buf, d)
+    }
+
+    #[test]
+    fn sensor_health_unknown_values_are_shown() {
+        use hs_msgs::{Message, UnitHealth};
+        let mut h = health();
+        h.set_status[0] = Open::Unknown(17);
+        h.imu_health[1] = Open::Unknown(250);
+        h.altimeter_isolation[0] = Open::Unknown(7);
+        // Through the wire: the open decoder keeps the raw values.
+        let bytes = h.encode(&PacketMeta::default()).to_vec();
+        let (d, _) = SensorHealth::decode(&bytes).unwrap();
+        assert_eq!(d.unknown_enum_values(), 3);
+        assert_eq!(d.encode(&PacketMeta::default()).to_vec(), bytes);
+        let v = SensorHealthView::new(&d, &PacketMeta::default(), Duration::ZERO, 4);
+        assert_eq!(v.kinds[0].set_status, "UNKNOWN(17)");
+        assert_eq!(v.kinds[0].units[1].health, "UNKNOWN(250)");
+        assert_eq!(v.kinds[2].units[0].isolation, "UNKNOWN(7)");
+        assert_eq!(v.kinds[1].units[2].health, UnitHealth::Isolated.name());
+        assert_eq!(v.unknown_enum_values, 3);
+    }
+
+    fn voter() -> VoterStatus {
+        use hs_msgs::{ChannelFault, ChannelId, ChannelState, PacingMode, VoteResult};
+        VoterStatus {
+            channel_state: [
+                ChannelState::Live.into(),
+                ChannelState::Isolated.into(),
+                ChannelState::CatchingUp.into(),
+            ],
+            channel_fault: [
+                ChannelFault::None.into(),
+                ChannelFault::Exited.into(),
+                ChannelFault::DigestMiscompare.into(),
+            ],
+            isolated_tick: [0, 41_230, 20_000],
+            miscompares: [0, 0, 1],
+            omissions: [0, 3, 0],
+            retransmissions: [2, 0, 1],
+            rejoins: [0, 0, 1],
+            lag_frames: [0, 120, 9],
+            answer_time_max_us: [812, 920, 15_000],
+            telemetry_channel: ChannelId::A.into(),
+            last_vote: VoteResult::DuplexAgree.into(),
+            votes: 4123,
+            no_majority_votes: 0,
+            pacing: PacingMode::Realtime.into(),
+            last_stamp_acked: [5, 3, 5],
+            loop_overrun_mask: 0b001,
+            loop_overruns: [2, 0, 0],
+            host_overruns: 1,
+            planner_wait_max_us: [31_000, 0, 44_000],
+        }
+    }
+
+    #[test]
+    fn voter_view() {
+        let v = VoterView::new(&voter(), &PacketMeta::default(), Duration::ZERO);
+        let ch: Vec<_> = v
+            .channels
+            .iter()
+            .map(|c| {
+                (
+                    c.channel,
+                    c.state.as_str(),
+                    c.fault.as_str(),
+                    c.isolated_tick,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ch,
+            [
+                ("A", "LIVE", "NONE", 0),
+                ("B", "ISOLATED", "EXITED", 41_230),
+                ("C", "CATCHING_UP", "DIGEST_MISCOMPARE", 20_000)
+            ]
+        );
+        assert!(v.channels[0].loop_overrun && !v.channels[1].loop_overrun);
+        assert_eq!(v.channels[2].planner_wait_max_us, 44_000);
+        assert_eq!(v.channels[1].lag_frames, 120);
+        assert_eq!(v.channels[1].last_stamp_acked, 3);
+        assert_eq!(
+            (
+                v.last_vote.as_str(),
+                v.pacing.as_str(),
+                v.telemetry_channel.as_str()
+            ),
+            ("DUPLEX_AGREE", "REALTIME", "A")
+        );
+        assert_eq!((v.votes, v.host_overruns), (4123, 1));
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["channels"][1]["fault"], "EXITED");
+        assert_eq!(json["channels"][0]["loop_overrun"], true);
+    }
+
+    #[test]
+    fn voter_unknown_values_are_shown() {
+        // Bytes after pacing, before the CRC: last_stamp_acked 12,
+        // loop_overrun_mask 1, loop_overruns 12, host_overruns 4,
+        // planner_wait_max_us 12. Before pacing: votes and
+        // no_majority_votes (u32 each), and before them last_vote.
+        let tail = 12 + 1 + 12 + 4 + 12;
+        let (bytes, d) = with_raw_byte(&voter(), tail + 1, 9);
+        assert_eq!(d.pacing, Open::Unknown(9));
+        let (_, d2) = with_raw_byte(&d, tail + 1 + 4 + 4 + 1, 200);
+        assert_eq!(d2.last_vote, Open::Unknown(200));
+        let mut s = d2;
+        s.channel_state[2] = Open::Unknown(4);
+        s.telemetry_channel = Open::Unknown(3);
+        let v = VoterView::new(&s, &PacketMeta::default(), Duration::ZERO);
+        assert_eq!(v.pacing, "UNKNOWN(9)");
+        assert_eq!(v.last_vote, "UNKNOWN(200)");
+        assert_eq!(v.channels[2].state, "UNKNOWN(4)");
+        assert_eq!(v.telemetry_channel, "UNKNOWN(3)");
+        assert_eq!(v.unknown_enum_values, 4);
+        // The raw value survives a re-encode.
+        assert_eq!(d.encode(&PacketMeta::default()).to_vec(), bytes);
     }
 }

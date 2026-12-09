@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -841,6 +843,56 @@ TEST(LandAt, AReplanNotReadyAtItsHandoffKeepsTheActivePlan) {
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kDivertAbandoned).empty());
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
   EXPECT_EQ(rig.fc->land_at().divert().overruns(), 1);
+}
+
+TEST(LandAt, ThePlanWaitIsReportedOnlyInTheCycleThatTookThePlan) {
+  // As fast as possible with the planner thread: the handoff cycle waits for its plan, and the
+  // executive subtracts LandAtCommand::plan_wait_ns from that cycle's time. Any other cycle
+  // must report 0, or its own time would be hidden from the cycle statistics.
+  Rig rig;
+  ASSERT_TRUE(rig.fc->start_planner_thread());
+  rig.climb_and_hover();
+  rig.fc->set_wait_for_plans(true);
+  rig.fc->hold_planner_for_test(true);  // the first plan does not start before its handoff
+  ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
+  const int k = rig.config.divert.first_plan_handoff_cycles;
+  for (int i = 1; i < k; ++i) {  // cycles N + 1 .. N + K - 1
+    rig.cycle();
+    EXPECT_EQ(rig.fc->plan_wait_ns(), 0) << "cycle N + " << i;
+  }
+  // Released 20 ms into the handoff cycle's wait (or after 2 s, should it come earlier).
+  std::atomic<bool> at_handoff{false};
+  std::thread release([&rig, &at_handoff] {
+    for (int i = 0; i < 2000 && !at_handoff.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    rig.fc->hold_planner_for_test(false);
+  });
+  at_handoff.store(true);
+  rig.cycle();  // N + K: takes the first plan
+  release.join();
+  ASSERT_NE(rig.fc->land_at().plan_id(), 0U);
+  EXPECT_GE(rig.fc->plan_wait_ns(), 20'000'000);
+  int handoffs = 1;
+  int cycles = 0;
+  while (rig.fc->mode() == FlightMode::kDivert && cycles < 6000) {
+    const std::uint32_t plan = rig.fc->land_at().plan_id();
+    const int rejected = rig.fc->land_at().divert().replans_rejected();
+    rig.cycle();
+    ++cycles;
+    const bool took = rig.fc->land_at().plan_id() != plan ||
+                      rig.fc->land_at().divert().replans_rejected() != rejected;
+    handoffs += took ? 1 : 0;
+    if (!took) {
+      ASSERT_EQ(rig.fc->plan_wait_ns(), 0) << "a wait reported " << cycles
+                                           << " cycles after the first plan, with no handoff";
+    }
+  }
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kTerminalDescent);
+  EXPECT_GE(handoffs, 3);
+  EXPECT_GT(cycles, 500);
+  rig.fc->stop_planner_thread();
 }
 
 /// FAULT_RAISED events of `code`, with the flight mode at the time.

@@ -8,7 +8,7 @@
 namespace hoverslam {
 
 double AbortHeightRule::update(std::optional<double> gnss_new, std::optional<double> altimeter,
-                               double estimate) noexcept {
+                               double estimate, double payable_m) noexcept {
   const auto window = static_cast<std::size_t>(config_.height_disagree_fixes);
   if (gnss_new.has_value() && altimeter.has_value()) {
     diffs_.at(next_) = *gnss_new - *altimeter;
@@ -28,11 +28,15 @@ double AbortHeightRule::update(std::optional<double> gnss_new, std::optional<dou
   if (committed_) {
     return offset_;
   }
+  // The propellant bound, re-evaluated every cycle above the commit height; it only shrinks,
+  // and the offset shrinks with it (with or without an altimeter height).
+  bound_ = std::min(bound_, std::max(payable_m, 0.0));
   engaged_ = engaged_ || (count_ == window && std::abs(mean_) > config_.height_disagree_gate_m);
   if (engaged_ && altimeter.has_value()) {
     const double lower = *altimeter + std::min(mean_, 0.0);
     offset_ = std::min(lower - estimate, 0.0);
   }
+  offset_ = std::max(offset_, -bound_);
   return offset_;
 }
 

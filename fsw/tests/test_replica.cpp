@@ -145,7 +145,7 @@ TEST(ReplicaDigest, GoldenDigestPinsTheFieldLists) {
   r.last_control_seq = 2;
   r.isolated_mask = 4;
   r.seq_counts = {1, 2, 3, 4, 5, 6, 7};
-  EXPECT_EQ(state_digest(rig.fc, r), 0xD701FCE9C9C10AF6ULL)
+  EXPECT_EQ(state_digest(rig.fc, r), 0xAF770D66774EAE03ULL)
       << "a digest field list changed: if on purpose, pin the new value here";
 }
 
@@ -179,6 +179,26 @@ TEST(ReplicaDigest, InjectionRegions) {
   ASSERT_TRUE(flip_region(rig.fc, msgs::InjectRegion::kNavCovariance, 360, 3));
   EXPECT_EQ(state_digest(rig.fc, replica), base);
   EXPECT_FALSE(flip_region(rig.fc, msgs::InjectRegion::kNavState, 20, 0));
+}
+
+// The X3 cases' targets resolve by name, through the field's address (sil_triplex.py asks
+// hs-fsw --region-word): a layout change moves the word, never the field flipped.
+TEST(ReplicaDigest, NamedRegionFieldsResolveToTheirWords) {
+  Rig rig;
+  EXPECT_EQ(region_word(rig.fc, msgs::InjectRegion::kNavState, "x.p.x"), 0U);
+  EXPECT_EQ(region_word(rig.fc, msgs::InjectRegion::kNavCovariance, "p.0.0"), 0U);
+  EXPECT_EQ(region_word(rig.fc, msgs::InjectRegion::kController, "vertical.integral"), 0U);
+  const auto pad_x = region_word(rig.fc, msgs::InjectRegion::kGuidance, "land_at.pad.x");
+  ASSERT_TRUE(pad_x.has_value());
+  const ReplicaState r;
+  const std::uint64_t before = state_digest(rig.fc, r);
+  ASSERT_TRUE(flip_region(rig.fc, msgs::InjectRegion::kGuidance,
+                          static_cast<std::uint32_t>(*pad_x), 52));
+  EXPECT_NE(state_digest(rig.fc, r), before);
+  const auto axis = region_word(rig.fc, msgs::InjectRegion::kBackupEstimator, "axis_x.p");
+  ASSERT_TRUE(axis.has_value());
+  EXPECT_EQ(region_word(rig.fc, msgs::InjectRegion::kGuidance, "no.such.field"), std::nullopt);
+  EXPECT_EQ(region_word(rig.fc, msgs::InjectRegion::kNavState, "land_at.pad.x"), std::nullopt);
 }
 
 // The self-halt check: setting every exponent bit of a covered double makes it non-finite.

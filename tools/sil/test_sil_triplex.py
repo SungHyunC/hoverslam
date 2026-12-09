@@ -83,6 +83,13 @@ class SilTriplexTest(unittest.TestCase):
         crashed["sim_pass"], crashed["sim_failed"] = False, ["landed"]
         self.assertEqual(st.score(flight, crashed, self.tmp), ["simulator verdict: landed false"])
 
+    def test_x3_flips_the_word_hs_fsw_names(self) -> None:
+        words = {region: 10 + i for i, region in enumerate(st.FLIP_FIELD)}
+        for region, word in words.items():
+            case = next(c for c in st.channel_cases(words) if c.name == f"X3-{region}")
+            self.assertIn(f"C:bitflip:{st.T_DIVERT}:{region}:{word}:{st.FLIP_BIT}", case.voter_args)
+            self.assertIn(st.FLIP_FIELD[region], case.title)
+
     def test_isolation_must_match_the_case(self) -> None:
         x1 = next(c for c in st.channel_cases() if c.name == "X1")
         flight = st.Flight("X1", 1, True, x1)

@@ -192,6 +192,25 @@ double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s, doubl
   return vehicle_.propellant_reserve_kg + (hover_flow_kgps * (descent_s + margin_s));
 }
 
+double FlightComputer::payable_offset_m(FlightMode mode, double flown_m,
+                                        double vz_mps) const noexcept {
+  // Each metre of offset adds about 1 / touchdown_speed_mps seconds at the hover flow: the
+  // vehicle believes itself lower and finishes at the floor sink. What the propellant above the
+  // reserve and the normal profile from the flown height (with the DESCENT check's margin)
+  // leaves, converted back into metres at the floor sink.
+  const double hover_flow_kgps = mass_kg_ / vehicle_.isp_s;
+  guidance::LandAtConfig profile = land_at_.config();
+  profile.descent_speed_mps = mode == FlightMode::kAbort ? config_.guidance.abort_descent_speed_mps
+                                                         : config_.guidance.descent_speed_mps;
+  const double needed_kg =
+      vehicle_.propellant_reserve_kg +
+      (hover_flow_kgps *
+       (guidance::descent_profile_time_s(profile, std::max(flown_m, 0.0), vz_mps) +
+        kDescentMarginS));
+  const double spare_kg = (mass_kg_ - vehicle_.dry_mass_kg) - needed_kg;
+  return std::max(spare_kg, 0.0) / hover_flow_kgps * config_.guidance.touchdown_speed_mps;
+}
+
 double FlightComputer::height_m() const noexcept {
   const NavState& nav = estimator_.state();
   // Height of the landing-gear base: CoM height minus the CoM offset along the body axis.
@@ -560,8 +579,13 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // GNSS and altimeter heights once they disagree beyond the gate, above the commit height.
   // Every change of its offset re-bases the guidance reference, so it moves the target and not
   // the sink rate. A new descent starts it afresh; other modes fly the estimate.
+  // Reset in every other mode, so a descent entered from one starts afresh. The only entry from
+  // one landing-here mode into the other, an ABORT from DESCENT, carries the rule over (its
+  // offset, engagement, commit and bound): the ABORT restarts from the flown height, and the
+  // source never changes below the commit height (FDIR-14). The offset is bounded by what the
+  // propellant above the reserve pays for.
   const bool land_here = mode == FlightMode::kAbort || mode == FlightMode::kDescent;
-  if (!land_here || entered || crashed_) {
+  if (!land_here || crashed_) {
     height_rule_.reset();
   }
   double flown = height;
@@ -569,8 +593,11 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
     const double offset_before = height_rule_.offset();
     const std::optional<double> gnss_h =
         new_fix ? gnss_base_height_m(sensed, nav.attitude, vehicle_) : std::nullopt;
+    const double payable = height_rule_.committed()
+                               ? AbortHeightRule::kNoBoundM
+                               : payable_offset_m(mode, height + offset_before, vz);
     const double offset = height_rule_.update(
-        gnss_h, altimeter_base_height_m(sensed, nav.attitude, vehicle_), height);
+        gnss_h, altimeter_base_height_m(sensed, nav.attitude, vehicle_), height, payable);
     guidance_.rebase(offset - offset_before);
     flown = height + offset;
   }

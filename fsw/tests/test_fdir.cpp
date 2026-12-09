@@ -73,11 +73,16 @@ struct Rig {
   std::vector<msgs::TelemetryEvent> events;
   std::uint32_t seq = 0;
   FrameFault fault;  ///< Applied to every frame before fsw steps on it.
+  msgs::ActuatorCommand last_cmd{};  ///< fsw's command of the last cycle.
 
   explicit Rig(bool managed = true, std::vector<SequenceEntry> entries = {},
                const std::function<void(FswConfig&)>& tune = {},
-               const std::function<void(PlantOptions&)>& plant_tune = {})
+               const std::function<void(PlantOptions&)>& plant_tune = {},
+               const std::function<void(VehicleConfig&)>& vehicle_tune = {})
       : sequence(std::move(entries)) {
+    if (vehicle_tune) {
+      vehicle_tune(vehicle);
+    }
     if (tune) {
       tune(config);
     }
@@ -100,6 +105,7 @@ struct Rig {
       fault(frame);
     }
     const msgs::ActuatorCommand cmd = fc->step(frame, plant->meta());
+    last_cmd = cmd;
     while (const std::optional<msgs::TelemetryEvent> e = fc->events().pop()) {
       events.push_back(*e);
     }
@@ -1037,6 +1043,193 @@ TEST(AbortHeight, BelowTheCommitHeightADisagreementLeavesTheHeightSource) {
   EXPECT_FALSE(rig.fc->height_rule().engaged());
   EXPECT_TRUE(landed);
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+}
+
+
+// The rule's offset is bounded by what the propellant above the reserve pays for at the floor
+// sink (docs/fdir.md section 4.3). Management off: receiver A reads 20 m low from an ABORT out
+// of the 20 m hover with about 150 kg left. Unbounded, the rule flies GNSS's height, 20 m
+// lower: about 40 s more at the floor sink, some 176 kg, and the propellant runs out in the
+// air. Bounded, the offset is the few metres the spare propellant pays for, and the vehicle
+// lands with the reserve.
+TEST(AbortHeight, TheOffsetIsBoundedByThePropellantAboveTheReserve) {
+  Rig rig(false, {}, {}, {}, [](VehicleConfig& v) { v.propellant_kg = 210.0; });
+  rig.climb_and_hover(0.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  rig.fault = [](msgs::SensorFrame& f) { f.gnss_position_m.at(2) -= 20.0; };
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->height_rule().engaged(); }, 5.0));
+  double largest = 0.0;
+  const bool landed = rig.run_until(
+      [&] {
+        largest = std::max(largest, -rig.fc->height_rule().offset());
+        EXPECT_LE(-rig.fc->height_rule().offset(), rig.fc->height_rule().bound_m() + 1e-9);
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      120.0);
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(largest, 10.0);
+  EXPECT_GE(rig.plant->mass() - rig.vehicle.dry_mass_kg, rig.vehicle.propellant_reserve_kg);
+}
+
+
+// --- The lower-height rule's wiring (should-fix 2) -------------------------------------------
+
+/// Receiver A (the one fsw reads with management off) drifting down at 0.25 m/s from `t0`, as
+/// the undetected 60 s ramp does: the filter takes it into its receiver bias and keeps the
+/// altimeter's height, so GNSS becomes the lower source and the rule, once it runs, moves the
+/// flown height down by the drift in one step.
+FrameFault receiver_a_drifting_down(const Rig& rig, double t0) {
+  return [&rig, t0](msgs::SensorFrame& f) {
+    f.gnss_position_m.at(2) -= 0.25 * std::max(rig.t() - t0, 0.0);
+  };
+}
+
+/// ARM, LAUNCH to 20 m with a `hover_s` hover (the DESCENT follows it), wait for HOVER.
+void climb_with_hover(Rig& rig, double hover_s) {
+  rig.run_for(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.nominal(); }, 30.0));
+  msgs::Command c = launch(++rig.seq);
+  c.hover_duration_s = static_cast<float>(hover_s);
+  ASSERT_EQ(rig.send(c).kind, msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() == FlightMode::kHover; }, 30.0));
+}
+
+/// One cycle's view of the rule's wiring.
+struct Wiring {
+  double offset = 0.0;
+  double flown = 0.0;
+  double error = 0.0;  ///< guidance's height reference minus the flown height
+  double throttle = 0.0;
+  FlightMode mode = FlightMode::kBoot;
+  bool committed = false;
+};
+
+Wiring wiring(const Rig& rig) {
+  Wiring w;
+  w.offset = rig.fc->height_rule().offset();
+  w.flown = rig.fc->flown_height_m();
+  w.error = rig.fc->guidance_output().height_ref_m - w.flown;
+  w.throttle = rig.last_cmd.throttle;
+  w.mode = rig.fc->mode();
+  w.committed = rig.fc->height_rule().committed();
+  return w;
+}
+
+// The switch moves guidance's reference with the flown height and not the thrust: at the
+// cycle of the largest step of the offset, the reference minus the flown height and the
+// throttle do not step. Removing the re-base (or flipping it), guidance flying the estimate,
+// or the vertical loop flying the estimate makes both step by the offset.
+TEST(AbortHeight, TheSwitchMovesTheReferenceAndNotTheThrust) {
+  Rig rig(false);
+  rig.climb_and_hover(0.0);
+  rig.fault = receiver_a_drifting_down(rig, rig.t());
+  rig.run_for(24.0);  // in HOVER: about 6 m of drift
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kHover);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  Wiring last = wiring(rig);
+  double largest = 0.0;
+  double error_step = 0.0;
+  double throttle_step = 0.0;
+  const bool landed = rig.run_until(
+      [&] {
+        const Wiring now = wiring(rig);
+        const double step = std::abs(now.offset - last.offset);
+        if (step > largest) {
+          largest = step;
+          error_step = std::abs(now.error - last.error);
+          throttle_step = std::abs(now.throttle - last.throttle);
+        }
+        last = now;
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      120.0);
+  EXPECT_GT(largest, 2.0);  // the rule did switch, in one step
+  EXPECT_LT(error_step, 0.05);
+  EXPECT_LT(throttle_step, 0.02);
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+}
+
+// The rule runs in DESCENT and ABORT and in no other mode: the same receiver fault engages
+// nothing in HOVER, and engages the rule once the hover ends in DESCENT.
+TEST(AbortHeight, TheRuleRunsInDescentAndAbortOnly) {
+  Rig rig(false);
+  climb_with_hover(rig, 26.0);
+  rig.fault = receiver_a_drifting_down(rig, rig.t());
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        EXPECT_FALSE(rig.fc->height_rule().engaged());
+        EXPECT_EQ(rig.fc->flown_height_m(), rig.fc->height_m());
+        return rig.fc->mode() != FlightMode::kHover;
+      },
+      30.0));
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kDescent);
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->height_rule().engaged(); }, 3.0));
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
+  EXPECT_LT(rig.fc->height_rule().offset(), -2.0);
+  EXPECT_TRUE(rig.lands());
+}
+
+/// The rule engaged in DESCENT (receiver A drifting down since HOVER), then receiver A lost (GNSS_LOST, abort-class) once the flown
+/// height is below `lose_below_m`: the ABORT carries the rule over. Returns the ABORT entry's
+/// cycle and the one before it.
+std::pair<Wiring, Wiring> abort_after_descent(Rig& rig, double lose_below_m) {
+  climb_with_hover(rig, 26.0);
+  const double t0 = rig.t();
+  rig.fault = receiver_a_drifting_down(rig, t0);
+  EXPECT_TRUE(rig.run_until([&] { return rig.fc->height_rule().engaged(); }, 40.0));
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
+  EXPECT_TRUE(rig.run_until([&] { return rig.fc->flown_height_m() < lose_below_m; }, 60.0));
+  rig.fault = [drift = receiver_a_drifting_down(rig, t0)](msgs::SensorFrame& f) {
+    drift(f);
+    f.gnss_valid.at(0) = false;
+  };
+  Wiring before = wiring(rig);
+  Wiring entry = before;
+  EXPECT_TRUE(rig.run_until(
+      [&] {
+        const Wiring now = wiring(rig);
+        if (now.mode == FlightMode::kAbort) {
+          entry = now;
+          return true;
+        }
+        before = now;
+        return false;
+      },
+      5.0));
+  return {before, entry};
+}
+
+// FDIR-14 (should-fix 4): an abort-class fault after the rule engaged in DESCENT carries the
+// rule into the ABORT. Above the commit height and below it, the offset, the flown height,
+// guidance's reference and the throttle carry over without a step, and the commit stays.
+TEST(AbortHeight, AnAbortFromDescentCarriesTheRuleOver) {
+  for (const double lose_below_m : {16.0, 6.0}) {
+    SCOPED_TRACE(lose_below_m);
+    Rig rig(false);
+    const auto [before, entry] = abort_after_descent(rig, lose_below_m);
+    EXPECT_EQ(entry.mode, FlightMode::kAbort);
+    EXPECT_LT(before.offset, -2.0);
+    // Above the commit height the offset follows the altimeter, as in any cycle; below it,
+    // frozen.
+    EXPECT_LT(std::abs(entry.offset - before.offset), 0.05);
+    if (lose_below_m < 8.0) {
+      EXPECT_EQ(entry.offset, before.offset);
+    }
+    EXPECT_EQ(entry.committed, before.committed);
+    EXPECT_EQ(entry.committed, lose_below_m < 8.0);
+    EXPECT_LT(std::abs(entry.flown - before.flown), 0.05);
+    EXPECT_LT(std::abs(entry.error - before.error), 0.05);
+    // The ABORT's own restart (its profile and the arrest) moves the throttle by about 0.05; a
+    // reset of the 6 m offset would step it by several tenths.
+    EXPECT_LT(std::abs(entry.throttle - before.throttle), 0.1);
+    EXPECT_TRUE(rig.lands());
+  }
 }
 
 }  // namespace

@@ -174,6 +174,10 @@ class FlightComputer {
   /// Horizontal distance from the position estimate to the nearest pad centre, and whether
   /// it is within that pad's landing zone plus the launch margin.
   /// Propellant PROPELLANT_LOW requires in `mode` (reserve included), kg.
+  /// The lower-height rule's offset the propellant above the reserve pays for (docs/fdir.md
+  /// section 4.3), from the flown height in DESCENT or ABORT.
+  [[nodiscard]] double payable_offset_m(msgs::FlightMode mode, double flown_m,
+                                        double vz_mps) const noexcept;
   [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s, double height_m,
                                             double vz_mps) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;

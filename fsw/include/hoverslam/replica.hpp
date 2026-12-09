@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -95,6 +96,11 @@ bool flip_object(std::size_t index, FlightComputer& fc, std::size_t word, unsign
 [[nodiscard]] bool state_finite(const FlightComputer& fc) noexcept;
 /// Doubles of an injection region (ReplicaInjectFault, docs/fdir.md section 6.3, X3).
 [[nodiscard]] std::size_t region_words(FlightComputer& fc, msgs::InjectRegion region) noexcept;
+/// The word of the named field `field` in `region` (the X3 cases' targets: "x.p.x",
+/// "p.0.0", "axis_x.p", "vertical.integral", "land_at.pad.x"); none for an unknown name.
+[[nodiscard]] std::optional<std::size_t> region_word(FlightComputer& fc,
+                                                     msgs::InjectRegion region,
+                                                     std::string_view field) noexcept;
 /// Flips bit `bit` of double `word` of `region`; false if out of range.
 bool flip_region(FlightComputer& fc, msgs::InjectRegion region, std::uint32_t word,
                  std::uint8_t bit) noexcept;

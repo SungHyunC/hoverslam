@@ -52,6 +52,10 @@ namespace hoverslam {
 /// h_alt + min(d, 0) (the altimeter's sample, shifted to the GNSS level when GNSS reads lower,
 /// so that one noisy fix does not move it). The difference does not lag the descent, as a
 /// window mean of either height would. Without an altimeter height the last offset holds.
+/// Each metre of offset costs about 1 / touchdown_speed_mps seconds at the hover flow (the
+/// vehicle believes itself lower and finishes at the floor sink), so |offset| is bounded by
+/// what the propellant above the reserve can pay for (the caller's `payable_m`, re-evaluated
+/// every cycle; the bound only shrinks). At a bound of 0 the rule flies the estimate.
 /// Below `commit_height_m` (on the flown height) nothing changes the offset any more
 /// (FDIR-14). The caller re-bases the guidance reference by every change of offset(), so the
 /// switch moves the target and not the sink rate.
@@ -63,18 +67,27 @@ class AbortHeightRule {
 
   explicit AbortHeightRule(const AbortConfig& config) noexcept : config_(config) {}
 
-  /// Forgets the window and the offset: every descent to land here starts afresh.
+  /// No bound yet: larger than any height the vehicle flies (finite, for the digest's check).
+  static constexpr double kNoBoundM = 1.0e6;
+
+  /// Forgets the window, the offset and the bound: a descent to land here starts afresh (an
+  /// ABORT from DESCENT carries the rule over instead).
   void reset() noexcept { *this = AbortHeightRule(config_); }
 
   /// One cycle of a landing-here descent. `gnss_new` is the fix's base height on a cycle with
   /// a new fix (none otherwise), `altimeter` the altimeter's base height (none without a
-  /// return), `estimate` the estimate's base height. Returns the offset to add to the estimate.
-  double update(std::optional<double> gnss_new, std::optional<double> altimeter,
-                double estimate) noexcept;
+  /// return), `estimate` the estimate's base height, `payable_m` the offset the propellant
+  /// above the reserve pays for now. Returns the offset to add to the estimate.
+  double update(std::optional<double> gnss_new, std::optional<double> altimeter, double estimate,
+                double payable_m = kNoBoundM) noexcept;
 
   [[nodiscard]] double offset() const noexcept { return offset_; }
   /// The gate has been passed in this descent.
   [[nodiscard]] bool engaged() const noexcept { return engaged_; }
+  /// The offset is frozen (the flown height went below commit_height_m).
+  [[nodiscard]] bool committed() const noexcept { return committed_; }
+  /// The bound on |offset| (kNoBoundM before the first bounded cycle).
+  [[nodiscard]] double bound_m() const noexcept { return bound_; }
   /// The window mean of GNSS minus altimeter (0 before the window is full).
   [[nodiscard]] double disagreement_m() const noexcept { return mean_; }
 
@@ -87,6 +100,7 @@ class AbortHeightRule {
   bool engaged_ = false;
   bool committed_ = false;
   double offset_ = 0.0;
+  double bound_ = kNoBoundM;  ///< The smallest payable offset seen in this descent.
 };
 
 }  // namespace hoverslam

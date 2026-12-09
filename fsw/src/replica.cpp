@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -215,6 +216,30 @@ class FiniteVisitor {
 
  private:
   bool ok_ = true;
+};
+
+/// The index of the double at `target` among a region's doubles (the order flip_region uses).
+class WordOfVisitor {
+ public:
+  explicit WordOfVisitor(const void* target) noexcept : target_(target) {}
+  template <typename T>
+  void scalar(const T& x) noexcept {
+    if constexpr (std::is_same_v<std::remove_const_t<T>, double>) {
+      if (!found_.has_value() && static_cast<const void*>(&x) == target_) {
+        found_ = count_;
+      }
+      ++count_;
+    }
+  }
+  void presence(bool /*present*/) noexcept {}
+  template <typename M>
+  void message(const M& /*m*/) noexcept {}
+  [[nodiscard]] std::optional<std::size_t> found() const noexcept { return found_; }
+
+ private:
+  const void* target_;
+  std::size_t count_ = 0;
+  std::optional<std::size_t> found_;
 };
 
 /// The size of T, pinned (the tripwire below). The compiler prints both sizes on a mismatch.
@@ -479,7 +504,8 @@ struct StateAccess {
            fc.guidance_out_, fc.land_cmd_);
     fields(v, fc.arrest_.active_, fc.arrest_.limited_, fc.arrest_.start_met_s_);
     auto& h = fc.height_rule_;
-    fields(v, h.diffs_, h.count_, h.next_, h.mean_, h.engaged_, h.committed_, h.offset_);
+    fields(v, h.diffs_, h.count_, h.next_, h.mean_, h.engaged_, h.committed_, h.offset_,
+           h.bound_);
     auto& l = fc.land_at_;
     fields(v, l.terminal_duration_s_, l.active_, l.terminal_started_, l.pad_id_, l.pad_,
            l.plan_id_, l.next_plan_id_, l.arrived_s_, l.time_to_go_s_, l.height_ref_, l.vz_ref_,
@@ -546,7 +572,7 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 1158416>());
+  static_assert(pinned<FlightComputer, 1158424>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());
@@ -586,7 +612,7 @@ struct StateAccess {
   static_assert(pinned<Guidance, 224>());
   static_assert(pinned<GuidanceOutput, 56>());
   static_assert(pinned<AbortArrest, 104>());
-  static_assert(pinned<AbortHeightRule, 528>());
+  static_assert(pinned<AbortHeightRule, 536>());
   static_assert(pinned<GroundStallDetector, 80>());
   static_assert(pinned<LegSensors, 96>());
   static_assert(pinned<TouchdownJudge, 128>());
@@ -623,6 +649,26 @@ struct StateAccess {
       case 12: propellant(v, fc); break;
       default: break;
     }
+  }
+
+  /// The named fields an X3 case may flip (sil_triplex.py asks hs-fsw --region-word for their
+  /// word): persistent values the cycle carries forward, so that a flip leaves a trace. A
+  /// name resolves through the field's address, so a change of the layout cannot move it.
+  static const double* named_field(msgs::InjectRegion r, std::string_view name,
+                                   const FlightComputer& fc) noexcept {
+    switch (r) {
+      case msgs::InjectRegion::kNavState:
+        return name == "x.p.x" ? fc.estimator_.filter_.nav_.x_.p.data() : nullptr;
+      case msgs::InjectRegion::kNavCovariance:
+        return name == "p.0.0" ? &fc.estimator_.filter_.nav_.p_.data[0] : nullptr;
+      case msgs::InjectRegion::kBackupEstimator:
+        return name == "axis_x.p" ? &fc.estimator_.backup_.axis_x_.p_ : nullptr;
+      case msgs::InjectRegion::kController:
+        return name == "vertical.integral" ? &fc.vertical_.integral_ : nullptr;
+      case msgs::InjectRegion::kGuidance:
+        return name == "land_at.pad.x" ? &fc.land_at_.pad_.x : nullptr;
+    }
+    return nullptr;
   }
 
   template <typename V>
@@ -687,6 +733,17 @@ bool flip_region(FlightComputer& fc, msgs::InjectRegion region, std::uint32_t wo
   FlipVisitor v(word, bit, true);
   StateAccess::region(region, v, fc);
   return v.done();
+}
+
+std::optional<std::size_t> region_word(FlightComputer& fc, msgs::InjectRegion region,
+                                       std::string_view field) noexcept {
+  const double* target = StateAccess::named_field(region, field, fc);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  WordOfVisitor v(target);
+  StateAccess::region(region, v, fc);
+  return v.found();
 }
 
 // ---------------------------------------------------------------- ReplicaLink

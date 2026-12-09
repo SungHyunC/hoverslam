@@ -128,5 +128,67 @@ TEST(AbortHeightRule, TheHeightsReferTheSamplesToTheBase) {
   EXPECT_FALSE(gnss_base_height_m(s, level, v).has_value());
 }
 
+
+// The window (should-fix 2): one fix of 4.5 m is not a disagreement, however the window is
+// counted; the mean is 0 until the window is full.
+TEST(AbortHeightRule, ASingleFixBeyondTheGateDoesNotEngage) {
+  AbortHeightRule rule(config());
+  EXPECT_EQ(rule.update(24.5, 20.0, 20.0), 0.0);
+  EXPECT_FALSE(rule.engaged());
+  EXPECT_EQ(rule.disagreement_m(), 0.0);
+  EXPECT_EQ(feed(rule, 8, 20.0, 20.0, 20.0), 0.0);
+  EXPECT_EQ(rule.disagreement_m(), 0.0);  // nine fixes: not yet a window
+  EXPECT_EQ(feed(rule, 1, 20.0, 20.0, 20.0), 0.0);
+  EXPECT_DOUBLE_EQ(rule.disagreement_m(), 0.45);
+  EXPECT_FALSE(rule.engaged());
+}
+
+// The gate is 4 m: a full window at 3 m (inside it) engages nothing, 4.5 m does.
+TEST(AbortHeightRule, TheGateIsFourMetres) {
+  AbortHeightRule inside(config());
+  EXPECT_EQ(feed(inside, 20, 23.0, 20.0, 23.0), 0.0);
+  EXPECT_FALSE(inside.engaged());
+  AbortHeightRule beyond(config());
+  EXPECT_DOUBLE_EQ(feed(beyond, 10, 24.5, 20.0, 24.5), -4.5);
+  EXPECT_TRUE(beyond.engaged());
+}
+
+// The engagement is latched for the descent: the sources agreeing again do not release it, and
+// the offset then follows the altimeter alone.
+TEST(AbortHeightRule, TheEngagementIsLatched) {
+  AbortHeightRule rule(config());
+  feed(rule, 10, 28.0, 20.0, 28.0);
+  ASSERT_TRUE(rule.engaged());
+  EXPECT_DOUBLE_EQ(feed(rule, 10, 20.0, 20.0, 21.0), -1.0);
+  EXPECT_EQ(rule.disagreement_m(), 0.0);
+  EXPECT_TRUE(rule.engaged());
+}
+
+// The commit is latched: once the flown height has gone below 8 m, a flown height back above
+// it changes nothing.
+TEST(AbortHeightRule, TheCommitIsLatched) {
+  AbortHeightRule rule(config());
+  EXPECT_DOUBLE_EQ(feed(rule, 10, 15.0, 7.0, 15.0), -8.0);  // engaged; flown 7 m
+  EXPECT_DOUBLE_EQ(rule.update(15.0, 7.0, 15.0), -8.0);     // committed
+  ASSERT_TRUE(rule.committed());
+  EXPECT_DOUBLE_EQ(feed(rule, 20, 40.0, 10.0, 40.0), -8.0);
+  EXPECT_TRUE(rule.committed());
+}
+
+// The propellant bound: the offset never exceeds the payable metres, the bound only shrinks,
+// and a bound of 0 flies the estimate.
+TEST(AbortHeightRule, TheOffsetIsBoundedAndTheBoundOnlyShrinks) {
+  AbortHeightRule rule(config());
+  double offset = 0.0;
+  for (int i = 0; i < 10; ++i) {
+    offset = rule.update(28.0, 20.0, 28.0, 3.0);
+  }
+  EXPECT_DOUBLE_EQ(offset, -3.0);
+  EXPECT_DOUBLE_EQ(rule.update(28.0, 20.0, 28.0, 5.0), -3.0);  // a larger payable: still 3
+  EXPECT_DOUBLE_EQ(rule.bound_m(), 3.0);
+  EXPECT_DOUBLE_EQ(rule.update(std::nullopt, std::nullopt, 28.0, 1.0), -1.0);  // shrinks
+  EXPECT_EQ(rule.update(28.0, 20.0, 28.0, -2.0), 0.0);  // nothing payable: the estimate
+}
+
 }  // namespace
 }  // namespace hoverslam

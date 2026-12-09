@@ -150,7 +150,8 @@ isolate = []
 modes = { forbid = ["ABORT", "DESCENT"] }
 faults = { allow = [] }
 
-[L4]   # legs 0, 1 and 3 stuck open: TOUCHDOWN_DISAGREE after 0.5 s; lands
+[L4]   # every leg stuck open: TOUCHDOWN_DISAGREE after 0.5 s; the stalled descent (F3)
+       # confirms on the integrated thrust deficit; lands
 class = "SAFE"
 isolate = []
 modes = { forbid = ["ABORT", "DESCENT"] }

@@ -162,7 +162,7 @@ named = false
 
 [[case]]
 id = "L4"
-faults = "l4_three_legs_stuck_open.toml"
+faults = "l4_legs_stuck_open.toml"
 scenario = "sim/scenarios/precision_landing.toml"
 sequence = "config/sequences/precision_landing_managed.toml"
 mission = "precision"

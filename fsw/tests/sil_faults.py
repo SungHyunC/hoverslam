@@ -61,6 +61,10 @@ gets <case>-seed-<n>.hssens: hs-sim's log header and the frames fsw received (th
 
 The tables also go to <out>/report.md, and every run's numbers to <out>/results.json.
 
+Ports: each of the --jobs workers owns one slot of 400 ports from --port-base (hs-sim on the
+slot's base, hs-fsw 200 above it, the relay between them), and a run takes a free slot for its
+duration. All runs together use --port-base to --port-base + 400 x jobs - 1.
+
 Exit code 0: every case touched down inside hs-sim's limits without HARD_IMPACT or any IMPACT_*
 event (as the precision gate, tools/sil/hs_sil.py); 1 otherwise.
 """
@@ -71,6 +75,7 @@ import argparse
 import csv
 import json
 import math
+import queue
 import re
 import subprocess
 import sys
@@ -355,20 +360,37 @@ def main() -> int:
     p.add_argument("--sim", type=Path, required=True)
     p.add_argument("--relay", type=Path, required=True)
     p.add_argument("--seeds", default="1")
-    p.add_argument("--jobs", type=int, default=1, help="runs in parallel (each has its own ports)")
+    p.add_argument("--jobs", type=int, default=1,
+                   help="runs in parallel; each worker owns a slot of 400 ports from --port-base")
     p.add_argument("--cases", default=",".join(CASES))
     p.add_argument("--out", type=Path, default=ROOT / "out/sil-faults")
-    p.add_argument("--port-base", type=int, default=43100)
+    p.add_argument("--port-base", type=int, default=43100,
+                   help="first port; the runs use --port-base to --port-base + 400 x jobs - 1")
     p.add_argument("--timeout-s", type=float, default=300.0)
     args = p.parse_args()
     cases = args.cases.split(",")
     unknown = [c for c in cases if c not in CASES]
     if unknown:
         p.error(f"unknown case(s) {unknown}; known: {list(CASES)}")
+    if args.jobs < 1 or args.port_base < 1024 or args.port_base + 400 * args.jobs > 65536:
+        p.error("--jobs must be >= 1 and the port slots inside 1024-65535")
     runs = [(case, seed) for seed in parse_seeds(args.seeds) for case in cases]
+    # One port slot per worker, not per run: a run borrows a free slot and returns it, so the
+    # span is 400 x jobs ports however many runs there are.
+    slots: queue.Queue[int] = queue.Queue()
+    for slot in range(args.jobs):
+        slots.put(slot)
+
+    def fly(case: str, seed: int) -> dict:
+        slot = slots.get()
+        try:
+            return run_case(args, case, seed, slot)
+        finally:
+            slots.put(slot)
+
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futures = [pool.submit(run_case, args, case, seed, slot) for slot, (case, seed) in enumerate(runs)]
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(fly, case, seed) for case, seed in runs]
         results = [f.result() for f in futures]
     minutes = (time.monotonic() - started) / 60.0
     args.out.mkdir(parents=True, exist_ok=True)

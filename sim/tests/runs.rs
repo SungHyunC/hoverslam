@@ -162,9 +162,29 @@ engine_on = false
     // The 5 cm drop lands at about 1 m/s; the hop comes down at about 3.4 m/s.
     assert!(td.vertical_speed_mps > 3.0, "{td:?}");
     assert!(!td.vertical_ok);
+    // The first touchdown and the worst of both are kept as well.
+    let first = mon.first_touchdown.unwrap();
+    assert!(first.tick < td.tick);
+    assert!(first.vertical_speed_mps < 1.5, "{first:?}");
+    let worst = mon.worst_touchdown.unwrap();
+    assert_eq!(
+        worst.vertical_speed_mps,
+        first.vertical_speed_mps.max(td.vertical_speed_mps)
+    );
+    assert_eq!(
+        worst.lateral_speed_mps,
+        first.lateral_speed_mps.max(td.lateral_speed_mps)
+    );
+    assert_eq!(worst.tilt_rad, first.tilt_rad.max(td.tilt_rad));
     let sum = summarize(&s, &out, 1, "standalone-script", Pacing::Afap, None, None);
     assert_eq!(sum.exit_code, 6);
     assert_eq!(sum.touchdown_count, 2);
+    assert_eq!(sum.first_touchdown, Some(first));
+    assert_eq!(sum.worst_touchdown, Some(worst));
+    assert_eq!(
+        sum.landing.vertical_speed_mps,
+        Some(worst.vertical_speed_mps)
+    );
     assert!(!sum.pass.touchdown_ok);
     assert!(!sum.pass.pass);
 }

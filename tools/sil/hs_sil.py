@@ -718,6 +718,10 @@ def evaluate(
         settled = flight.get("hover_error_settled") or {}
         whole = flight.get("hover_error_all") or {}
         td = summary.get("touchdown") or {}
+        # Speeds and tilt: the worst over every touchdown (a hop must not hide a harder first
+        # contact); the position is the latest touchdown's, where the vehicle came to rest.
+        # Summaries without worst_touchdown (older hs-sim) fall back to the latest touchdown.
+        worst = summary.get("worst_touchdown") or td
         landing = summary.get("landing") or {}
         bias = gnss_bias(summary)
         metrics.update(
@@ -738,9 +742,9 @@ def evaluate(
                 "hover_error_settled_rms_m": settled.get("rms_m"),
                 "hover_error_all_max_m": whole.get("max_abs_m"),
                 "hover_max_horizontal_drift_m": flight.get("hover_max_horizontal_drift_m"),
-                "touchdown_vertical_mps": td.get("vertical_speed_mps"),
-                "touchdown_lateral_mps": td.get("lateral_speed_mps"),
-                "touchdown_tilt_deg": _deg(td.get("tilt_rad")),
+                "touchdown_vertical_mps": worst.get("vertical_speed_mps"),
+                "touchdown_lateral_mps": worst.get("lateral_speed_mps"),
+                "touchdown_tilt_deg": _deg(worst.get("tilt_rad")),
                 "touchdown_position_error_m": td.get("position_error_m"),
                 "touchdown_count": summary.get("touchdown_count"),
                 "controller": summary.get("controller"),

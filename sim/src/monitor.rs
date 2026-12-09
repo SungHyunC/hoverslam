@@ -56,6 +56,34 @@ impl Touchdown {
     }
 }
 
+/// The worst of every touchdown of a run (bounces and hops included): each
+/// quantity is its largest over the touchdowns, so a hop cannot hide a harder
+/// first contact behind a softer last one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct WorstTouchdown {
+    /// Largest downward CoM speed just before a contact [m/s].
+    pub vertical_speed_mps: f64,
+    /// Largest horizontal CoM speed at a contact [m/s].
+    pub lateral_speed_mps: f64,
+    /// Largest tilt at a contact [rad].
+    pub tilt_rad: f64,
+}
+
+impl WorstTouchdown {
+    fn add(worst: Option<Self>, td: &Touchdown) -> Self {
+        let w = worst.unwrap_or(Self {
+            vertical_speed_mps: td.vertical_speed_mps,
+            lateral_speed_mps: td.lateral_speed_mps,
+            tilt_rad: td.tilt_rad,
+        });
+        Self {
+            vertical_speed_mps: w.vertical_speed_mps.max(td.vertical_speed_mps),
+            lateral_speed_mps: w.lateral_speed_mps.max(td.lateral_speed_mps),
+            tilt_rad: w.tilt_rad.max(td.tilt_rad),
+        }
+    }
+}
+
 /// How the vehicle was lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -232,6 +260,10 @@ pub struct Monitor {
     /// Assessment of the latest touchdown (the one that ended the run if
     /// it broke the limits).
     pub touchdown: Option<Touchdown>,
+    /// Assessment of the first touchdown (the first leg contact after liftoff).
+    pub first_touchdown: Option<Touchdown>,
+    /// The worst of every touchdown so far.
+    pub worst_touchdown: Option<WorstTouchdown>,
     /// Touchdowns so far, bounces and hops included.
     pub touchdown_count: u32,
     /// Statistics.
@@ -265,6 +297,8 @@ impl Monitor {
             hover_start_tick: None,
             last_free: (Vec3::ZERO, 0.0),
             touchdown: None,
+            first_touchdown: None,
+            worst_touchdown: None,
             touchdown_count: 0,
             stats: FlightStats::default(),
         }
@@ -315,6 +349,8 @@ impl Monitor {
                     self.settled_ticks = 0;
                     let td = self.assess(o, met);
                     self.touchdown = Some(td);
+                    self.first_touchdown.get_or_insert(td);
+                    self.worst_touchdown = Some(WorstTouchdown::add(self.worst_touchdown, &td));
                     self.touchdown_count += 1;
                     if !td.ok() {
                         return Self::lost(

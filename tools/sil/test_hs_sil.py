@@ -256,6 +256,22 @@ class PrecisionBounds(unittest.TestCase):
             "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
         ])
 
+    def test_a_hop_does_not_hide_a_harder_first_contact(self) -> None:
+        # Two touchdowns: the latest is soft, the first was over the bounds. The speeds are
+        # judged on the worst over every touchdown; the miss stays the latest's.
+        s = precision_summary()
+        s["touchdown_count"] = 2
+        s["first_touchdown"] = dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31)
+        s["worst_touchdown"] = {"vertical_speed_mps": 0.7, "lateral_speed_mps": 0.31,
+                                "tilt_rad": s["touchdown"]["tilt_rad"]}
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                            fsw_landed=LANDED)
+        self.assertEqual(r["failures"], [
+            "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
+            "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
+        ])
+        self.assertEqual(r["metrics"]["touchdown_count"], 2)
+
     def test_wrong_pad_and_unknown_scenario_fail(self) -> None:
         r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(scenario="hover"), self.fsw,
                             hs_sil.Criteria(bounds=self.bounds))

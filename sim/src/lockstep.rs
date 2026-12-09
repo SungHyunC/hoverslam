@@ -40,6 +40,11 @@ pub mod port_offset {
 /// possible: 100 transmissions of 20 ms, the 2 s fsw allows the sim.
 pub const AFAP_MAX_RETRANSMITS: u32 = 99;
 
+/// Retransmissions as fast as possible in triplex (`--max-retransmits`): 750
+/// transmissions of 20 ms, about 15 s, three times the voter's 5 s omission
+/// timeout (docs/fdir.md section 5.4).
+pub const TRIPLEX_AFAP_MAX_RETRANSMITS: u32 = 749;
+
 /// Wall-clock pacing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

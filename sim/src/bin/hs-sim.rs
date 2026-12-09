@@ -102,6 +102,12 @@ struct Cli {
     /// Handshake timeout [s] (ICD: 10).
     #[arg(long, default_value_t = 10.0)]
     handshake_timeout_s: f64,
+    /// SensorFrame retransmissions (20 ms apart) before fsw is declared dead
+    /// (default: 5 in real time, 99 as fast as possible). The triplex runner
+    /// sets 749 as fast as possible, about 15 s, so hs-sim never gives up
+    /// before the voter's 5 s omission timeout decides (docs/fdir.md 5.4).
+    #[arg(long, value_name = "N")]
+    max_retransmits: Option<u32>,
     /// Print only errors.
     #[arg(long, short)]
     quiet: bool,
@@ -317,6 +323,9 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
     } else {
         let mut cfg = LinkConfig::new(cli.port_base, su.pacing, su.seed);
         cfg.handshake_timeout = Duration::from_secs_f64(cli.handshake_timeout_s);
+        if let Some(n) = cli.max_retransmits {
+            cfg.max_retransmits = n;
+        }
         cfg.stop = Some(Arc::clone(&stop));
         if !cli.quiet {
             eprintln!(

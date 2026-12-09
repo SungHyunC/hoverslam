@@ -398,22 +398,24 @@ from the `sil-faults` relay faults with a random onset, magnitude and duration. 
 is classed from the simulator's truth and fsw's events, and the success fraction gets a
 one-sided 95 % Clopper-Pearson lower bound ([docs/sil.md](docs/sil.md), "Monte Carlo").
 A weekly workflow flies 1000 flights of each campaign and fails below the thresholds set
-from this first run (0.99 and 0.80), or when any flight's class differs from the committed
+from the first run (0.99 and 0.80), or when any flight's class differs from the committed
 baseline. A host stall is never a flight outcome: it is flown again. Flights 1-1000,
 development host:
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
 | `precision_nominal`: dispersions, no fault | 1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % on target | 99.70 % |
-| `precision_relay_faults`: one relay fault per flight | 1000 | 136 | 733 | 131 | 0 | 0 | 86.90 % safe landings | 85.01 % |
+| `precision_relay_faults`: one relay fault per flight | 1000 | 136 | 760 | 104 | 0 | 0 | 89.60 % safe landings | 87.87 % |
 
-Without a fault every flight lands on TP-1 inside the regression bounds. With one, 869
+Without a fault every flight lands on TP-1 inside the regression bounds. With one, 896
 land safely, most of them degraded (an abort into the fallback descent, off the pad), and
-131 touch down hard. 124 of the 131 had the fault begin during the divert, which the
-stage-2 fault cases (injected in HOVER only) never covered: 54 touch down over the lateral
+104 touch down hard. 97 of the 104 had the fault begin during the divert, which the
+stage-2 fault cases (injected in HOVER only) never covered: 27 touch down over the lateral
 limit after the abort, 77 over the vertical limit, all of those under a GNSS offset with a
-vertical component. Every flight re-flies alone and bit-identically with
-`--flights K`.
+vertical component. The planner handoff of #29 moved 63 flights against the first run
+(869 safe: 18 successes lost, 45 gained); the baseline holds the run on #29, and the
+safe-abort PR (#30) rewrites it again. Every flight re-flies alone and bit-identically
+with `--flights K`.
 
 ## Live demo and tests
 

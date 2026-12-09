@@ -563,8 +563,8 @@ each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job
 bound of *b* needs at least ln 0.05 / ln *b* flights even when every one succeeds (299 for
 0.99, 14 for 0.80), so it is judged on the full campaign only, and skipped with a note when
 the campaign is smaller than that. A subset (a dispatch of 1-100, or `--flights 17`) is gated
-by the per-flight baseline comparison alone, and its report says so: 83 safe of 100 relay
-flights is a 75.6 % bound, below 0.80, though no flight changed class. Next to it, every flight is compared
+by the per-flight baseline comparison alone, and its report says so: before #29, relay
+flights 1-100 gave 83 safe of 100, a 75.6 % bound, below 0.80, though no flight changed class. Next to it, every flight is compared
 with the campaign's committed baseline ([`tools/sil/campaigns/baselines/`](../tools/sil/campaigns/baselines)):
 the outcome class of flights 1-1000 as the last full local run gave them. Any flight flown
 whose class differs fails the job, a success lost as much as a crash that became a degraded
@@ -580,81 +580,86 @@ scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml
 **The gate thresholds, from the first run** (below; the flights CI flies are the same
 flights, bit-identical; the headline next to the baseline comparison): `precision_nominal` 0.99, so the job fails from the fifth flight
 of 1000 that is not on target (996 of 1000: 99.09 %; 995: 98.95 %); `precision_relay_faults`
-0.80, so it fails below 822 safe landings of 1000, 47 fewer than the first run's 869, about
-4.4 standard deviations of the binomial count (10.7 flights at *p* = 0.869). A change that
-redraws every flight's noise, as any change to the flight does, then passes unless it moves
-the success fraction; a change that loses about 5 % of the fault flights fails it.
+0.80, so it fails below 822 safe landings of 1000. The 0.80 was set from the first run's
+869 (47 more, about 4.4 standard deviations of the binomial count); since #29 the campaign
+lands 896, 74 more (about 7.7 standard deviations, 9.7 flights at *p* = 0.896), and the
+safe-abort PR (#30) raises the threshold. A change that redraws every flight's noise, as any
+change to the flight does, then passes the bound unless it moves the success fraction; the
+baseline comparison catches the flights it moves.
 Re-derive both after a change that moves the numbers on purpose, from a local run of the
 full campaign.
 
 ### First campaign
 
-On the code of this PR rebased on main at f488bf7 (#27: the touchdown from the four legs,
-every contact reported), on the development host at 4 jobs and port base 52000; flights 1-500
-of each campaign are the first campaign, and flights 1-1000 are what the weekly job flies and
-what the baselines hold. The 1000 flights took 9.0 min of wall time per campaign, with the
-host shared with other work; no flight needed a retry. Against the run before the rebase
-(main at 1644668, the injected values at six significant digits), no flight changed class:
-290 fault flights moved by small amounts (the injected values now reach the relay at full
-precision, and #27 changed the touchdown model), and nominal flight 531's liftoff
-re-contact is gone (every nominal flight now has one touchdown). An earlier CI run of the
-workflow (run 48193410711, on the code before the rebase) matched that run flight by flight
-in 4.5 and 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well
-inside the jobs' 60-minute limit.
+On the code of this PR rebased on main at 5bae1ba (#29: the divert planner in its own
+thread with a fixed-cycle handoff), on the development host at 4 jobs and port base 52000;
+flights 1-500 of each campaign are the first campaign, and flights 1-1000 are what the
+weekly job flies and what the baselines hold. The 1000 flights took 10.9 min (nominal) and
+10.6 min (relay) of wall time, with the host shared with other work; two nominal flights
+(476 and 479) were flown again after "address already in use" on the shared host, and
+landed on target. Against the run on f488bf7 (#27), nominal kept every flight on target,
+and the planner handoff of #29 moved 63 relay flights to another class (18 successes lost,
+45 gained: 869 safe landings became 896), so the relay baseline was rewritten from this
+run; #30 (safe abort) will rewrite it again. An earlier CI run of the workflow (run
+48193410711, on the code before #27) matched its local run flight by flight in 4.5 and
+5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside the
+jobs' 60-minute limit.
 
 | Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
 |---|---|---:|---:|---:|---:|---:|---|---:|
 | `precision_nominal` (success: on target) | 1-500 | 500 | 0 | 0 | 0 | 0 | 100.00 % | 99.40 % |
 | | 1-1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % | 99.70 % |
-| `precision_relay_faults` (success: on target or degraded) | 1-500 | 68 | 360 | 72 | 0 | 0 | 85.60 % | 82.76 % |
-| | 1-1000 | 136 | 733 | 131 | 0 | 0 | 86.90 % | 85.01 % |
+| `precision_relay_faults` (success: on target or degraded) | 1-500 | 68 | 385 | 47 | 0 | 0 | 90.60 % | 88.17 % |
+| | 1-1000 | 136 | 760 | 104 | 0 | 0 | 89.60 % | 87.87 % |
 
 Per fault kind, flights 1-1000:
 
 | Fault kind | Flights (applied) | On target | Degraded | Crash | Safe landing | 95 % lower bound | Detected | Detection latency min / median / p95 / max |
 |---|---:|---:|---:|---:|---|---:|---:|---|
-| `altimeter_offset` | 233 | 36 | 182 | 15 | 93.56 % | 90.26 % | 197 | 0.26 / 0.27 / 0.27 / 0.27 s |
-| `gnss_outage` | 261 | 0 | 245 | 16 | 93.87 % | 90.84 % | 261 | 0.96 / 1.01 / 1.05 / 1.06 s |
-| `receiver_jump` | 253 | 5 | 183 | 65 | 74.31 % | 69.39 % | 247 | 0.47 / 0.52 / 0.57 / 2.11 s |
-| `receiver_ramp` | 242 | 92 | 115 | 35 | 85.54 % | 81.29 % | 109 | 1.30 / 5.56 / 13.87 / 18.57 s |
-| *not applied* | 11 | 3 | 8 | 0 | 100.00 % | 76.16 % | | |
+| `altimeter_offset` | 233 | 36 | 186 | 11 | 95.28 % | 92.31 % | 197 | 0.26 / 0.27 / 0.27 / 0.27 s |
+| `gnss_outage` | 260 | 0 | 259 | 1 | 99.62 % | 98.19 % | 260 | 0.96 / 1.01 / 1.05 / 1.06 s |
+| `receiver_jump` | 250 | 5 | 186 | 59 | 76.40 % | 71.56 % | 244 | 0.47 / 0.52 / 0.57 / 2.11 s |
+| `receiver_ramp` | 241 | 91 | 117 | 33 | 86.31 % | 82.12 % | 111 | 1.30 / 5.69 / 13.85 / 18.57 s |
+| *not applied* | 16 | 4 | 12 | 0 | 100.00 % | 82.93 % | | |
 
 By phase at onset (fsw's mode when the applied fault began):
 
 | Phase | Flights | On target | Degraded | Crash | Safe landing | 95 % lower bound |
 |---|---:|---:|---:|---:|---|---:|
 | HOVER | 45 | 2 | 36 | 7 | 84.44 % | 72.76 % |
-| DIVERT | 583 | 31 | 452 | 100 | 82.85 % | 80.07 % |
-| TERMINAL_DESCENT | 361 | 100 | 237 | 24 | 93.35 % | 90.78 % |
+| DIVERT | 576 | 30 | 474 | 72 | 87.50 % | 85.00 % |
+| TERMINAL_DESCENT | 363 | 100 | 238 | 25 | 93.11 % | 90.51 % |
 
-11 faults began at or after touchdown and were not applied: flights 32, 83, 225, 306, 373,
-452, 496, 535, 592, 623 and 636 (5 receiver jumps, 4 altimeter offsets, 2 GNSS outages; 3
-on target, 8 degraded). No detecting fault was raised before an onset. The undetected
-altimeter offsets (36, all on target) and receiver ramps (133: 92 on target, 31 degraded,
-10 crashed) are the small and slow ones that the filter absorbs.
+16 faults began at or after touchdown and were not applied: flights 32, 83, 112, 132, 225,
+303, 306, 373, 415, 452, 496, 535, 592, 623, 636 and 826 (8 receiver jumps, 4 altimeter
+offsets, 3 GNSS outages, 1 receiver ramp; 4 on target, 12 degraded). No detecting fault was
+raised before an onset. The undetected altimeter offsets (36, all on target) and receiver
+ramps (130: 91 on target, 30 degraded, 9 crashed) are the small and slow ones that the
+filter absorbs.
 
-**The crashes** (flights 1-1000; no fsw change was made for them). All 131 are hard
-touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; three of them
-(550, 585, 876) bounced, with 2 or 3 touchdowns:
+**The crashes** (flights 1-1000; no fsw change was made for them). All 104 are hard
+touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; four of them
+(550, 585, 637, 876) bounced, with 2 or 3 touchdowns:
 
-* **Faults during the divert.** In 124 the fault began after LAND_AT (fsw in DIVERT in 100,
-  in TERMINAL_DESCENT in 24), against 7 of the 45 whose fault began in HOVER. The
+* **Faults during the divert.** In 97 the fault began after LAND_AT (fsw in DIVERT in 72,
+  in TERMINAL_DESCENT in 25), against 7 of the 45 whose fault began in HOVER. The
   `sil-faults` cases inject only in HOVER, so the divert had not flown under a sensor fault
   before.
-* **Lateral, 54 flights**: every crash of `altimeter_offset` (15) and `gnss_outage` (16),
-  and 18 receiver jumps and 5 ramps, all with the fault beginning in DIVERT: fsw raises
-  NAV_INVALID or GNSS_LOST, aborts, and the descent touches down at 0.50-2.28 m/s lateral
-  (limit 0.5), the vertical speed under 2 m/s.
-* **Vertical, 77 flights**, all receiver jumps (47) and ramps (30), offsets with a vertical
-  component: touchdown at 2.4-16.9 m/s vertical (limit 2.0). 11 of them (10 ramps, 1 jump)
+* **Lateral, 27 flights**: every crash of `altimeter_offset` (11) and `gnss_outage` (1),
+  and 11 receiver jumps and 4 ramps, all with the fault beginning in DIVERT: fsw raises
+  NAV_INVALID or GNSS_LOST, aborts, and the descent touches down at 0.50-1.99 m/s lateral
+  (limit 0.5), the vertical speed under 2 m/s. The four that bounced touched down first
+  inside the limits and then over the lateral one.
+* **Vertical, 77 flights**, all receiver jumps (48) and ramps (29), offsets with a vertical
+  component: touchdown at 2.2-16.7 m/s vertical (limit 2.0). 10 of them (9 ramps, 1 jump)
   raised no detecting fault: fsw went to ABORT only at touchdown, on its own HARD_IMPACT and
   IMPACT_TIP_OVER.
 
 | Fault began in | Touchdown over the limit | Flights 1-500 | Flights 501-1000 |
 |---|---|---|---|
-| DIVERT | lateral | 40 43 59 78 82 100 117 135 168 170 177 190 202 211 212 223 228 269 271 281 291 331 345 371 377 381 393 394 409 419 433 470 479 500 | 509 537 548 550 551 568 583 585 639 674 678 682 761 767 789 808 818 834 876 981 |
-| DIVERT | vertical | 9 16 33 47 60 71 85 89 116 147 152 165 220 221 230 254 277 294 312 408 410 414 420 425 438 442 448 471 | 512 542 543 546 582 671 685 710 734 790 800 823 863 911 921 940 988 991 |
-| TERMINAL_DESCENT | vertical | 3 38 99 140 166 215 279 455 | 530 555 565 590 619 696 702 718 737 774 779 791 836 870 903 967 |
+| DIVERT | lateral | 8 134 170 188 245 394 399 404 433 | 509 511 537 550 552 564 568 585 637 700 772 808 834 848 866 876 901 950 |
+| DIVERT | vertical | 9 16 33 47 60 71 85 89 116 147 152 165 220 221 230 254 277 294 312 408 410 414 420 425 438 442 448 | 512 542 543 546 582 671 685 710 734 790 800 823 863 911 921 940 988 991 |
+| TERMINAL_DESCENT | vertical | 3 38 50 99 140 166 215 279 455 | 530 555 565 590 619 696 702 718 737 774 779 791 836 872 903 967 |
 | HOVER | vertical | 366 449 | 563 648 654 703 946 |
 
 Each re-flies alone with `scripts/montecarlo.sh --campaign

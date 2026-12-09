@@ -47,7 +47,7 @@ class SilTriplexTest(unittest.TestCase):
         self.assertTrue(all(f.seed == 1 for f in flights[4:]))
         self.assertEqual({f.case.name for f in flights[4:] if f.case},
                          {"X1", "X2", "X3-nav_state", "X3-nav_covariance", "X3-backup_estimator",
-                          "X3-controller", "X3-guidance", "X4a", "X4b", "X4c", "X5", "X7"})
+                          "X3-controller", "X3-guidance", "X4a", "X4b", "X4c", "X5", "X7", "RT"})
         self.assertEqual(st.parse_seeds("1-3,7"), [1, 2, 3, 7])
 
     def test_fault_free_passes_and_each_gate_bites(self) -> None:
@@ -65,6 +65,23 @@ class SilTriplexTest(unittest.TestCase):
         (self.tmp / "triplex-seed-1" / "sim" / "truth.csv").write_text("t,x\n0,2\n")
         self.assertIn("truth.csv differs from the simplex flight",
                       st.score(flight, self.record(voter()), self.tmp))
+
+    def test_real_time_gates_the_landing_and_isolation_not_the_host(self) -> None:
+        rt = next(c for c in st.channel_cases() if c.name == "RT")
+        flight = st.Flight("RT", 1, True, rt)
+        # Late answers, misses with a live answer, MAJORITY votes, a different truth.csv: reported.
+        host = voter(results={"UNANIMOUS": 90, "MAJORITY": 10}, deadline_misses=3, host_overruns=1)
+        host["channels"][2]["answer_time_max_us"] = 150_000
+        host["channels"][2]["planner_wait_max_us"] = 1_500_000
+        self.assertEqual(st.score(flight, self.record(host), self.tmp), [])
+        lost = voter()
+        lost["channels"][2] = channel("C", "ISOLATED", "OMISSION")
+        self.assertEqual(st.score(flight, self.record(lost), self.tmp), ["C: ISOLATED OMISSION, expected LIVE"])
+        self.assertEqual(st.score(flight, self.record(voter(downlinks_identical=False)), self.tmp),
+                         ["replica downlinks differ"])
+        crashed = self.record(voter())
+        crashed["sim_pass"], crashed["sim_failed"] = False, ["landed"]
+        self.assertEqual(st.score(flight, crashed, self.tmp), ["simulator verdict: landed false"])
 
     def test_isolation_must_match_the_case(self) -> None:
         x1 = next(c for c in st.channel_cases() if c.name == "X1")

@@ -3,7 +3,10 @@
 
 For each seed, a simplex flight (hs-fsw against hs-sim) and the same flight in triplex
 (hs-voter running three hs-fsw replicas) are flown. Then the channel-fault cases X1-X5 and
-X7 of fdir.md section 6.3 are flown on the first seed. Each run is scored on:
+X7 of fdir.md section 6.3, and RT, a fault-free triplex flight in real time, are flown on the
+first seed. The real-time flights (RT, X7) fly last, alongside each other only: an
+as-fast-as-possible flight next to them would take the host's CPU from their replicas. Each
+run is scored on:
 
 * FDIR-15: the triplex truth.csv is byte-identical to the simplex flight of the same seed,
   every vote is UNANIMOUS and the three replicas' downlinks are byte-identical;
@@ -14,6 +17,9 @@ X7 of fdir.md section 6.3 are flown on the first seed. Each run is scored on:
   overrun;
 * FDIR-19 (X4c): an uplinked command whose stamp to one replica is lost is answered exactly
   once on the ground;
+* RT: the landing (the simulator's verdict), no channel isolated and no omission, no
+  NO_MAJORITY, and the replicas' downlinks byte-identical. Its answer times, deadline misses
+  and host overruns are reported, not gated: in real time they measure the host;
 * both processes exit 0 and the simulator's verdict passes.
 
 X6 (re-integration by replay) is not flown: hs-voter does not implement --rejoin yet.
@@ -91,6 +97,10 @@ class Case:
     # one replica answered a frame is a missed deadline with a live answer, which fdir.md
     # section 5.4 counts as a miss but not as a host overrun.
     misses_are_host_overruns: bool = True
+    # The answer-time and planner-wait bounds of FDIR-18 on the healthy channels. Not in real
+    # time without a fault (RT): there the answer time is wall time, and it is reported.
+    gate_answer_time: bool = True
+    downlinks_identical: bool = False
 
 
 def iso(**faults: Sequence[str]) -> tuple[tuple[str, frozenset[str]], ...]:
@@ -125,6 +135,8 @@ def channel_cases() -> list[Case]:
         Case("X7", "real time: every replica stopped together for 30 ms",
              ("--stop-replicas", f"{T_DIVERT}:30"), pacing="realtime",
              truth_identical=False, host_overruns_min=1, misses_are_host_overruns=False),
+        Case("RT", "real time, no fault", pacing="realtime", truth_identical=False,
+             misses_are_host_overruns=False, gate_answer_time=False, downlinks_identical=True),
     ]
     return cases
 
@@ -235,9 +247,9 @@ def score(flight: Flight, rec: dict[str, Any], out: Path) -> list[str]:
         # FDIR-18 on the healthy channels.
         if c["omissions"]:
             f.append(f"{name}: {c['omissions']} omissions on a healthy channel")
-        if c["answer_time_max_us"] >= ANSWER_TIME_LIMIT_US:
+        if case.gate_answer_time and c["answer_time_max_us"] >= ANSWER_TIME_LIMIT_US:
             f.append(f"{name}: answer time {c['answer_time_max_us']} us >= {ANSWER_TIME_LIMIT_US}")
-        if c["planner_wait_max_us"] >= PLANNER_WAIT_LIMIT_US:
+        if case.gate_answer_time and c["planner_wait_max_us"] >= PLANNER_WAIT_LIMIT_US:
             f.append(f"{name}: planner wait {c['planner_wait_max_us']} us >= {PLANNER_WAIT_LIMIT_US}")
     if v["results"].get("NO_MAJORITY", 0):
         f.append(f"{v['results']['NO_MAJORITY']} NO_MAJORITY votes")
@@ -246,8 +258,8 @@ def score(flight: Flight, rec: dict[str, Any], out: Path) -> list[str]:
     if case.all_unanimous:
         if v["results"].get("UNANIMOUS", 0) != v["votes"] or v["votes"] == 0:
             f.append(f"votes {v['votes']}, UNANIMOUS {v['results'].get('UNANIMOUS', 0)}")
-        if not v["downlinks_identical"]:
-            f.append("replica downlinks differ")
+    if (case.all_unanimous or case.downlinks_identical) and not v["downlinks_identical"]:
+        f.append("replica downlinks differ")
     if case.last_vote and v["last_vote"] != case.last_vote:
         f.append(f"last vote {v['last_vote']}, expected {case.last_vote}")
     for name, n in case.min_retransmissions:
@@ -274,9 +286,9 @@ def report(results: list[dict[str, Any]], out: Path, command: str) -> bool:
     (out / "report.json").write_text(json.dumps({"command": command, "pass": passed, "flights": results},
                                                 indent=2) + "\n")
     lines = ["# sil-triplex", "", f"`{command}`", "",
-             "| Flight | Case | Votes | Isolated | Truth | Downlinks | Answer max (ms) | Planner wait max (ms) "
-             "| Host overruns | Wall (s) | Result |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| Flight | Case | Pacing | Votes | Isolated | Truth | Downlinks | Answer max (ms) "
+             "| Planner wait max (ms) | Deadline misses | Host overruns | Wall (s) | Result |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in results:
         v = r.get("voter") or {}
         chans = v.get("channels", [])
@@ -288,8 +300,9 @@ def report(results: list[dict[str, Any]], out: Path, command: str) -> bool:
         ans = max((c["answer_time_max_us"] for c in chans if c["state"] == "LIVE"), default=0) / 1000
         wait = max((c["planner_wait_max_us"] for c in chans if c["state"] == "LIVE"), default=0) / 1000
         res = "PASS" if r["pass"] else "**FAIL**: " + "; ".join(r["failures"])
-        lines.append(f"| {r['key']} | {r.get('title', '-')} | {votes} | {isolated} | {truth} | {down} "
-                     f"| {ans:.1f} | {wait:.1f} | {v.get('host_overruns', '-')} | {r['wall_s']} | {res} |")
+        lines.append(f"| {r['key']} | {r.get('title', '-')} | {r.get('pacing', '-')} | {votes} | {isolated} "
+                     f"| {truth} | {down} | {ans:.1f} | {wait:.1f} | {v.get('deadline_misses', '-')} "
+                     f"| {v.get('host_overruns', '-')} | {r['wall_s']} | {res} |")
     lines += ["", f"{sum(r['pass'] for r in results)} of {len(results)} flights passed.", ""]
     (out / "report.md").write_text("\n".join(lines))
     return passed
@@ -351,11 +364,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             slots.put(base)
         return rec
 
-    # The simplex references first: the triplex flights compare against them.
+    # The simplex references first: the triplex flights compare against them. The real-time
+    # flights last, alongside each other only.
+    def realtime(f: Flight) -> bool:
+        return f.case is not None and f.case.pacing == "realtime"
+
+    groups = ([f for f in flights if not f.triplex], [f for f in flights if f.triplex and not realtime(f)],
+              [f for f in flights if realtime(f)])
     results: dict[str, dict[str, Any]] = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            for group in ([f for f in flights if not f.triplex], [f for f in flights if f.triplex]):
+            for group in groups:
                 for flight, rec in zip(group, pool.map(run, group)):
                     rec["title"] = flight.case.title if flight.case else ("simplex" if not flight.triplex
                                                                           else "fault-free")

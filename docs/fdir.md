@@ -111,7 +111,7 @@ others exist in this PR.
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
 | FDIR-17 | After one channel is isolated, the loss of a second (omission, or a self-halt on a non-finite value) leaves one channel flying, with `truth.csv` still identical. A finite commission between the two left is reported as `NO_MAJORITY`. | *`sil-triplex`* [voter] |
-| FDIR-18 | A healthy replica never reaches the as-fast-as-possible omission timeout (5 s). In every CI triplex run its answer time without the planner wait stays below 100 ms, and its planner wait (`planner_wait_max_us`) below 1 s. #29 measured at most 165 ms at a load of about 15, which leaves 6 times that margin, and the timeout is 5 times the 1 s bound. In real time, every vote is forwarded by its deadline except host overruns, which are counted and isolate nobody. | *`VoterStatus` gates in `sil-triplex`* [voter] |
+| FDIR-18 | A healthy replica never reaches the as-fast-as-possible omission timeout (5 s). In every CI triplex run as fast as possible, its answer time without the planner wait stays below 100 ms, and its planner wait (`planner_wait_max_us`) below 1 s. #29 measured at most 165 ms at a load of about 15, which leaves 6 times that margin, and the timeout is 5 times the 1 s bound. In real time, every vote is forwarded by its deadline except host overruns, which are counted and isolate nobody, and a fault-free flight lands with no channel isolated. | `VoterStatus` gates in `sil-triplex` (afap); RT, the fault-free real-time flight of `sil-triplex`: the landing, no channel isolated, no omission, downlinks identical, with its answer times, deadline misses and host overruns reported, not gated; X7 [voter] |
 | FDIR-19 | A ground command reaches every replica at the same apply tick. The ground receives exactly one ack per command. | *Voter command test, with a dropped stamp* [voter] |
 | FDIR-20 | A restarted channel re-integrated by replay rejoins with a state digest equal to the majority's, and the vote stays UNANIMOUS afterwards. | **Open, not verified.** hs-voter has no `--rejoin` yet, so X6 is not flown and the `[rejoin]` keys are reserved (5.8). *Rejoin case X6* [a later voter PR] |
 | FDIR-21 | The ground sees one telemetry stream, with no duplicates and no gap when a channel is isolated, and `VoterStatus` at 10 Hz in triplex. | *Ground test; X1 at a tick with partial telemetry* [voter, ground] |
@@ -1146,6 +1146,7 @@ channel:tick:message` drops one).
 | X5 | X1, then a crash of a second replica | `waitpid` | one channel flies (SINGLE); `truth.csv` identical | `sil-triplex` |
 | X6 | X1 with `--rejoin` | n/a | B rejoins by replay; digest equal; UNANIMOUS after | `sil-triplex` (not flown yet: hs-voter has no `--rejoin`) |
 | X7 | Real time: every replica stopped together for 30 ms (hs-voter's `--stop-replicas tick:ms` sends SIGSTOP to the three in one `kill`, SIGCONT after 30 ms) | missed deadlines, counted as host overruns | no isolation; `host_overruns` > 0 | `sil-triplex` (real time) |
+| RT | Real time, no fault: the fault-free flight paced by hs-sim's clock | none | lands; no channel isolated; downlinks byte-identical; answer times, deadline misses and host overruns reported, not gated | `sil-triplex` (real time) |
 
 A bit flip in the high bits of a double turns it into a large or
 non-finite number. The self-halt or the digest catches it. One in the low
@@ -1291,7 +1292,7 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
 | `sil-fdir` | 29 flights of about 3 s each, management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
-| `sil-triplex` | 3 fault-free triplex flights and X1-X7 | about 2 min, in parallel |
+| `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
 | `sil-faults` | the three abort cases of 4.5 until `sil-fdir` takes them over (9 flights) | under 30 s more |
 | `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in the faults cells | each cell stays under 3 min |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |

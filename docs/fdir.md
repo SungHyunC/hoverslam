@@ -106,7 +106,7 @@ others exist in this PR.
 | FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
 | FDIR-11 | The engine is not cut on the height estimate alone. Touchdown needs leg contact (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | *#18's closed-loop case and catalogue case S11* [touchdown, #18] |
 | FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone. One stuck open does not delay the engine cut beyond the touchdown limits. | *Catalogue cases L1-L4* [fsw FDIR] |
-| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 869 of 1000 (85.01 %). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
+| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 896 of 1000 (87.87 %, #26's relay baseline, flown on #29). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
 | FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | *R3 in `TERMINAL_DESCENT` (per push); catalogue cases with an onset below commit* [#30, fsw FDIR, SIL] |
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
@@ -448,8 +448,10 @@ judging every contact, as the simulator's `touchdown_envelope` does.
 The Monte Carlo runner's first campaign (#26) flew the stage-2 fsw on the
 precision-landing mission. Each of 1000 flights had one random relay fault
 (a receiver jump or ramp, an altimeter offset, or a GNSS outage) with a
-random onset. **869 of 1000 were safe** (Clopper-Pearson one-sided 95 %
-lower bound 85.01 %). The 131 unsafe flights were all crashes with fsw in
+random onset. In the run the abort investigation analysed, flown on
+f488bf7 before #29, **869 of 1000 were safe** (Clopper-Pearson one-sided
+95 % lower bound 85.01 %). #26's relay baseline is the later run on #29:
+896 of 1000 (87.87 %). The 131 unsafe flights of the investigated run were all crashes with fsw in
 `ABORT`. Almost all came from a fault that began after `LAND_AT`, which the
 `HOVER`-only `sil-faults` cases never flew.
 
@@ -541,7 +543,7 @@ section 9.2:
 bound of 0.80 against its stage-2 relay baseline. Once both #26 and #30 are
 on `main`, that gate rises to **0.98** (FDIR-13) and the relay baseline is
 regenerated with F1-F3 flying. Whichever of #26 and #30 merges second takes
-that step, in the same PR; #30 is the likely one.
+that step, in the same PR; #26 has merged (9986d12), so it is #30.
 
 ### 4.3 The sources the abort flies on
 
@@ -1184,8 +1186,9 @@ the **Clopper-Pearson one-sided 95 % lower bound** on it: the `p_L` with
 * **FDIR-23**: the sensor-fault campaign's bound is at least 99 %, no more
   than 20 unsafe flights in 3000.
 * **FDIR-13**: the relay-fault campaign's bound is at least 98.0 %, no more
-  than 12 unsafe flights in 1000. The stage-2 baseline is 869 of 1000
-  (85.01 %). With the safe abort's fixes, the investigation measured
+  than 12 unsafe flights in 1000. The stage-2 relay baseline is 896 of
+  1000 (87.87 %, flown on #29). With the safe abort's fixes, the
+  investigation measured
   1000 of 1000 (99.70 %).
 * **FDIR-24**: the second-fault campaign's bound is at least 97.0 %, no
   more than 3 unsafe flights in 300.
@@ -1223,8 +1226,8 @@ The README's stage-3 section reports:
   outcome class and by the phase of onset;
 * the pad cases and the common drift, separately;
 * the second-fault campaign: the same as the sensor-fault campaign;
-* the relay-fault campaign: the same, next to the stage-2 baseline (869 of
-  1000, 85.01 %);
+* the relay-fault campaign: the same, next to the stage-2 relay baseline
+  (896 of 1000, 87.87 %, flown on #29);
 * the fault-free control: isolations and stage-3 faults (target 0 of 1000);
 * the triplex campaign: safe flights, flights with `truth.csv` identical, and
   the channel-fault detection latency;

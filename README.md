@@ -381,8 +381,8 @@ What stage 2 does not do yet, all on the stage-3 list:
 * **No redundancy.** One GNSS receiver and one IMU. A lost or wrong sensor is handled by
   falling back to the stage-1 estimator or to an abort, not by voting.
 * **Faults after LAND_AT.** The sensor-fault cases above begin in HOVER. With one random
-  relay fault per flight and onsets in every phase, 869 of 1000 precision landings were
-  safe (95 % lower bound 85.0 %, the Monte Carlo runner of #26): faults in DIVERT end in an abort that touches down too
+  relay fault per flight and onsets in every phase, 896 of 1000 precision landings were
+  safe (95 % lower bound 87.87 %, the Monte Carlo runner of #26, flown on #29): faults in DIVERT end in an abort that touches down too
   fast sideways, and receiver faults with a vertical component too fast downwards
   ([docs/fdir.md](docs/fdir.md) section 4).
 * **The planner thread is not isolated from the loop.** It runs below the loop at
@@ -409,7 +409,8 @@ The metrics this section will carry (docs/fdir.md section 7.5):
 * the sensor-fault Monte Carlo (3000 flights, one random fault each, onsets in every
   phase): the safe fraction with its Clopper-Pearson 95 % lower bound (target at least
   99 %), split by outcome and by phase;
-* the relay-fault campaign against the stage-2 baseline of 869 of 1000 (bound 85.0 %);
+* the relay-fault campaign against #26's relay baseline of 896 of 1000 (bound 87.87 %,
+  flown on #29);
 * false isolations in 1000 fault-free flights (target 0);
 * the triplex campaign: channel faults isolated, with flights identical to the fault-free
   ones;

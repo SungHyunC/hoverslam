@@ -1263,11 +1263,14 @@ Wiring wiring(const Rig& rig) {
   return w;
 }
 
-// The switch moves guidance's reference with the flown height and not the thrust: at the
-// cycle of the largest step of the offset, the reference minus the flown height and the
-// throttle do not step. Removing the re-base (or flipping it), guidance flying the estimate,
-// or the vertical loop flying the estimate makes both step by the offset.
-TEST(AbortHeight, TheSwitchMovesTheReferenceAndNotTheThrust) {
+// A switch that keeps the flown height in one segment of the profile (about 6 m here, from
+// 20 m to about 14 m, both above the floor zone) moves guidance's reference with the flown
+// height and not the thrust: at the cycle of the largest step of the offset, the reference
+// minus the flown height and the throttle do not step. Removing the re-base (or flipping it),
+// guidance flying the estimate, or the vertical loop flying the estimate makes both step by
+// the offset. A switch into the floor zone steps the thrust once
+// (ASwitchIntoTheFloorZoneStepsTheThrustOnceAndBounded).
+TEST(AbortHeight, ASwitchWithinOneProfileSegmentStepsNeitherReferenceNorThrust) {
   Rig rig(false);
   rig.climb_and_hover(0.0);
   rig.fault = receiver_a_drifting_down(rig, rig.t());
@@ -1373,6 +1376,144 @@ TEST(AbortHeight, AnAbortFromDescentCarriesTheRuleOver) {
     // reset of the 6 m offset would step it by several tenths.
     EXPECT_LT(std::abs(entry.throttle - before.throttle), 0.1);
     EXPECT_TRUE(rig.lands());
+  }
+}
+
+// A switch that re-bases the flown height into the profile's floor zone (flown below about
+// 2 m, where the profile asks for the 0.5 m/s floor sink and its feedforward turns from
+// braking to holding) is bumpless in the reference but not in the thrust: the throttle steps
+// once, by about 0.1, bounded by the descent's rate limit (docs/fdir.md section 4.3). Here
+// receiver A reads 30 m low after an ABORT at 20 m: the offset steps by about 25 m and the
+// flown height goes from about 20 m to about -5 m. The reference does not step, the throttle
+// steps once (0.50 to 0.62 measured, asserted below 0.15), and the vehicle lands at the
+// floor sink. From then the flown height stays below the off-pad height (0.2 m), so the
+// vertical integrator holds to touchdown.
+TEST(AbortHeight, ASwitchIntoTheFloorZoneStepsTheThrustOnceAndBounded) {
+  Rig rig(false);
+  rig.climb_and_hover(0.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  rig.fault = [](msgs::SensorFrame& f) { f.gnss_position_m.at(2) -= 30.0; };
+  Wiring last = wiring(rig);
+  double largest = 0.0;
+  Wiring before{};
+  Wiring after{};
+  bool switched = false;
+  bool integrated_after = false;
+  const bool landed = rig.run_until(
+      [&] {
+        const Wiring now = wiring(rig);
+        const double step = std::abs(now.offset - last.offset);
+        if (step > largest) {
+          largest = step;
+          before = last;
+          after = now;
+        }
+        switched = switched || step > 10.0;
+        if (switched && rig.fc->mode() != FlightMode::kLanded) {
+          integrated_after = integrated_after || rig.fc->guidance_output().integrate;
+        }
+        last = now;
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      120.0);
+  EXPECT_GT(largest, 10.0);       // one large switch
+  EXPECT_LT(after.flown, 2.0);    // into the floor zone
+  EXPECT_LT(std::abs(after.error - before.error), 0.05);  // no step in the reference
+  EXPECT_LT(std::abs(after.throttle - before.throttle), 0.15);  // one bounded thrust step
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(rig.plant->touchdown_speed(), 0.6);
+  EXPECT_FALSE(integrated_after);  // the integrator held from the switch to touchdown
+}
+
+/// The payable the propellant bound is built from (docs/fdir.md section 4.3), recomputed
+/// outside fsw from the state of a cycle: the profile of `mode` (the descent speed in
+/// DESCENT, the abort descent speed in ABORT) from `height_m`, the hover flow at the current
+/// mass, the reserve and 6 s of margin (the DESCENT check's).
+double payable_m(const Rig& rig, FlightMode mode, double height_m) {
+  guidance::LandAtConfig profile = land_at_config(rig.vehicle, rig.config);
+  profile.descent_speed_mps = mode == FlightMode::kAbort
+                                  ? rig.config.guidance.abort_descent_speed_mps
+                                  : rig.config.guidance.descent_speed_mps;
+  const double mass = rig.fc->mass_kg();
+  const double flow = mass / rig.vehicle.isp_s;
+  const double vz = rig.fc->estimator().state().velocity_mps.z;
+  const double needed =
+      rig.vehicle.propellant_reserve_kg +
+      (flow * (guidance::descent_profile_time_s(profile, std::max(height_m, 0.0), vz) + 6.0));
+  return std::max(mass - rig.vehicle.dry_mass_kg - needed, 0.0) / flow *
+         rig.config.guidance.touchdown_speed_mps;
+}
+
+/// Follows the bound through a landing-here descent: every cycle above the commit height it
+/// must equal the smallest payable so far priced on the flown height (the estimate plus the
+/// offset before the cycle) at the mode's speed. The same minimum at the other mode's speed is
+/// followed too, to show the case tells the two apart.
+struct BoundTrace {
+  double priced = std::numeric_limits<double>::infinity();
+  double other_speed = std::numeric_limits<double>::infinity();
+  double offset_before = 0.0;
+  double worst = 0.0;           ///< largest |bound - priced|
+  double speed_gap = 0.0;       ///< largest |bound - other_speed|
+  int cycles = 0;
+
+  void step(const Rig& rig) {
+    const FlightMode mode = rig.fc->mode();
+    const AbortHeightRule& rule = rig.fc->height_rule();
+    const bool land_here = mode == FlightMode::kAbort || mode == FlightMode::kDescent;
+    if (land_here && !rule.committed()) {
+      const FlightMode other =
+          mode == FlightMode::kAbort ? FlightMode::kDescent : FlightMode::kAbort;
+      priced = std::min(priced, payable_m(rig, mode, rig.fc->height_m() + offset_before));
+      other_speed = std::min(other_speed, payable_m(rig, other, rig.fc->height_m() + offset_before));
+      worst = std::max(worst, std::abs(rule.bound_m() - priced));
+      speed_gap = std::max(speed_gap, std::abs(rule.bound_m() - other_speed));
+      ++cycles;
+    }
+    offset_before = rule.offset();
+  }
+};
+
+// The bound is priced at the descent speed (2 m/s) in DESCENT and at the abort descent speed
+// (3 m/s) in ABORT. In DESCENT (receiver A drifting down, as in
+// TheRuleRunsInDescentAndAbortOnly) the bound is 13.8 m; priced at 3 m/s it would be 1.1 m
+// larger, more offset than the propellant pays for. In ABORT (receiver A 20 m low after an
+// ABORT at 20 m, 210 kg loaded) the bound caps the offset at 7.6 m; priced at 2 m/s it would
+// be 1.1 m smaller.
+TEST(AbortHeight, TheBoundIsPricedAtTheModesSpeed) {
+  {
+    Rig rig(false);
+    climb_with_hover(rig, 26.0);
+    rig.fault = receiver_a_drifting_down(rig, rig.t());
+    ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() == FlightMode::kDescent; }, 40.0));
+    BoundTrace trace;
+    ASSERT_TRUE(rig.run_until(
+        [&] {
+          trace.step(rig);
+          return rig.fc->mode() != FlightMode::kDescent;
+        },
+        120.0));
+    EXPECT_GT(trace.cycles, 100);
+    EXPECT_LT(trace.worst, 0.05);
+    EXPECT_GT(trace.speed_gap, 0.5);
+  }
+  {
+    Rig rig(false, {}, {}, {}, [](VehicleConfig& v) { v.propellant_kg = 210.0; });
+    rig.climb_and_hover(0.0);
+    ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+              msgs::EventKind::kCmdAck);
+    rig.fault = [](msgs::SensorFrame& f) { f.gnss_position_m.at(2) -= 20.0; };
+    BoundTrace trace;
+    ASSERT_TRUE(rig.run_until(
+        [&] {
+          trace.step(rig);
+          return rig.fc->mode() == FlightMode::kLanded;
+        },
+        120.0));
+    EXPECT_GT(trace.cycles, 100);
+    EXPECT_LT(trace.worst, 0.05);
+    EXPECT_GT(trace.speed_gap, 0.5);
   }
 }
 

@@ -858,7 +858,17 @@ into the ground. The design is therefore:
 * make the switch between the heights **bumpless**: re-base the height
   reference on the new source and keep the current v_z, so that the step
   moves the target and not the sink rate. The descent's rate limit
-  (1 m/s² in `ABORT`, 2 m/s² in the arrest) bounds what is left.
+  (1 m/s² in `ABORT`, 2 m/s² in the arrest) bounds what is left. The
+  reference never steps. The thrust steps only when the re-base moves the
+  flown height into the profile's floor zone (below about 2 m, where the
+  feedforward turns from braking to holding the 0.5 m/s floor sink): once,
+  by about 0.1 throttle (0.50 to 0.62 for a 25 m switch from 20 m,
+  `AbortHeight.ASwitchIntoTheFloorZoneStepsTheThrustOnceAndBounded`).
+  While the flown height is then below the off-pad height (0.2 m,
+  `kOffPadHeightM`) the vertical integrator holds, to touchdown. That is
+  acceptable: the integrator only trims a steady thrust error, which it
+  keeps at its value from the switch, and the floor sink is flown on the
+  proportional feedback; that case lands at the floor sink.
 
 **How it is built** (`AbortHeightRule`). In `ABORT` and `DESCENT`, fsw
 refers each new GNSS fix and the fused altimeter range to the base (the

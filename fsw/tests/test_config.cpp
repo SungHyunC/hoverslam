@@ -447,6 +447,53 @@ TEST(FswConfig, DivertCrossChecks) {
             kReplanMaxUnits * kPlannerUnitBoundUs * 1e-6);
 }
 
+TEST(FswConfig, AbortAndStallCrossChecks) {
+  const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
+  struct Bad {
+    const char* from;
+    const char* to;
+    const char* says;
+  };
+  // The arrest's exit below its entry; its tilt at least the hover hold's and below
+  // ATTITUDE_LIMIT; its descent speed between the touchdown speed and the mode speeds; the
+  // stall height above the touchdown height.
+  for (const Bad& b :
+       {Bad{"arrest_exit_speed_mps = 0.2 ", "arrest_exit_speed_mps = 0.5 ", "arrest_exit_speed_mps"},
+        Bad{"arrest_max_tilt_rad = 0.28", "arrest_max_tilt_rad = 0.35", "ATTITUDE_LIMIT"},
+        Bad{"arrest_max_tilt_rad = 0.28", "arrest_max_tilt_rad = 0.1", "max_tilt_cmd_rad"},
+        Bad{"arrest_descent_speed_mps = 1.0 ", "arrest_descent_speed_mps = 0.4 ",
+            "arrest_descent_speed_mps"},
+        Bad{"arrest_descent_speed_mps = 1.0 ", "arrest_descent_speed_mps = 2.5 ",
+            "arrest_descent_speed_mps"},
+        Bad{"stall_height_m = 1.5 ", "stall_height_m = 0.1 ", "stall_height_m"},
+        Bad{"arrest_accel_limit_mps2 = 2.5 ", "arrest_accel_limit_mps2 = 9.0 ",
+            "arrest_accel_limit_mps2"},
+        Bad{"stall_time_s = 1.0 ", "stall_time_s = 0.0 ", "stall_time_s"}}) {
+    FswConfig c;
+    const std::string text = std::regex_replace(base, std::regex(b.from), b.to);
+    ASSERT_NE(text, base) << b.from;
+    const auto error = load_fsw_config(write_temp("fsw_abort_check.toml", text), c);
+    ASSERT_TRUE(error.has_value()) << b.to;
+    EXPECT_NE(error->find(b.says), std::string::npos) << *error;
+  }
+  // The shipped file is the defaults of AbortConfig and TouchdownConfig.
+  FswConfig ok;
+  ASSERT_FALSE(load_fsw_config(testing::repo_path("fsw/config/fsw.toml"), ok).has_value());
+  const AbortConfig a;
+  EXPECT_EQ(ok.abort.arrest_enter_speed_mps, a.arrest_enter_speed_mps);
+  EXPECT_EQ(ok.abort.arrest_exit_speed_mps, a.arrest_exit_speed_mps);
+  EXPECT_EQ(ok.abort.arrest_timeout_s, a.arrest_timeout_s);
+  EXPECT_EQ(ok.abort.arrest_gain_per_s, a.arrest_gain_per_s);
+  EXPECT_EQ(ok.abort.arrest_accel_limit_mps2, a.arrest_accel_limit_mps2);
+  EXPECT_EQ(ok.abort.arrest_max_tilt_rad, a.arrest_max_tilt_rad);
+  EXPECT_EQ(ok.abort.arrest_descent_speed_mps, a.arrest_descent_speed_mps);
+  EXPECT_EQ(ok.abort.arrest_descent_accel_mps2, a.arrest_descent_accel_mps2);
+  const TouchdownConfig t;
+  EXPECT_EQ(ok.touchdown.stall_height_m, t.stall_height_m);
+  EXPECT_EQ(ok.touchdown.stall_ref_below_m, t.stall_ref_below_m);
+  EXPECT_EQ(ok.touchdown.stall_time_s, t.stall_time_s);
+}
+
 TEST(FswConfig, ThePlanThrustBandMustFitTheEngine) {
   const VehicleConfig v = testing::repo_vehicle();
   FswConfig c = testing::repo_fsw_config();

@@ -42,14 +42,25 @@ double Guidance::shape(double target, double max_speed, double max_accel, double
   return dv / dt;
 }
 
-void Guidance::descend(double max_speed, double dt) noexcept {
+void Guidance::descend(double max_speed, double accel_mps2, double dt) noexcept {
   const double speed = std::clamp(config_.descent_gain_per_s * std::max(height_ref_, 0.0),
-                                  config_.touchdown_speed_mps, max_speed);
-  const double dv_max = config_.descent_accel_mps2 * dt;
+                                  config_.touchdown_speed_mps,
+                                  std::max(max_speed, config_.touchdown_speed_mps));
+  const double dv_max = accel_mps2 * dt;
   const double dv = std::clamp(-speed - vz_ref_, -dv_max, dv_max);
   vz_ref_ += dv;
   az_ref_ = dv / dt;
   height_ref_ += vz_ref_ * dt;
+}
+
+void Guidance::land_here(double mode_speed_mps, const Vec3& position, double dt) noexcept {
+  if (arresting_) {
+    hold_ = position;  // the hold point follows the vehicle; it stays where the arrest ends
+    descend(std::min(abort_.arrest_descent_speed_mps, mode_speed_mps),
+            abort_.arrest_descent_accel_mps2, dt);
+  } else {
+    descend(mode_speed_mps, config_.descent_accel_mps2, dt);
+  }
 }
 
 GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time_in_mode_s,
@@ -96,7 +107,7 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
                       height_ref_, vz_ref_);
       break;
     case FlightMode::kDescent:
-      descend(config_.descent_speed_mps, dt);
+      land_here(config_.descent_speed_mps, position, dt);
       break;
     case FlightMode::kDivert:
     case FlightMode::kTerminalDescent:
@@ -108,7 +119,7 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
       hold_ = position;
       break;
     case FlightMode::kAbort:
-      descend(config_.abort_descent_speed_mps, dt);
+      land_here(config_.abort_descent_speed_mps, position, dt);
       break;
     case FlightMode::kBoot:
     case FlightMode::kIdle:
@@ -125,6 +136,39 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
   out.az_ref_mps2 = az_ref_;
   out.hold_position_m = hold_;
   return out;
+}
+
+bool AbortArrest::update(bool land_here, bool restart, double horizontal_mps,
+                         double met_s) noexcept {
+  if (!land_here) {
+    active_ = false;
+  } else if (restart && horizontal_mps > config_.arrest_enter_speed_mps) {
+    active_ = true;
+    start_met_s_ = met_s;
+  } else if (active_ && (horizontal_mps < config_.arrest_exit_speed_mps ||
+                         met_s - start_met_s_ >= config_.arrest_timeout_s)) {
+    active_ = false;
+  }
+  return active_;
+}
+
+Vec3 AbortArrest::lateral_accel(const Vec3& v) const noexcept {
+  Vec3 a{-config_.arrest_gain_per_s * v.x, -config_.arrest_gain_per_s * v.y, 0.0};
+  const double mag = std::sqrt((a.x * a.x) + (a.y * a.y));
+  if (mag > config_.arrest_accel_limit_mps2) {
+    a = a * (config_.arrest_accel_limit_mps2 / mag);
+  }
+  return a;
+}
+
+bool GroundStallDetector::update(bool descending, double height, double vz, double height_ref,
+                                 double dt) noexcept {
+  const bool stalled = descending && height < config_.stall_height_m &&
+                       std::abs(vz) < config_.speed_mps &&
+                       height_ref < height - config_.stall_ref_below_m;
+  held_s_ = stalled ? held_s_ + dt : 0.0;
+  // Compared with half a cycle of tolerance so that N cycles of dt make N dt exactly.
+  return held_s_ >= config_.stall_time_s - (0.5 * dt);
 }
 
 bool TouchdownDetector::update(bool descending, double height, double vz) noexcept {

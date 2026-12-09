@@ -177,6 +177,8 @@ class FlightComputer {
   FaultMonitor faults_;
   Guidance guidance_;
   TouchdownDetector touchdown_;
+  GroundStallDetector stall_;  ///< Touchdown on a stalled descent (height estimate biased high).
+  AbortArrest arrest_;         ///< Arrest before DESCENT and ABORT descend from a moving state.
   ImpactMonitor impact_;
   HorizontalController horizontal_;
   VerticalController vertical_;

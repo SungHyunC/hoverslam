@@ -376,6 +376,101 @@ TEST(Guidance, AbortStartsFromMeasuredStateAndDescendsFaster) {
   EXPECT_NEAR(min_vz, -c.abort_descent_speed_mps, 1e-9);
 }
 
+TEST(Guidance, ArrestHoldsTheVehicleAndSlowsTheDescent) {
+  const GuidanceConfig c;
+  const AbortConfig a;
+  Guidance g(c, a);
+  using msgs::FlightMode;
+  // Entered at 6 m/s down (a divert's sink): the arrest brakes the descent at
+  // arrest_descent_accel_mps2 to arrest_descent_speed_mps, and the hold point follows the
+  // vehicle.
+  g.set_arrest(true);
+  GuidanceOutput out =
+      g.update(FlightMode::kAbort, true, 0.0, 20.0, 20.0, -6.0, Vec3{3.0, 0.0, 0.0}, kDt);
+  for (int i = 1; i < 400; ++i) {
+    const Vec3 here{3.0 + (0.05 * i), 0.0, 0.0};
+    out = g.update(FlightMode::kAbort, false, i * kDt, 20.0, out.height_ref_m, out.vz_ref_mps,
+                   here, kDt);
+    EXPECT_DOUBLE_EQ(out.hold_position_m.x, here.x);
+    EXPECT_LE(std::abs(out.az_ref_mps2), a.arrest_descent_accel_mps2 + 1e-9);
+  }
+  EXPECT_NEAR(out.vz_ref_mps, -a.arrest_descent_speed_mps, 1e-9);
+  // Arrest over: the hold point stays where it ended, the abort descent resumes.
+  g.set_arrest(false);
+  const double end_x = out.hold_position_m.x;
+  double min_vz = 0.0;
+  for (int i = 0; i < 1500; ++i) {
+    out = g.update(FlightMode::kAbort, false, i * kDt, 20.0, out.height_ref_m, 0.0,
+                   Vec3{end_x + 1.0, 0.0, 0.0}, kDt);
+    EXPECT_DOUBLE_EQ(out.hold_position_m.x, end_x);
+    min_vz = std::min(min_vz, out.vz_ref_mps);
+  }
+  EXPECT_LT(min_vz, -2.5 * a.arrest_descent_speed_mps);  // the faster ABORT descent again
+}
+
+TEST(AbortArrest, StartsOnlyOnARestartFromAMovingStateAndEnds) {
+  const AbortConfig a;
+  AbortArrest arrest(a);
+  EXPECT_FALSE(arrest.update(true, true, 0.4, 0.0));   // slow: no arrest
+  EXPECT_FALSE(arrest.update(true, false, 3.0, 0.1));  // fast, but not a (re)start
+  EXPECT_FALSE(arrest.update(false, true, 3.0, 0.2));  // not DESCENT or ABORT
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 1.0));
+  EXPECT_TRUE(arrest.update(true, false, 0.3, 1.5));  // between exit and entry: still on
+  EXPECT_FALSE(arrest.update(true, false, 0.1, 2.0));  // below the exit speed
+  EXPECT_FALSE(arrest.update(true, false, 3.0, 2.1));  // stays off until the next restart
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 3.0));
+  EXPECT_TRUE(arrest.update(true, false, 1.0, 3.0 + a.arrest_timeout_s - 0.01));
+  EXPECT_FALSE(arrest.update(true, false, 1.0, 3.0 + a.arrest_timeout_s));  // timeout
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 20.0));
+  EXPECT_FALSE(arrest.update(false, false, 3.0, 20.01));  // LANDED (or any other mode)
+}
+
+TEST(AbortArrest, LateralCommandIsAClampedVelocityNull) {
+  const AbortConfig a;
+  const AbortArrest arrest(a);
+  const Vec3 slow = arrest.lateral_accel(Vec3{1.0, -0.5, 7.0});
+  EXPECT_DOUBLE_EQ(slow.x, -a.arrest_gain_per_s * 1.0);
+  EXPECT_DOUBLE_EQ(slow.y, a.arrest_gain_per_s * 0.5);
+  EXPECT_DOUBLE_EQ(slow.z, 0.0);
+  const Vec3 fast = arrest.lateral_accel(Vec3{6.0, 8.0, 0.0});  // 10 m/s
+  EXPECT_NEAR(std::hypot(fast.x, fast.y), a.arrest_accel_limit_mps2, 1e-12);
+  EXPECT_NEAR(fast.x / fast.y, 0.75, 1e-12);  // straight against the velocity
+  EXPECT_LT(fast.x, 0.0);
+}
+
+TEST(GroundStallDetector, ConfirmsAStalledDescentAfterTheHoldTime) {
+  const TouchdownConfig c;
+  GroundStallDetector d(c);
+  // On the ground with the estimate 0.6 m high: the reference runs down at 0.5 m/s from the
+  // estimate; it is 0.5 m below after 1 s, then the hold time starts.
+  const int hold = static_cast<int>(std::lround(c.stall_time_s / kDt));
+  double ref = 0.6;
+  int cycles = 0;
+  bool confirmed = false;
+  while (!confirmed && cycles < 1000) {
+    ref -= 0.5 * kDt;
+    confirmed = d.update(true, 0.6, 0.02, ref, kDt);
+    ++cycles;
+  }
+  EXPECT_TRUE(confirmed);
+  const int below_at = static_cast<int>(std::ceil(c.stall_ref_below_m / (0.5 * kDt)));
+  EXPECT_NEAR(cycles, below_at + hold, 2);
+  // Every condition is needed, and the hold restarts.
+  GroundStallDetector e(c);
+  for (int i = 0; i < 3 * hold; ++i) {
+    EXPECT_FALSE(e.update(false, 0.6, 0.0, -1.0, kDt));                    // not descending
+    EXPECT_FALSE(e.update(true, c.stall_height_m + 0.01, 0.0, -1.0, kDt));  // too high
+    EXPECT_FALSE(e.update(true, 0.6, -0.3, -1.0, kDt));                    // still sinking
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, 0.6 - c.stall_ref_below_m + 0.01, kDt));  // tracking
+  }
+  for (int i = 0; i < hold - 1; ++i) {
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kDt));
+  }
+  EXPECT_TRUE(e.update(true, 0.6, 0.0, -1.0, kDt));
+  e.reset();
+  EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kDt));
+}
+
 TEST(Touchdown, NeedsConsecutiveConfirmations) {
   const TouchdownConfig c;
   TouchdownDetector d(c);

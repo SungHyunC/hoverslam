@@ -1023,6 +1023,7 @@ TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
   rig.run_for(3.0);  // flying the plan
   ASSERT_EQ(rig.fc->mode(), FlightMode::kDivert);
   const Vec3 where = rig.plant->position();
+  const double v0 = std::hypot(rig.plant->velocity().x, rig.plant->velocity().y);
   rig.fc->inject_nav_status(msgs::NavStatus::kDegraded);
   rig.cycle();
   EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
@@ -1032,8 +1033,25 @@ TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
             static_cast<int>(guidance::AbandonReason::kNavDegraded));
   ASSERT_TRUE(run_until(rig, [&] { return rig.fc->mode() == FlightMode::kLanded; }, 60.0));
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
-  // It was moving when it gave up: it stops and lands near where that happened.
-  EXPECT_LT(std::hypot(rig.plant->position().x - where.x, rig.plant->position().y - where.y), 15.0);
+  // It was moving when it gave up: DESCENT arrests the horizontal velocity first and lands
+  // where the vehicle stopped, not back at the point where it gave up (the stage-2 hover hold
+  // flew back there and could touch down on the swing; docs/fsw/README.md, "Abort"). So the
+  // bound is the arrest's stopping distance from the speed at the abandon: a = -gain v
+  // clamped to a_max stops from v0 in (v0^2 - v1^2) / (2 a_max) + v1 / gain, v1 = a_max /
+  // gain, plus about 1.5 s at v0 while the tilt reverses (the plan's tilt still drives the
+  // vehicle on at the abandon, then the attitude loop's lag) and 2 m of drift in the descent:
+  // 15.0 m from 5.5 m/s here. It must also not fly back toward the abandon point.
+  const AbortConfig& a = rig.config.abort;
+  const double v1 = std::min(v0, a.arrest_accel_limit_mps2 / a.arrest_gain_per_s);
+  const double stop_m =
+      ((v0 * v0 - v1 * v1) / (2.0 * a.arrest_accel_limit_mps2)) + (v1 / a.arrest_gain_per_s);
+  const double moved =
+      std::hypot(rig.plant->position().x - where.x, rig.plant->position().y - where.y);
+  std::printf("[abandon] v0 %.2f m/s, stopping distance %.2f m, landed %.2f m from the abandon\n",
+              v0, stop_m, moved);
+  EXPECT_GT(v0, 1.0);
+  EXPECT_LT(moved, stop_m + (1.5 * v0) + 2.0);
+  EXPECT_GT(moved, 0.5 * stop_m);  // it stopped ahead, it did not fly back
   EXPECT_GT(std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0), 5.0);
 }
 

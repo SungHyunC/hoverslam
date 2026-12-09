@@ -11,7 +11,11 @@ use serde::Deserialize;
 use crate::math::Vec3;
 
 /// `[vehicle] schema_version` this reader understands.
-pub const VEHICLE_SCHEMA_VERSION: u32 = 2;
+pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
+/// Fewest landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMinLegs`).
+pub const MIN_LEGS: u32 = 3;
+/// Most landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMaxLegs`).
+pub const MAX_LEGS: u32 = 8;
 
 /// The whole vehicle file.
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +75,10 @@ pub struct GeometrySection {
     pub com_height_above_base_m: f64,
     /// Radius of the leg contact circle [m].
     pub leg_footprint_radius_m: f64,
+    /// Number of landing legs, evenly spaced on the footprint circle.
+    pub leg_count: u32,
+    /// Azimuth of the first leg from body +x toward +y [rad].
+    pub first_leg_azimuth_rad: f64,
 }
 
 /// `[inertia]`
@@ -221,6 +229,26 @@ impl VehicleConfig {
 
     /// Parses and validates vehicle TOML text.
     pub fn parse(text: &str) -> Result<Self> {
+        // The schema first, so an old file says it is old rather than which key it lacks.
+        let raw: toml::Value = toml::from_str(text)?;
+        if let Some(found) = raw
+            .get("vehicle")
+            .and_then(|v| v.get("schema_version"))
+            .and_then(toml::Value::as_integer)
+        {
+            if found != i64::from(VEHICLE_SCHEMA_VERSION) {
+                let mut why = format!(
+                    "unsupported vehicle schema_version {found} (this build reads {VEHICLE_SCHEMA_VERSION})"
+                );
+                if found == 2 {
+                    why.push_str(
+                        ": schema 2 is no longer supported; the leg layout (leg_count, \
+                         first_leg_azimuth_rad) moved from the scenario's [contact] to [geometry]",
+                    );
+                }
+                bail!(why);
+            }
+        }
         let cfg: Self = toml::from_str(text)?;
         cfg.validate()?;
         Ok(cfg)
@@ -301,6 +329,14 @@ impl VehicleConfig {
         ensure!(
             self.geometry.leg_footprint_radius_m > 0.0,
             "leg radius must be > 0"
+        );
+        ensure!(
+            (MIN_LEGS..=MAX_LEGS).contains(&self.geometry.leg_count),
+            "geometry.leg_count must be in {MIN_LEGS}..={MAX_LEGS}"
+        );
+        ensure!(
+            self.geometry.first_leg_azimuth_rad.is_finite(),
+            "first leg azimuth must be finite"
         );
         Ok(())
     }

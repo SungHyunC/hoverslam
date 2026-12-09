@@ -197,14 +197,25 @@ fn print_summary(s: &Summary) {
     let td = s.touchdown.map_or_else(
         || "no touchdown".to_owned(),
         |t| {
-            format!(
+            let line = format!(
                 "touchdown {:.2} m/s down, {:.2} m/s lateral, tilt {:.2} deg, {:.2} m from pad {}",
                 t.vertical_speed_mps,
                 t.lateral_speed_mps,
                 t.tilt_rad.to_degrees(),
                 t.position_error_m,
                 s.landing.target_pad_name
-            )
+            );
+            match s.touchdown_envelope {
+                Some(e) if s.touchdown_count > 1 => format!(
+                    "{line} (latest of {}; largest {:.2} m/s down, {:.2} m/s lateral, \
+                     tilt {:.2} deg)",
+                    s.touchdown_count,
+                    e.vertical_speed_mps,
+                    e.lateral_speed_mps,
+                    e.tilt_rad.to_degrees()
+                ),
+                _ => line,
+            }
         },
     );
     let h = &s.flight.hover_error_settled;

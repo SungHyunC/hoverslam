@@ -149,6 +149,14 @@ def score(case: str, seed: int, run_dir: Path) -> dict:
     relay = json.loads((run_dir / "relay.json").read_text(encoding="utf-8"))
     fsw_log = (run_dir / "fsw.log").read_text(encoding="utf-8", errors="replace")
     td = summary.get("touchdown") or {}
+    # Every contact is judged, as hs_sil does: a hop must not hide a harder first contact.
+    contacts = summary.get("touchdowns")
+    envelope = summary.get("touchdown_envelope")
+    if td and (not contacts or envelope is None):
+        raise SystemExit(f"{sim_out / 'summary.json'}: a touchdown but no touchdowns/touchdown_envelope "
+                         "(an hs-sim older than this script)")
+    contacts = contacts or []
+    envelope = envelope or {}
     start_xy = abort_xy = touchdown_xy = None
     with open(sim_out / "truth.csv", newline="", encoding="utf-8") as f:
         last = None
@@ -183,9 +191,11 @@ def score(case: str, seed: int, run_dir: Path) -> dict:
         "seed": seed,
         "sim_pass": bool((summary.get("pass") or {}).get("overall", summary.get("pass"))),
         "end": (summary.get("end") or {}).get("kind"),
-        "touchdown_vertical_mps": td.get("vertical_speed_mps"),
-        "touchdown_lateral_mps": td.get("lateral_speed_mps"),
-        "touchdown_ok": bool(td) and td.get("vertical_ok") and td.get("lateral_ok") and td.get("tilt_ok"),
+        "touchdown_vertical_mps": envelope.get("vertical_speed_mps"),
+        "touchdown_lateral_mps": envelope.get("lateral_speed_mps"),
+        "touchdown_count": len(contacts),
+        "touchdown_ok": bool(contacts)
+        and all(c.get("vertical_ok") and c.get("lateral_ok") and c.get("tilt_ok") for c in contacts),
         "abort_to_touchdown_m": (
             math.hypot(touchdown_xy[0] - abort_xy[0], touchdown_xy[1] - abort_xy[1])
             if abort_xy and touchdown_xy

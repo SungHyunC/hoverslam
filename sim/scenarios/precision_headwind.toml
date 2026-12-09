@@ -66,7 +66,6 @@ first_fix_s = 0.0                   # [s]
 sigma_rad = 1.0e-4                  # [rad]
 
 [contact]
-leg_count = 4
 stiffness_npm = 3.0e5               # [N/m] per leg
 damping_nspm = 1.5e4                # [N s/m] per leg
 friction_damping_nspm = 2.0e4       # [N s/m] per leg

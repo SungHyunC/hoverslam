@@ -79,11 +79,26 @@ pub struct VehicleLimits {
     pub g0_mps2: f64,
 }
 
+/// The `[vehicle] schema_version` [`read_vehicle`] understands (hs-sim's and fsw's).
+pub const VEHICLE_SCHEMA_VERSION: i64 = 3;
+
 pub fn read_vehicle(path: &Path) -> Result<VehicleLimits> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let v: toml::Value =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    // Only a few keys are read, but a file of another schema is refused, not guessed at.
+    let schema = v
+        .get("vehicle")
+        .and_then(|t| t.get("schema_version"))
+        .and_then(toml::Value::as_integer);
+    if schema != Some(VEHICLE_SCHEMA_VERSION) {
+        bail!(
+            "{}: unsupported vehicle schema_version {} (this build reads {VEHICLE_SCHEMA_VERSION})",
+            path.display(),
+            schema.map_or_else(|| "(missing)".to_owned(), |s| s.to_string())
+        );
+    }
     let get = |table: &str, key: &str| -> Result<f64> {
         v.get(table)
             .and_then(|t| t.get(key))

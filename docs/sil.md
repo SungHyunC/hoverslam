@@ -193,7 +193,18 @@ Every `sil-precision` run must, on top of the simulator's verdict:
   no run raised any other fault or entered ABORT. At `--jobs 1` no run overruns. The results
   table reports overruns and the longest cycle;
 * stay within the four numeric bounds below: the truth miss, the **fsw-estimated miss** and
-  the two touchdown speeds.
+  the two touchdown speeds. The touchdown speeds (and the tilt the reports show) are the
+  largest over every touchdown of the run, so a hop cannot hide a harder first contact
+  behind a softer last one: `summary.json` lists each contact in `touchdowns` (time, down
+  speed, lateral speed, tilt, position) and their per-field maxima in `touchdown_envelope`.
+  The maxima may come from different contacts; each bound limits one quantity, so the
+  envelope within the bounds means every contact within every bound. The miss is the latest
+  touchdown's, where the vehicle came to rest. A summary without `touchdowns` and
+  `touchdown_envelope` (an older hs-sim) fails the run rather than fall back to the latest
+  touchdown. `fsw/tests/sil_faults.py`, `tools/sil/wind_sweep.py` and
+  `tools/sim/standalone_table.py` judge every contact the same way. Until #20 the gate read the latest touchdown only (the wind
+  sweep's two hops, Wind-envelope sweep below, reported a touchdown at 0.001 and 0.018 m/s
+  down after a first contact at 0.53 and 0.52 m/s).
 
 and every campaign of at least 4 runs must keep the **median** truth miss and the median
 fsw-estimated miss of its runs within the table's two median bounds (Median bounds, below).
@@ -442,25 +453,32 @@ TERMINAL_DESCENT, so at 35-40 m/s the vehicle runs out of lateral authority agai
 wind and the turbulence (σ_u ≈ 6.3 m/s at 20 m height in a 35 m/s wind).
 
 **Touchdown assessment, measured on the filter** (a trace build of the same code: the 170
-truth logs are byte-identical to the sweep's). The descent is arrested, and fsw latches
-contact, 1-4 cycles after the first foot touches in 158 of the 160 runs that reach
-contact (1: 1 run, 2: 29, 3: 63, 4: 65), so the 5-cycle window reaches back to the first
-foot fall. No contact was released before touchdown, and no run changed estimate source
+truth logs are byte-identical to the sweep's; the first foot contact is the first truth-log
+row with `legs_in_contact` > 0 after liftoff). The descent is arrested, and fsw latches
+contact, 1-4 cycles after the first foot touches in all 160 runs that reach contact (1: 1
+run, 2: 29, 3: 63, 4: 67), so the 5-cycle window reaches back to the first foot fall. The
+lowest foot fsw estimates at the latch (four legs, issue #20) is at most 0.023 m up, far
+under `touchdown.height_m` (0.15 m): every latch waits for |vz| to fall under 0.25 m/s, not
+for the feet. No contact was released before touchdown, and no run changed estimate source
 in the zone. The estimated horizontal speed at contact is 0.02-0.46 m/s; the largest among
 the runs the simulator passed is headwind 35 m/s seed 10 at 0.461 m/s, 0.039 below the
 limit, and none is over 0.5 m/s. The sink rate peaks at 0.50-0.58 m/s.
 
-* **The two class B runs (landing tilted on the downwind leg, see History) latch early.**
-  Headwind 40 and crosswind 40 m/s seed 1 touch
-  down tilted 8.2° and 6.8° with the base centre 0.19 and 0.16 m up, as on the stage-1
-  estimator, but fsw latches contact 22 and 21 cycles (0.2 s) *before* the first foot
-  touches, at |vz| 0.19 m/s: the footprint circle puts the lowest foot up to
-  r sin θ (1 − cos 45°) lower than the four legs do (docs/icd.md 7.1), about 6 cm here.
-  The speed at contact is then the estimate 0.2 s before the real contact: 0.399 and
-  0.225 m/s, against a truth of 0.453 and 0.193 m/s at first contact. Both are in limits,
-  but the frozen value does not see the last 0.2 s of the approach; judging the foot
-  heights from the four leg positions and the attitude would remove that (issue #20).
-* **The class B |vz| margin.** On the stage-1 estimator the two pivots latched with |vz|
+* **The two class B runs (landing tilted on the downwind leg, see History) hop.**
+  Headwind 40 and crosswind 40 m/s seed 1 touch down tilted 8.2° and 6.8° on one leg,
+  which lifts again for about 0.1 s before the vehicle settles: the simulator counts two
+  touchdowns (`touchdown_count` 2). fsw latches contact 4 cycles after the first one, like
+  every other run, at |vz| 0.19 m/s, and its speed at contact, 0.225 and 0.399 m/s, is the
+  truth at the first contact (0.224 and 0.406 m/s). Until #20 this page said these two
+  latch 0.2 s *before* the first foot: that compared the latch with the second touchdown,
+  which was the only one `summary.json` reported, and read the second touchdown's speeds
+  (0.193 and 0.453 m/s) as the first's. `summary.json` now reports every touchdown
+  (`touchdowns`) and their per-field maxima (`touchdown_envelope`), and the gate judges
+  every contact (Precision-landing bounds, above). The footprint circle fsw used
+  until #20 put the lowest foot up to r sin θ (1 − cos 45°) below the four legs (about 6 cm
+  here), but it moved no latch: re-flown with the four legs, the 170 truth logs and event
+  logs are byte-identical and every latch falls on the same cycle with the same speed.
+* **The class B |vz| margin.** On the stage-1 estimator the two class B runs latched with |vz|
   0.011 and 0.025 m/s under `touchdown.speed_mps`. On the filter they latch with 0.059
   and 0.061 m/s to spare, but other one-leg landings (base over 0.12 m at the latch) latch
   with as little as 0.002 m/s (headwind 40 m/s seed 7), 0.003 (crosswind 40 m/s seed 8)

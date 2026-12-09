@@ -24,11 +24,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 DEG = 57.29577951308232
 
-# (label, unit, format, metric from summary.json)
+# (label, unit, format, metric from summary.json). Touchdown speeds and tilt are the largest over
+# every contact of the run (`touchdown_envelope`, as `landing` scores them), so a hop cannot hide
+# a harder first contact; the position and time are the latest touchdown's.
 HOVER_ROWS = (
-    ("Touchdown vertical speed", "m/s", "{:.3f}", lambda s: s["touchdown"]["vertical_speed_mps"]),
-    ("Touchdown lateral speed", "m/s", "{:.4f}", lambda s: s["touchdown"]["lateral_speed_mps"]),
-    ("Touchdown tilt", "deg", "{:.2f}", lambda s: s["touchdown"]["tilt_rad"] * DEG),
+    ("Touchdown vertical speed", "m/s", "{:.3f}", lambda s: s["touchdown_envelope"]["vertical_speed_mps"]),
+    ("Touchdown lateral speed", "m/s", "{:.4f}", lambda s: s["touchdown_envelope"]["lateral_speed_mps"]),
+    ("Touchdown tilt", "deg", "{:.2f}", lambda s: s["touchdown_envelope"]["tilt_rad"] * DEG),
     ("Touchdown distance from pad center", "m", "{:.3f}", lambda s: s["touchdown"]["position_error_m"]),
     ("Hover altitude error RMS (after 2 s settling)", "m", "{:.3f}",
      lambda s: s["flight"]["hover_error_settled"]["rms_m"]),

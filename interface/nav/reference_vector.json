@@ -5,7 +5,7 @@
   "generator": "tools/nav/make_reference_vector.py",
   "description": "Synthetic 10.5 s pad alignment, ZUPT and lift-off exercising every path of docs/nav.md: see section 11.1 for the event list.",
   "config_hashes": {
-    "vehicle": "0x523E40214B9203A9",
+    "vehicle": "0x91EE3670FCCAF61D",
     "site": "0x591E667B1A0CD84A",
     "nav": "0xB930B6940E1E9B17"
   },

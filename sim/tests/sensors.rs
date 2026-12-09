@@ -330,7 +330,13 @@ fn vehicle_file_rejects_bad_altimeter_specs() {
             "max_incidence_rad = 0.5235987755982988",
             "max_incidence_rad = 2.0",
         ),
-        ("schema_version = 2", "schema_version = 1"),
+        ("schema_version = 3", "schema_version = 2"),
+        ("leg_count = 4", "leg_count = 2"),
+        ("leg_count = 4", "leg_count = 9"),
+        (
+            "first_leg_azimuth_rad = 0.7853981633974483",
+            "first_leg_azimuth_rad = nan",
+        ),
     ] {
         assert!(base.contains(from), "{from}");
         assert!(
@@ -339,4 +345,26 @@ fn vehicle_file_rejects_bad_altimeter_specs() {
         );
     }
     assert!(VehicleConfig::parse(&base.replace("rate_hz = 100.0", "rate_hz = 25.0")).is_ok());
+}
+
+#[test]
+fn a_schema_2_vehicle_file_says_the_leg_layout_moved() {
+    // A schema-2 file has no leg layout in [geometry]; the schema is reported, not the key.
+    let base = include_str!("../../config/vehicle.toml");
+    let old: String = base
+        .replace("schema_version = 3", "schema_version = 2")
+        .lines()
+        .filter(|l| !l.starts_with("leg_count") && !l.starts_with("first_leg_azimuth_rad"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err = format!("{:#}", VehicleConfig::parse(&old).unwrap_err());
+    assert!(
+        err.contains("unsupported vehicle schema_version 2 (this build reads 3)"),
+        "{err}"
+    );
+    assert!(err.contains("schema 2 is no longer supported"), "{err}");
+    assert!(
+        err.contains("moved from the scenario's [contact] to [geometry]"),
+        "{err}"
+    );
 }

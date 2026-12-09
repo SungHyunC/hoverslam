@@ -201,7 +201,8 @@ std::optional<std::string> prefixed(const std::string& path, std::optional<std::
 void read_vehicle(Section& root, VehicleConfig& v) {
   Section vehicle = root.sub("vehicle");
   vehicle.string("name", v.name);
-  vehicle.integer("schema_version", v.schema_version, 2, 2);
+  vehicle.integer("schema_version", v.schema_version, VehicleConfig::kSchemaVersion,
+                  VehicleConfig::kSchemaVersion);
   vehicle.finish();
 
   Section mass = root.sub("mass");
@@ -215,6 +216,8 @@ void read_vehicle(Section& root, VehicleConfig& v) {
   geometry.number("length_m", v.length_m, 0.0);
   geometry.number("com_height_above_base_m", v.com_height_above_base_m, 0.0);
   geometry.number("leg_footprint_radius_m", v.leg_footprint_radius_m, 0.0);
+  geometry.integer("leg_count", v.leg_count, VehicleConfig::kMinLegs, VehicleConfig::kMaxLegs);
+  geometry.number("first_leg_azimuth_rad", v.first_leg_azimuth_rad);
   geometry.finish();
 
   Section inertia = root.sub("inertia");
@@ -440,6 +443,17 @@ std::optional<std::string> load_vehicle_config(const std::string& path, VehicleC
   toml::table table;
   if (const auto error = parse(path, table); error.has_value()) {
     return prefixed(path, error);
+  }
+  // The schema first, so an old file says it is old rather than which key it lacks.
+  if (const auto schema = table["vehicle"]["schema_version"].value_exact<std::int64_t>();
+      schema.has_value() && *schema != VehicleConfig::kSchemaVersion) {
+    std::string why = "unsupported vehicle.schema_version " + std::to_string(*schema) +
+                      " (this build reads " + std::to_string(VehicleConfig::kSchemaVersion) + ")";
+    if (*schema == 2) {
+      why += ": schema 2 is no longer supported; the leg layout (leg_count, "
+             "first_leg_azimuth_rad) moved from the scenario's [contact] to [geometry]";
+    }
+    return prefixed(path, why);
   }
   VehicleConfig v;
   std::optional<std::string> error;

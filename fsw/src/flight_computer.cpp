@@ -126,7 +126,7 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
               vehicle.ignition_delay_s + (kSettleTimeConstants * vehicle.throttle_time_constant_s)),
       guidance_(config.guidance),
       touchdown_(config.touchdown),
-      impact_(config.touchdown, vehicle.leg_footprint_radius_m),
+      impact_(config.touchdown, vehicle),
       horizontal_(config.horizontal),
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
                 vehicle.throttle_max),
@@ -375,7 +375,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 
   // Touchdown assessment: an out-of-limits impact is never reported as LANDED. The vehicle
   // stays in ABORT with the engine off and a HARD_IMPACT event.
-  track_impact(frame, new_fix, descending, height, tilt, source_changed);
+  track_impact(frame, new_fix, descending, height, source_changed);
   bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
   const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
                                    impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
@@ -464,12 +464,12 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
 }
 
 void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
-                                  double height, double tilt_rad, bool source_changed) noexcept {
+                                  double height, bool source_changed) noexcept {
   const NavState& nav = estimator_.state();
-  // Without the IMU the tilt is not observable: contact is then judged on the base height
-  // alone (later on one leg, so the conservative side). On a cycle whose estimate source
-  // changed, the height and the vertical speed step: no contact is latched on it.
-  impact_.update(descending, height, imu_degraded_ ? 0.0 : tilt_rad, nav.velocity_mps.z,
+  // Without the IMU the attitude is not observable: contact is then judged with the feet at
+  // the base height (later on one leg, so the conservative side). On a cycle whose estimate
+  // source changed, the height and the vertical speed step: no contact is latched on it.
+  impact_.update(descending, height, imu_degraded_ ? Quat{} : nav.attitude, nav.velocity_mps.z,
                  hypot2(nav.velocity_mps.x, nav.velocity_mps.y), !source_changed);
   // Tip-over from the raw GNSS antenna height, independent of the IMU and the estimator.
   if (new_fix && frame.gnss_valid) {

@@ -352,8 +352,7 @@ What stage 2 does not do yet, all on the stage-3 list:
   The vehicle lands about 1 m from where it should, and the filter goes `INVALID` only
   near or after touchdown.
 * **Touchdown judging.** A sustained altimeter under-read confirms touchdown in the air,
-  a false LANDED (#18). On a tilted vehicle, the footprint circle takes contact up to 0.2 s
-  early and freezes the touchdown speed before the feet touch (#20).
+  a false LANDED (#18).
 * **The planner's solver rules are tested only through flights.** The step undo, the dual
   acceptance and the failed-solve window rule have no deterministic unit tests of their own
   (#24).
@@ -396,7 +395,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | 0 | Repository, interface contract, code generator, CI | done |
 | 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind: navigation filter with sensor-bias estimation, on-board divert planning, sensor-fault campaign | done |
-| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fixes of #18 and #20, deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI | next |
+| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI | next |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
 
 ## Repository layout

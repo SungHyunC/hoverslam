@@ -514,12 +514,21 @@ INFO event per check that tripped (`IMPACT_SINK_RATE`, `IMPACT_HORIZONTAL_SPEED`
 `IMPACT_TILT`, `IMPACT_TIP_OVER`, codes 12-15, each with its value), so the ground sees
 which one, in code order. The horizontal speed is judged at **contact** (`ImpactMonitor`):
 a cycle below 1 m base height in which the descent is arrested (\|v_z\| < 0.25 m/s) with
-the lowest foot (base height − 1.5 m × sin tilt; tilt 0 while the IMU is invalid) below
-0.15 m, so a landing on one leg counts. The speed stays frozen while the vehicle is on its
-feet. The contact is released when the lowest foot rises more than 0.10 m above 0.15 m or
-the base leaves the 1 m zone: an estimate glitch that looked arrested and low for a cycle
-or two, or a bounce, then does not hide the real contact (`ClosedLoop.GlitchAtHalfAMetre…`,
-`ClosedLoop.GlitchThenEngineOut…`, `ClosedLoop.BounceLikeArrest…`). No contact is taken
+the lowest foot below 0.15 m, so a landing on one leg counts. The lowest foot is the lowest
+of the four legs of `vehicle.toml` (`leg_count`, on the 1.5 m footprint circle from
+`first_leg_azimuth_rad`) rotated by the estimated attitude; while the IMU is invalid the feet
+are taken at the base height. Until #20 it was taken on the footprint circle (base height −
+1.5 m × sin tilt), up to 7.7 cm below the lowest leg at 10° of tilt; |vz| decides the latch
+in every run of the wind sweep, so that never moved it (docs/sil.md,
+`ImpactMonitor.LowestFootIsTheLowestOfTheLegs`, `ImpactMonitor.TiltedBetweenTwoLegs…`).
+The speed stays frozen while the vehicle is on its feet. The contact is released when the
+lowest foot rises more than 0.10 m above 0.15 m or the base leaves the 1 m zone: an
+estimate glitch that looked arrested and low for a cycle or two, or a bounce, then does not
+hide the real contact (`ClosedLoop.GlitchAtHalfAMetre…`, `ClosedLoop.GlitchThenEngineOut…`,
+`ClosedLoop.BounceLikeArrest…`). A released contact's speed is kept, and the judged speed
+is the largest over every contact this descent, so a soft re-contact after a hop does not
+hide a harder first one either (`ImpactMonitor.AHopDoesNotHideAHarderFirstContact`); a
+glitch's brief contact is kept too, which errs toward reporting. No contact is taken
 on a cycle on which the estimate source changed (filter to backup or back: NAV_INVALID, a
 non-finite filter estimate, the ABORT latch), because the source step is such a glitch
 (`ClosedLoop.NoContactIsLatchedOnASourceSwitch`). The closed-loop tests put errors into the
@@ -533,7 +542,8 @@ these checks trips it:
   `IMPACT_SINK_RATE`
 * the estimated horizontal speed at contact (the largest over the contact cycle and the 5
   cycles before it: in the wind sweep on the filter the descent is arrested 1-4 cycles after
-  the first foot touches, docs/sil.md) exceeds `max_touchdown_lateral_mps`. A gust that pushes the vehicle over
+  the first foot touches, docs/sil.md; with several contacts, the largest of them) exceeds
+  `max_touchdown_lateral_mps`. A gust that pushes the vehicle over
   the limit higher up but is braked before the feet touch passes, and so does a vehicle
   rocking or pivoting about a planted foot after contact; until this change the maximum
   over the whole last metre was judged, and the wind sweep's nine HARD_IMPACTs at

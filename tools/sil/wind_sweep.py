@@ -127,12 +127,17 @@ def classify(run: dict[str, Any], summary: dict[str, Any] | None, truth_csv: Pat
     if td is None:
         why.append(("no touchdown", str(end.get("kind"))))
     else:
-        if not td.get("vertical_ok", True):
-            why.append(("touchdown too fast (vertical)", f"{td['vertical_speed_mps']:.2f} m/s"))
-        if not td.get("lateral_ok", True):
-            why.append(("touchdown too fast (lateral)", f"{td['lateral_speed_mps']:.2f} m/s"))
-        if not td.get("tilt_ok", True):
-            why.append(("touchdown tilt", f"{math.degrees(td['tilt_rad']):.1f} deg"))
+        # Every contact (a hop's first one may be the hard one), as the gate judges them.
+        contacts = summary.get("touchdowns")
+        if not contacts:
+            raise SystemExit("summary.json has a touchdown but no touchdowns (an hs-sim older than this tool)")
+        for c in contacts:
+            if not c.get("vertical_ok", True):
+                why.append(("touchdown too fast (vertical)", f"{c['vertical_speed_mps']:.2f} m/s"))
+            if not c.get("lateral_ok", True):
+                why.append(("touchdown too fast (lateral)", f"{c['lateral_speed_mps']:.2f} m/s"))
+            if not c.get("tilt_ok", True):
+                why.append(("touchdown tilt", f"{math.degrees(c['tilt_rad']):.1f} deg"))
         if landing.get("scored") and not landing.get("miss_ok", True):
             lim = (landing.get("limits") or {}).get("max_miss_distance_m", 1.0)
             why.append((f"missed the pad centre by more than {lim:g} m", f"{landing['miss_distance_m']:.2f} m"))

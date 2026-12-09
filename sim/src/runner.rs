@@ -22,7 +22,7 @@ use crate::config::VehicleConfig;
 use crate::control::{CycleError, FlightComputer};
 use crate::dispersion::Draw;
 use crate::lockstep::{encode_sensor_frame, next, FswReport, LinkStats, Pacing, TruthSender};
-use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown};
+use crate::monitor::{FlightStats, LossKind, PhysicsEnd, Touchdown, TouchdownEnvelope};
 use crate::scenario::Scenario;
 use crate::sim::{Simulation, Truth, DT};
 use crate::{FSW_RATE_DIVIDER, PHYSICS_RATE_HZ};
@@ -325,11 +325,11 @@ pub struct LandingScore {
     pub miss_distance_m: Option<f64>,
     /// Touchdown inside the target pad's landing zone.
     pub in_landing_zone: bool,
-    /// Touchdown vertical speed [m/s].
+    /// Touchdown vertical speed, the largest over every touchdown [m/s].
     pub vertical_speed_mps: Option<f64>,
-    /// Touchdown lateral speed [m/s].
+    /// Touchdown lateral speed, the largest over every touchdown [m/s].
     pub lateral_speed_mps: Option<f64>,
-    /// Touchdown tilt [rad].
+    /// Touchdown tilt, the largest over every touchdown [rad].
     pub tilt_rad: Option<f64>,
     /// Propellant left at the end of the run [kg] (the engine is off after
     /// touchdown, so this is the propellant left at touchdown).
@@ -366,13 +366,18 @@ pub fn landing_score(scenario: &Scenario, sim: &Simulation) -> LandingScore {
         max_tilt_rad: l.max_tilt_rad.unwrap_or(tilt_max),
         min_propellant_remaining_kg: l.min_propellant_remaining_kg,
     };
+    // The miss is where the vehicle came to rest (the latest touchdown); the
+    // speeds and the tilt are the largest over every touchdown (each on its
+    // own, the envelope; every limit bounds one quantity), so a hop cannot
+    // hide a harder first contact.
     let td = mon.touchdown;
+    let worst = mon.touchdown_envelope;
     let propellant = sim.propellant_kg();
     let within = |v: Option<f64>, max: f64| v.is_some_and(|v| v <= max);
     let miss = td.map(|t| t.position_error_m);
-    let vertical = td.map(|t| t.vertical_speed_mps);
-    let lateral = td.map(|t| t.lateral_speed_mps);
-    let tilt = td.map(|t| t.tilt_rad);
+    let vertical = worst.map(|t| t.vertical_speed_mps);
+    let lateral = worst.map(|t| t.lateral_speed_mps);
+    let tilt = worst.map(|t| t.tilt_rad);
     let miss_ok = within(miss, limits.max_miss_distance_m);
     let vertical_ok = within(vertical, limits.max_vertical_speed_mps);
     let lateral_ok = within(lateral, limits.max_lateral_speed_mps);
@@ -463,6 +468,11 @@ pub struct Summary {
     pub flight: FlightStats,
     /// Assessment of the latest touchdown (the failing one, if any).
     pub touchdown: Option<Touchdown>,
+    /// Every touchdown of the run, in order (bounces and hops included).
+    pub touchdowns: Vec<Touchdown>,
+    /// The largest vertical speed, lateral speed and tilt over every
+    /// touchdown, each on its own: possibly from different contacts.
+    pub touchdown_envelope: Option<TouchdownEnvelope>,
     /// Touchdowns, bounces and hops included.
     pub touchdown_count: u32,
     /// Time with `ActuatorCommand.mode == HOVER` [s].
@@ -586,6 +596,8 @@ pub fn summarize(
         target_altitude_m: scenario.mission.target_altitude_m,
         flight: mon.stats.clone(),
         touchdown: mon.touchdown,
+        touchdowns: mon.touchdowns.clone(),
+        touchdown_envelope: mon.touchdown_envelope,
         touchdown_count: mon.touchdown_count,
         hover_time_s,
         propellant_used_kg: sim.propellant_used_kg(),

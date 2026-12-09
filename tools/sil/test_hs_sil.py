@@ -43,6 +43,25 @@ hs-fsw: exit 0, final mode LANDED
 """
 
 
+TOUCHDOWN = {
+    "vertical_speed_mps": 0.509,
+    "lateral_speed_mps": 0.028,
+    "tilt_rad": 0.00112,
+    "position_error_m": 0.087,
+}
+
+
+def with_touchdowns(s: dict, *contacts: dict) -> dict:
+    """`s` with these contacts, in order, as hs-sim reports them: the latest, each, the envelope."""
+    s["touchdown"] = contacts[-1]
+    s["touchdowns"] = list(contacts)
+    s["touchdown_envelope"] = {
+        k: max(c[k] for c in contacts) for k in ("vertical_speed_mps", "lateral_speed_mps", "tilt_rad")
+    }
+    s["touchdown_count"] = len(contacts)
+    return s
+
+
 def summary(passed: bool = True, **flags: bool) -> dict:
     verdict = {
         "vehicle_intact": True,
@@ -63,12 +82,9 @@ def summary(passed: bool = True, **flags: bool) -> dict:
             "hover_error_settled": {"max_abs_m": 0.048, "rms_m": 0.015},
             "hover_max_horizontal_drift_m": 0.076,
         },
-        "touchdown": {
-            "vertical_speed_mps": 0.509,
-            "lateral_speed_mps": 0.028,
-            "tilt_rad": 0.00112,
-            "position_error_m": 0.087,
-        },
+        "touchdown": TOUCHDOWN,
+        "touchdowns": [TOUCHDOWN],
+        "touchdown_envelope": {k: TOUCHDOWN[k] for k in ("vertical_speed_mps", "lateral_speed_mps", "tilt_rad")},
         "touchdown_count": 1,
         "controller": "fsw-sensor-feedback",
         "landing": {"target_pad_id": 1, "target_pad_name": "LP-1", "miss_distance_m": 0.087,
@@ -244,7 +260,7 @@ class PrecisionBounds(unittest.TestCase):
         s = precision_summary()
         s["landing"]["miss_distance_m"] = 0.97
         s["landing"]["touchdown_position_m"] = [39.0, 30.5]
-        s["touchdown"] = dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31)
+        with_touchdowns(s, dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31))
         fsw = dict(self.fsw, final_mode="ABORT")
         r = hs_sil.evaluate(self.spec, 0, 0, s, fsw, hs_sil.Criteria(bounds=self.bounds),
                             fsw_landed=dict(LANDED, base_m=[40.5, 30.5, 0.0]))
@@ -255,6 +271,34 @@ class PrecisionBounds(unittest.TestCase):
             "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
             "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
         ])
+
+    def test_a_hop_does_not_hide_a_harder_first_contact(self) -> None:
+        # Two touchdowns: the latest is soft, the first was over the bounds. The speeds are
+        # judged on the worst over every touchdown; the miss stays the latest's.
+        s = precision_summary()
+        with_touchdowns(s, dict(s["touchdown"], vertical_speed_mps=0.7, lateral_speed_mps=0.31),
+                        s["touchdown"])
+        r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                            fsw_landed=LANDED)
+        self.assertEqual(r["failures"], [
+            "bounds: touchdown vertical speed 0.700 m/s > 0.65 m/s",
+            "bounds: touchdown lateral speed 0.310 m/s > 0.3 m/s",
+        ])
+        self.assertEqual(r["metrics"]["touchdown_count"], 2)
+        self.assertEqual(r["metrics"]["touchdown_position_error_m"], 0.087)  # the latest's
+
+    def test_a_summary_without_every_contact_fails(self) -> None:
+        # An hs-sim older than the gate reports only the latest touchdown: no fallback to it.
+        for missing in ("touchdowns", "touchdown_envelope"):
+            s = precision_summary()
+            del s[missing]
+            r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds),
+                                fsw_landed=LANDED)
+            self.assertEqual(r["failures"][:1], [
+                "summary.json has a touchdown but no touchdowns/touchdown_envelope "
+                "(an hs-sim older than this tool): every contact cannot be judged"
+            ], missing)
+            self.assertFalse(r["pass"], missing)
 
     def test_wrong_pad_and_unknown_scenario_fail(self) -> None:
         r = hs_sil.evaluate(self.spec, 0, 0, precision_summary(scenario="hover"), self.fsw,
@@ -562,7 +606,7 @@ class BoundsData(unittest.TestCase):
     def test_nan_fails_the_bounds(self) -> None:
         s = precision_summary()
         s["landing"]["miss_distance_m"] = float("nan")
-        s["touchdown"] = dict(s["touchdown"], lateral_speed_mps=float("nan"))
+        with_touchdowns(s, dict(s["touchdown"], lateral_speed_mps=float("nan")))
         r = hs_sil.evaluate(self.spec, 0, 0, s, self.fsw, hs_sil.Criteria(bounds=self.bounds), fsw_landed=LANDED)
         self.assertEqual(r["failures"], ["bounds: truth miss nan m > 0.95 m",
                                          "bounds: touchdown lateral speed nan m/s > 0.3 m/s"])

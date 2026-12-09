@@ -162,11 +162,99 @@ engine_on = false
     // The 5 cm drop lands at about 1 m/s; the hop comes down at about 3.4 m/s.
     assert!(td.vertical_speed_mps > 3.0, "{td:?}");
     assert!(!td.vertical_ok);
+    // Every touchdown is kept, and the envelope of both.
+    assert_eq!(mon.touchdowns.len(), 2);
+    assert_eq!(mon.touchdowns[1], td);
+    let first = mon.touchdowns[0];
+    assert!(first.tick < td.tick);
+    assert!(first.vertical_speed_mps < 1.5, "{first:?}");
+    let worst = mon.touchdown_envelope.unwrap();
+    assert_eq!(
+        worst.vertical_speed_mps,
+        first.vertical_speed_mps.max(td.vertical_speed_mps)
+    );
+    assert_eq!(
+        worst.lateral_speed_mps,
+        first.lateral_speed_mps.max(td.lateral_speed_mps)
+    );
+    assert_eq!(worst.tilt_rad, first.tilt_rad.max(td.tilt_rad));
     let sum = summarize(&s, &out, 1, "standalone-script", Pacing::Afap, None, None);
     assert_eq!(sum.exit_code, 6);
     assert_eq!(sum.touchdown_count, 2);
+    assert_eq!(sum.touchdowns, mon.touchdowns);
+    assert_eq!(sum.touchdown_envelope, Some(worst));
+    assert_eq!(
+        sum.landing.vertical_speed_mps,
+        Some(worst.vertical_speed_mps)
+    );
     assert!(!sum.pass.touchdown_ok);
     assert!(!sum.pass.pass);
+}
+
+/// Review repro (PR #26's Monte Carlo nominal flight 531): a leg that touches
+/// the pad again just after liftoff, while the thrust builds up, is a scuff,
+/// not the first touchdown. Here the vehicle lifts a few centimetres, settles
+/// back onto a leg, climbs, and falls from about a metre with the engine off:
+/// one touchdown, the fall.
+#[test]
+fn liftoff_scuff_is_not_a_touchdown() {
+    let s = Scenario::parse(
+        r#"
+[scenario]
+name = "scuff"
+duration_s = 8.0
+[sensors]
+noise_scale = 0.0
+[standalone]
+controller = "script"
+[[standalone.script]]
+t_s = 0.5
+engine_on = true
+throttle = 0.66
+[[standalone.script]]
+t_s = 1.15
+engine_on = true
+throttle = 0.45
+[[standalone.script]]
+t_s = 1.6
+engine_on = true
+throttle = 1.0
+[[standalone.script]]
+t_s = 2.4
+engine_on = false
+"#,
+    )
+    .unwrap();
+    let mut p = ScriptedProfile::new(&s.standalone.script);
+    let (out, csv) = run_to_csv(&s, &mut p, 1);
+    let mon = out.sim.monitor();
+    let liftoff = mon.stats.liftoff_met_s.expect("lifted off");
+    let td = mon.touchdown.expect("the fall is a touchdown");
+    // The scuff really happened: after liftoff, before the fall, a leg was in
+    // contact with the base low (truth log, 100 Hz; altitude and legs columns).
+    let text = String::from_utf8(csv).unwrap();
+    let header: Vec<&str> = text.lines().next().unwrap().split(',').collect();
+    let col = |name: &str| header.iter().position(|h| *h == name).unwrap();
+    let (met, alt, legs) = (col("met_s"), col("altitude_m"), col("legs_in_contact"));
+    let scuffs: Vec<(f64, f64)> = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').collect::<Vec<_>>())
+        .map(|f| {
+            (
+                f[met].parse::<f64>().unwrap(),
+                f[alt].parse::<f64>().unwrap(),
+                f[legs].parse::<u32>().unwrap(),
+            )
+        })
+        .filter(|&(t, a, n)| t > liftoff && t < td.met_s - 0.05 && n > 0 && a < 0.3)
+        .map(|(t, a, _)| (t, a))
+        .collect();
+    assert!(!scuffs.is_empty(), "no scuff after liftoff at {liftoff} s");
+    assert_eq!(mon.touchdown_count, 1, "{:?}", mon.touchdowns);
+    assert_eq!(mon.touchdowns, vec![td]);
+    assert!(td.met_s > scuffs[0].0 + 0.2, "{td:?} {scuffs:?}");
+    assert!(td.vertical_speed_mps > 1.0, "{td:?}");
 }
 
 /// Built-in controller whose reported mode is rewritten, to imitate a flight

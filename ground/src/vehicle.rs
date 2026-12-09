@@ -30,11 +30,21 @@ pub struct VehicleConfig {
     pub isp_s: f64,
 }
 
+/// The `[vehicle] schema_version` this reader understands (hs-sim's and fsw's). It reads only
+/// a few keys, but refuses a file of another schema rather than guess what those keys mean.
+pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
+
 #[derive(Deserialize)]
 struct File {
+    vehicle: Vehicle,
     mass: Mass,
     geometry: Geometry,
     engine: Engine,
+}
+
+#[derive(Deserialize)]
+struct Vehicle {
+    schema_version: u32,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +69,11 @@ impl VehicleConfig {
     /// Parses the TOML text of a vehicle file.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let f: File = toml::from_str(text)?;
+        anyhow::ensure!(
+            f.vehicle.schema_version == VEHICLE_SCHEMA_VERSION,
+            "unsupported vehicle schema_version {} (this build reads {VEHICLE_SCHEMA_VERSION})",
+            f.vehicle.schema_version
+        );
         let c = Self {
             com_height_above_base_m: f.geometry.com_height_above_base_m,
             dry_kg: f.mass.dry_kg,
@@ -187,6 +202,13 @@ mod tests {
     #[test]
     fn rejects_bad_files() {
         assert!(VehicleConfig::parse("[mass]\ndry_kg = 1.0").is_err());
+        let old = BUILTIN_VEHICLE_TOML.replace("schema_version = 3", "schema_version = 2");
+        assert_ne!(old, BUILTIN_VEHICLE_TOML);
+        let err = VehicleConfig::parse(&old).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported vehicle schema_version 2"),
+            "{err}"
+        );
         assert!(VehicleConfig::load(Path::new("/nonexistent/vehicle.toml")).is_err());
     }
 }

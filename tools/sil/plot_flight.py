@@ -167,9 +167,12 @@ def render_divert(f: dict[str, Any], site: dict[str, Any], title: str) -> str:
     bx.frame("mission elapsed time [s]", "base height above the pad [m]", "Altitude and flight modes")
     bx.line([r["met_s"] for r in rows], [r["altitude_m"] for r in rows], svgplot.PALETTE[0], 2.0)
     miss = (s.get("landing") or {}).get("miss_distance_m")
+    worst = s.get("touchdown_envelope") or {}
+    contacts = len(s.get("touchdowns") or [])
+    over = "" if contacts <= 1 else f" (largest over {contacts} contacts)"
     c.text(590, 512, f"Truth miss {miss:.2f} m from the {target['name']} centre; touchdown "
-           f"{(s.get('touchdown') or {}).get('vertical_speed_mps', float('nan')):.2f} m/s down, "
-           f"{(s.get('touchdown') or {}).get('lateral_speed_mps', float('nan')):.2f} m/s lateral.",
+           f"{worst.get('vertical_speed_mps', float('nan')):.2f} m/s down, "
+           f"{worst.get('lateral_speed_mps', float('nan')):.2f} m/s lateral{over}.",
            11.5, "start", svgplot.INK)
     c.text(590, 530, "Shading: fsw's commanded flight mode (truth.csv). Height of the base centre (truth).",
            10.5, "start", svgplot.MUTED)

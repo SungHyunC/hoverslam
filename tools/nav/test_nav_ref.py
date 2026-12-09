@@ -242,6 +242,16 @@ class Pieces(unittest.TestCase):
         _, _, ok = ref.update(x, cov, [float("nan")], [0.0], hm, [1.0], 10.0)
         self.assertFalse(ok)
 
+    def test_another_vehicle_schema_is_refused(self):
+        load = {}
+        for name in ("vehicle", "site", "nav"):
+            with open(ROOT / "config" / f"{name}.toml", "rb") as f:
+                load[name] = tomllib.load(f)
+        ref.params_from_config(load["vehicle"], load["site"], load["nav"])
+        load["vehicle"]["vehicle"]["schema_version"] = 2
+        with self.assertRaisesRegex(ValueError, "unsupported vehicle schema_version 2"):
+            ref.params_from_config(load["vehicle"], load["site"], load["nav"])
+
     def test_nav_toml_has_exactly_the_documented_keys(self):
         with open(ROOT / "config" / "nav.toml", "rb") as f:
             nav = tomllib.load(f)

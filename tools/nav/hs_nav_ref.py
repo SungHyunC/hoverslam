@@ -497,8 +497,16 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
     pos("recovery", "reset_attitude_sigma_rad")
 
 
+# The config/vehicle.toml schema this reference reads (fsw's and hs-sim's).
+VEHICLE_SCHEMA_VERSION = 3
+
+
 def params_from_config(vehicle: dict, site: dict, nav: dict) -> Params:
     """Builds Params from parsed config/vehicle.toml, site.toml and nav.toml."""
+    # Only the sensor and geometry keys are read, but another schema is refused, not guessed at.
+    schema = vehicle.get("vehicle", {}).get("schema_version")
+    if schema != VEHICLE_SCHEMA_VERSION:
+        raise ValueError(f"unsupported vehicle schema_version {schema} (this build reads {VEHICLE_SCHEMA_VERSION})")
     validate_nav(nav)
     imu = vehicle["sensors"]["imu"]
     gnss = vehicle["sensors"]["gnss"]

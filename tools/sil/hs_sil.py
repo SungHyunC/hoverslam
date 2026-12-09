@@ -448,6 +448,22 @@ def parse_fsw_output(text: str) -> dict[str, Any] | None:
     }
 
 
+def touchdown_envelope(summary: dict[str, Any]) -> dict[str, Any] | None:
+    """The largest vertical speed, lateral speed and tilt over every touchdown of a run.
+
+    hs-sim's summary.json `touchdown_envelope`: the per-field maxima over `touchdowns` (each
+    contact). {} for a run without a touchdown; None if the summary has a touchdown but not
+    those fields (an older hs-sim), so a caller cannot fall back to the latest touchdown alone.
+    """
+    if summary.get("touchdown") is None:
+        return {}
+    contacts = summary.get("touchdowns")
+    envelope = summary.get("touchdown_envelope")
+    if not isinstance(contacts, list) or not contacts or not isinstance(envelope, dict):
+        return None
+    return envelope
+
+
 def truth_metrics(truth_csv: Path, touchdown_tick: int | None) -> dict[str, Any]:
     """LAND_AT-to-touchdown figures from the simulator's truth.csv (empty if it has none).
 
@@ -718,6 +734,16 @@ def evaluate(
         settled = flight.get("hover_error_settled") or {}
         whole = flight.get("hover_error_all") or {}
         td = summary.get("touchdown") or {}
+        # Speeds and tilt: the largest of each over every touchdown, `touchdown_envelope`
+        # (per-field maxima, possibly of different contacts: a hop must not hide a harder first
+        # contact); the position is the latest touchdown's, where the vehicle came to rest.
+        worst = touchdown_envelope(summary)
+        if worst is None:
+            failures.append(
+                "summary.json has a touchdown but no touchdowns/touchdown_envelope "
+                "(an hs-sim older than this tool): every contact cannot be judged"
+            )
+            worst = {}
         landing = summary.get("landing") or {}
         bias = gnss_bias(summary)
         metrics.update(
@@ -738,9 +764,9 @@ def evaluate(
                 "hover_error_settled_rms_m": settled.get("rms_m"),
                 "hover_error_all_max_m": whole.get("max_abs_m"),
                 "hover_max_horizontal_drift_m": flight.get("hover_max_horizontal_drift_m"),
-                "touchdown_vertical_mps": td.get("vertical_speed_mps"),
-                "touchdown_lateral_mps": td.get("lateral_speed_mps"),
-                "touchdown_tilt_deg": _deg(td.get("tilt_rad")),
+                "touchdown_vertical_mps": worst.get("vertical_speed_mps"),
+                "touchdown_lateral_mps": worst.get("lateral_speed_mps"),
+                "touchdown_tilt_deg": _deg(worst.get("tilt_rad")),
                 "touchdown_position_error_m": td.get("position_error_m"),
                 "touchdown_count": summary.get("touchdown_count"),
                 "controller": summary.get("controller"),

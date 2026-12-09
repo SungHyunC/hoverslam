@@ -115,7 +115,12 @@ class WindSweep(unittest.TestCase):
         r = run(2, passed=False, land_at_met_s=None, final_mode="DESCENT")
         summary = {
             "end": {"kind": "vehicle_lost", "loss": "hard_touchdown", "detail": "touchdown outside limits"},
-            "touchdown": {"vertical_ok": True, "lateral_ok": False, "tilt_ok": True, "lateral_speed_mps": 0.59},
+            # A hop: the first contact was too fast sideways, the latest (where it rests) was not.
+            "touchdown": {"vertical_ok": True, "lateral_ok": True, "tilt_ok": True, "lateral_speed_mps": 0.1},
+            "touchdowns": [
+                {"vertical_ok": True, "lateral_ok": False, "tilt_ok": True, "lateral_speed_mps": 0.59},
+                {"vertical_ok": True, "lateral_ok": True, "tilt_ok": True, "lateral_speed_mps": 0.1},
+            ],
             "landing": {"target_pad_position_m": [40.0, 30.0, 0.0], "scored": True, "miss_ok": False,
                         "miss_distance_m": 54.65, "propellant_ok": True, "limits": {"max_miss_distance_m": 1.0}},
             "pass": {"hover_ok": True},
@@ -128,6 +133,7 @@ class WindSweep(unittest.TestCase):
         self.assertEqual(causes, ["LAND_AT refused, no divert", "touchdown too fast (lateral)",
                                   "missed the pad centre by more than 1 m", "fsw final mode DESCENT"])
         self.assertIn("68.9 m from the pad and 19.0 m off LP-1", why[0][1])
+        self.assertEqual(why[1][1], "0.59 m/s")  # the first contact's, not the latest's
         self.assertEqual(wind_sweep.classify(run(1), summary, truth, 14.0), [])
 
     def test_failure_categories(self) -> None:

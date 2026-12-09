@@ -82,9 +82,13 @@ class CheckFlightTest(unittest.TestCase):
             path = Path(d) / "summary.json"
             path.write_text(json.dumps({"touchdown": None}), encoding="utf-8")
             self.assertIsNone(cf.read_touchdown_tick(path))
-            path.write_text(json.dumps({"touchdown": {"tick": 36730, "vertical_speed_mps": 0.5}}),
+            first, latest = {"tick": 36730, "vertical_speed_mps": 0.5}, {"tick": 38100}
+            path.write_text(json.dumps({"touchdown": latest, "touchdowns": [first, latest]}),
                             encoding="utf-8")
-            self.assertEqual(cf.read_touchdown_tick(path), 36730)
+            self.assertEqual(cf.read_touchdown_tick(path), 36730)  # the first contact, not a hop's
+            path.write_text(json.dumps({"touchdown": latest}), encoding="utf-8")
+            with self.assertRaises(ValueError):  # an older summary: not silently the latest
+                cf.read_touchdown_tick(path)
 
     def test_truth_moves_to_the_nominal_com_point(self):
         # A CoM offset c (body) moves every structure point to -c from the true

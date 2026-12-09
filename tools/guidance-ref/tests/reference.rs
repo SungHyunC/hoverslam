@@ -8,6 +8,22 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+#[test]
+fn another_vehicle_schema_is_refused() {
+    let text = std::fs::read_to_string(repo_root().join("config/vehicle.toml")).expect("vehicle");
+    let old = text.replace("schema_version = 3", "schema_version = 2");
+    assert_ne!(old, text);
+    let path =
+        std::env::temp_dir().join(format!("guidance-ref-schema-{}.toml", std::process::id()));
+    std::fs::write(&path, old).expect("writing");
+    let err = read_vehicle(&path).unwrap_err().to_string();
+    std::fs::remove_file(&path).ok();
+    assert!(
+        err.contains("unsupported vehicle schema_version 2"),
+        "{err}"
+    );
+}
+
 fn committed() -> ReferenceFile {
     let path = repo_root().join("fsw/tests/data/guidance_reference.toml");
     let text = std::fs::read_to_string(&path).expect("reading the committed reference");

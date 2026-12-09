@@ -713,18 +713,24 @@ def baseline_changes(baseline: dict[int, str], records: dict[int, dict[str, Any]
 
 
 def gate(campaign: Campaign, stats: dict[str, Any], min_lb: float | None,
-         changes: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+         changes: Sequence[str] = (), full: bool = True) -> tuple[list[str], list[str]]:
     """(failure texts, notes) of the campaign gate; no failures: pass.
 
-    The lower bound is judged only when enough flights were flown for it to reach min_lb at all
-    (a dispatch of a subset); otherwise a note says so. Any class change against the baseline fails.
+    The lower bound is a statement about the campaign: it is judged only on the full campaign
+    (full), and only when enough flights were flown for it to reach min_lb at all. A subset (a
+    dispatch of 1-100, say) is gated by the per-flight baseline comparison alone; a note says
+    so. Any class change against the baseline fails.
     """
     failures: list[str] = []
     notes: list[str] = []
     o = stats["overall"]
     if o["counts"][TOOL] > campaign.max_tool_failures:
         failures.append(f"{o['counts'][TOOL]} tool failure(s) > {campaign.max_tool_failures}")
-    if min_lb is not None:
+    if min_lb is not None and not full:
+        notes.append(f"lower-bound gate skipped: {o['flights']} flight(s) of {campaign.flights}, not the full "
+                     f"campaign; a subset is gated by the per-flight baseline comparison alone"
+                     + ("" if campaign.baseline else " (no baseline given: only tool failures are gated)"))
+    elif min_lb is not None:
         need = flights_for_bound(min_lb)
         lb = o["success_lower_bound"]
         if o["vehicle_flights"] < need:
@@ -1086,7 +1092,8 @@ def build_report(campaign: Campaign, campaign_path: str, records: dict[int, dict
     stats = campaign_stats(flown, campaign.success)
     missing = len(wanted) - len(flown)
     changes = [] if baseline is None else baseline_changes(baseline, records, wanted)
-    failures, notes = gate(campaign, stats, min_lb, changes)
+    full = set(wanted) == set(range(1, campaign.flights + 1))
+    failures, notes = gate(campaign, stats, min_lb, changes, full)
     if missing:
         failures.append(f"{missing} flight(s) not flown")
     if baseline is not None:

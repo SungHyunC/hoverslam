@@ -7,9 +7,9 @@ name: Monte Carlo SIL
 # flight changes outcome class against the campaign's committed baseline, or on any tool
 # failure that persists after the retries (a host stall is one). Every flight is bit-identical
 # to the same flight on the development host (docs/sil.md, "Determinism"), so a failed flight
-# re-flies locally with the command the report gives. A dispatch of a subset compares the
-# flights flown with the baseline and skips the lower bound when too few flights could reach it
-# (299 for a 0.99 bound); the report says so.
+# re-flies locally with the command the report gives. A dispatch of a subset is gated by the
+# baseline comparison of the flights flown alone; the lower bound is judged on the full campaign
+# only. The report says so.
 
 on:
   schedule:

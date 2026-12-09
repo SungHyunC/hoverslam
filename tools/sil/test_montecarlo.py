@@ -396,6 +396,29 @@ class DetectionAndStatsTest(unittest.TestCase):
         full = mc.campaign_stats([{"outcome": mc.ON_TARGET, "fault": None}] * 299, (mc.ON_TARGET,))
         self.assertEqual(mc.gate(c, full, 0.99), ([], []))
 
+    def test_subset_is_gated_by_the_baseline_alone(self) -> None:
+        # 83 of 100 safe: a 75.6 % bound, below 0.80, yet no flight changed class. On a subset
+        # the bound is not judged; the baseline comparison is.
+        c = dataclasses.replace(campaign(), baseline=Path("b.json"))
+        records = [{"outcome": mc.DEGRADED, "fault": None}] * 83 + [{"outcome": mc.CRASH, "fault": None}] * 17
+        stats = mc.campaign_stats(records, (mc.ON_TARGET, mc.DEGRADED))
+        self.assertLess(stats["overall"]["success_lower_bound"], 0.80)
+        failures, notes = mc.gate(c, stats, 0.80, (), full=False)
+        self.assertEqual(failures, [])
+        self.assertIn("100 flight(s) of 1000, not the full campaign", notes[0])
+        self.assertIn("baseline comparison alone", notes[0])
+        self.assertIn("lower bound", mc.gate(c, stats, 0.80, (), full=True)[0][0])
+        changed = mc.gate(c, stats, 0.80, ["flight 7: degraded -> crash"], full=False)[0]
+        self.assertEqual(len(changed), 1)
+        self.assertIn("changed class against the baseline", changed[0])
+        # build_report decides "full" from the flights asked for.
+        recs = {k: {"flight": k, "sim_seed": k, "fault": None, "outcome": mc.DEGRADED if k <= 83 else mc.CRASH,
+                    "reasons": [], "metrics": {}, "refly": ""} for k in range(1, 101)}
+        sub = mc.build_report(c, "c.toml", recs, list(range(1, 101)), 0.80, "cmd", 1.0, 1,
+                              baseline={k: r["outcome"] for k, r in recs.items()})
+        self.assertEqual(sub["gate"]["failures"], [])
+        self.assertIn("not the full campaign", sub["gate"]["notes"][0])
+
     def test_baseline(self) -> None:
         c = campaign()
         records = {k: {"flight": k, "outcome": mc.ON_TARGET} for k in range(1, 11)}

@@ -445,6 +445,14 @@ LOCKSTEP_LOST exit failed a finished flight. In afap pacing hs-sim now ends such
 exit 4), and `hs_sil` names it, and an fsw exit 4, "host stall", a tool failure. So a stall
 can only cost a retry, never change a flight's class.
 
+**Limit: a hung planner is labelled a host stall.** Once fsw holds a cycle for the divert
+planner (#29), fsw does not bound that wait. A planner that never finishes leaves the frame
+unanswered, hs-sim gives up after about 2 s, and the run ends as `host_stall`, a tool
+failure that is flown again and, if it persists, fails the gate (`max_tool_failures`). So it
+cannot pass as a flight outcome, but the label blames the host. A deterministic hang stalls
+every attempt at the same tick (the `SensorFrame(N)` of the failure text); a real host stall
+moves. Read the same tick on every attempt as fsw, not the host.
+
 Each finished flight is appended to `<out>/results.jsonl` at once (and synced). Ctrl-C stops
 the campaign cleanly (exit 130) and the rerun of the same command flies only the flights
 not in the file; a line cut by a kill is flown again. Each line carries a digest of the
@@ -552,8 +560,10 @@ each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job
 
 **The gate.** The headline is the success lower bound against the campaign's threshold. A
 bound of *b* needs at least ln 0.05 / ln *b* flights even when every one succeeds (299 for
-0.99, 14 for 0.80); a run of fewer, such as a dispatch of a subset or `--flights 1`, skips
-the bound with a note in the report instead of failing. Next to it, every flight is compared
+0.99, 14 for 0.80), so it is judged on the full campaign only, and skipped with a note when
+the campaign is smaller than that. A subset (a dispatch of 1-100, or `--flights 17`) is gated
+by the per-flight baseline comparison alone, and its report says so: 83 safe of 100 relay
+flights is a 75.6 % bound, below 0.80, though no flight changed class. Next to it, every flight is compared
 with the campaign's committed baseline ([`tools/sil/campaigns/baselines/`](../tools/sil/campaigns/baselines)):
 the outcome class of flights 1-1000 as the last full local run gave them. Any flight flown
 whose class differs fails the job, a success lost as much as a crash that became a degraded

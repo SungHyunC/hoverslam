@@ -928,7 +928,7 @@ the guard for an estimate that does follow the higher source
 
 The bound measured on a long mission: hover to 50 m, 60 s of hover, which
 `PROPELLANT_LOW` ends after about 34 s, and the fault 0.3 s after the
-`DESCENT` entry (altimeters 12 or 30 m long, or receivers 12, 20 or 30 m
+`DESCENT` entry (altimeters reading 12 or 30 m short, or receivers 12, 20 or 30 m
 low; management off on unit A through the relay, management on every unit
 in hs-sim; seeds 1-2). The payable is about 0 at the `DESCENT` entry, so
 the rule changes nothing there: every flight lands as on main, with the
@@ -938,6 +938,14 @@ of propellant and three landed with 10 to 13 kg. The closed-loop case
 `AbortHeight.TheOffsetIsBoundedByThePropellantAboveTheReserve` pins it: a
 20 m disagreement with 210 kg loaded, which without the bound lands with
 23 kg, below the reserve.
+
+On an ordinary flight the bound does not bite and the rule costs what it
+did before it: the same faults on the hover mission (20 m, 10 s of hover,
+the fault 0.3 s after the `DESCENT` entry, seeds 1-2) land 17.5 to 28.3 s
+later than on main with 72 to 113 kg less propellant (141 to 175 kg left
+against 245 to 255 kg), every one within the limits. Altimeter A
+reading 30 m short with management off is the exception: the flight is
+the same as on main (the rule does not engage).
 
 ### 4.4 Commit
 

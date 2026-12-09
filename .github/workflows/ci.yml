@@ -422,6 +422,39 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # The triplex voter (docs/fdir.md sections 6.3 and 7.4): three precision seeds flown in
+  # simplex and in triplex with truth.csv byte-identical, and the channel-fault cases X1-X5
+  # and X7 on seed 1 with the VoterStatus gates (FDIR-15 to FDIR-19).
+  sil-triplex:
+    name: sil-triplex (hs-voter + 3 hs-fsw replicas + hs-sim, seeds 1-3, X1-X7)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw, hs-voter and hs-sim, fly the fault-free seeds and the channel cases
+        run: scripts/sil-triplex.sh --seeds 1-3 --jobs 4 --out out/sil-triplex
+      - name: Report in the job summary
+        if: always()
+        run: if [ -f out/sil-triplex/report.md ]; then cat out/sil-triplex/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-triplex-report
+          path: |
+            out/sil-triplex/report.md
+            out/sil-triplex/report.json
+            out/sil-triplex/*/voter.json
+            out/sil-triplex/*/sim/summary.json
+            out/sil-triplex/*/*.log
+          if-no-files-found: warn
+
   # Every navigation filter implementation on the same recorded sensor streams,
   # compared frame by frame (docs/nav.md sections 8.3 and 10.3): the Python
   # reference, the Rust filter and fsw's C++ filter (hs-fsw-nav-replay, the code

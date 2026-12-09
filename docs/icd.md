@@ -271,7 +271,7 @@ format the replay tools write, are specified in nav.md section 10.
 
 | Situation | Behavior |
 |---|---|
-| sim: no `ActuatorCommand(n)` within 20 ms (wall) | Retransmit the identical `SensorFrame(n)` (same bytes, same sequence count). Up to 5 retransmissions in real time, 99 as fast as possible (section 6.5: fsw may wait there for a divert plan). |
+| sim: no `ActuatorCommand(n)` within 20 ms (wall) | Retransmit the identical `SensorFrame(n)` (same bytes, same sequence count). Up to 5 retransmissions in real time, 99 as fast as possible (section 6.5: fsw may wait there for a divert plan). `hs-sim --max-retransmits N` overrides the count; the triplex runner sets 749 as fast as possible, so hs-sim waits past hs-voter's 5 s omission timeout (fdir.md section 5.4). |
 | sim: still nothing after the last retransmission (~120 ms total in real time, ~2 s as fast as possible) | Real time: declare fsw dead, send `SimShutdown(FSW_TIMEOUT)`, exit code 4. As fast as possible: end the run as a host stall (`end.kind` `host_stall` in summary.json), send `SimShutdown(SIM_ERROR)`, exit code 1. Without deadlines a missing answer is the host's (or a dead fsw's, or a planner that never finishes), never a flight outcome, so every SIL tool scores it a tool failure. |
 | fsw: receives `SensorFrame(n)` it already answered | Re-send the cached `ActuatorCommand(n)` without running GNC again (cycles are idempotent). |
 | fsw: receives `SensorFrame(m)` with `m` < last tick | Drop and count as stale. |
@@ -328,6 +328,8 @@ request at cycle N.
 | 4 | Lockstep timeout (peer lost) | sim, fsw |
 | 5 | Interface mismatch (protocol version or schema hash) | sim, fsw |
 | 6 | Vehicle lost (crash or out of bounds) | sim |
+| 7 | Host stall: as fast as possible, a replica silent for the omission timeout with no injected hang (fdir.md section 5.4); a tool failure, never a flight outcome | voter |
+| 8 | Self-halt: a non-finite command or digest-covered state value; nothing is sent for that cycle (fdir.md section 5.5) | fsw (`--replica` only) |
 
 ## 7. Telemetry (fsw → ground)
 

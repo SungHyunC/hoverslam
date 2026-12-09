@@ -1085,10 +1085,10 @@ channel:tick:message` drops one).
 | X3 | Bit flip in a region of replica C's state (`NAV_STATE`, `NAV_COVARIANCE`, `BACKUP_ESTIMATOR`, `CONTROLLER`, `GUIDANCE`), one case each | digest miscompare in the same cycle (0 frames), or EXITED if the flip made a value non-finite | isolated, or no effect if the flipped word is overwritten before the hash; `truth.csv` identical either way | `sil-triplex` |
 | X4a | One corrupted datagram, voter → replica and replica → voter | dropped on its CRC; retransmitted after 20 ms | no isolation; `truth.csv` identical | `sil-triplex` |
 | X4b | After X1, the `ReplicaControl` to replica C is dropped once | no ack: repeated after 20 ms; C gets no frame at or after `isolated_apply_tick` before its ack | no isolation of C; A and C raise `CHANNEL_ISOLATED` at the same tick; digests equal; `truth.csv` identical | `sil-triplex` |
-| X4c | A `CommandStamp` (`LAND_AT`) to replica A is dropped once | as X4b, for the stamp | every replica applies `LAND_AT` at the same tick; one ack on the ground | `sil-triplex` (FDIR-19) |
+| X4c | A `CommandStamp` to replica A is dropped once (`sil-triplex` uplinks a `NOOP` with hs-voter's `--uplink`: a second `LAND_AT` would change the flight its `truth.csv` is compared with) | as X4b, for the stamp | every replica applies the command at the same tick; one ack on the ground | `sil-triplex` (FDIR-19) |
 | X5 | X1, then a crash of a second replica | `waitpid` | one channel flies (SINGLE); `truth.csv` identical | `sil-triplex` |
-| X6 | X1 with `--rejoin` | n/a | B rejoins by replay; digest equal; UNANIMOUS after | `sil-triplex` |
-| X7 | Real time: every replica stopped together for 30 ms (the runner stops and resumes their process group) | missed deadlines, counted as host overruns | no isolation; `host_overruns` > 0 | `sil-triplex` (real time) |
+| X6 | X1 with `--rejoin` | n/a | B rejoins by replay; digest equal; UNANIMOUS after | `sil-triplex` (not flown yet: hs-voter has no `--rejoin`) |
+| X7 | Real time: every replica stopped together for 30 ms (hs-voter's `--stop-replicas tick:ms` sends SIGSTOP to the three in one `kill`, SIGCONT after 30 ms) | missed deadlines, counted as host overruns | no isolation; `host_overruns` > 0 | `sil-triplex` (real time) |
 
 A bit flip in the high bits of a double turns it into a large or
 non-finite number. The self-halt or the digest catches it. One in the low

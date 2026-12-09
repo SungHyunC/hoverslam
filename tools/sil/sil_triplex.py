@@ -54,11 +54,19 @@ PLANNER_WAIT_LIMIT_US = 1_000_000  # FDIR-18
 TIMEOUT_S = 240.0
 
 # Frame ticks of the precision-landing flight (1 tick = 1 ms): LAND_AT at 14 s, touchdown
-# near 36 s. The faults land in the hover before the divert, or during the divert.
-T_HOVER = 12_000
+# near 36 s. The faults land in DIVERT (fdir.md section 6.3), a second crash 4 s later.
 T_DIVERT = 16_000
 T_SECOND = 20_000
 FLIP_BIT = 52  # The lowest exponent bit: the value doubles or halves.
+# The flipped double of each region: one the cycle carries forward rather than recomputes
+# (a recomputed word leaves no trace, which fdir.md section 6.3 allows but proves little).
+FLIP_WORD = {
+    "nav_state": 0,  # p.x
+    "nav_covariance": 0,  # P[0][0]
+    "backup_estimator": 22,  # the x-axis Kalman position, after the 22 doubles of its output
+    "controller": 0,  # the vertical integrator
+    "guidance": 19,  # a LAND_AT value held through DIVERT (words 0-5 are recomputed each cycle)
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -69,7 +77,7 @@ class Case:
     title: str
     voter_args: tuple[str, ...] = ()
     pacing: str = "afap"
-    # Channel -> accepted faults. A channel listed with "" may also stay LIVE (X3: a flip
+    # Channel -> accepted faults. A channel listed with "" may also stay LIVE (a flip
     # overwritten before the hash has no effect). Channels not listed must stay LIVE.
     isolated: tuple[tuple[str, frozenset[str]], ...] = ()
     truth_identical: bool = True
@@ -79,6 +87,10 @@ class Case:
     ground_answers: int | None = None
     stamps_command: int | None = None
     host_overruns_min: int = 0
+    # Every missed deadline is a host overrun (FDIR-18). Not for X7: a stop that lands after
+    # one replica answered a frame is a missed deadline with a live answer, which fdir.md
+    # section 5.4 counts as a miss but not as a host overrun.
+    misses_are_host_overruns: bool = True
 
 
 def iso(**faults: Sequence[str]) -> tuple[tuple[str, frozenset[str]], ...]:
@@ -88,31 +100,31 @@ def iso(**faults: Sequence[str]) -> tuple[tuple[str, frozenset[str]], ...]:
 def channel_cases() -> list[Case]:
     cases = [
         Case("X1", "replica B crashes",
-             ("--inject", f"B:crash:{T_HOVER}"), isolated=iso(B=["EXITED"])),
+             ("--inject", f"B:crash:{T_DIVERT}"), isolated=iso(B=["EXITED"])),
         Case("X2", "replica B hangs",
-             ("--inject", f"B:hang:{T_HOVER}", "--injected-hang", "B"), isolated=iso(B=["OMISSION"])),
+             ("--inject", f"B:hang:{T_DIVERT}", "--injected-hang", "B"), isolated=iso(B=["OMISSION"])),
     ]
-    for region in ("nav_state", "nav_covariance", "backup_estimator", "controller", "guidance"):
+    for region, word in FLIP_WORD.items():
         cases.append(Case(
-            f"X3-{region}", f"bit {FLIP_BIT} of word 0 of replica C's {region} flips",
-            ("--inject", f"C:bitflip:{T_DIVERT}:{region}:0:{FLIP_BIT}"),
-            isolated=iso(C=["DIGEST_MISCOMPARE", "MISCOMPARE", "EXITED", ""])))
+            f"X3-{region}", f"bit {FLIP_BIT} of word {word} of replica C's {region} flips",
+            ("--inject", f"C:bitflip:{T_DIVERT}:{region}:{word}:{FLIP_BIT}"),
+            isolated=iso(C=["DIGEST_MISCOMPARE", "MISCOMPARE", "EXITED"])))
     cases += [
         Case("X4a", "one frame to A and one command from B corrupted",
-             ("--corrupt-link", f"A:{T_HOVER}:down", "--corrupt-link", f"B:{T_HOVER + 10}:up"),
+             ("--corrupt-link", f"A:{T_DIVERT}:down", "--corrupt-link", f"B:{T_DIVERT + 10}:up"),
              all_unanimous=True, min_retransmissions=(("A", 1), ("B", 1))),
         Case("X4b", "X1, then the ReplicaControl to C dropped once",
-             ("--inject", f"B:crash:{T_HOVER}", "--drop-link", f"C:{T_HOVER}:control"),
+             ("--inject", f"B:crash:{T_DIVERT}", "--drop-link", f"C:{T_DIVERT}:control"),
              isolated=iso(B=["EXITED"])),
         Case("X4c", "an uplinked NOOP whose stamp to A is dropped once",
-             ("--uplink", f"{T_HOVER}:NOOP", "--drop-link", f"A:{T_HOVER}:stamp"),
+             ("--uplink", f"{T_DIVERT}:NOOP", "--drop-link", f"A:{T_DIVERT}:stamp"),
              all_unanimous=True, ground_answers=1, stamps_command=1),
         Case("X5", "X1, then replica C crashes",
-             ("--inject", f"B:crash:{T_HOVER}", "--inject", f"C:crash:{T_SECOND}"),
+             ("--inject", f"B:crash:{T_DIVERT}", "--inject", f"C:crash:{T_SECOND}"),
              isolated=iso(B=["EXITED"], C=["EXITED"]), last_vote="SINGLE"),
         Case("X7", "real time: every replica stopped together for 30 ms",
              ("--stop-replicas", f"{T_DIVERT}:30"), pacing="realtime",
-             truth_identical=False, host_overruns_min=1),
+             truth_identical=False, host_overruns_min=1, misses_are_host_overruns=False),
     ]
     return cases
 
@@ -229,7 +241,7 @@ def score(flight: Flight, rec: dict[str, Any], out: Path) -> list[str]:
             f.append(f"{name}: planner wait {c['planner_wait_max_us']} us >= {PLANNER_WAIT_LIMIT_US}")
     if v["results"].get("NO_MAJORITY", 0):
         f.append(f"{v['results']['NO_MAJORITY']} NO_MAJORITY votes")
-    if v["deadline_misses"] > v["host_overruns"]:
+    if case.misses_are_host_overruns and v["deadline_misses"] > v["host_overruns"]:
         f.append(f"{v['deadline_misses']} deadline misses, only {v['host_overruns']} host overruns")
     if case.all_unanimous:
         if v["results"].get("UNANIMOUS", 0) != v["votes"] or v["votes"] == 0:

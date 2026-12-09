@@ -145,7 +145,7 @@ TEST(ReplicaDigest, GoldenDigestPinsTheFieldLists) {
   r.last_control_seq = 2;
   r.isolated_mask = 4;
   r.seq_counts = {1, 2, 3, 4, 5, 6, 7};
-  EXPECT_EQ(state_digest(rig.fc, r), 0xEFD51444B5CFED04ULL)
+  EXPECT_EQ(state_digest(rig.fc, r), 0x975156A6F7496957ULL)
       << "a digest field list changed: if on purpose, pin the new value here";
 }
 

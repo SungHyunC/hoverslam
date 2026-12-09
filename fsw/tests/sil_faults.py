@@ -13,6 +13,12 @@ sim/scenarios/hover.toml) and inject a sensor fault 2 s into HOVER through the r
     gnss-outage-3s           no GNSS fix measured in a 3 s window reaches fsw
     gnss-outage-8s           the same for 8 s
 
+and, not in the default set (--cases altimeter-under-read; CI flies it in a step of its own):
+
+    altimeter-under-read     every altimeter sample reads 0.4 m short from the first one below
+                             0.8 m on the way down (issue #18's case): fsw must not cut the
+                             engine above the ground (docs/fdir.md section 3.8, FDIR-11)
+
 The last four fly the LAND_AT mission (config/sequences/precision_landing.toml,
 sim/scenarios/precision_landing.toml: HOVER at MET 12.98 s, LAND_AT at 14.0 s, the terminal
 gate at about 26.7 s) with the onset in the phase their name gives. They are the regression
@@ -108,7 +114,12 @@ CASES = {
         ["--altimeter-offset", "8", "--duration-s", "inf"], "precision", 14.5),
     "terminal-altimeter-plus-30cm": (
         ["--altimeter-offset", "0.3", "--duration-s", "inf"], "precision", 14.5),
+    "altimeter-under-read": (
+        ["--altimeter-offset", "-0.4", "--below-range-m", "0.8", "--duration-s", "inf"], "hover",
+        2.0),
 }
+# The default campaign: CI's sil-faults step and the nav cross-check's fault logs.
+DEFAULT_CASES = [c for c in CASES if c != "altimeter-under-read"]
 ABORT = 7  # FlightMode.ABORT in truth.csv's mode column (interface/messages.toml)
 SENSOR_LOG_HEADER = 64  # bytes (docs/nav.md section 10.1)
 
@@ -362,7 +373,7 @@ def main() -> int:
     p.add_argument("--seeds", default="1")
     p.add_argument("--jobs", type=int, default=1,
                    help="runs in parallel; each worker owns a slot of 400 ports from --port-base")
-    p.add_argument("--cases", default=",".join(CASES))
+    p.add_argument("--cases", default=",".join(DEFAULT_CASES))
     p.add_argument("--out", type=Path, default=ROOT / "out/sil-faults")
     p.add_argument("--port-base", type=int, default=43100,
                    help="first port; the runs use --port-base to --port-base + 400 x jobs - 1")

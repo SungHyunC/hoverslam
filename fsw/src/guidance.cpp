@@ -168,14 +168,20 @@ Vec3 AbortArrest::lateral_accel(const Vec3& v, double accel_limit_mps2) const no
 }
 
 bool GroundStallDetector::update(bool descending, double height, double vz, double height_ref,
-                                 double thrust_n, double weight_n, double dt) noexcept {
-  const bool stalled = descending && height < config_.stall_height_m &&
-                       std::abs(vz) < config_.speed_mps &&
-                       height_ref < height - config_.stall_ref_below_m &&
-                       thrust_n < (1.0 - config_.stall_thrust_margin) * weight_n;
-  held_s_ = stalled ? held_s_ + dt : 0.0;
+                                 double thrust_n, double mass_kg, double g_mps2,
+                                 double dt) noexcept {
+  const bool held = descending && height < config_.stall_height_m &&
+                    std::abs(vz) < config_.speed_mps &&
+                    height_ref < height - config_.stall_ref_below_m && mass_kg > 0.0;
+  if (!held) {
+    reset();
+    return false;
+  }
+  held_s_ += dt;
+  deficit_mps_ += (g_mps2 - (thrust_n / mass_kg)) * dt;
   // Compared with half a cycle of tolerance so that N cycles of dt make N dt exactly.
-  return held_s_ >= config_.stall_time_s - (0.5 * dt);
+  const double needed_mps = config_.stall_thrust_margin * g_mps2 * config_.stall_time_s;
+  return held_s_ >= config_.stall_time_s - (0.5 * dt) && deficit_mps_ >= needed_mps;
 }
 
 bool TouchdownDetector::update(bool descending, double height, double vz) noexcept {

@@ -72,13 +72,14 @@ confirm_cycles = 5              # [-] consecutive cycles (50 ms) before engine c
 landed_settle_s = 5.0           # [s] LANDED -> IDLE (safe) after this long
 # Stalled-descent touchdown: in a descending mode, also confirmed when for stall_time_s the
 # estimated base height is below stall_height_m, |vz| below speed_mps, the height reference
-# more than stall_ref_below_m below the estimate, and the measured thrust below the estimated
-# weight by stall_thrust_margin (the ground, not the engine, holds up a vehicle whose height
-# estimate reads high, e.g. GNSS-only after the altimeter's rejection).
+# more than stall_ref_below_m below the estimate, over a window in which the measured thrust
+# has fallen short of the estimated weight by stall_thrust_margin x g0 x stall_time_s of
+# velocity (the ground, not the engine, holds up a vehicle whose height estimate reads high,
+# e.g. GNSS-only after the altimeter's rejection).
 stall_height_m = 1.5            # [m] > height_m
 stall_ref_below_m = 0.5         # [m]
 stall_time_s = 1.0              # [s]
-stall_thrust_margin = 0.06      # [-] thrust below (1 - this) x weight; x g0 x stall_time_s > 2 x speed_mps
+stall_thrust_margin = 0.06      # [-] deficit needed: this x g0 x stall_time_s (> 2 x speed_mps)
 
 [abort]                         # arrest before the descent to land here (docs/fsw/README.md, "Abort")
 # On entry to ABORT (or its restart on a source change) or DESCENT faster than
@@ -111,7 +112,8 @@ imu_persist_cycles = 10         # [-] consecutive unusable IMU samples (100 ms) 
 debounce_cycles = 5             # [-] consecutive closed cycles (50 ms) before a switch counts
 stuck_closed_height_m = 1.0     # [m] closed above this estimated base height: STUCK_CLOSED...
 stuck_closed_after_liftoff_s = 2.0  # [s] ...once this long after liftoff
-legs_required = 2               # [-] debounced closed qualified legs needed for the engine cut
+legs_required = 2               # [-] closed legs for a cut that does not trust the estimate (F3, a stopped
+                                #     descent); the estimate route needs one (docs/fdir.md 3.8)
 touchdown_disagree_s = 0.5      # [s] TOUCHDOWN_DISAGREE after the estimate and the legs disagree this long
 
 [divert]                        # LAND_AT guidance (docs/fsw/guidance.md)

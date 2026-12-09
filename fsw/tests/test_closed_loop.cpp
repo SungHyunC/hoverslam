@@ -51,6 +51,9 @@ struct FlightResult {
   double touchdown_offset_m = 0.0;
   double propellant_used_kg = 0.0;
   double landed_time_s = -1.0;
+  double first_contact_s = -1.0;  ///< The plant's first ground contact after liftoff.
+  double landed_truth_height_m = 0.0;  ///< True base height in the cycle LANDED began.
+  double landed_est_height_m = 0.0;    ///< fsw's estimate of it.
   std::vector<FlightMode> modes;             ///< Distinct modes in visiting order.
   std::vector<msgs::TelemetryEvent> events;  ///< Every event the flight computer emitted.
   std::vector<double> event_met_s;           ///< MET of the cycle that emitted each event.
@@ -61,9 +64,10 @@ struct FlightResult {
   /// The stalled-descent touchdown rule (GroundStallDetector) evaluated on every cycle the
   /// plant is airborne in a descending mode, with the loaded configuration: the largest
   /// estimated height above the descent's reference while the height and speed conditions hold
-  /// (base below stall_height_m, |vz| below speed_mps), the longest run of cycles with every
-  /// condition, which must stay below stall_time_s (the rule must never confirm in the air),
-  /// and the longest run with the geometric conditions only (without the thrust condition).
+  /// (base below stall_height_m, |vz| below speed_mps), the longest run of the geometric
+  /// conditions whose integrated thrust deficit has reached the rule's margin, which must stay
+  /// below stall_time_s (the rule must never confirm in the air), and the longest run with the
+  /// geometric conditions only (without the thrust deficit).
   double air_stall_gap_max_m = -std::numeric_limits<double>::infinity();  ///< -inf: never evaluated
   double air_stall_max_s = 0.0;
   double air_stall_geometric_max_s = 0.0;
@@ -88,6 +92,7 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
   const double g0 = VehicleConfig{}.g0_mps2;
   double stall_run_s = 0.0;
   double geometric_run_s = 0.0;
+  double deficit_mps = 0.0;
   while (plant.time_s() < max_s) {
     while (next_uplink < uplink.size() && uplink[next_uplink].first <= plant.time_s()) {
       fc.enqueue_uplink(uplink[next_uplink].second);
@@ -129,13 +134,18 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
       const double gap = fc.height_m() - ref;
       r.air_stall_gap_max_m = std::max(r.air_stall_gap_max_m, gap);
       const bool geometric = gap > stall.stall_ref_below_m;
-      const bool thrust =
-          fc.thrust_est_n() < (1.0 - stall.stall_thrust_margin) * fc.mass_kg() * g0;
       geometric_run_s = geometric ? geometric_run_s + 0.01 : 0.0;
-      stall_run_s = geometric && thrust ? stall_run_s + 0.01 : 0.0;
+      // The thrust deficit integrated over the geometric window, as the rule does: the run
+      // counts once it reaches stall_thrust_margin g0 stall_time_s.
+      deficit_mps = geometric ? deficit_mps + ((g0 - (fc.thrust_est_n() / fc.mass_kg())) * 0.01)
+                              : 0.0;
+      stall_run_s = geometric && deficit_mps >= stall.stall_thrust_margin * g0 * stall.stall_time_s
+                        ? geometric_run_s
+                        : 0.0;
     } else {
       stall_run_s = 0.0;
       geometric_run_s = 0.0;
+      deficit_mps = 0.0;
     }
     r.air_stall_max_s = std::max(r.air_stall_max_s, stall_run_s);
     r.air_stall_geometric_max_s = std::max(r.air_stall_geometric_max_s, geometric_run_s);
@@ -143,12 +153,17 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
       r.landed_time_s = plant.time_s();
+      r.landed_truth_height_m = h;
+      r.landed_est_height_m = fc.height_m();
       EXPECT_TRUE(plant.touched_down()) << "touchdown confirmed in the air";
     }
     if (r.landed && mode == FlightMode::kIdle) {
       break;
     }
     plant.advance(cmd);
+    if (r.first_contact_s < 0.0 && plant.touched_down()) {
+      r.first_contact_s = plant.time_s();
+    }
     if (hook) {
       hook(plant, fc);
     }
@@ -1507,11 +1522,13 @@ TEST_F(ClosedLoop, TipOverWithoutTheImuIsAHardImpact) {
   EXPECT_DOUBLE_EQ(plant.thrust(), 0.0);
 }
 
-TEST_F(ClosedLoop, TipOverOnTheEvidenceOfEverySensorIsAHardImpact) {
-  // The tip-over check's own path, which needs the other sensors to agree. The IMU is lost in
-  // hover (so no measured tilt), and from 0.6 m down the frames show what a vehicle lying
-  // over shows: the antenna 3.2 m low (the check needs 2.5 m) and no altimeter return. After
-  // 3 such fixes, before touchdown, the check fires on its own: IMPACT_TIP_OVER only.
+TEST_F(ClosedLoop, TipOverEvidenceBeforeAnyLegContactIsNoTipOver) {
+  // The tip-over check's own path, which needs the other sensors to agree, and with the legs
+  // in use a leg contact too (docs/fdir.md section 3.8). The IMU is lost in hover (so no
+  // measured tilt), and from 0.6 m down the frames show what a vehicle lying over shows: the
+  // antenna 3.2 m low (the check needs 2.5 m) and no altimeter return. The vehicle is upright
+  // in the air and no leg has closed: no fix counts, and it lands. Before the legs (#30) the
+  // check fired here after 3 fixes, before touchdown.
   Plant plant(vehicle, PlantOptions{});
   FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
                     testing::repo_site());
@@ -1533,7 +1550,40 @@ TEST_F(ClosedLoop, TipOverOnTheEvidenceOfEverySensorIsAHardImpact) {
     }
   };
   const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu, lying);
-  print("tip-over evidence", r);
+  print("tip-over evidence before contact", r);
+  EXPECT_TRUE(r.landed);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kImpactTipOver).empty());
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+}
+
+TEST_F(ClosedLoop, TipOverEvidenceAfterALegContactIsAHardImpact) {
+  // The same evidence from the first contact on, with one working leg switch (three read
+  // open). The receiver also reports a 0.5 m/s sink, so the estimate never confirms (|vz|
+  // over touchdown.speed_mps) and one leg confirms nothing on its own: after a leg contact and
+  // 3 fixes, IMPACT_TIP_OVER only.
+  Plant plant(vehicle, PlantOptions{});
+  for (int leg = 1; leg < 4; ++leg) {
+    plant.set_leg_switch(leg, false);
+  }
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  const CycleHook lose_imu = [](Plant& p, const FlightComputer& f) {
+    if (f.mode() == FlightMode::kHover) {
+      p.set_imu_valid(false);
+    }
+  };
+  const FrameHook lying = [](msgs::SensorFrame& frame, const Plant& p, const FlightComputer&) {
+    if (p.touched_down()) {
+      for (std::size_t u = 0; u < kFrameUnits; ++u) {
+        frame.gnss_position_m.at((3 * u) + 2) -= 3.2;
+        frame.gnss_velocity_mps.at((3 * u) + 2) = -0.5;
+      }
+      frame.altimeter_valid = {};
+      frame.altimeter_range_m = {};
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu, lying);
+  print("tip-over evidence after contact", r);
   EXPECT_FALSE(r.landed);
   const auto tip = infos(r, msgs::InfoCode::kImpactTipOver);
   ASSERT_EQ(tip.size(), 1U);
@@ -1619,9 +1669,11 @@ TEST_F(ClosedLoop, LowGnssHeightAndNoAltimeterReturnOnAnUprightVehicleIsNoTipOve
 
 TEST_F(ClosedLoop, AShortHeightGlitchBelowTheStallHeightIsNoTouchdown) {
   // The stalled-descent rule's hold time: at 0.8 m the estimate jumps 0.65 m up and its sink
-  // rate 0.5 m/s up for 0.4 s. Meanwhile every condition of the rule holds in the air (the
-  // estimate below 1.5 m and 0.5 m above the reference, |vz| near zero, the thrust cut back):
-  // longer than 0.1 s, shorter than the 1 s hold. The vehicle must land, not fall from 0.8 m.
+  // rate 0.5 m/s up for 0.4 s. Meanwhile the rule's geometric conditions hold in the air (the
+  // estimate below 1.5 m and 0.5 m above the reference, |vz| near zero): longer than 0.1 s,
+  // shorter than the 1 s hold. The thrust, cut back, gathers less than the 0.59 m/s deficit in
+  // that time, so the deficit alone also keeps the engine on (#30's per-cycle thrust test held
+  // for 0.21 s). The vehicle must land, not fall from 0.8 m.
   EstimateFaults faults;
   faults.glitch_at_m = 0.8;
   faults.glitch_cycles = 40;
@@ -1631,7 +1683,8 @@ TEST_F(ClosedLoop, AShortHeightGlitchBelowTheStallHeightIsNoTouchdown) {
   EXPECT_TRUE(r.landed);
   EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
   EXPECT_LT(r.touchdown_vz_mps, 0.8);
-  EXPECT_GT(r.air_stall_max_s, 0.15);  // a 0.1 s hold would have confirmed in the air
+  EXPECT_GT(r.air_stall_geometric_max_s, 0.15);  // past a 0.1 s hold
+  EXPECT_EQ(r.air_stall_max_s, 0.0);  // the deficit never reached the margin in the air
 }
 
 TEST_F(ClosedLoop, AnEngineThatCannotDescendIsNoTouchdown) {
@@ -2021,6 +2074,674 @@ TEST_F(ClosedLoop, AHeightEstimateBiasedHighLandsOnTheStalledDescent) {
   ASSERT_TRUE(r.landed);
   EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
   expect_soft_touchdown(r);
+}
+
+struct UnderReadCase {
+  const char* name;
+  double offset_m;  ///< Altimeter range error, sustained from the onset to the end.
+  double onset_m;   ///< On the way down, from this true base height (< 0: 2 s into HOVER).
+  double ramp_s = 0.0;  ///< The error grows linearly to offset_m over this time (0: a step).
+};
+
+// Issue #18 (FDIR-11, docs/fdir.md section 3.8): a sustained altimeter under-read near the
+// ground. The estimate reaches the ground while the vehicle is still up to 0.4 m above it, and
+// the stage-2 confirmation (height below 0.15 m, |vz| below 0.25 m/s for 5 cycles) can hold
+// there; on the estimate alone the engine was cut in the air. With the legs the engine is cut
+// only once two legs have closed: the descent goes on at the terminal sink rate below the
+// estimated zero until they do, and the touchdown is in limits.
+TEST_F(ClosedLoop, AltimeterUnderReadTouchesDownOnTheLegs) {
+  const std::vector<UnderReadCase> cases{
+      {"altimeter -0.4 m from 0.8 m on the way down", -0.4, 0.8},
+      {"altimeter -0.4 m from 0.5 m on the way down", -0.4, 0.5},
+      {"altimeter -0.4 m from 2 s into HOVER", -0.4, -1.0},
+      {"S1", -0.2, 0.8}, {"S2", -0.3, 0.8}, {"S3", -0.3, 0.6},
+      {"R1", -0.4, 1.5, 1.0}, {"R2", -0.4, 2.0, 2.0}, {"R3", -0.4, 1.0, 0.5},
+      {"R4", -0.4, 3.0, 4.0}, {"R5", -0.4, 6.0, 10.0},
+  };
+  for (const UnderReadCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 18;
+    Plant plant(vehicle, options);
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    const CycleHook in_hover =
+        fault_in_hover(2.0, std::numeric_limits<double>::infinity(), [&c](Plant& p, bool on) {
+          if (on) {
+            p.set_altimeter_offset(c.offset_m);
+          }
+        });
+    bool armed = false;  // the vehicle has been above 2 m
+    double onset_s = -1.0;
+    const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+      if (c.onset_m < 0.0) {
+        in_hover(p, f);
+        return;
+      }
+      armed = armed || p.base_height() > 2.0;
+      if (onset_s < 0.0 && armed && p.base_height() < c.onset_m) {
+        onset_s = p.time_s();
+      }
+      if (onset_s >= 0.0) {
+        const double grown = c.ramp_s > 0.0 ? std::min(1.0, (p.time_s() - onset_s) / c.ramp_s) : 1.0;
+        p.set_altimeter_offset(grown * c.offset_m);
+      }
+    };
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+    print(c.name, r);
+    std::printf("  [%s] first contact %.2f s, LANDED %.2f s (%.0f ms later), base %.3f m "
+                "(estimate %.3f m); TOUCHDOWN_DISAGREE %d\n",
+                c.name, r.first_contact_s, r.landed_time_s,
+                (r.landed_time_s - r.first_contact_s) * 1e3, r.landed_truth_height_m,
+                r.landed_est_height_m,
+                count_fault(r, msgs::EventKind::kFaultRaised,
+                            msgs::FaultCode::kTouchdownDisagree));
+    ASSERT_TRUE(plant.touched_down());
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);  // never LANDED above the ground
+    EXPECT_LT(r.landed_truth_height_m, 0.01);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    expect_soft_touchdown(r);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kLegContact), 1);
+  }
+}
+
+// The same under-read taken up by the estimate: the estimated height reads 0.4 m low from
+// 0.8 m base height down, for good (a filter that has fused the short ranges, docs/fdir.md
+// section 3.8). Nothing downstream of the estimate can tell; the legs can.
+TEST_F(ClosedLoop, EstimateReadingLowNearTheGroundTouchesDownOnTheLegs) {
+  const std::vector<std::pair<double, double>> cases{{0.8, -0.4}, {0.5, -0.4}, {0.3, -0.2}};
+  for (const auto& [at, dz] : cases) {
+    SCOPED_TRACE(at);
+    EstimateFaults f;
+    f.glitch_at_m = at;
+    f.glitch_cycles = std::numeric_limits<int>::max();
+    f.glitch_dz_m = dz;
+    Plant plant(vehicle, PlantOptions{});
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    FaultInjector injector(f);
+    FlightComputer* const target = &fc;
+    const CycleHook inject = [&](Plant& p, const FlightComputer&) {
+      target->inject_estimate_error(injector.next(p));
+    };
+    const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, inject);
+    print("estimate low", r);
+    std::printf("  [from %.1f m, %+.1f m] first contact %.2f s, LANDED %.2f s, base then %.3f m; truth sink "
+                "at contact %.2f m/s; HARD_IMPACT %d; TOUCHDOWN_DISAGREE %d\n",
+                at, dz, r.first_contact_s, r.landed_time_s, r.landed_truth_height_m,
+                r.touchdown_vz_mps, count_info(r, msgs::InfoCode::kHardImpact),
+                count_fault(r, msgs::EventKind::kFaultRaised,
+                            msgs::FaultCode::kTouchdownDisagree));
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);
+    EXPECT_LT(r.landed_truth_height_m, 0.01);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    // The descent goes on through the estimated zero (guidance), braked a little by the step.
+    EXPECT_GT(r.touchdown_vz_mps, 0.3);
+    EXPECT_LT(r.touchdown_vz_mps, 0.65);
+  }
+}
+
+// FDIR-11 (docs/fdir.md section 3.8): an estimate that reads the vehicle arrested on the
+// ground while it is still in the air. The stage-2 confirmation holds on it (height below
+// 0.15 m and |vz| below 0.25 m/s for 5 cycles), and on the estimate alone the engine was cut
+// there: a fall from the height of the glitch, reported as LANDED. With the legs the engine
+// burns on until two legs have closed.
+struct ArrestedGlitchCase {
+  const char* name;
+  double at_m;  ///< True base height at the start of the glitch.
+  int cycles;
+  bool disagree;  ///< Long enough for TOUCHDOWN_DISAGREE (touchdown_disagree_s).
+};
+
+TEST_F(ClosedLoop, EstimateArrestedInTheAirDoesNotCutTheEngine) {
+  const std::vector<ArrestedGlitchCase> cases{
+      {"0.1 s at 0.6 m", 0.6, 10, false},
+      {"0.1 s at 1.0 m", 1.0, 10, false},
+      {"0.7 s at 1.5 m", 1.5, 70, true},
+  };
+  for (const ArrestedGlitchCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    EstimateFaults f;
+    f.glitch_at_m = c.at_m;
+    f.glitch_cycles = c.cycles;
+    f.glitch_dz_m = 0.05 - c.at_m;  // the base at 0.05 m...
+    f.glitch_dvz_mps = 0.5;         // ...and the descent arrested
+    const FlightResult r = fly_with(vehicle, config, sequence, f, c.name);
+    std::printf("  [%s] first contact %.2f s, LANDED %.2f s, base then %.3f m; truth sink at "
+                "contact %.2f m/s; HARD_IMPACT %d; TOUCHDOWN_DISAGREE %d\n",
+                c.name, r.first_contact_s, r.landed_time_s, r.landed_truth_height_m,
+                r.touchdown_vz_mps, count_info(r, msgs::InfoCode::kHardImpact),
+                count_fault(r, msgs::EventKind::kFaultRaised,
+                            msgs::FaultCode::kTouchdownDisagree));
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);
+    EXPECT_LT(r.landed_truth_height_m, 0.01);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_LT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kTouchdownDisagree),
+              c.disagree ? 1 : 0);
+  }
+}
+
+struct LegFaultCase {
+  const char* name;
+  std::uint32_t stuck_open;    ///< Legs whose switch reads open throughout (bit k: leg k).
+  std::uint32_t stuck_closed;  ///< Legs whose switch reads closed throughout, from the pad.
+};
+
+// Leg-switch faults that leave two working legs (docs/fdir.md section 6.2, L3; section 3.8):
+// the touchdown is confirmed on the working legs, at the same contact as with all four. A
+// switch closed since the pad has never read open in this flight, so it never counts.
+TEST_F(ClosedLoop, TwoWorkingLegsConfirmTheTouchdown) {
+  const std::vector<LegFaultCase> cases{
+      {"all four legs", 0U, 0U},
+      {"leg 0 stuck open (L3)", 0b0001U, 0U},
+      {"legs 0 and 1 stuck open", 0b0011U, 0U},
+      {"legs 0 and 2 stuck closed from the pad", 0U, 0b0101U},
+  };
+  for (const LegFaultCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 5;
+    Plant plant(vehicle, options);
+    for (int leg = 0; leg < 4; ++leg) {
+      const std::uint32_t bit = 1U << static_cast<unsigned>(leg);
+      if ((c.stuck_open & bit) != 0U) {
+        plant.set_leg_switch(leg, false);
+      } else if ((c.stuck_closed & bit) != 0U) {
+        plant.set_leg_switch(leg, true);
+      }
+    }
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0);
+    std::printf("  [%s] first contact %.2f s, LANDED %.2f s (%.0f ms later)\n", c.name,
+                r.first_contact_s, r.landed_time_s, (r.landed_time_s - r.first_contact_s) * 1e3);
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);
+    EXPECT_LT(r.landed_time_s - r.first_contact_s, 0.2);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kLegContact), 1);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kTouchdownDisagree),
+              0);
+    expect_soft_touchdown(r);
+  }
+}
+
+// One switch closes and the others do not: the signature of relay flight 325 and of 15
+// precision_nominal flights, where the first contact rocks the vehicle onto one leg and the
+// engine, at most 10 % under the weight at its floor, leaves the other switches short of
+// their closure. The estimate route needs one closed leg, so the vehicle lands at the first
+// contact, as main does (docs/fdir.md section 3.8), with no TOUCHDOWN_DISAGREE.
+TEST_F(ClosedLoop, ALightContactOnOneLegLandsAtOnce) {
+  for (int working = 0; working < 4; ++working) {
+    SCOPED_TRACE(working);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 5;
+    Plant plant(vehicle, options);
+    for (int leg = 0; leg < 4; ++leg) {
+      if (leg != working) {
+        plant.set_leg_switch(leg, false);
+      }
+    }
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0);
+    std::printf("  [only leg %d closes] first contact %.2f s, LANDED %.2f s (%.0f ms later)\n",
+                working, r.first_contact_s, r.landed_time_s,
+                (r.landed_time_s - r.first_contact_s) * 1e3);
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);
+    EXPECT_LT(r.landed_time_s - r.first_contact_s, 0.2);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kLegContact), 1);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kTouchdownDisagree),
+              0);
+    expect_soft_touchdown(r);
+  }
+}
+
+// Catalogue case L4 (docs/fdir.md section 6.2): every switch stuck open, so no leg closes.
+// The estimate confirms on the ground; after touchdown_disagree_s without a leg,
+// TOUCHDOWN_DISAGREE, and the stalled-descent confirmation (F3) then stands in for the legs:
+// the reference runs on below the ground, the thrust drops under the weight, and after
+// stall_time_s the touchdown is confirmed, about 2 s after contact.
+TEST_F(ClosedLoop, SwitchesStuckOpenTouchDownOnTheStalledDescent) {
+  for (const std::uint32_t open : {0b1111U}) {
+    SCOPED_TRACE(open);
+    PlantOptions options;
+    options.noise = true;
+    options.seed = 6;
+    Plant plant(vehicle, options);
+    for (int leg = 0; leg < 4; ++leg) {
+      if ((open & (1U << static_cast<unsigned>(leg))) != 0U) {
+        plant.set_leg_switch(leg, false);
+      }
+    }
+    FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                      testing::repo_site());
+    const FlightResult r = fly(plant, fc, 20.0, 90.0);
+    std::printf("  [stuck open 0x%x] first contact %.2f s, LANDED %.2f s (%.2f s later)\n",
+                static_cast<unsigned>(open), r.first_contact_s, r.landed_time_s,
+                r.landed_time_s - r.first_contact_s);
+    ASSERT_TRUE(r.landed);
+    EXPECT_GE(r.landed_time_s, r.first_contact_s);
+    EXPECT_LT(r.landed_time_s - r.first_contact_s, 4.0);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_fault(r, msgs::EventKind::kFaultRaised, msgs::FaultCode::kTouchdownDisagree),
+              1);
+    EXPECT_EQ(count_info(r, msgs::InfoCode::kLegContact), 0);
+    expect_soft_touchdown(r);
+  }
+}
+
+/// The long-hover case (LongHoverRunsLowOnPropellantAndDescendsEarly) with `propellant_kg`
+/// loaded: PROPELLANT_LOW ends the 60 s hover and the vehicle lands light (49 kg left at
+/// touchdown). Without `long_hover_commanded`, the hover demo's own hover. `stuck_open` legs
+/// read open throughout; `faults` act on the estimate.
+struct LowPropellantRun {
+  FlightResult r;
+  double contact_kg = -1.0;  ///< propellant at the first contact
+  double left_kg = 0.0;      ///< propellant at the end
+};
+
+LowPropellantRun fly_low_propellant(const VehicleConfig& vehicle, const FswConfig& config,
+                                    const std::vector<SequenceEntry>& sequence,
+                                    double propellant_kg, std::uint32_t stuck_open,
+                                    const EstimateFaults& faults, const char* name,
+                                    bool long_hover_commanded = true) {
+  std::vector<SequenceEntry> long_hover = sequence;
+  for (SequenceEntry& entry : long_hover) {
+    if (long_hover_commanded && entry.command.opcode == msgs::CommandOpcode::kLaunch) {
+      entry.command.hover_duration_s = 60.0;
+    }
+  }
+  VehicleConfig light = vehicle;
+  light.propellant_kg = propellant_kg;
+  Plant plant(light, PlantOptions{});
+  for (int leg = 0; leg < 4; ++leg) {
+    if ((stuck_open & (1U << static_cast<unsigned>(leg))) != 0U) {
+      plant.set_leg_switch(leg, false);
+    }
+  }
+  FlightComputer fc(light, config, testing::repo_nav_params(light), long_hover,
+                    testing::repo_site());
+  FaultInjector injector(faults);
+  FlightComputer* const target = &fc;
+  LowPropellantRun run;
+  const CycleHook hook = [&](Plant& p, const FlightComputer&) {
+    if (run.contact_kg < 0.0 && p.touched_down()) {
+      run.contact_kg = p.mass() - light.dry_mass_kg;
+    }
+    target->inject_estimate_error(injector.next(p));
+  };
+  run.r = fly(plant, fc, 20.0, 120.0, {}, hook);
+  run.left_kg = plant.mass() - light.dry_mass_kg;
+  std::printf("  [%s, %.0f kg loaded] first contact %.2f s with %.1f kg, LANDED %.2f s (%.0f ms "
+              "later), %.1f kg left; HARD_IMPACT %d, TOUCHDOWN_DISAGREE %d\n",
+              name, propellant_kg, run.r.first_contact_s, run.contact_kg, run.r.landed_time_s,
+              (run.r.landed_time_s - run.r.first_contact_s) * 1e3, run.left_kg,
+              count_info(run.r, msgs::InfoCode::kHardImpact),
+              count_fault(run.r, msgs::EventKind::kFaultRaised,
+                          msgs::FaultCode::kTouchdownDisagree));
+  return run;
+}
+
+// Issue #18 review, must-fix: L4 (every switch stuck open) on a PROPELLANT_LOW descent. Only
+// the stalled-descent confirmation (F3) is left after TOUCHDOWN_DISAGREE, and at these
+// masses the throttle floor's 8 kN is over 0.94 of the weight: #30's per-cycle thrust test
+// never held, and the engine burnt the propellant on the ground (250 kg loaded: contact at
+// 55.29 s, no LANDED). The deficit integrated over the stall window confirms (docs/fdir.md
+// section 3.8), with the 40 kg reserve left. 215 and 230 kg loaded on the hover demo land
+// with about 78 and 91 kg, above the 868 kg crossover, as before.
+TEST_F(ClosedLoop, SwitchesStuckOpenOnALowPropellantDescentTouchDown) {
+  for (const auto& [loaded, long_hover] :
+       {std::pair{250.0, true}, std::pair{230.0, false}, std::pair{215.0, false}}) {
+    SCOPED_TRACE(loaded);
+    const LowPropellantRun run =
+        fly_low_propellant(vehicle, config, sequence, loaded, 0b1111U, EstimateFaults{},
+                           long_hover ? "L4, PROPELLANT_LOW" : "L4, light", long_hover);
+    ASSERT_TRUE(run.r.landed);
+    EXPECT_GE(run.r.landed_time_s, run.r.first_contact_s);
+    EXPECT_LT(run.r.landed_time_s - run.r.first_contact_s, 3.0);
+    EXPECT_GT(run.left_kg, vehicle.propellant_reserve_kg - 5.0);
+    EXPECT_EQ(count_info(run.r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_fault(run.r, msgs::EventKind::kFaultRaised,
+                          msgs::FaultCode::kTouchdownDisagree),
+              1);
+    expect_soft_touchdown(run.r);
+  }
+}
+
+// The same gap from the estimate (review nit 6): an estimate 1.2 m high at contact excludes
+// every leg that closes (closed while the estimate reads 1 m or more), so with fewer than
+// legs_required legs available F3 decides alone, on a light vehicle.
+TEST_F(ClosedLoop, LegsExcludedUnderAnEstimateHighTouchDownOnALightVehicle) {
+  EstimateFaults faults;
+  faults.height_bias_m = 1.2;
+  faults.height_below_m = 3.0;
+  const LowPropellantRun run = fly_low_propellant(vehicle, config, sequence, 250.0, 0U, faults,
+                                                  "estimate 1.2 m high, low propellant");
+  ASSERT_TRUE(run.r.landed);
+  EXPECT_GE(run.r.landed_time_s, run.r.first_contact_s);
+  EXPECT_LT(run.r.landed_time_s - run.r.first_contact_s, 3.0);
+  EXPECT_LT(run.contact_kg, 68.0);  // below #30's crossover
+  EXPECT_GT(run.left_kg, vehicle.propellant_reserve_kg - 5.0);
+  EXPECT_EQ(count_info(run.r, msgs::InfoCode::kHardImpact), 0);
+  expect_soft_touchdown(run.r);
+}
+
+// On a light vehicle, the estimate down in the air with working legs (the arrested glitch
+// that raises TOUCHDOWN_DISAGREE, and the estimate reading 0.4 m low for good): after the
+// disagreement F3 may decide alone, and it must not confirm in the air (fly() checks every
+// cycle); the vehicle lands on its legs.
+TEST_F(ClosedLoop, AnEstimateDownInTheAirOnALightVehicleIsNoCut) {
+  EstimateFaults arrested;
+  arrested.glitch_at_m = 1.5;
+  arrested.glitch_cycles = 70;
+  arrested.glitch_dz_m = 0.05 - 1.5;
+  arrested.glitch_dvz_mps = 0.5;
+  EstimateFaults low;
+  low.glitch_at_m = 0.8;
+  low.glitch_cycles = std::numeric_limits<int>::max();
+  low.glitch_dz_m = -0.4;
+  for (const auto& [faults, name, disagree] :
+       {std::tuple{arrested, "arrested 0.7 s at 1.5 m", true},
+        std::tuple{low, "0.4 m low from 0.8 m", false}}) {
+    SCOPED_TRACE(name);
+    const LowPropellantRun run =
+        fly_low_propellant(vehicle, config, sequence, 250.0, 0U, faults, name);
+    ASSERT_TRUE(run.r.landed);
+    EXPECT_GE(run.r.landed_time_s, run.r.first_contact_s);  // never LANDED in the air
+    EXPECT_LT(run.r.landed_truth_height_m, 0.01);
+    EXPECT_LT(run.contact_kg, 68.0);
+    EXPECT_EQ(count_info(run.r, msgs::InfoCode::kHardImpact), 0);
+    EXPECT_EQ(count_fault(run.r, msgs::EventKind::kFaultRaised,
+                          msgs::FaultCode::kTouchdownDisagree),
+              disagree ? 1 : 0);
+    EXPECT_LT(run.r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
+  }
+}
+
+/// MET of the first HARD_IMPACT, or -1.
+double hard_impact_met(const FlightResult& r) {
+  return first_event_met(r, [](const msgs::TelemetryEvent& e) {
+    return e.kind == msgs::EventKind::kInfo && e.code == msgs::InfoCode::kHardImpact;
+  });
+}
+
+/// The plant's lowest foot above the ground [m] (the rigid plant stops the base, not the feet).
+double lowest_foot(const Plant& p) {
+  double lowest = std::numeric_limits<double>::infinity();
+  for (int leg = 0; leg < 4; ++leg) {
+    lowest = std::min(lowest, p.foot_height(leg));
+  }
+  return lowest;
+}
+
+/// Prints the impact causes that followed HARD_IMPACT.
+void print_causes(const FlightResult& r) {
+  for (const msgs::InfoCode c : impact_causes_after_hard_impact(r)) {
+    std::printf("  cause %d\n", static_cast<int>(c));
+  }
+}
+
+// Issue #18 review, item 2: one switch that closes in the air (stuck, or a glitch) below
+// 1 m while the vehicle leans past 10 deg cut the engine after 0.3 s as leaning on the legs.
+// An arrest leans up to atan(arrest_accel_limit / g), 14 deg: a side push takes the
+// descending vehicle sideways, ABORT at 1.8 m starts the arrest, and leg 0 reads closed from
+// 1.0 m down. The engine is not cut before the vehicle reaches the ground.
+TEST_F(ClosedLoop, OneSwitchClosedWhileLeaningInTheAirIsNoCut) {
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FlightComputer* const target = &fc;
+  msgs::Command abort{};
+  abort.cmd_seq = 1;
+  abort.opcode = msgs::CommandOpcode::kAbort;
+  bool armed = false;  // the vehicle has been above 4 m
+  bool aborted = false;
+  double leaning_s = 0.0;
+  std::vector<double> foot_m;  // the lowest true foot, per cycle
+  const CycleHook hook = [&](Plant& p, const FlightComputer& f) {
+    armed = armed || p.base_height() > 4.0;
+    const double h = p.base_height();
+    const bool pushed = armed && !aborted && h < 2.6;
+    p.set_external_force(Vec3{pushed ? 0.6 * p.mass() * 9.80665 : 0.0, 0.0, 0.0});
+    foot_m.push_back(lowest_foot(p));
+    if (armed && !aborted && h < 1.8) {
+      std::printf("  ABORT at %.2f m, %.2f m/s sideways\n", h,
+                  std::hypot(p.velocity().x, p.velocity().y));
+      aborted = true;
+      target->enqueue_uplink(abort);
+    }
+    if (armed && h < 1.0) {
+      p.set_leg_switch(0, true);
+      if (!p.touched_down() && tilt_angle(f.nav().attitude) > vehicle.max_touchdown_tilt_rad) {
+        leaning_s += 0.01;
+      }
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("one switch closed while leaning", r);
+  std::printf("  estimate leaning past 10 deg below 1 m in the air for %.2f s; first contact "
+              "%.2f s, HARD_IMPACT %.2f s\n",
+              leaning_s, r.first_contact_s, hard_impact_met(r));
+  print_causes(r);
+  EXPECT_GT(leaning_s, 0.3);  // long enough for the leaning-on-the-legs count
+  const double cut = hard_impact_met(r);
+  const double foot_at_cut =
+      cut < 0.0 ? 0.0 : foot_m.at(static_cast<std::size_t>(std::lround(cut / 0.01)));
+  std::printf("  lowest foot at the cut %.3f m\n", foot_at_cut);
+  EXPECT_LT(foot_at_cut, config.touchdown.height_m) << "engine cut in the air at " << cut;
+}
+
+// Item 2, the sink: one switch closed below 1 m during a 2 m/s sink (a push down from 2.5 m
+// to 1.9 m, then the vertical loop brakes) cut the engine at once as a fast ground contact.
+// Now the engine is cut only with the estimate at the ground (the true lowest foot within
+// touchdown.height_m of it): the sink in the zone still makes that a hard impact
+// (ImpactMonitor keeps the zone's largest sink).
+TEST_F(ClosedLoop, OneSwitchClosedInAFastDescentIsNoCut) {
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  bool armed = false;
+  double sink_below_1m = 0.0;
+  std::vector<double> foot_m;  // the lowest true foot, per cycle
+  const CycleHook hook = [&](Plant& p, const FlightComputer&) {
+    armed = armed || p.base_height() > 3.0;
+    const double h = p.base_height();
+    foot_m.push_back(lowest_foot(p));
+    const bool pushed = armed && h < 2.5 && h > 1.9;
+    p.set_external_force(Vec3{0.0, 0.0, pushed ? -14.0 * p.mass() : 0.0});
+    if (armed && h < 1.0) {
+      p.set_leg_switch(0, true);
+      if (!p.touched_down()) {
+        sink_below_1m = std::max(sink_below_1m, -p.velocity().z);
+      }
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("one switch closed in a fast descent", r);
+  std::printf("  sink below 1 m up to %.2f m/s; first contact %.2f s, HARD_IMPACT %.2f s\n",
+              sink_below_1m, r.first_contact_s, hard_impact_met(r));
+  print_causes(r);
+  EXPECT_GT(sink_below_1m, vehicle.max_touchdown_speed_mps);
+  const double cut = hard_impact_met(r);
+  const double foot_at_cut =
+      cut < 0.0 ? 0.0 : foot_m.at(static_cast<std::size_t>(std::lround(cut / 0.01)));
+  std::printf("  lowest foot at the cut %.3f m\n", foot_at_cut);
+  EXPECT_LT(foot_at_cut, config.touchdown.height_m) << "engine cut in the air at " << cut;
+}
+
+// Items 2 and 3: a real tip onto one leg with the estimate right. One switch works (three
+// read open); from the first contact the estimate shows 15 deg of tilt and a 0.5 m/s sink,
+// so it never confirms and nothing but leaning on the legs (with the estimated lowest foot on
+// the ground) can cut: HARD_IMPACT with IMPACT_TILT within 0.5 s.
+TEST_F(ClosedLoop, LeaningOnOneLegOnTheGroundIsAHardImpact) {
+  Plant plant(vehicle, PlantOptions{});
+  for (int leg = 1; leg < 4; ++leg) {
+    plant.set_leg_switch(leg, false);
+  }
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FlightComputer* const target = &fc;
+  const CycleHook hook = [&](Plant& p, const FlightComputer&) {
+    EstimateError e;
+    if (p.touched_down()) {
+      e.roll_rad = 15.0 * M_PI / 180.0;
+      e.velocity_mps.z = -0.5;
+    }
+    target->inject_estimate_error(e);
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("leaning on one leg", r);
+  const double cut = hard_impact_met(r);
+  std::printf("  first contact %.2f s, HARD_IMPACT %.2f s\n", r.first_contact_s, cut);
+  EXPECT_FALSE(r.landed);
+  ASSERT_GT(cut, 0.0);
+  EXPECT_GE(cut, r.first_contact_s);
+  EXPECT_LT(cut - r.first_contact_s, 0.5);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactTilt});
+}
+
+// Items 2 and 3: a hard contact under an estimate 0.6 m high. The estimated base never goes
+// below touchdown.height_m, so only the legs show the contact: two legs closed with a sink
+// past the limit in the zone cut the engine as a fast ground contact, at once.
+TEST_F(ClosedLoop, AHardContactUnderAnEstimateHighIsAHardImpactAtOnce) {
+  // From the contact on, the estimate also shows a 0.5 m/s sink: neither the stage-2
+  // confirmation nor the two-leg stopped-descent route (nor F3) can stand in for the cut.
+  EstimateFaults faults;
+  faults.height_bias_m = 0.6;
+  faults.height_below_m = 3.0;
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FaultInjector injector(faults);
+  FlightComputer* const target = &fc;
+  bool armed = false;
+  const CycleHook hook = [&](Plant& p, const FlightComputer&) {
+    armed = armed || p.base_height() > 3.0;
+    const bool pushed = armed && !p.touched_down() && p.base_height() < 1.5;
+    p.set_external_force(Vec3{0.0, 0.0, pushed ? -14.0 * p.mass() : 0.0});
+    EstimateError e = injector.next(p);
+    if (p.touched_down()) {
+      e.velocity_mps.z = -0.5;
+    }
+    target->inject_estimate_error(e);
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, hook);
+  print("hard contact, estimate high", r);
+  const double cut = hard_impact_met(r);
+  std::printf("  first contact %.2f s at %.2f m/s, HARD_IMPACT %.2f s (%.0f ms later)\n",
+              r.first_contact_s, r.touchdown_vz_mps, cut, (cut - r.first_contact_s) * 1e3);
+  EXPECT_GT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
+  EXPECT_FALSE(r.landed);
+  ASSERT_GT(cut, 0.0);
+  EXPECT_GE(cut, r.first_contact_s);
+  EXPECT_LT(cut - r.first_contact_s, 0.1);
+  const auto causes = impact_causes_after_hard_impact(r);
+  ASSERT_FALSE(causes.empty());
+  EXPECT_EQ(causes.front(), msgs::InfoCode::kImpactSinkRate);
+}
+
+/// L4 on the long-hover PROPELLANT_LOW descent with the reserve set to `reserve_kg` (fsw and
+/// plant alike), so the vehicle reaches the ground with about reserve_kg + 9.6 kg. What
+/// follows the contact.
+struct LightL4Run {
+  FlightResult r;
+  double contact_kg = -1.0;
+  double lift_off_s = -1.0;     ///< the base first leaves the ground after the contact
+  double lift_max_m = 0.0;      ///< the highest base after the contact
+  double flameout_s = -1.0;     ///< the propellant is gone
+  double fall_mps = 0.0;        ///< the largest sink after the lift-off
+  double left_kg = 0.0;
+};
+
+LightL4Run fly_light_l4(const VehicleConfig& vehicle, const FswConfig& config,
+                        const std::vector<SequenceEntry>& sequence, double reserve_kg) {
+  std::vector<SequenceEntry> long_hover = sequence;
+  for (SequenceEntry& entry : long_hover) {
+    if (entry.command.opcode == msgs::CommandOpcode::kLaunch) {
+      entry.command.hover_duration_s = 60.0;
+    }
+  }
+  VehicleConfig light = vehicle;
+  light.propellant_kg = 250.0;
+  light.propellant_reserve_kg = reserve_kg;
+  Plant plant(light, PlantOptions{});
+  for (int leg = 0; leg < 4; ++leg) {
+    plant.set_leg_switch(leg, false);
+  }
+  FlightComputer fc(light, config, testing::repo_nav_params(light), long_hover,
+                    testing::repo_site());
+  LightL4Run run;
+  const CycleHook hook = [&](Plant& p, const FlightComputer&) {
+    if (run.contact_kg < 0.0 && p.touched_down()) {
+      run.contact_kg = p.mass() - light.dry_mass_kg;
+    }
+    if (run.contact_kg >= 0.0) {
+      if (run.lift_off_s < 0.0 && p.base_height() > 0.001) {
+        run.lift_off_s = p.time_s();
+      }
+      run.lift_max_m = std::max(run.lift_max_m, p.base_height());
+      if (run.lift_off_s >= 0.0) {
+        run.fall_mps = std::max(run.fall_mps, -p.velocity().z);
+      }
+    }
+    if (run.flameout_s < 0.0 && p.flamed_out()) {
+      run.flameout_s = p.time_s();
+    }
+  };
+  run.r = fly(plant, fc, 20.0, 120.0, {}, hook);
+  run.left_kg = plant.mass() - light.dry_mass_kg;
+  std::printf("  [L4, reserve %.0f kg] contact %.2f s with %.1f kg; LANDED %.2f s; HARD_IMPACT "
+              "%d; lift-off %.2f s, up to %.2f m; flameout %.2f s; fall %.2f m/s; %.1f kg left\n",
+              reserve_kg, run.r.first_contact_s, run.contact_kg, run.r.landed_time_s,
+              count_info(run.r, msgs::InfoCode::kHardImpact), run.lift_off_s, run.lift_max_m,
+              run.flameout_s, run.fall_mps, run.left_kg);
+  return run;
+}
+
+// The F3 limit on a light vehicle (docs/fdir.md section 3.8), pinned on both sides. In closed
+// loop the deficit gathers only once the reference has run 0.5 m below the estimate and the
+// throttle has come down to its floor, so the boundary lies between 35.7 and 37.6 kg of
+// propellant at contact (about 34 kg at the floor from the contact on). Just above it, the
+// touchdown is confirmed on the stalled descent.
+TEST_F(ClosedLoop, SwitchesStuckOpenJustAboveTheF3LimitTouchDown) {
+  const LightL4Run run = fly_light_l4(vehicle, config, sequence, 28.0);
+  EXPECT_GT(run.contact_kg, 36.5);
+  EXPECT_LT(run.contact_kg, 39.0);
+  ASSERT_TRUE(run.r.landed);
+  EXPECT_GE(run.r.landed_time_s, run.r.first_contact_s);
+  EXPECT_LT(run.r.landed_time_s - run.r.first_contact_s, 6.5);
+  EXPECT_EQ(count_info(run.r, msgs::InfoCode::kHardImpact), 0);
+  EXPECT_LT(run.lift_off_s, 0.0);
+  EXPECT_GT(run.left_kg, 15.0);
+}
+
+// Below the limit the engine burns on at its floor on the ground until the weight falls to
+// the floor's thrust (815.8 kg); then the floor lifts the vehicle off, it climbs below 1 m,
+// the propellant runs out, and it falls back at about 3.8 m/s: HARD_IMPACT, never LANDED.
+TEST_F(ClosedLoop, SwitchesStuckOpenBelowTheF3LimitBurnOutAndFall) {
+  const LightL4Run run = fly_light_l4(vehicle, config, sequence, 24.0);
+  EXPECT_GT(run.contact_kg, 32.0);
+  EXPECT_LT(run.contact_kg, 35.0);
+  EXPECT_FALSE(run.r.landed);
+  EXPECT_EQ(count_info(run.r, msgs::InfoCode::kTouchdown), 0);
+  ASSERT_GT(run.lift_off_s, run.r.first_contact_s);
+  EXPECT_GT(run.lift_max_m, 0.5);
+  EXPECT_LT(run.lift_max_m, 1.0);
+  ASSERT_GT(run.flameout_s, run.lift_off_s);
+  EXPECT_GT(run.fall_mps, vehicle.max_touchdown_speed_mps);
+  EXPECT_EQ(count_info(run.r, msgs::InfoCode::kHardImpact), 1);
+  EXPECT_LT(run.left_kg, 0.1);
 }
 
 TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {

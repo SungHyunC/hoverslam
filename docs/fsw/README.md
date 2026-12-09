@@ -440,7 +440,7 @@ IDLE is the safe state ("SAFE"): engine off, disarmed.
 | HOVER → DESCENT | hover duration elapsed |
 | ASCENT/HOVER → DESCENT | `PROPELLANT_LOW`: remaining propellant < reserve + hover flow × (h / descent speed + 6 s) |
 | ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT, NAV_INVALID) |
-| DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, or a stalled descent (h < 1.5 m, \|v_z\| < 0.25 m/s, the height reference more than 0.5 m below h and the thrust below 0.94 of the weight, for 1 s; see Touchdown assessment), and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
+| DESCENT/ABORT → LANDED | touchdown confirmed (see Touchdown on the legs) on one debounced closed leg switch with h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, or on two with a stalled descent (h < 1.5 m, \|v_z\| < 0.25 m/s, the height reference more than 0.5 m below h and the thrust below 0.94 of the weight, for 1 s; see Touchdown assessment), and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
 | DESCENT → ABORT | out-of-limits impact (INFO `HARD_IMPACT`); the engine is cut and the vehicle stays in ABORT |
 | LANDED → IDLE | 5 s after touchdown with the engine off (a timer: fsw does not check that the vehicle has settled) |
 
@@ -604,6 +604,42 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
 
 fsw is built with `-ffp-contract=off`, which docs/nav.md §8 requires of the filter.
 
+### Touchdown on the legs
+
+The engine is never cut on the height estimate alone (FDIR-11, issue #18; docs/fdir.md
+section 3.8). `LegSensors` (`legs.hpp`) debounces the leg switches of the SensorFrame: a
+switch counts after 5 consecutive closed cycles (`[legs] debounce_cycles`), and stops counting
+at its first open cycle. A **closed leg** is debounced closed, not disqualified, and has read
+open since `LAUNCH`. Two kinds of leg never count:
+
+* a switch closed from the pad on;
+* a switch that became debounced closed with the estimated base at or above 1 m
+  (`stuck_closed_height_m`), until it reads open again. Such a leg is also unavailable, as a
+  disqualified one is.
+
+`TouchdownJudge` gives the touchdown that cuts the engine. Every cut needs two independent
+pieces of evidence, with the estimated base below 1 m:
+
+* **the estimate route**: the stage-2 confirmation (h < 0.15 m, \|v_z\| < 0.25 m/s for 5
+  cycles) and **one** closed leg;
+* **the routes that do not trust the estimate**, with two closed legs (`[legs]
+  legs_required`):
+  * the stalled descent (Stalled-descent touchdown, below);
+  * the descent stopped for 5 cycles with the estimate higher. This raises
+    `TOUCHDOWN_DISAGREE`.
+
+The estimate route needs only one leg. At first contact the throttle is 0.50-0.52, so the
+engine at its 0.4 floor still carries about 77 % of the landing weight, so a vehicle rocked onto one leg by its first contact does not close
+a second switch. In the Monte Carlo campaigns, waiting for a second switch made 16 of
+2000 flights bounce.
+
+When the estimate says down and no leg is closed for 0.5 s (`touchdown_disagree_s`), fsw
+raises `TOUCHDOWN_DISAGREE`, a warning latched until the next `LAUNCH`, and keeps descending
+at the terminal sink rate. From then on, the stalled descent may cut on its own, which is how
+four switches stuck open still land (`ClosedLoop.SwitchesStuckOpenTouchDownOnTheStalledDescent`).
+It also cuts on its own when fewer than two legs remain available. `LEG_CONTACT` (INFO 19)
+reports the first closed leg below 1 m, once per flight.
+
 ### Touchdown assessment
 
 An out-of-limits impact is never reported as LANDED. fsw cuts the engine, raises INFO
@@ -671,8 +707,17 @@ these checks trips it:
   evidence than the other two;
   the antenna check is the backstop when every sensor shows a vehicle lying over
   (`ClosedLoop.TipOverOnTheEvidenceOfEverySensorIsAHardImpact`). Before touchdown
-  confirmation it emits only `IMPACT_TIP_OVER`. A tip-over judged from the legs alone, with
-  no GNSS, comes with the leg contact sensors of #18.
+  confirmation it emits only `IMPACT_TIP_OVER`. While the legs are in use a fix counts
+  only after a leg contact as well (`ClosedLoop.TipOverEvidenceBeforeAnyLegContactIsNoTipOver`,
+  `ClosedLoop.TipOverEvidenceAfterALegContactIsAHardImpact`; docs/fdir.md section 3.8);
+* after a leg contact, the estimated tilt over `max_touchdown_tilt_rad` for 0.3 s without a
+  touchdown, counted while the estimated lowest foot is below 0.15 m or two leg switches are
+  closed (only while the IMU is valid); it emits only `IMPACT_TILT`
+  (`ClosedLoop.LeaningOnOneLegOnTheGroundIsAHardImpact`; one switch closing in an arrest
+  tilted up to 16° in the air is not enough, `ClosedLoop.OneSwitchClosedWhileLeaningInTheAirIsNoCut`);
+* a sink rate over `max_touchdown_speed_mps` with two leg switches closed, or one with the
+  estimated lowest foot below 0.15 m, as with the base below 0.15 m (`IMPACT_SINK_RATE`
+  only).
 
 **Stalled-descent touchdown.** The 5-cycle rule needs the estimated base height below
 0.15 m. An estimate biased high (an altimeter offset upwards that the filter accepts, a
@@ -681,29 +726,39 @@ ground, and the descent never ends: the engine keeps thrusting a vehicle that is
 a descending mode fsw therefore also confirms touchdown when, for 1 s
 (`touchdown.stall_time_s`), the estimated base height is below 1.5 m
 (`stall_height_m`), \|v_z\| < 0.25 m/s, the guidance height reference is more than
-0.5 m (`stall_ref_below_m`) below the estimate, and the thrust measured from the chamber
-pressure is below 0.94 of the estimated weight (`stall_thrust_margin` 0.06;
-`GroundStallDetector`). In TERMINAL_DESCENT the reference is the terminal profile's, which
+0.5 m (`stall_ref_below_m`) below the estimate, and over that window the thrust measured
+from the chamber pressure has fallen short of the estimated weight by 0.06 g0 × 1 s of
+velocity: the integral of g0 − thrust/mass reaches 0.59 m/s (`stall_thrust_margin` 0.06;
+`GroundStallDetector`). The window may run past the 1 s until it does. In TERMINAL_DESCENT the reference is the terminal profile's, which
 runs on below the ground; in DESCENT and ABORT the mode's own.
 
 The rule rests on one stated assumption: in the air, stopping a descent takes thrust that
 carries the weight. The vertical loop follows the reference down at up to 0.5 m/s, so in
 the air the estimate and the reference do not part by 0.5 m with the descent stopped unless
 something holds the vehicle up; only the ground, or an engine that cannot throttle below
-the weight. The thrust condition rules out the second: with thrust below 0.94 of the weight
-a vehicle in the air gains 0.06 g0 × 1 s ≈ 0.59 m/s of sink in the hold time, more than
-twice the 0.25 m/s band (fsw refuses a configuration where margin × g0 × stall_time_s is
+the weight. The thrust deficit rules out the second: in the air the integrated deficit is
+the sink the vehicle gains, and 0.06 g0 × 1 s ≈ 0.59 m/s is more than twice the 0.25 m/s
+band, however long the window (fsw refuses a configuration where margin × g0 × stall_time_s is
 not over 2 × `speed_mps`). The vehicle file has such an engine: at `throttle_min` 0.4 the
 floor's 8 kN exceeds the weight below about 815 kg (15 kg of propellant, past the 40 kg
 reserve); without the thrust condition it would stall in the air below 1.5 m and the rule
 would cut the engine there (`ClosedLoop.AnEngineThatCannotDescendIsNoTouchdown`, the plant's
-throttle floor held over the weight). The price: below about 868 kg (68 kg of propellant)
-the floor's 8 kN is over 0.94 of the weight and the rule cannot confirm on the ground
-either. The descents that end in that range are those after PROPELLANT_LOW and the
-`LandAt.*` flights that start at 925-935 kg and land with about 60 kg; the touchdowns in
-the campaigns leave 240 kg or more. The thrust condition trusts the chamber pressure and the
-mass estimate: a pressure reading biased low weakens it in the air, and one biased high
-turns the rule off on the ground; either needs a second fault besides the height bias.
+throttle floor held over the weight). #30 tested the thrust cycle by cycle against 0.94 of
+the weight, and below about 868 kg (68 kg of propellant), where the floor's 8 kN is over
+that, the rule never confirmed on the ground: with the switches stuck open on a
+PROPELLANT_LOW descent the engine burnt the propellant on the ground. Integrated, the
+deficit at the floor gathers in 0.59 / (g0 − 8000/m): 1.7 s with 49 kg of propellant, 2.5 s
+with the 40 kg reserve, 3.8 s with 35 kg
+(`ClosedLoop.SwitchesStuckOpenOnALowPropellantDescentTouchDown`,
+`ClosedLoop.LegsExcludedUnderAnEstimateHighTouchDownOnALightVehicle`). Below about 37 kg at
+contact in closed loop (34 kg at the floor from the contact on) the floor's burn brings the
+weight down to the floor's thrust (815.8 kg) first and the rule cannot confirm: the engine
+burns on until the floor lifts the vehicle, which falls back at flameout, a `HARD_IMPACT`
+(`ClosedLoop.SwitchesStuckOpenJustAboveTheF3LimitTouchDown`,
+`ClosedLoop.SwitchesStuckOpenBelowTheF3LimitBurnOutAndFall`; docs/fdir.md section 3.8). The deficit trusts the chamber pressure
+and the mass estimate: a pressure reading biased low weakens it in the air, the more so the
+longer the window (6 % over 1 s, about 1.5 % over 3.8 s), and one biased high turns the rule
+off on the ground; either needs a second fault besides the height bias.
 
 The same limits then judge the touchdown. It confirms on the ground
 (`ClosedLoop.AHeightEstimateBiasedHighLandsOnTheStalledDescent`,
@@ -714,9 +769,9 @@ that LANDED comes only after the plant's contact, and the `ClosedLoop` flights a
 the rule's height and speed conditions on every airborne cycle. In 39 of 45 the vehicle is
 never below 1.5 m and slower than 0.25 m/s in the air. In 4 the estimate stays at or below
 the reference (gap at most 0.00 m, against the 0.5 m needed). Two reach the gap on purpose:
-a height glitch at 0.8 m holds every condition for 0.21 s, short of the 1 s hold time
-(`ClosedLoop.AShortHeightGlitchBelowTheStallHeightIsNoTouchdown`, which a 0.1 s timer would
-fail), and the engine held over the weight reaches a 5.1 m gap and is stopped by the thrust
+a height glitch at 0.8 m holds the geometric conditions for at most 0.4 s, short of the 1 s hold
+time, and gathers less than the 0.59 m/s deficit
+(`ClosedLoop.AShortHeightGlitchBelowTheStallHeightIsNoTouchdown`), and the engine held over the weight reaches a 5.1 m gap and is stopped by the thrust
 condition. `ClosedLoop.AbortJustAfterLiftoffLandsOnTheGround` aborts at 1 m in the climb, so
 the descent turns below 1.5 m, and lands on the ground. The rule's margin is not logged in
 SIL; the nominal SIL flights are byte-identical to those before the rule, and in the 11

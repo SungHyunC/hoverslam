@@ -176,6 +176,9 @@ struct LandRun {
   double max_tilt_rad = 0.0;
   double divert_s = 0.0;  ///< LAND_AT to TERMINAL_DESCENT.
   double total_s = 0.0;   ///< LAND_AT to touchdown.
+  double first_contact_s = -1.0;      ///< MET of the plant's first ground contact.
+  double landed_s = -1.0;             ///< MET of the first LANDED cycle.
+  double landed_truth_height_m = 0.0;  ///< True base height then.
   std::vector<double> step_us;
   /// Planned gate arrival (plan start + time of flight) of each plan flown, in order.
   std::vector<double> plan_end_s;
@@ -242,6 +245,8 @@ LandRun fly_land_at(Rig& rig, std::uint8_t pad_id, const Hook& hook = {}) {
     rig.expect_no_touchdown_in_the_air();
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
+      r.landed_s = rig.t();
+      r.landed_truth_height_m = h;
       r.total_s = rig.t() - t0;
       r.propellant_kg = start_mass - rig.plant->mass();
       if (pad != nullptr) {
@@ -250,6 +255,9 @@ LandRun fly_land_at(Rig& rig, std::uint8_t pad_id, const Hook& hook = {}) {
       }
     }
     rig.plant->advance(cmd);
+    if (r.first_contact_s < 0.0 && rig.plant->touched_down()) {
+      r.first_contact_s = rig.t();
+    }
     rig.frame = rig.plant->sense();
     if (r.landed && mode == FlightMode::kIdle) {
       break;
@@ -328,6 +336,61 @@ TEST(LandAt, NoiseFreeLandingOnTheTargetPad) {
 /// Review M1: the gimbal trim is an angle, so a 10 mm lateral CoM offset (4.0 mrad of gimbal
 /// at any thrust) gives a trim that stays near 4.0 mrad through the divert's throttle swings.
 /// With the earlier torque estimate it reached 6.5 mrad in DIVERT.
+// Issue #18 in TERMINAL_DESCENT (docs/fdir.md catalogue case S11 with one altimeter, FDIR-11):
+// the altimeter reads short from 0.8 m base height down, for good. The navigation filter
+// rejects the short ranges and goes INVALID, and fsw flies the fallback descent on the gated
+// backup over the pad (docs/icd.md section 9.1); the touchdown comes at the real contact, in
+// limits, never LANDED above the ground.
+TEST(LandAt, AltimeterUnderReadInTerminalDescentTouchesDownOnTheLegs) {
+  for (const double offset_m : {-0.4, -0.2}) {
+    SCOPED_TRACE(offset_m);
+    Rig rig;
+    bool armed = false;  // the vehicle has been above 2 m
+    const LandRun r = fly_land_at(rig, kTargetPad, [&armed, offset_m](Rig& g) {
+      armed = armed || g.plant->base_height() > 2.0;
+      if (armed && g.plant->base_height() < 0.8) {
+        g.plant->set_altimeter_offset(offset_m);
+      }
+    });
+    print("altimeter under-read", r);
+    std::printf("  [%+.1f m] first contact %.2f s, LANDED %.2f s, base then %.3f m, ABORT %d"
+                "\n", offset_m, r.first_contact_s, r.landed_s, r.landed_truth_height_m,
+                visited(r, FlightMode::kAbort) ? 1 : 0);
+    ASSERT_TRUE(r.landed);
+    EXPECT_FALSE(r.hard_impact);
+    EXPECT_GE(r.landed_s, r.first_contact_s);  // never LANDED above the ground
+    EXPECT_LT(r.landed_truth_height_m, 0.01);
+    EXPECT_LT(r.miss_m, 1.0);
+    EXPECT_LT(r.touchdown_vz_mps, rig.vehicle.max_touchdown_speed_mps);
+    EXPECT_LT(r.touchdown_lat_mps, rig.vehicle.max_touchdown_lateral_mps);
+  }
+}
+
+// The same under-read taken up by the estimate (a filter that has fused the short ranges):
+// the estimated height reads low from 0.8 m base height down, for good.
+TEST(LandAt, EstimateReadingLowInTerminalDescentTouchesDownOnTheLegs) {
+  for (const double dz : {-0.4, -0.2}) {
+    SCOPED_TRACE(dz);
+    Rig rig;
+    bool armed = false;
+    const LandRun r = fly_land_at(rig, kTargetPad, [&armed, dz](Rig& g) {
+      armed = armed || g.plant->base_height() > 2.0;
+      EstimateError e;
+      if (armed && g.plant->base_height() < 0.8) {
+        e.position_m.z = dz;
+      }
+      g.fc->inject_estimate_error(e);
+    });
+    print("estimate low", r);
+    std::printf("  [%+.1f m] first contact %.2f s, LANDED %.2f s, base then %.3f m, HARD_IMPACT %d"
+                "\n", dz, r.first_contact_s, r.landed_s, r.landed_truth_height_m,
+                r.hard_impact ? 1 : 0);
+    expect_good_landing(r, rig.vehicle);
+    EXPECT_GE(r.landed_s, r.first_contact_s);
+    EXPECT_LT(r.landed_truth_height_m, 0.01);
+  }
+}
+
 TEST(LandAt, TrimStaysAtTheCoMOffsetAngleThroughTheDivert) {
   PlantOptions o;
   o.com_offset_m = Vec3{0.01, 0.0, 0.0};

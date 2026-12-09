@@ -125,7 +125,8 @@ class FaultMonitor {
 
   void update(const FaultInputs& in, EventQueue& events) noexcept;
 
-  /// Raises or clears a fault immediately (executive-detected faults such as LOCKSTEP_LOST).
+  /// Raises or clears a fault immediately (executive-detected faults such as LOCKSTEP_LOST;
+  /// TOUCHDOWN_DISAGREE from the touchdown judgement, a warning).
   void set(msgs::FaultCode code, bool active, float value, EventQueue& events,
            msgs::Severity severity = msgs::Severity::kCritical) noexcept;
 

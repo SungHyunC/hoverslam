@@ -390,9 +390,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Build hs-fsw, the relay and hs-sim, fly every case on seeds 1-3
         run: scripts/sil-faults.sh --seeds 1-3 --jobs 4 --out out/sil-faults
+      # Issue #18's case: the altimeter reads 0.4 m short from 0.8 m down; the engine must
+      # not be cut above the ground (docs/fdir.md section 3.8, FDIR-11). Not in the
+      # nav cross-check's fault logs.
+      - name: Fly the altimeter under-read near the ground on seeds 1-3
+        if: always()
+        run: scripts/sil-faults.sh --no-build --cases altimeter-under-read --seeds 1-3 --jobs 3 --out out/sil-faults-touchdown
       - name: Report in the job summary
         if: always()
-        run: if [ -f out/sil-faults/report.md ]; then cat out/sil-faults/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+        run: |
+          for d in out/sil-faults out/sil-faults-touchdown; do
+            if [ -f "$d/report.md" ]; then cat "$d/report.md" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@v4
@@ -404,6 +413,10 @@ jobs:
             out/sil-faults/*/relay.json
             out/sil-faults/*/sim/summary.json
             out/sil-faults/*/*.log
+            out/sil-faults-touchdown/report.md
+            out/sil-faults-touchdown/results.json
+            out/sil-faults-touchdown/*/relay.json
+            out/sil-faults-touchdown/*/sim/summary.json
           if-no-files-found: warn
       - name: Upload the frames fsw received (nav cross-check input)
         if: always()

@@ -244,7 +244,12 @@ TEST(GuidancePdg, WorkPerStepIsBoundedAndResultsAreDeterministic) {
     EXPECT_LE(a->last_step_units(), 4);
   }
   EXPECT_DOUBLE_EQ(a->plan().t0_s, 5.0);
-  EXPECT_EQ(a->plan().id, pa.id + 1);
+  // The abandoned request leaves no trace: the same request alone gives the same plan.
+  b->request(suite().cases.at(1).input, 5.0);
+  while (!b->step(4)) {
+  }
+  EXPECT_EQ(a->plan().units, b->plan().units);
+  EXPECT_EQ(std::memcmp(&a->plan().trajectory, &b->plan().trajectory, sizeof(PdgTrajectory)), 0);
 }
 
 namespace {
@@ -276,9 +281,10 @@ TimingStats stats_of(std::vector<double> us) {
 }  // namespace
 
 TEST(GuidancePdg, WorkUnitAndPerCycleTimesAreBoundedAndReported) {
-  // The time a unit of planner work takes, and the time added to a control cycle that does
-  // units_per_cycle = 4 units, over every reference case and a set of random problems
-  // (whole plans, every unit timed). The numbers go into docs/fsw/guidance.md.
+  // The time a unit of planner work takes, and the time of 4 units back to back (the in-loop
+  // re-plan rate before the planner thread), over every reference case and a set of random
+  // problems (whole plans, every unit timed). The numbers go into docs/fsw/guidance.md; the
+  // unit time is what the handoff cycles K are sized with (kPlannerUnitBoundUs).
   //
   // What is asserted is what does not depend on the host: the work. A step(n) does at most n
   // units, a plan at most max_units(), and the unit sequence is the same every time. The

@@ -381,7 +381,7 @@ class Stage2ResultsTest(unittest.TestCase):
             self.assertIn("| precision_headwind | missing |", md)
             self.assertIn("missing (nav_check.json)", md)
             self.assertIn("| gnss_dropout | 3/3 | LANDED | GNSS_STALE |", md)
-            self.assertIn("worst cycle (the first divert plan) 6.00 ms (precision_landing seed 2)", md)
+            self.assertIn("worst cycle 6.00 ms (precision_landing seed 2)", md)
 
 
 class SvgplotClipTest(unittest.TestCase):

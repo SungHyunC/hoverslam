@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -768,6 +770,131 @@ TEST(LandAt, PlanInfeasibleAfterTheFastCheckAbandonsAndDescendsWhereItIs) {
   EXPECT_LT(std::hypot(rig.plant->position().x - start.x, rig.plant->position().y - start.y), 0.5);
 }
 
+// --- Planner overrun (real-time pacing; docs/fsw/guidance.md, "Planner thread and handoff") ---
+
+/// FAULT_RAISED events of `code`.
+std::vector<msgs::TelemetryEvent> faults_raised(const Rig& rig, msgs::FaultCode code) {
+  std::vector<msgs::TelemetryEvent> out;
+  for (const msgs::TelemetryEvent& e : rig.events) {
+    if (e.kind == msgs::EventKind::kFaultRaised && e.fault == code) {
+      out.push_back(e);
+    }
+  }
+  return out;
+}
+
+TEST(LandAt, AFirstPlanNotReadyAtItsHandoffAbandonsTheDivert) {
+  Rig rig;
+  rig.climb_and_hover();
+  rig.fc->set_wait_for_plans(false);  // real-time pacing
+  rig.fc->hold_planner_for_test(true);
+  const Vec3 start = rig.plant->position();
+  ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
+  const double posted = rig.t() - 0.01;  // the request went out in the ack's cycle
+  ASSERT_TRUE(run_until(
+      rig, [&] { return rig.fc->land_at_command().abandon != guidance::AbandonReason::kNone; },
+      2.0));
+  // Exactly at the handoff cycle, K = first_plan_handoff_cycles after the request.
+  const double k_s = rig.config.divert.first_plan_handoff_cycles * 0.01;
+  EXPECT_NEAR(rig.t() - 0.01 - posted, k_s, 1e-6);
+  EXPECT_EQ(rig.fc->land_at_command().planner_overrun, 1);
+  EXPECT_EQ(rig.fc->land_at().divert().overruns(), 1);
+  EXPECT_EQ(rig.fc->land_at().divert().last_completed(), nullptr);
+  rig.cycle();
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
+  const auto abandoned = rig.infos(msgs::InfoCode::kDivertAbandoned);
+  ASSERT_EQ(abandoned.size(), 1U);
+  EXPECT_EQ(static_cast<int>(abandoned[0].value),
+            static_cast<int>(guidance::AbandonReason::kPlannerOverrun));
+  const auto overrun = faults_raised(rig, msgs::FaultCode::kPlannerOverrun);
+  ASSERT_EQ(overrun.size(), 1U);
+  EXPECT_EQ(overrun[0].severity, msgs::Severity::kWarning);
+  EXPECT_EQ(overrun[0].value, 1.0F);
+  EXPECT_FALSE(rig.fc->faults().abort_required());
+  rig.fc->hold_planner_for_test(false);
+  ASSERT_TRUE(run_until(rig, [&] { return rig.fc->mode() == FlightMode::kLanded; }, 60.0));
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(std::hypot(rig.plant->position().x - start.x, rig.plant->position().y - start.y), 0.5);
+  EXPECT_FALSE(rig.fc->faults().active(msgs::FaultCode::kPlannerOverrun));  // cleared after 1 s
+}
+
+TEST(LandAt, AReplanNotReadyAtItsHandoffKeepsTheActivePlan) {
+  Rig rig;
+  rig.climb_and_hover();
+  rig.fc->set_wait_for_plans(false);  // real-time pacing; the first plan is ready (inline)
+  ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(run_until(rig, [&] { return rig.fc->land_at().plan_id() != 0; }, 2.0));
+  const std::uint32_t first_plan = rig.fc->land_at().plan_id();
+  rig.fc->hold_planner_for_test(true);
+  ASSERT_TRUE(
+      run_until(rig, [&] { return rig.fc->land_at_command().planner_overrun != 0; }, 5.0));
+  EXPECT_EQ(rig.fc->land_at_command().planner_overrun, 2);
+  EXPECT_EQ(rig.fc->land_at_command().abandon, guidance::AbandonReason::kNone);
+  EXPECT_EQ(rig.fc->land_at().plan_id(), first_plan);  // kept
+  rig.cycle();
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kDivert);
+  const auto overrun = faults_raised(rig, msgs::FaultCode::kPlannerOverrun);
+  ASSERT_EQ(overrun.size(), 1U);
+  EXPECT_EQ(overrun[0].value, 2.0F);
+  rig.fc->hold_planner_for_test(false);
+  // The next re-plan, 2 s on, is taken again; the flight lands on the pad.
+  ASSERT_TRUE(run_until(rig, [&] { return rig.fc->land_at().plan_id() != first_plan; }, 3.0));
+  ASSERT_TRUE(run_until(rig, [&] { return rig.fc->mode() == FlightMode::kLanded; }, 60.0));
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kDivertAbandoned).empty());
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_EQ(rig.fc->land_at().divert().overruns(), 1);
+}
+
+TEST(LandAt, ThePlanWaitIsReportedOnlyInTheCycleThatTookThePlan) {
+  // As fast as possible with the planner thread: the handoff cycle waits for its plan, and the
+  // executive subtracts LandAtCommand::plan_wait_ns from that cycle's time. Any other cycle
+  // must report 0, or its own time would be hidden from the cycle statistics.
+  Rig rig;
+  ASSERT_TRUE(rig.fc->start_planner_thread());
+  rig.climb_and_hover();
+  rig.fc->set_wait_for_plans(true);
+  rig.fc->hold_planner_for_test(true);  // the first plan does not start before its handoff
+  ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
+  const int k = rig.config.divert.first_plan_handoff_cycles;
+  for (int i = 1; i < k; ++i) {  // cycles N + 1 .. N + K - 1
+    rig.cycle();
+    EXPECT_EQ(rig.fc->plan_wait_ns(), 0) << "cycle N + " << i;
+  }
+  // Released 20 ms into the handoff cycle's wait (or after 2 s, should it come earlier).
+  std::atomic<bool> at_handoff{false};
+  std::thread release([&rig, &at_handoff] {
+    for (int i = 0; i < 2000 && !at_handoff.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    rig.fc->hold_planner_for_test(false);
+  });
+  at_handoff.store(true);
+  rig.cycle();  // N + K: takes the first plan
+  release.join();
+  ASSERT_NE(rig.fc->land_at().plan_id(), 0U);
+  EXPECT_GE(rig.fc->plan_wait_ns(), 20'000'000);
+  int handoffs = 1;
+  int cycles = 0;
+  while (rig.fc->mode() == FlightMode::kDivert && cycles < 6000) {
+    const std::uint32_t plan = rig.fc->land_at().plan_id();
+    const int rejected = rig.fc->land_at().divert().replans_rejected();
+    rig.cycle();
+    ++cycles;
+    const bool took = rig.fc->land_at().plan_id() != plan ||
+                      rig.fc->land_at().divert().replans_rejected() != rejected;
+    handoffs += took ? 1 : 0;
+    if (!took) {
+      ASSERT_EQ(rig.fc->plan_wait_ns(), 0) << "a wait reported " << cycles
+                                           << " cycles after the first plan, with no handoff";
+    }
+  }
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kTerminalDescent);
+  EXPECT_GE(handoffs, 3);
+  EXPECT_GT(cycles, 500);
+  rig.fc->stop_planner_thread();
+}
+
 /// FAULT_RAISED events of `code`, with the flight mode at the time.
 std::vector<FlightMode> raised_in(const Rig& rig, msgs::FaultCode code,
                                   const std::vector<FlightMode>& modes) {
@@ -1063,8 +1190,11 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
   // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).
   // Without the IMU there is no measured attitude, so the descent cannot fly the tilt that
-  // cancels a horizontal velocity: a loss in DIVERT ends in a hard landing off the pad, the
-  // known limit (docs/fsw/README.md, Limits), and a loss in TERMINAL_DESCENT once the vehicle
+  // cancels a horizontal velocity: a loss in DIVERT ends off the pad, the known limit
+  // (docs/fsw/README.md, Limits), in a hard landing or, with a lateral speed under the
+  // HARD_IMPACT limit, a soft one (with the planner thread's handoff the -6 s and -3 s cases
+  // touch down at 0.47 and 0.33 m/s, 17 m and 2 m from TP-1; before it, at 0.97 and
+  // 0.67 m/s: HARD_IMPACT), and a loss in TERMINAL_DESCENT once the vehicle
   // has settled over the pad lands. Between the two, from the last second of DIVERT to about
   // 2 s into TERMINAL_DESCENT, the vehicle is still braking the divert: touchdowns there
   // measured up to 0.66 m/s lateral on the 15-state filter, around the 0.5 m/s limit, and
@@ -1094,13 +1224,13 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   struct Expect {
     double from_terminal_s;  ///< the loss, from the TERMINAL_DESCENT entry
     FlightMode phase;        ///< the mode the loss falls in
-    bool hard_impact;
+    bool on_pad;             ///< landed (no HARD_IMPACT) within 1 m of TP-1
   };
-  for (const Expect& x : {Expect{-9.0, FlightMode::kDivert, true},
-                          Expect{-6.0, FlightMode::kDivert, true},
-                          Expect{-3.0, FlightMode::kDivert, true},
-                          Expect{3.0, FlightMode::kTerminalDescent, false},
-                          Expect{5.0, FlightMode::kTerminalDescent, false}}) {
+  for (const Expect& x : {Expect{-9.0, FlightMode::kDivert, false},
+                          Expect{-6.0, FlightMode::kDivert, false},
+                          Expect{-3.0, FlightMode::kDivert, false},
+                          Expect{3.0, FlightMode::kTerminalDescent, true},
+                          Expect{5.0, FlightMode::kTerminalDescent, true}}) {
     Rig rig(o);
     rig.climb_and_hover();
     ASSERT_EQ(rig.send(land_at(++rig.seq, kTargetPad)).kind, msgs::EventKind::kCmdAck);
@@ -1124,10 +1254,7 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
                 x.from_terminal_s, terminal_after_s + x.from_terminal_s,
                 static_cast<int>(phase.size()), phase.data(), hard ? "HARD_IMPACT" : "LANDED",
                 miss_m, rig.plant->touchdown_lateral());
-    EXPECT_EQ(hard, x.hard_impact) << x.from_terminal_s;
-    if (!x.hard_impact) {
-      EXPECT_LT(miss_m, 1.0) << x.from_terminal_s;
-    }
+    EXPECT_EQ(!hard && miss_m < 1.0, x.on_pad) << x.from_terminal_s;
   }
 }
 

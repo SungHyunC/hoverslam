@@ -1,31 +1,37 @@
 #pragma once
 
-// Divert manager: runs the planner in the background of the control loop and supplies the
+// Divert manager: has the planner solve in its own thread (plan_worker.hpp) and supplies the
 // reference the tracker follows.
 //
 //   begin()   the vehicle holds its position while the first plan (with a time-of-flight
-//             search) is computed. The plan starts at a fixed time after begin(), the
-//             planner's worst-case latency, so the start time does not depend on how fast a
-//             particular solve converges.
+//             search) is computed. The request is posted at begin()'s cycle N with the hold
+//             point and starts at cycle N + first_plan_handoff_cycles, where the loop takes
+//             it: the start time is fixed in advance and never depends on how fast a solve
+//             converges.
 //   tracking  the reference is the active plan sampled at the current time.
-//   re-plan   every replan_period_s while enough time is left, a re-plan starts from the
-//             state predicted lookahead_s ahead (the estimate plus the plan's own motion over
-//             the lookahead) and takes over at that time. It searches [T - replan_tf_back_s,
-//             T - replan_tf_back_s + replan_tf_window_s], T the time the active plan has left
-//             (with replan_solve_at_time_left, solving at T first); the best valid solve wins,
-//             and a failed solve never moves the search to later arrivals. The glide
-//             cone applies from replan_glide_recovery_s into the re-plan, so a start that
-//             tracking error has put slightly below the cone is not refused. An infeasible
-//             re-plan is reported and the active plan is kept.
+//   re-plan   every replan_period_s while enough time is left, a re-plan is posted at cycle N
+//             from the state predicted for cycle N + replan_handoff_cycles (the estimate plus
+//             the plan's own motion), and taken over at that cycle. It searches
+//             [T - replan_tf_back_s, T - replan_tf_back_s + replan_tf_window_s], T the time
+//             the active plan has left (with replan_solve_at_time_left, solving at T first);
+//             the best valid solve wins, and a failed solve never moves the search to later
+//             arrivals. The glide cone applies from replan_glide_recovery_s into the re-plan,
+//             so a start that tracking error has put slightly below the cone is not refused.
+//             An infeasible re-plan is reported and the active plan is kept.
 //   arrived   past the end of the plan: the reference holds the plan's terminal point.
 //
-// Each update() does at most units_per_cycle units of planner work (first_plan_units_per_cycle
-// while the first plan is computed).
+// The handoff (docs/fsw/guidance.md, "Planner thread and handoff"): with wait_for_plans (as-
+// fast-as-possible SIL) the loop blocks at N + K until the plan is there, so every flight is
+// bit-identical on every host. Without it (real-time pacing) a plan that is not there at
+// N + K is a planner overrun: the request is abandoned; a first plan's overrun fails the divert
+// (DIVERT_ABANDONED), a re-plan's keeps the active plan.
 
+#include <cstddef>
 #include <cstdint>
 
 #include "hoverslam/guidance/pdg.hpp"
 #include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/guidance/plan_worker.hpp"
 #include "hoverslam/linalg.hpp"
 
 namespace hoverslam::guidance {
@@ -34,11 +40,13 @@ struct DivertConfig {
   PdgLimits limits;
   PdgWeights weights;
   PdgSearchSettings search;
-  int units_per_cycle = 4;  ///< Planner work per control cycle (re-plans).
-  /// Planner work per cycle for the first plan, while the vehicle holds its hover and
-  /// nothing else is being flown (0: same as units_per_cycle).
-  int first_plan_units_per_cycle = 0;
-  double cycle_s = 0.01;                 ///< Control period (sizes the planning latency).
+  /// Cycles from posting the first plan's request to taking its result (K of the handoff):
+  /// the first plan's latency. Covers the search's work bound (615 units) at 400 µs per unit.
+  int first_plan_handoff_cycles = 25;
+  /// The same for a re-plan (its lookahead). Its work bound (164 units) at 400 µs per unit
+  /// needs 7; 10 leaves margin for a loaded host (docs/fsw/guidance.md).
+  int replan_handoff_cycles = 10;
+  double cycle_s = 0.01;                 ///< Control period (the handoff's cycle grid).
   double replan_period_s = 2.0;          ///< Time between re-plans.
   double replan_min_time_to_go_s = 3.0;  ///< No re-plan with less time than this left.
   /// A re-plan solves at T, the time left on the active plan, then searches
@@ -65,10 +73,16 @@ struct DivertStatus {
   PdgSample reference;           ///< What the tracker follows this cycle.
   double time_to_go_s = 0.0;     ///< Until the end of the active plan (0 without one).
   std::uint8_t reasons = 0;      ///< PdgReason bits of the last failed plan or re-plan.
-  int units = 0;                 ///< Planner work units done in this update.
+  int units = 0;                 ///< Planner work units done in this update (inline only).
+  /// Wall time this update blocked at its handoff for the plan (as-fast-as-possible pacing),
+  /// ns; 0 in every cycle that took no plan.
+  std::int64_t wait_ns = 0;
   bool plan_started = false;     ///< Event: a plan became active this cycle.
   bool replan_rejected = false;  ///< Event: a re-plan was infeasible; the old plan is kept.
-  bool failed = false;           ///< Event: the first plan was infeasible.
+  bool failed = false;           ///< Event: the first plan was infeasible or overran.
+  /// Event: a plan was not ready at its handoff cycle (real-time pacing only); with `failed`
+  /// it was the first plan, otherwise a re-plan (the active plan is kept).
+  bool planner_overrun = false;
 };
 
 class DivertGuidance {
@@ -84,6 +98,17 @@ class DivertGuidance {
   /// Stops planning and tracking (phase kIdle).
   void cancel() noexcept;
 
+  /// Starts the planner thread (init only; see PlanWorker::start_thread). Without it the
+  /// plans are solved inline, in the cycle that takes them: the same plans, bit for bit.
+  bool start_planner_thread(std::size_t stack_bytes, int nice_increment) noexcept {
+    return worker_.start_thread(stack_bytes, nice_increment);
+  }
+  void stop_planner_thread() noexcept { worker_.stop_thread(); }
+  /// True (the default): the handoff cycle waits for its plan (as-fast-as-possible pacing).
+  /// False: a plan not ready at its handoff cycle is a planner overrun (real-time pacing).
+  void set_wait_for_plans(bool wait) noexcept { wait_for_plans_ = wait; }
+  [[nodiscard]] bool wait_for_plans() const noexcept { return wait_for_plans_; }
+
   /// One control cycle: planner work, plan switching, re-plan scheduling and the reference.
   [[nodiscard]] DivertStatus update(double now_s, const Vec3& position_m, const Vec3& velocity_mps,
                                     double mass_kg) noexcept;
@@ -91,33 +116,36 @@ class DivertGuidance {
   [[nodiscard]] DivertPhase phase() const noexcept { return phase_; }
   [[nodiscard]] bool has_plan() const noexcept { return has_active_; }
   [[nodiscard]] const PdgPlan& active_plan() const noexcept { return active_; }
-  /// A finished plan waiting for its start time (nullptr if none).
-  [[nodiscard]] const PdgPlan* pending_plan() const noexcept {
-    return has_pending_ ? &pending_ : nullptr;
-  }
-  /// When the first plan starts (begin() time plus the initial latency).
+  /// When the first plan starts (begin() time plus the handoff latency).
   [[nodiscard]] double first_plan_start_s() const noexcept { return first_start_s_; }
   /// Latency from begin() to the start of the first plan, s.
   [[nodiscard]] double initial_latency_s() const noexcept { return initial_latency_s_; }
   /// Lead time of a re-plan, s.
   [[nodiscard]] double replan_lookahead_s() const noexcept { return lookahead_s_; }
   [[nodiscard]] const DivertConfig& config() const noexcept { return config_; }
-  [[nodiscard]] const PdgPlanner& planner() const noexcept { return planner_; }
+  [[nodiscard]] const PlanWorker& worker() const noexcept { return worker_; }
+  /// Tests only (PlanWorker::hold_for_test: a planner overrun on demand).
+  [[nodiscard]] PlanWorker& worker_for_test() noexcept { return worker_; }
   /// Re-plans requested, accepted and rejected since begin().
   [[nodiscard]] int replans() const noexcept { return replans_; }
   [[nodiscard]] int replans_rejected() const noexcept { return replans_rejected_; }
-  /// The last plan the planner completed (feasible or not) since begin(); nullptr before the
+  /// Planner overruns since begin() (real-time pacing only).
+  [[nodiscard]] int overruns() const noexcept { return overruns_; }
+  /// The last plan taken at a handoff (feasible or not) since begin(); nullptr before the
   /// first one. Its `feasible`, `converged` and `reasons` give the latest solve's outcome.
   [[nodiscard]] const PdgPlan* last_completed() const noexcept {
-    return has_completed_ ? &planner_.plan() : nullptr;
+    return has_completed_ ? &last_ : nullptr;
   }
 
  private:
   void schedule_replan(double now_s, const Vec3& position_m, const Vec3& velocity_mps,
                        double mass_kg) noexcept;
+  /// Index of the control cycle at `now_s` on the cycle_s grid.
+  [[nodiscard]] std::int64_t cycle_index(double now_s) const noexcept;
+  void post(const PlanRequest& request, double now_s, int handoff_cycles) noexcept;
 
   DivertConfig config_;
-  PdgPlanner planner_;
+  PlanWorker worker_;
   double initial_latency_s_ = 0.0;
   double lookahead_s_ = 0.0;
 
@@ -125,14 +153,17 @@ class DivertGuidance {
   Vec3 hold_;
   double first_start_s_ = 0.0;
   PdgPlan active_;
-  PdgPlan pending_;
+  PdgPlan last_;  ///< The plan taken at the last handoff.
+  std::int64_t due_cycle_ = 0;  ///< Handoff cycle of the request outstanding.
+  bool outstanding_ = false;    ///< A request is posted and not yet taken.
   bool has_active_ = false;
-  bool has_pending_ = false;
   bool replanning_ = false;
   bool has_completed_ = false;
+  bool wait_for_plans_ = true;
   double next_replan_s_ = 0.0;
   int replans_ = 0;
   int replans_rejected_ = 0;
+  int overruns_ = 0;
 };
 
 }  // namespace hoverslam::guidance

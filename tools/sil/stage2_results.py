@@ -271,7 +271,7 @@ def render(r: dict[str, Any]) -> str:
         lines.append(
             f"{t['runs']} sil-precision runs one at a time: cycle p99 {_f(t['exec_p99_us']['min'], '{:.0f}')} to "
             f"{_f(t['exec_p99_us']['max'], '{:.0f}')} µs, mean {_f(t['exec_mean_us']['median'], '{:.0f}')} µs (median); "
-            f"worst cycle (the first divert plan) {_f(t['exec_max_us']['max'] / 1000, '{:.2f}')} ms "
+            f"worst cycle {_f(t['exec_max_us']['max'] / 1000, '{:.2f}')} ms "
             f"({w['scenario']} seed {w['seed']}) against the {t['cycle_budget_us'] / 1000:g} ms budget; "
             f"{t['overruns']} overruns. Host load average (1 min) {_f(t.get('loadavg_before'))} before, "
             f"{_f(t.get('loadavg_after'))} after: the cycle times are valid only on an idle host (below 1).")

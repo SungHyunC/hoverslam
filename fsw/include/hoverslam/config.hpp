@@ -201,8 +201,11 @@ struct DivertSettings {
   double max_lateral_jerk_mps3 = 2.0;              ///< Rate limit of the planned horizontal thrust.
   double thrust_lead_s = 0.7;                      ///< Horizontal feedforward lead.
   double tracker_max_tilt_rad = 0.28;              ///< Tilt the tracker may command (~16 deg).
-  int units_per_cycle = 4;                         ///< Planner work per cycle while flying a plan.
-  int first_plan_units_per_cycle = 12;  ///< Planner work per cycle while holding the hover.
+  /// Cycles from a first plan's request to its handoff (K; docs/fsw/guidance.md).
+  int first_plan_handoff_cycles = 25;
+  int replan_handoff_cycles = 10;         ///< The same for a re-plan.
+  int planner_stack_kib = 256;            ///< Stack of the planner thread.
+  int planner_nice = 1;                   ///< Niceness the planner thread adds (lower priority).
   double replan_period_s = 2.0;
   /// LAUNCH is refused (NAV_NOT_READY) unless the horizontal position estimate is within a
   /// pad's landing-zone radius plus this margin of the pad centre (docs/icd.md 8.1).
@@ -323,13 +326,17 @@ inline constexpr std::int64_t kNavFramePeriodUs = 10000;
 /// Loads and validates fsw/config/fsw.toml. Returns an error message on failure. Besides each
 /// key's range it checks the trim observer against the attitude crossover (at least
 /// kTrimObserverCrossoverRatio below) and the [divert] section against the rest of the file: the
-/// plan's tilt below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and the planner
-/// work per cycle within half the cycle budget at kPlannerUnitBoundUs per unit.
+/// plan's tilt below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and each plan
+/// handoff late enough for its work bound at kPlannerUnitBoundUs per unit.
 [[nodiscard]] std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out);
 
-/// Time per planner work unit that the [divert] units-per-cycle check assumes, µs: above
-/// the slowest unit measured on the development host (0.29 ms; docs/fsw/guidance.md).
+/// Time per planner work unit that the [divert] handoff check assumes, µs: above the slowest
+/// unit measured on the development host (0.29 ms; docs/fsw/guidance.md).
 inline constexpr double kPlannerUnitBoundUs = 400.0;
+/// Work bounds of a first plan's search and of a re-plan, units (PdgSearchSettings::max_units
+/// and its window search with 4 solves; flight_computer.cpp checks them against the planner).
+inline constexpr int kFirstPlanMaxUnits = 615;
+inline constexpr int kReplanMaxUnits = 164;
 
 /// The gimbal trim observer must sit at least this factor below the attitude crossover.
 inline constexpr double kTrimObserverCrossoverRatio = 4.0;

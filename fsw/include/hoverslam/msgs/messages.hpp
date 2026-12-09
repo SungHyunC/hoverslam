@@ -17,7 +17,7 @@ namespace hoverslam::msgs {
 /// meta.protocol_version of interface/messages.toml.
 inline constexpr std::uint16_t kProtocolVersion = 3;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0xC216957F884C03A4ULL;
+inline constexpr std::uint64_t kSchemaHash = 0xB3B40E936094675CULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -265,6 +265,7 @@ enum class FaultCode : std::uint16_t {
   kLockstepLost = 7,  ///< No SensorFrame from the simulator within the timeout.
   kPropellantLow = 8,  ///< Estimated propellant below the landing reserve.
   kNavInvalid = 9,  ///< nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID.
+  kPlannerOverrun = 10,  ///< In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan.
 };
 
 /// True if `value` is a defined FaultCode enumerator.
@@ -280,6 +281,7 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLockstepLost:
     case FaultCode::kPropellantLow:
     case FaultCode::kNavInvalid:
+    case FaultCode::kPlannerOverrun:
       return true;
   }
   return false;
@@ -298,6 +300,7 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kLockstepLost: return "LOCKSTEP_LOST";
     case FaultCode::kPropellantLow: return "PROPELLANT_LOW";
     case FaultCode::kNavInvalid: return "NAV_INVALID";
+    case FaultCode::kPlannerOverrun: return "PLANNER_OVERRUN";
   }
   return "UNKNOWN";
 }

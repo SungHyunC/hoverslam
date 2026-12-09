@@ -53,6 +53,9 @@ struct FaultInputs {
   double propellant_needed_kg = 0.0;  ///< Propellant to land from here plus the reserve.
   bool overrun = false;               ///< The previous cycle exceeded its time budget.
   bool nav_invalid = false;           ///< The navigation filter's status is INVALID.
+  /// A divert plan was not ready at its handoff cycle last cycle (real-time pacing):
+  /// 1 the first plan, 2 a re-plan; 0 none.
+  int planner_overrun = 0;
 };
 
 class FaultMonitor {
@@ -80,7 +83,10 @@ class FaultMonitor {
     double true_s = 0.0;
     double false_s = 0.0;
   };
-  static constexpr std::size_t kCount = 10;  // FaultCode values 0..9
+  static constexpr std::size_t kCount = 11;  // FaultCode values 0..10
+  static_assert(msgs::is_valid(static_cast<msgs::FaultCode>(kCount - 1)) &&
+                    !msgs::is_valid(static_cast<msgs::FaultCode>(kCount)),
+                "kCount must cover every FaultCode");
 
   void evaluate(msgs::FaultCode code, bool condition, double raise_s, double clear_s, double dt,
                 msgs::Severity severity, float value, EventQueue& events) noexcept;

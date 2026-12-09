@@ -17,6 +17,7 @@ endif()
 option(HS_BUILD_TESTS "Build the GoogleTest suite" ON)
 option(HS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer (with float-cast-overflow)" OFF)
 option(HS_WERROR "Treat compiler warnings as errors" ON)
+option(HS_TSAN "Build with ThreadSanitizer (the planner thread's handoff)" OFF)
 
 include(cmake/Warnings.cmake)
 include(cmake/Dependencies.cmake)
@@ -32,6 +33,13 @@ if(HS_SANITIZE)
   add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all
                       -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined,float-cast-overflow)
+endif()
+if(HS_TSAN)
+  if(HS_SANITIZE)
+    message(FATAL_ERROR "HS_TSAN and HS_SANITIZE cannot be combined")
+  endif()
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
 endif()
 
 # Repository root, used to locate config/ and interface/ at build and test time.
@@ -62,6 +70,7 @@ add_library(hs_fsw_core STATIC
   src/guidance/land_at.cpp
   src/guidance/pdg.cpp
   src/guidance/pdg_planner.cpp
+  src/guidance/plan_worker.cpp
   src/guidance/tracker.cpp
   src/nav_estimator.cpp
   src/nav/nav_filter.cpp
@@ -70,8 +79,9 @@ add_library(hs_fsw_core STATIC
   src/udp_transport.cpp)
 add_library(hoverslam::fsw_core ALIAS hs_fsw_core)
 target_include_directories(hs_fsw_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+find_package(Threads REQUIRED)
 target_link_libraries(hs_fsw_core
-  PUBLIC hs_msgs
+  PUBLIC hs_msgs Threads::Threads
   PRIVATE tomlplusplus::tomlplusplus)
 hs_set_warnings(hs_fsw_core)
 

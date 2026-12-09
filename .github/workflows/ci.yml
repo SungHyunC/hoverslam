@@ -53,6 +53,16 @@ jobs:
       - name: Configure, build and test with sanitizers
         run: scripts/fsw.sh asan
 
+  fsw-tsan:
+    name: fsw (TSan)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure, build and test with ThreadSanitizer (the planner thread)
+        run: scripts/fsw.sh tsan
+
   fsw-clang-tidy:
     name: fsw (clang-tidy)
     runs-on: ubuntu-26.04

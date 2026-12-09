@@ -229,8 +229,8 @@ format the replay tools write, are specified in nav.md section 10.
 
 | Situation | Behavior |
 |---|---|
-| sim: no `ActuatorCommand(n)` within 20 ms (wall) | Retransmit the identical `SensorFrame(n)` (same bytes, same sequence count). Up to 5 retransmissions. |
-| sim: still nothing after the last retransmission (~120 ms total) | Declare fsw dead: send `SimShutdown(FSW_TIMEOUT)`, exit code 4. |
+| sim: no `ActuatorCommand(n)` within 20 ms (wall) | Retransmit the identical `SensorFrame(n)` (same bytes, same sequence count). Up to 5 retransmissions in real time, 99 as fast as possible (section 6.5: fsw may wait there for a divert plan). |
+| sim: still nothing after the last retransmission (~120 ms total in real time, ~2 s as fast as possible) | Declare fsw dead: send `SimShutdown(FSW_TIMEOUT)`, exit code 4. |
 | fsw: receives `SensorFrame(n)` it already answered | Re-send the cached `ActuatorCommand(n)` without running GNC again (cycles are idempotent). |
 | fsw: receives `SensorFrame(m)` with `m` < last tick | Drop and count as stale. |
 | fsw: receives `SensorFrame(m)` with `m` > last + 10 | Process it, and raise a lockstep-gap warning event (frames were skipped; should not happen on loopback). |
@@ -257,8 +257,22 @@ format the replay tools write, are specified in nav.md section 10.
 | Real time | `hs-sim --pacing realtime` (default) | Before sending `SensorFrame(n)` the sim sleeps until `wall_start + n ms`. | Live demos with the ground station and dashboard |
 | As fast as possible | `hs-sim --pacing afap` | No sleeping; the rate is set by the lockstep round trip. | CI, Monte Carlo |
 
-Pacing lives only in the sim. fsw is purely reactive and behaves identically in
-both modes.
+Pacing lives in the sim, which announces it in `SimHello`. fsw computes the
+same outputs in both modes, with one exception, the divert planner's handoff
+(docs/fsw/guidance.md, "Planner thread and handoff"): the planner runs in its
+own thread, and the loop takes a plan at a fixed cycle N + K after posting its
+request at cycle N.
+
+* **As fast as possible:** the loop waits at N + K until the plan is there
+  (up to a few tens of ms on the development host), so every flight is
+  bit-identical whatever the host's speed. The wait is left out of that
+  cycle's execution time (and only that cycle's), so it raises no
+  `LOOP_OVERRUN`; the sim's longer retransmission limit (section 6.3) covers
+  it. fsw itself does not bound the wait.
+* **Real time:** the loop never waits. A plan not there at N + K is a
+  planner overrun: `PLANNER_OVERRUN` (section 7.1) and the response of
+  section 9: a first plan's overrun ends DIVERT (`DIVERT_ABANDONED`, reason
+  5), a re-plan's is dropped and the active plan is kept.
 
 ### 6.6 Exit codes
 
@@ -347,7 +361,7 @@ both modes.
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
 | 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: the peak sink rate below 1 m, the horizontal speed at contact, or the tilt at touchdown confirmation over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Contact is a cycle with the estimated base height below 1 m in which the descent is arrested: \|vz\| below fsw's `touchdown.speed_mps` with the lowest foot (the lowest of the `vehicle.toml` legs, `leg_count` on the `leg_footprint_radius_m` circle from `first_leg_azimuth_rad`, on the base plane, rotated by the estimated attitude; the feet are taken at the base height while the IMU is invalid) below `touchdown.height_m`, so a landing on one leg counts; no contact is taken on a cycle on which the estimate source changed (filter to backup or back, section 9.1), whose height and vertical speed step. All of these use the estimate fsw flies on that cycle, after the source selection. The horizontal speed at contact is the largest estimated horizontal speed of the CoM over the contact cycle and the 5 cycles before it (50 ms: on the navigation filter the descent is arrested 1-4 cycles after the first foot touches, docs/sil.md). It stays frozen while the vehicle is on its feet, so rocking or pivoting about a planted foot afterwards is judged only by the tilt and tip-over checks; the contact is released, and the next one judged, when the lowest foot rises more than 0.10 m above `touchdown.height_m` or the base leaves the 1 m zone. A released contact's horizontal speed is kept: the judged value is the largest over every contact this descent, so a soft re-contact after a hop does not hide a harder first one (an estimate glitch's brief contact is kept too, which errs toward reporting). The sink rate is the largest estimated sink rate below 1 m this descent, never frozen. Engine off, the mode stays ABORT and never becomes LANDED. Followed by one `IMPACT_*` event (codes 12-15) per criterion that fired, in code order. At touchdown confirmation all four criteria are evaluated; ground contact faster than the limit before confirmation emits only `IMPACT_SINK_RATE` (12), and a tip-over before confirmation only `IMPACT_TIP_OVER` (15) (both, if both fire in the same cycle) | peak sink rate below 1 m [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight (`IMU_INVALID` while airborne): fsw aborts and flies the fallback descent of section 9.1 without the IMU | base height when IMU_INVALID was raised [m] |
-| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible or failed, the gate above the pad was not reached, or `nav_status` became `DEGRADED` | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended |
+| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible, failed or not ready in time, the gate above the pad was not reached, or `nav_status` became `DEGRADED` | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended, 5 first plan not ready at its handoff cycle (real-time pacing: `PLANNER_OVERRUN`, section 6.5) |
 | 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4). Rate-limited: sent for the first reset of an `INVALID` episode (a reset makes the filter `INVALID`; the episode ends when `nav_status` leaves `INVALID`), then for a later reset of the same episode only if the last `NAV_RESET` is at least 1 s of MET old. `nav_resets` counts every reset | magnitude of the position change of the reset that sent it [m]; the reset takes the estimated receiver bias off the fix (nav.md section 7.4), so the change includes it |
 | 12 | `IMPACT_SINK_RATE` | CRITICAL | after `HARD_IMPACT`: the peak sink rate below 1 m was over `max_touchdown_speed_mps` (at touchdown confirmation, or ground contact faster than it) | peak sink rate [m/s] |
 | 13 | `IMPACT_HORIZONTAL_SPEED` | CRITICAL | after `HARD_IMPACT`: the horizontal speed at contact (the largest over every contact this descent) was over `max_touchdown_lateral_mps` | horizontal speed at contact [m/s] |
@@ -396,6 +410,7 @@ fault cleared:
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
 | 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4, or an estimate that is not finite: section 9.1); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
+| 10 | `PLANNER_OVERRUN` | WARNING | real-time pacing only (never as fast as possible, where the loop waits): in `DIVERT`, the divert plan posted at cycle N was not ready at its handoff cycle N + K (K = 25 for the first plan, 10 for a re-plan; section 6.5; docs/fsw/guidance.md, "Planner thread and handoff", rule 6, which with this row and `DIVERT_ABANDONED` is the definition of this fault). fsw abandons the request (the planner thread stops within one unit of work) and never takes it. Response, in that handoff cycle: a first plan's overrun ends DIVERT with `DIVERT_ABANDONED` reason 5 and fsw descends where it is (DIVERT → DESCENT; not a failed solve, which is reason 2); a re-plan's is dropped, the active plan is kept and flown, and the next re-plan is posted on its usual 2 s schedule. Raised in the cycle after that handoff, cleared 1 s after the last overrun. No other mode plans, so no other mode raises it. Not an abort, and it blocks no command | 1 the first plan, 2 a re-plan |
 
 Codes are never reused (section 10); a new code is a new enum value and changes
 the schema hash.
@@ -461,8 +476,8 @@ like any other.
 * **DIVERT holds the hover until the first full plan is ready.** The vehicle
   holds its position where `LAND_AT` was accepted; `guidance_status` is
   `NONE` and no `GuidancePlan` is sent meanwhile; `time_to_go_s` counts down
-  to the plan's start. fsw's planning latency is fixed (0.53 s with the
-  shipped settings).
+  to the plan's start. fsw's planning latency is fixed (0.25 s with the
+  shipped settings: the first plan's handoff, section 6.5).
 * **An infeasible plan leaves DIVERT for DESCENT** with a `DIVERT_ABANDONED`
   event whose `value` gives the reason (section 7.1); `guidance_status` shows
   `INFEASIBLE` or `FAILED` in that cycle. The vehicle then lands vertically
@@ -597,7 +612,7 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `ASCENT`, `HOVER` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event) |
 | `ASCENT`, `HOVER` | `DIVERT` | `LAND_AT` accepted (section 8.1) |
 | `DIVERT` | `TERMINAL_DESCENT` | the vehicle reaches the terminal gate above the target pad (gate thresholds belong to fsw) |
-| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is |
+| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, or not ready at its handoff cycle in real time (`PLANNER_OVERRUN`), the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is. A re-plan not ready at its handoff cycle is dropped and the active plan kept: no mode change |
 | `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
 | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort: `IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`, `NAV_INVALID` |
 | `LANDED` | `IDLE` | `landed_settle_s` (5 s) after entering `LANDED`, on a timer: fsw does not check that the vehicle has settled |

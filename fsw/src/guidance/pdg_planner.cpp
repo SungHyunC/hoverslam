@@ -398,7 +398,6 @@ void PdgPlanner::complete() noexcept {
   p.solves = evals_;
   p.iterations = iterations_;
   p.units = units_;
-  p.id = next_id_++;
   phase_ = Phase::kIdle;
   if (!input_ok_) {
     p.reasons = kPdgInvalidInput;

@@ -194,6 +194,11 @@ void Executive::on_sim_hello(std::span<const std::uint8_t> datagram) noexcept {
     return;
   }
   hello_ok_ = true;
+  // As fast as possible, a divert plan's handoff cycle waits for the plan, so every flight is
+  // bit-identical on every host; in real time a plan not ready there is a planner overrun
+  // (docs/fsw/guidance.md, "Planner thread and handoff").
+  pacing_ = hello.pacing;
+  fc_->set_wait_for_plans(hello.pacing == msgs::PacingMode::kAsFastAsPossible);
   divider_ = hello.fsw_rate_divider;
   start_tick_ = hello.start_tick;
   phase_ = Phase::kRunning;
@@ -243,8 +248,11 @@ void Executive::on_sensor_frame(std::span<const std::uint8_t> datagram) noexcept
   msgs::encode_into(command, out_meta(seq_command_), cached_command_);
   transport_->send_to_sim(cached_command_);
   const Clock::time_point t1 = clock_->now();
+  // A cycle that waited for its divert plan (as fast as possible) counts without the wait:
+  // in real time the planner runs beside the loop, and the wait is the simulation's.
   stats_.record(static_cast<std::uint64_t>(std::max<std::int64_t>(
-                    0, std::chrono::duration_cast<nanoseconds>(t1 - t0).count())),
+                    0, std::chrono::duration_cast<nanoseconds>(t1 - t0).count() -
+                           fc_->plan_wait_ns())),
                 meta.met_us, static_cast<std::uint8_t>(command.mode), fc_->planner_units());
 
   if (divider_ != 0 && (meta.tick / divider_) % 2 == 0) {

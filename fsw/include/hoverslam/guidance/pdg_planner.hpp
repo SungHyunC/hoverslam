@@ -43,7 +43,7 @@ struct PdgSearchSettings {
   double tilt_tol_rad = 0.005;
 
   /// Units a plan can take at most.
-  [[nodiscard]] int max_units() const noexcept {
+  [[nodiscard]] constexpr int max_units() const noexcept {
     return (golden_evaluations + upward_probes) * (1 + max_iterations_per_solve);
   }
 };
@@ -86,7 +86,8 @@ struct PdgPlan {
   int solves = 0;        ///< Problems solved (time-of-flight evaluations).
   int iterations = 0;    ///< Interior-point iterations, all solves.
   int units = 0;         ///< Work units used.
-  std::uint32_t id = 0;  ///< Increments with every completed plan.
+  // No plan id: a count of completed solves would depend on when an abandoned request was
+  // cancelled. The plan id fsw reports is LAND_AT's count of adopted plans.
 };
 
 class PdgPlanner {
@@ -189,7 +190,6 @@ class PdgPlanner {
   int units_ = 0;
   int last_units_ = 0;
   int last_start_units_ = 0;
-  std::uint32_t next_id_ = 1;
 
   Phase phase_ = Phase::kIdle;
   Stage stage_ = Stage::kGolden;

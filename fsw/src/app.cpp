@@ -21,6 +21,9 @@
 #include "hoverslam/executive.hpp"
 #include "hoverslam/exit_code.hpp"
 #include "hoverslam/flight_computer.hpp"
+#include "hoverslam/guidance/divert.hpp"
+#include "hoverslam/guidance/land_at.hpp"
+#include "hoverslam/guidance/plan_worker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
@@ -110,6 +113,25 @@ void print_summary(const Executive& exec, const FlightComputer& fc, ExitCode cod
       << "  backup gates rejected GNSS " << g.gnss_rejected << " of " << g.gnss_tested
       << " (max d2 " << g.gnss_max_d2 << "), altimeter " << g.altimeter_rejected << " of "
       << g.altimeter_tested << " (max d2 " << g.altimeter_max_d2 << ")\n";
+  // The planner thread (docs/fsw/guidance.md, "Planner thread and handoff"): wall times are
+  // statistics; the handoff cycles are fixed.
+  const guidance::PlanWorker& w = fc.land_at().divert().worker();
+  const guidance::PlanWorkerStats ps = w.stats();
+  constexpr double kNsPerMs = 1e6;
+  out << "  planner thread: " << ps.solved << " plans, " << ps.abandoned << " abandoned, "
+      << fc.land_at().divert().overruns() << " overruns (pacing "
+      << msgs::to_string(exec.pacing()) << "), solve max " << std::setprecision(2)
+      << (static_cast<double>(ps.max_solve_ns) / kNsPerMs) << " ms (first plan "
+      << (static_cast<double>(ps.max_search_ns) / kNsPerMs) << " ms, re-plan "
+      << (static_cast<double>(ps.max_window_ns) / kNsPerMs) << " ms), units max "
+      << ps.max_units << ", handoff waits " << ps.waits << " max "
+      << (static_cast<double>(ps.max_wait_ns) / kNsPerMs) << " ms, stack "
+      << w.stack_high_water_bytes() << " of " << w.stack_bytes() << " bytes, niceness +"
+      << w.nice_applied();
+  if (w.nice_errno() != 0) {
+    out << " (setpriority failed: errno " << w.nice_errno() << ')';
+  }
+  out << '\n';
 }
 
 }  // namespace
@@ -236,12 +258,24 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
   // Large fixed-size state (the filter's epoch buffer among it) lives on the heap, allocated
   // once at init.
   const auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence, site);
+  // The divert planner's thread and its stack, created here, before the loop
+  // (docs/fsw/guidance.md, "Planner thread and handoff").
+  if (!fc->start_planner_thread()) {
+    err << "hs-fsw: cannot start the planner thread\n";
+    return ExitCode::kError;
+  }
+  if (const int e = fc->land_at().divert().worker().nice_errno(); e != 0) {
+    // The handoff does not depend on it, but the thread then competes with the loop at
+    // the loop's own priority.
+    err << "hs-fsw: planner thread niceness not applied (errno " << e << ")\n";
+  }
   const SteadyClock clock;
   const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
   out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;
 
   const ExitCode code = exec->run();  // The real-time part: no allocation from here on.
 
+  fc->stop_planner_thread();
   print_summary(*exec, *fc, code, out);
   return code;
 }

@@ -6,7 +6,7 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
 - Protocol version: `3`
-- Schema hash: `0xC216957F884C03A4`
+- Schema hash: `0xB3B40E936094675C`
 
 ## Packets
 
@@ -332,6 +332,7 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
 | 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
+| 10 | `PLANNER_OVERRUN` | `PlannerOverrun` | In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan. |
 
 ### InfoCode
 

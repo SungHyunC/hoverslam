@@ -135,6 +135,7 @@ variants = [
   { name = "LOCKSTEP_LOST", value = 7, doc = "No SensorFrame from the simulator within the timeout." },
   { name = "PROPELLANT_LOW", value = 8, doc = "Estimated propellant below the landing reserve." },
   { name = "NAV_INVALID", value = 9, doc = "nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID." },
+  { name = "PLANNER_OVERRUN", value = 10, doc = "In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan." },
 ]
 
 [[enum]]

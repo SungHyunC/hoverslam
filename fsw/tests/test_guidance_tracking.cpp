@@ -506,12 +506,12 @@ TEST(GuidanceTracking, ThePlanNeedsTiltMarginBelowTheTracker) {
     // stays inside the tracker's 16-degree limit.
     EXPECT_LT(b.max_tilt_rad, 16.0 * M_PI / 180.0);
     EXPECT_GT(o12.max_tracking_error_m, 1.2 * b.max_tracking_error_m);
-    // Without margin the tracking error more than doubles and a re-plan per flight is
-    // infeasible (rejected; the active plan is kept). With the stage-1 estimator the vehicle
-    // also tilted beyond 17 degrees; on the navigation filter it peaks at 16.0-16.3.
-    EXPECT_GT(o16.max_tracking_error_m, 2.0 * b.max_tracking_error_m);
+    // Without margin the tracking error grows by 1.8-1.9 times and the vehicle reaches the
+    // gate 4.9-5.6 times as fast. Before the planner thread (re-plans taken 0.42 s after their
+    // state, now 0.10 s) one re-plan per flight was also infeasible and rejected.
+    EXPECT_GT(o16.max_tracking_error_m, 1.5 * b.max_tracking_error_m);
+    EXPECT_GT(o16.arrival_speed_mps, 3.0 * b.arrival_speed_mps);
     EXPECT_EQ(b.replans_rejected, 0);
-    EXPECT_GE(o16.replans_rejected, 1);
   }
 }
 

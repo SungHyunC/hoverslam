@@ -65,6 +65,8 @@ class Executive {
   [[nodiscard]] const CycleStats& stats() const noexcept { return stats_; }
   [[nodiscard]] const ExecutiveCounters& counters() const noexcept { return counters_; }
   [[nodiscard]] std::optional<ExitCode> exit_code() const noexcept { return exit_; }
+  /// Pacing the sim announced in SimHello (real time until then).
+  [[nodiscard]] msgs::PacingMode pacing() const noexcept { return pacing_; }
 
  private:
   void on_sim_hello(std::span<const std::uint8_t> datagram) noexcept;
@@ -95,6 +97,7 @@ class Executive {
   bool hello_ok_ = false;
   bool first_frame_ = false;    ///< At least one SensorFrame answered.
   std::uint32_t divider_ = 10;  ///< fsw_rate_divider from SimHello.
+  msgs::PacingMode pacing_ = msgs::PacingMode::kRealtime;  ///< From SimHello.
   std::uint64_t start_tick_ = 0;
   msgs::PacketMeta last_meta_{};
   msgs::FswHelloAck::Buffer hello_ack_{};

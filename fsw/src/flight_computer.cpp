@@ -62,6 +62,14 @@ constexpr int kTipOverFixes = 3;
 /// A receiver that stays offset is reset at every fix (10 Hz); nav_resets counts them all.
 constexpr double kNavResetEventPeriodS = 1.0;
 
+// The [divert] handoff check (config.cpp) uses the planner's work bounds.
+static_assert(guidance::PdgSearchSettings{}.max_units() == kFirstPlanMaxUnits,
+              "kFirstPlanMaxUnits must be the first plan's work bound");
+static_assert(guidance::DivertConfig{}.replan_evaluations *
+                      (1 + guidance::PdgSearchSettings{}.max_iterations_per_solve) ==
+                  kReplanMaxUnits,
+              "kReplanMaxUnits must be a re-plan's work bound");
+
 ModeTimings mode_timings(const FswConfig& c) noexcept {
   ModeTimings t;
   t.hover_capture_altitude_m = c.guidance.hover_capture_altitude_m;
@@ -89,8 +97,8 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   lim.max_tilt_rad = c.divert.plan_max_tilt_rad;
   lim.glide_slope_rad = c.divert.glide_slope_rad;
   lim.max_lateral_jerk_mps3 = c.divert.max_lateral_jerk_mps3;
-  l.divert.units_per_cycle = c.divert.units_per_cycle;
-  l.divert.first_plan_units_per_cycle = c.divert.first_plan_units_per_cycle;
+  l.divert.first_plan_handoff_cycles = c.divert.first_plan_handoff_cycles;
+  l.divert.replan_handoff_cycles = c.divert.replan_handoff_cycles;
   l.divert.cycle_s = kNominalDtS;
   l.divert.replan_period_s = c.divert.replan_period_s;
   l.divert.thrust_lead_s = c.divert.thrust_lead_s;
@@ -112,6 +120,13 @@ guidance::LandAtConfig land_at_config(const VehicleConfig& v, const FswConfig& c
   lim.min_final_mass_kg =
       (v.dry_mass_kg + v.propellant_reserve_kg) / (1.0 - (terminal_s / v.isp_s));
   return l;
+}
+
+bool FlightComputer::start_planner_thread() noexcept {
+  constexpr std::size_t kKiB = 1024;
+  return land_at_.start_planner_thread(
+      static_cast<std::size_t>(config_.divert.planner_stack_kib) * kKiB,
+      config_.divert.planner_nice);
 }
 
 FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& config,
@@ -348,6 +363,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   fi.propellant_needed_kg =
       propellant_needed_kg(now_mode, met_s, fi.height_m, estimator_.state().velocity_mps.z);
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
+  fi.planner_overrun = land_cmd_.planner_overrun;  // last cycle's handoff
   faults_.update(fi, events_);
 
   // 4. Mode transitions.

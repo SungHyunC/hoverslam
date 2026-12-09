@@ -1193,7 +1193,9 @@ sample dropouts every second. The filter's `recovery.max_imu_hold_frames` is als
   `stall_thrust_margin`) and
   fault thresholds, the arrest (`[abort]`: `arrest_enter_speed_mps`, `arrest_exit_speed_mps`,
   `arrest_timeout_s`, `arrest_gain_per_s`, `arrest_accel_limit_mps2`, `arrest_max_tilt_rad`,
-  `arrest_descent_speed_mps`, `arrest_descent_accel_mps2`), the backup's gates
+  `arrest_descent_speed_mps`, `arrest_descent_accel_mps2`; the lower-height rule of `DESCENT`
+  and `ABORT`: `height_disagree_fixes`, `height_disagree_gate_m`, and `commit_height_m`, its
+  bound, docs/fdir.md §4.3-4.4), the backup's gates
   (`[estimator]`) and executive timeouts. It is strict in the same way, and cross-checked:
   the arrest's exit speed below its entry speed, its tilt limit from the hover hold's
   `attitude.max_tilt_cmd_rad` up to below the `ATTITUDE_LIMIT` threshold

@@ -89,8 +89,10 @@ point after which fsw lands whatever happens (section 4.4): the gate height,
 ## 2. Requirements
 
 Each requirement is numbered and tied to the test that shows it. A test
-named in *italics* is built by the PR of section 9 named in brackets. The
-others exist in this PR.
+named in *italics* was built by the PR of section 9 named in brackets.
+Every one of them has merged (section 9.2) except the later voter PR of
+FDIR-20; [SIL] is the SIL PR, which adds the per-push `sil-fdir` sample,
+the weekly campaigns and the README's stage-3 metrics.
 
 | Id | Requirement | Test |
 |---|---|---|
@@ -103,10 +105,10 @@ others exist in this PR.
 | FDIR-7 | With two receivers or two altimeters left and disagreeing, the tie-break of nav.md section 12.11 isolates the unit far from the filter once the other agrees with it clearly, and otherwise declines. While it declines nothing of that kind is fused (DUPLEX_DISAGREE). The kind's `*_DISAGREE` fault is raised only once DUPLEX_DISAGREE has lasted the tie-break's decision time, (`window` + `isolate` − 1) epochs at the kind's rate: 0.7 s for the receivers, under the 0.9 s of `GNSS_LOST` on the fused frame, and 0.14 s for the altimeters. A pair the tie-break settles raises nothing. `GNSS_DISAGREE` aborts, `ALTIMETER_DISAGREE` warns. Two disagreeing IMUs are `IMU_DISAGREE`, which aborts. The tie-break never isolates the healthy unit of the slow-ramp study. | `test_mm_ref` (tie-break isolation of altimeter B and receiver B; the slow-ramp case declines); `tools/nav/study_tie_break.py`: 0 wrong isolations in 20 seeds; fsw's `Fdir.TwoImusDisagreeingAbort` and `Fdir.TwoReceiversDisagreeingAbort` (the abort lands, after 0.7 s of DUPLEX_DISAGREE); `TieBreakFirst.*` (receiver B stepped or ramping in DIVERT: isolated, no `GNSS_DISAGREE`, `DIVERT_ABANDONED` 6, landed; stepped in TERMINAL_DESCENT: on target; an altimeter: no `ALTIMETER_DISAGREE`), `FaultMonitorTest.DisagreementsRaiseTheirKindsFault` [fsw FDIR] |
 | FDIR-8 | With one usable unit left, or none with one of the kind isolated, `SENSOR_REDUNDANCY_LOW` is raised (none left with none isolated is the units' samples lost together, the kind's stage-2 fault). The IMUs and receivers count at every height; the altimeters only on the ground and, airborne, below `altimeter_check_below_m` (80 m), where they are expected to return. It blocks `LAUNCH` and `LAND_AT`. A running divert is abandoned (`DIVERT_ABANDONED` reason 6) when the kind is IMU or GNSS, and only then. Every other phase continues. | fsw's `Fdir.OneReceiverLeftInDivertAbandonsIt` and `Fdir.OneImuLeftInDivertAbandonsIt` (reason 6), `Fdir.OneAltimeterLeftInDivertContinues`, `Fdir.TheAltimetersCountOnlyBelowTheirCheckHeight` and `Fdir.TheReceiversCountAboveTheAltimeterCheckHeight` (`altimeter_check_below_m`), `Readiness.OneReceiverLeftOnThePadIsRedundancyLow` (`LAUNCH` refused, cleared when the units come back), `LandAt.RefusedOnANavMonitorFlagAndOnLowRedundancy`, `FaultMonitorTest.RedundancyLow*` (cleared 0.5 s after the units return), `FaultMonitorTest.ImusAndReceiversCountAtEveryHeight` [fsw FDIR] |
 | FDIR-9 | `LAUNCH` is refused with `SENSORS_NOT_READY` unless every kind is TRIPLEX, the GNSS calibration is complete and every leg sensor reads closed. A receiver whose calibration offset is beyond `calibration_limit_m` is isolated on the pad. | `test_mm_ref` (the latency case isolates receiver B by CALIBRATION); fsw's `Readiness.*` (values 1 and 2, the calibration isolation, the sequenced `LAUNCH` that is refused rather than waited for); value 3, the legs, with the leg disqualification [fsw FDIR] |
-| FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
+| FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes, measured from where the same flight lands without the drift (same seed, mission and configuration), is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL]; the weekly drift campaign (100 dispersed flights): **not met at its edge**, 56 of the 58 flights at ≥ 0.05 m/s set bit 0 within 50 s, 2 late (0.051 m/s at 51.2 s, 0.054 m/s at 52.9 s), all 100 safe; the requirement and the monitor are unchanged, the way out is open in [#42](https://github.com/SungHyunC/hoverslam/issues/42). The second clause **met**: `scripts/drift-twins.sh` (all 100 flights, as in run 48340606695, each against its fault-free twin) gives 0.241 to 0.252 of the drift, largest 0.252 (flight 20). Measured from the pad instead, the largest is 0.340 (flight 65, 11 of 100 above 0.3): that measure also holds the landing error the flight has without the drift, 0.12 to 0.31 m in those 11 (0.03 to 0.33 m over the 100 twins) |
 | FDIR-11 | The engine is not cut on the height estimate alone: every cut needs two independent pieces of evidence, the stage-2 confirmation and one closed leg, or two closed legs and the stalled descent (F3) or a stopped descent (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | `TouchdownJudgeTest` (`test_legs.cpp`); `ClosedLoop.EstimateArrestedInTheAirDoesNotCutTheEngine`, `ClosedLoop.ALightContactOnOneLegLandsAtOnce`, `ClosedLoop.AltimeterUnderReadTouchesDownOnTheLegs`, `ClosedLoop.EstimateReadingLowNearTheGroundTouchesDownOnTheLegs`, `LandAt.AltimeterUnderReadInTerminalDescentTouchesDownOnTheLegs`; SIL `sil_faults.py --cases altimeter-under-read` (CI `sil-faults`); *catalogue case S11* (`sil-fdir`) |
 | FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone; until then a switch closed above the zone, or since the pad, never counts towards touchdown. One closure in the zone cuts nothing without the estimate's confirmation. One stuck open does not delay the engine cut beyond the touchdown limits. | `LegSensorsTest`, `TouchdownJudgeTest.ALegStuckClosedFromThePadOrAboveTheZoneDoesNotCount`, `TouchdownJudgeTest.ASingleClosureWithTheEstimateNotDownDoesNotCut`, `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`, `ClosedLoop.OneSwitchClosedWhileLeaningInTheAirIsNoCut`, `ClosedLoop.OneSwitchClosedInAFastDescentIsNoCut`, `LegSensors.OpenOnThePadIsDisqualifiedAndRefusesLaunch`, `LegSensors.StuckClosedInFlightIsDisqualifiedAndTheFlightLands`, `LegSensors.AClosureShorterThanTheDebounceChangesNothing`, `LegSensors.ManagementOffDisqualifiesNothing`, `LegSensors.StuckClosedWaitsTheDelayAfterLiftoff`, `LegSensors.AClosureAboveTheZoneIsStuckClosed`, `LegSensors.StuckClosedIsJudgedOnlyAirborne`, `LegSensors.OpenOnThePadIsJudgedInArmed`, `LegSensors.ADisqualifiedLegRefusesLaunchOnceClosedAgain`, `LegSensors.TheDisqualificationOutlivesTheFlight` (`test_fdir.cpp`); *catalogue cases L1-L5* (`sil-fdir`) |
-| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 896 of 1000 (87.87 %, #26's relay baseline, flown on #29). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
+| FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 896 of 1000 (87.87 %, #26's relay baseline, flown on #29); with the safe abort's three fixes, 1000 of 1000 (99.70 %) on stage 2's draw. The gate is on (#30 and #26 merged; this PR's stage-3 relay campaign, onsets phase-first, the first second of `ASCENT` included): 1000 of 1000 safe (577 on target, 423 elsewhere), bound 99.70 %, weekly run 48340606695. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
 | FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | The existing bumpless `ABORT` restart (section 4.4; 362 of 362 `TERMINAL_DESCENT` onsets landed in #30's investigation); the lower-height rule's bound: `AbortHeightRule.JustBelowTheCommitHeightADisagreementChangesNothing`, `AbortHeightRule.OnceCommittedTheOffsetIsFrozen`, `AbortHeightRule.JustAboveTheCommitHeightTheSourceMaySwitch` (`test_abort_height.cpp`), `AbortHeight.BelowTheCommitHeightADisagreementLeavesTheHeightSource`, `AbortHeight.AnAbortFromDescentCarriesTheRuleOver` (`test_fdir.cpp`); SIL `sil_faults.py --cases terminal-altimeter-plus-8m` (R3 in `TERMINAL_DESCENT`, per push); *catalogue cases with an onset below commit* [SIL] |
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
@@ -407,7 +409,8 @@ reference with a hover truth, a 0.05 m/s east drift of every receiver
 A precision flight lasts about 35 s, so a drift that begins in flight is
 usually not flagged before touchdown. The landing point moves by the
 position error: about **0.3 × the drift rate × the time since onset**,
-0.3 m for this drift over a 20 s divert. That is the residual risk of the
+0.3 m for this drift over a 20 s divert, measured from where the same flight
+would land without the drift. That is the residual risk of the
 design. FDIR-10 bounds it, and `sil-fdir` flies C1 per push.
 
 **Launch readiness** (`SENSORS_NOT_READY`, value the first failed check):
@@ -648,8 +651,8 @@ estimated lowest foot is below `touchdown.height_m` or `legs_required` legs
 are closed. One switch closing in the air below 1 m during an arrest
 (tilted up to `arrest_max_tilt_rad`, 16 deg) is not enough.
 
-**The interface to the leg sensor FDIR** (the fsw FDIR PR builds OPEN_ON_PAD
-and STUCK_CLOSED): `LegSensors::debounced()` gives the debounced switches as
+**The interface to the leg sensor FDIR** (OPEN_ON_PAD and STUCK_CLOSED,
+built by #39): `LegSensors::debounced()` gives the debounced switches as
 bits, armed or not; the FDIR calls `LegSensors::disqualify(mask)` in step 3
 of the cycle (fault detection), before the touchdown judgement of step 4,
 and the leg stops counting in that cycle. `legs_closed` in `SensorHealth`
@@ -783,10 +786,9 @@ section 9.2:
 | The commit height (8 m), the bound of the lower-height rule | fsw FDIR | `[abort] commit_height_m` |
 
 **The relay gate of #26.** #26 gates the relay-fault campaign at a lower
-bound of 0.80 against its stage-2 relay baseline. Once both #26 and #30 are
-on `main`, that gate rises to **0.98** (FDIR-13) and the relay baseline is
-regenerated with F1-F3 flying. Whichever of #26 and #30 merges second takes
-that step, in the same PR; #26 has merged (9986d12), so it is #30.
+bound of 0.80 against its stage-2 relay baseline. #30 (c3868a8), which merged
+after #26 (9986d12), raised it to **0.98** (FDIR-13) and regenerated the relay
+baseline with F1-F3 flying. The stage-3 relay campaign (7.1) gates at 0.98 too.
 
 ### 4.3 The sources the abort flies on
 
@@ -947,7 +949,12 @@ the same outcome class. Unbounded, five of the twelve lost the vehicle out
 of propellant and three landed with 10 to 13 kg. The closed-loop case
 `AbortHeight.TheOffsetIsBoundedByThePropellantAboveTheReserve` pins it: a
 20 m disagreement with 210 kg loaded, which without the bound lands with
-23 kg, below the reserve.
+23 kg, below the reserve. Per push, `sil-fdir` flies the long mission as the
+height cases H1-H4 (altimeter A 12 m short and 8 m long, receiver A 20 and
+30 m low; management off on unit A, and on with every unit alike; seeds
+1-2), each gated on landing with at least the reserve: all 16 land on
+target with 73 to 80 kg. Against fsw before the bound (7d4a6ba) 12 of the
+16 fail: 11 lost out of propellant in the air, one landing with none.
 
 On an ordinary flight the bound does not bite and the rule costs what it
 did before it: the same faults on the hover mission (20 m, 10 s of hover,
@@ -993,7 +1000,7 @@ gate at MET 26.7 s, and the relay onset counted from `HOVER` entry at MET
 
 | Case | Phase | Relay fault | Stage 2 | With F1-F3 |
 |---|---|---|---|---|
-| R6-DIVERT | `DIVERT` (MET 22.2 s, 18-19 m, v_h 4.5 m/s, sinking about 6 m/s) | GNSS outage of 8 s, 9.2 s after `HOVER` | 0 of 3: `GNSS_LOST`, lateral 1.93-1.96 m/s | 3 of 3: lateral 0.02-0.04, vertical 0.51-0.52 m/s |
+| R6-DIVERT | `DIVERT` (MET 21.8 s, v_h about 4.5 m/s) | GNSS outage of 8 s, 8.8 s after `HOVER` (was 9.2 s) | 1 of 3: `GNSS_LOST`, seeds 1 and 3 lateral 0.70 and 1.24 m/s | 3 of 3: lateral 0.06-0.13 m/s (management off), 0.01-0.09 (on) |
 | R2z-DIVERT | `DIVERT` | receiver offset (15, 0, −8) m for good, 9.2 s after `HOVER` | 0 of 3: tip-over, 8.8-9.8 m/s vertical | 3 of 3: lateral 0.01-0.04 m/s |
 | R3-TERMINAL | `TERMINAL_DESCENT`, below commit (MET 27.5 s, about 7 m) | altimeter +8 m for good, 14.5 s after `HOVER` | 3 of 3 | 3 of 3 |
 
@@ -1001,8 +1008,18 @@ R2 as section 6.6 has it, (15, 0, +8) m, does not discriminate: its upward
 offset cannot trip the tip-over check, and it lands 3 of 3 on both builds.
 The downward offset is the one every class-V crash had. R3-TERMINAL passes
 on both builds too. It is the regression guard for FDIR-14 and fails under
-an altimeter-first rule. #30 adds these cases to `sil-faults`.
-The SIL PR moves them into `sil-fdir`.
+an altimeter-first rule. #30 added these cases to `sil-faults`; the SIL PR
+moved them into `sil-fdir`, which flies them as defined here: the stage-2
+precision sequence, management off.
+
+R6-DIVERT was re-timed in the SIL PR. At 9.2 s after `HOVER` it no longer
+told the builds apart: with the planner thread the vehicle is slower at
+the onset, and fsw without #30's arrest landed it 3 of 3 (0.17 to 0.28 m from the abort start). A sweep of the onset on
+main without #30 (29c2aeb) found 8.8 s, where two of three seeds touch down
+at 0.70 and 1.24 m/s lateral, over the 0.5 m/s limit, and main lands all
+three. On the managed sequence (`LAUNCH` after the GNSS calibration) no onset
+from 0.5 to 12 s after `DIVERT` and no outage of 1.7, 3 or 8 s told them
+apart, which is why the abort cases keep the stage-2 timeline.
 
 ## 5. Triplex flight software
 
@@ -1463,7 +1480,8 @@ isolated.
 | S6 | Receiver offset ramped to (15, 0, 8) m over 60 s | `HOVER` (precision); isolated in `DIVERT` | the east component passes 3 m 12 s after onset: isolated about 12.4 s after onset at 3.1 m, masked before | mission continues | `sil-fdir` |
 | S7 | The same ramped over 20 s | `DIVERT` (precision) | about 4.4 s | mission continues | `sil-fdir` |
 | S8 | Receiver without fix from onset (outage of one) | `DIVERT` (precision) | no sample. GNSS fuses two. Counted unusable after one window (0.5 s) | mission continues | `sil-fdir` |
-| S9 | Receiver bias of 4 m east from power-on | pad (precision) | the calibration on the pad: isolated (CALIBRATION) | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_mm_ref` (the latency case, receiver B); `sil-fdir` command case |
+| S9 | Receiver bias of 4 m east from power-on | pad (precision, every dispersion on) | on the pad, by the cross-comparison (CROSS_COMPARE, 0.65 s on seed 1): 4 m is over the 3 m east position threshold, and the calibration, which needs 2 s of epochs with all three receivers, never completes. A bias of 3 m or more is caught by CROSS_COMPARE before the calibration | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_fdir` (`Readiness.TheSequencedLaunchIsRefusedNotWaitedFor`); `sil-fdir` command case; `fdir_pad` campaign |
+| S9c | Receiver bias of 2.5 m east from power-on, the receivers' own biases off (`precision_landing_gnss_unbiased.toml`) | pad (precision) | the calibration on the pad: isolated (CALIBRATION) when it completes, about 2.95 s after start: 2.5 m lies between `calibration_limit_m` (2 m) and the 3 m threshold | `LAUNCH` refused (`SENSORS_NOT_READY`) | `test_mm_ref` (the latency case, receiver B); `sil-fdir` command case |
 | S10 | Altimeter reads 8 m long, for good | `TERMINAL_DESCENT` (precision) | cross-comparison: 5 samples, 0.05 s | mission continues | `test_mm_ref` (altimeter A); `sil-fdir` |
 | S11 | Altimeter reads 0.4 m short from 0.8 m base height (#18's case, one unit) | `TERMINAL_DESCENT`, last 2 s (precision) | cross-comparison: 11 samples, 0.11 s, masked before | lands within the limits; the legs confirm touchdown | `sil-fdir`; #18 closed-loop |
 | S12 | Altimeter returns NaN or a negative range beyond the margin | `DESCENT` (hover) | implausible, 3 samples | mission continues | `test_mm_ref` (altimeter C); `sil-fdir` |
@@ -1471,6 +1489,30 @@ isolated.
 | S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `SENSOR_ISOLATED` 110 (A, CROSS_COMPARE) in `HOVER`; `IMU_DISAGREE` within 60 ms of B's onset (20 ms measured), and the abort. The filter flies the mean of B and C, which carries half of B's bias (0.25 m/s², nav.md 12.4 step 6), so its GNSS innovations grow: `NAV_MONITOR` toggling bit 3 (the altimeter innovations) from 3.87 s after the abort, and bit 2 (the GNSS NIS) alone 5.15 to 6.25 s after it, then a reset of 2.6 to 3.0 m (`NAV_RESET`) and `NAV_INVALID` for 0.3 s 7.6 to 8.9 s after it, which latches the backup for the rest of the ABORT (section 4.3); `NAV_MONITOR` clears about 2 s later | abort with an arrest, lands within the limits away from the pad (`SAFE_ELSEWHERE`, measured 29 to 30 m off TP-1). The arrest on the filter leaves 0.24 to 0.56 m/s of true horizontal speed 8 s after the abort, which the descent on the backup removes: touchdown 0.01 to 0.04 m/s lateral, 0.51 to 0.53 m/s vertical (seeds 1-4, management on) | `sil-fdir` |
 
 The ids are the per-push sample's names.
+
+**S9 and S9c: the calibration window against the receivers' own biases.** The window
+between `calibration_limit_m` (2 m east) and the cross-comparison's position threshold
+(3 m east) is 1 m wide. Each receiver's own east bias is drawn with σ 0.3 m (bound
+0.9 m), so a receiver's offset from the median, which the calibration judges, and its
+distance to the other two, which the cross-comparison judges, each move by about
+±0.4 m (σ) and by up to 1.8 m. Flown as the pad campaign flies S9 (precision,
+headwind and crosswind, the unit drawn, every dispersion on), a 2.5 m pad bias was
+caught by CALIBRATION in 27 of 50 flights, by CROSS_COMPARE in 9, and launched in
+14, where the drawn biases took the offset under the 2 m limit. The 14 launched
+flights cost nothing measurable: the calibration removes the offset, no isolation or
+fault followed, and all 14 landed on target, 0.02 to 0.09 m from the pad centre
+(fdir_campaign.py, `fdir_pad.toml` with S9 at 2.5 m, flights 1-100 at the commit
+after #38). So the pad campaign keeps S9 at 4 m, refused on every flight by
+CROSS_COMPARE, with the full dispersion, and the per-push sample adds S9c, at 2.5 m
+on a scenario with the receiver-bias dispersion off. That removes the draws, not the
+receivers' white noise (0.5 m per fix, vehicle.toml): a 5-fix window mean of a pair's
+difference still has σ 0.32 m against the 0.5 m to the threshold, and the median the
+calibration measures from leans about 0.28 m toward the biased receiver. Over 30 flights
+of S9c (seeds of a scratch pad campaign, the unit drawn) CALIBRATION isolated it in 28;
+one was isolated by CROSS_COMPARE (0.85 s) and one launched and landed on target. A
+lower bias moves flights to launching, a higher one to CROSS_COMPARE, so 2.5 m is about
+the best a 1 m window allows. The per-push flight is deterministic: seed 1 is
+CALIBRATION, and it is S9c's gate.
 
 ### 6.2 Leg-sensor faults (hs-sim)
 
@@ -1564,11 +1606,11 @@ Carlo of section 7 draws them in every phase.
 | Sensor-fault | 3000 | precision, dispersed, wind; the hover and abort missions for the `DESCENT` and `ABORT` onsets | one draw from the airborne single faults S1-S8, S10-S12 and L1-L4 (uniform over cases), unit uniform | simplex, management on | weekly | FDIR-23: bound ≥ 99 % |
 | Pad cases | 100 (50 each) | precision, dispersed | S9, L5 | simplex, management on | weekly | every one refused; reported separately, outside the bound |
 | Common drift | 100 | hover, 60 s | C1 with a drawn rate (0.02 to 0.1 m/s) and onset | simplex, management on | weekly | reported separately, outside the bound (FDIR-10) |
-| Second-fault | 300 | as sensor-fault | S13 or S14 (100 each), or two single faults drawn in turn (100): the second after the first's isolation, same kind on another unit or another kind | simplex, management on | weekly | FDIR-24: bound ≥ 97.0 % |
-| Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 %, on when #30 and #26 have merged (4.2) |
+| Second-fault | 300 | as sensor-fault | S13 or S14 (100 each, by flight index), or two single faults drawn in turn (100): the second after the first's isolation, same kind on another unit or another kind | simplex, management on | weekly | FDIR-24: bound ≥ 97.0 % |
+| Relay-fault | 1000 | precision, dispersed, wind | one draw from R2-R6 | simplex | weekly | FDIR-13: bound ≥ 98.0 % (on: #30 and #26 merged) |
 | Fault-free control | 1000 | as sensor-fault | none | simplex, management on | weekly | FDIR-4: 0 isolations, 0 stage-3 faults |
 | Triplex | 500 | precision, dispersed | one draw from X1-X4 | triplex | weekly | 500 of 500 safe, `truth.csv` identical |
-| `sil-fdir` sample | 29 | as each case's row in section 6 | S1-S14, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3 | simplex, management on | per push | every flight safe; the mode and fault gate; the NEES check |
+| `sil-fdir` sample | 46 | as each case's row in section 6; the height cases the long mission of 4.3 | S1-S14, S9c, L1-L5 and C1 once each (seed 1); the three abort cases of 4.5 on seeds 1-3; the height cases H1-H4 of 4.3 on seeds 1-2, management off and on | simplex; management on, the abort cases off (4.5) | per push | every flight safe; the mode and fault gate; the NEES check; the height cases land with the 40 kg reserve |
 
 **Onsets cover every phase.** The runner flies the fault-free flight of the
 seed first. It draws the phase uniformly among `ASCENT`/`HOVER`, `DIVERT`,
@@ -1590,20 +1632,42 @@ per flight.
 
 ### 7.2 Outcome classes
 
-Each flight gets one class, judged at every contact through the
-simulator's `touchdown_envelope`. The classes map onto #26's run classes,
-which the runner reports:
+Each flight gets one class: the simulator's verdict, judged at every contact
+through its `touchdown_envelope` and its pad contacts. The classes map onto #26's
+run classes, which the runner reports:
 
 | Class | Definition | #26 class | Safe |
 |---|---|---|---|
-| ON_TARGET | `LANDED` on the target pad within the precision bounds and the touchdown limits | `on_target` | yes |
-| SAFE_ELSEWHERE | `LANDED` within the touchdown limits away from the target (abort, abandoned divert, refused `LAND_AT`) | `degraded` | yes |
+| ON_TARGET | at rest on the ground with the engine off (hs-sim's `landed`), on the target pad within the precision bounds, every contact within the touchdown limits | `on_target` | yes |
+| SAFE_ELSEWHERE | as ON_TARGET but away from the target (abort, abandoned divert, refused `LAND_AT`); or an abort before or at liftoff that ended on the launch pad: hs-sim's `settled_on_pad`, every pad contact within the limits, and fsw `LANDED` | `degraded` | yes |
 | REFUSED | the fault refused `LAUNCH` on the pad (S9, L5) as required | `degraded` | yes (pad cases only) |
-| HARD_LANDING | a contact outside the limits (`HARD_IMPACT`, the simulator's verdict) | `crash` | no |
-| LOST | crash, out of bounds, or tip-over | `crash` | no |
+| HARD_LANDING | a contact outside the limits, a touchdown or a pad contact (hs-sim's `hard_touchdown`) | `crash` | no |
+| LOST | crash, out of bounds, or tip-over; or fsw crashed in flight (`fsw_crash`: killed by a signal or exited with an error before hs-sim ended the run, which afap pacing would otherwise end as a host stall) | `crash` | no |
 | FALSE_LANDED | `LANDED` reported above the ground (#18's signature) | `crash` | no |
-| TIMEOUT | the scenario ended with the vehicle still airborne | `timeout` | no |
-| INVALID_RUN | the run did not complete for a host reason: a port clash, a killed process, a host stall (5.4) | `tool_failure` | flown again, not counted; at most `max_tool_failures` |
+| TIMEOUT | the scenario ended with the vehicle still airborne, or on the ground but not at rest with the engine off | `timeout` | no |
+| INVALID_RUN | the run did not complete for a host reason: a port clash, a tool's process killed, a host stall (5.4), never an fsw crash | `tool_failure` | flown again, not counted; at most `max_tool_failures` |
+
+The class is the simulator's verdict. fsw's own touchdown report (`LANDED`,
+`HARD_IMPACT`, judged on its estimate) never sets one: a vehicle that came to rest
+within the limits after fsw reported `HARD_IMPACT` (fsw then stays in `ABORT` with
+the engine off, never `LANDED`) is classed by where it came to rest, ON_TARGET
+included. The one place fsw's `LANDED` counts is the launch pad, where it tells an
+abort that ended from a vehicle still on the pad.
+
+**The pad rules** (hs-sim, docs/sim/models.md "Pad contact" and "Settled on the
+pad"). A vehicle that lit its engine but never flew (its base never rose the 0.15 m
+that arms the touchdown) and is at rest with the engine off for the settle time
+ends the run as `settled_on_pad`, not at the duration limit. Every leg contact after
+liftoff (50 contact-free ticks) but before the touchdown is armed is a pad contact,
+judged against the touchdown limits like a touchdown; one outside them ends the run
+as `hard_touchdown`. A hop shorter than the 50 ticks never counts as a liftoff and is
+not judged: it rises a few millimetres. Such a flight is SAFE_ELSEWHERE when fsw
+reported `LANDED`, and TIMEOUT otherwise.
+
+Each campaign reports the two
+disagreements, outside any gate: fsw reported `HARD_IMPACT` with the truth inside
+the limits, and the truth outside the limits with no `HARD_IMPACT` from fsw (the
+direction that matters).
 
 ### 7.3 The bound
 
@@ -1615,7 +1679,7 @@ the **Clopper-Pearson one-sided 95 % lower bound** on it: the `p_L` with
 
 | Flights | Bound with 0 / 1 / 5 / 20 unsafe |
 |---|---|
-| 29 (per push) | 90.2 % / 84.7 % / 67.1 % / 17.3 % |
+| 46 (per push) | 93.7 % / 90.1 % / 78.5 % / 43.4 % |
 | 300 | 99.01 % / 98.43 % / 96.53 % / 90.46 % |
 | 500 | 99.40 % / 99.05 % / 97.91 % / 94.24 % |
 | 1000 | 99.70 % / 99.53 % / 98.95 % / 97.11 % |
@@ -1647,16 +1711,19 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 
 | Job (per push) | Adds | Wall time (estimated) |
 |---|---|---|
-| `sil-fdir` | 29 flights of about 3 s each, management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
+| `sil-fdir` | 46 flights of about 3 s each (C1 about 6 s, the 16 height flights about 4.5 s; the 16 took 0.3 min with 4 jobs), the catalogue cases with management on, with the mode, fault, NEES and reserve gates | about 2 min with the build, in parallel |
 | `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
-| `sil-faults` | the three abort cases of 4.5 until `sil-fdir` takes them over (9 flights) | under 30 s more |
-| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in the faults cells | each cell stays under 3 min |
+| `sil-faults` | none: the three abort cases of 4.5 moved to `sil-fdir` (9 flights fewer) | under 30 s less |
+| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 29 logs, S2 excepted, nav.md section 10.3) | the fdir cells took 2.2 and 3.6 min with their builds (default, variant), the others 2.0 to 2.7 min; the cells end before the fsw jobs do |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |
 
 The new jobs run beside the existing ones and are shorter than the current
 longest path, so the total stays near 9 min. The weekly campaigns run in a
 separate scheduled workflow (the Monte Carlo runner's), with
 `--port-base 47000` and its own ports per flight (sil.md, "Port bases").
+Measured on the SIL PR's branch: `sil-fdir` took 1.8 min with its build, and
+the whole CI run 10.6 min, its longest path the fsw jobs (debug and
+clang-tidy), not the cross-check.
 
 ### 7.5 README metrics
 
@@ -1726,15 +1793,15 @@ Stage-2 flights, gates and the cross-check are bit-identical (FDIR-1).
 |---|---|---|
 | **#29** (planner thread) | the planner thread and handoff, `PLANNER_OVERRUN` = 10, `DIVERT_ABANDONED` reason 5, hs-sim's afap retransmissions (99) | merged (5bae1ba) |
 | **#26** (Monte Carlo runner) | the runner, the outcome classes and `[gate]` keys of section 7, the host-stall classification | merged (9986d12) |
-| **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | the investigation of section 4 |
-| **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | this PR |
-| **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | this PR |
-| **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | this PR |
-| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | this PR, #30 |
-| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | fsw nav, #30 |
-| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry, its tripwire (5.3) and its test, the self-halt | this PR, #29, fsw nav (it registers nav's measurement-management state) |
-| **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | sim, fsw FDIR, voter, #26 |
-| **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | this PR |
+| **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | merged (c3868a8) |
+| **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | merged (#32, 998acd7) |
+| **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | merged (#33, 3d4c045) |
+| **fsw nav** | `fsw/src/nav/management.cpp` (new), `fsw/include/hoverslam/nav/management.hpp` (new), `fsw/src/nav_estimator.cpp`, the backup's fused input | merged (#35, 0fefb0c) |
+| **touchdown (#18)** | the touchdown confirmation with the legs (the touchdown detector and `ImpactMonitor`); the legs-only engine cut and the tip-over check after contact (4.2) | merged (#34, 9ec8427) |
+| **fsw FDIR** | faults 11 to 17, readiness, redundancy, leg disqualification, the `SensorHealth` values; the abort's lower-height rule, its height-disagreement gate and the commit height (4.2) | merged in two parts: #38 (39b5132; faults 11 to 15, readiness, redundancy, `SensorHealth`) and #39 (50815e2; leg disqualification FDIR-12, readiness value 3, the lower-height rule with its propellant bound) |
+| **voter** | `voter/` (new crates `hs-voter-core`, `hs-voter`), `fsw/src/replica.cpp` (new), replica mode, stamps, the test port, the digest registry, its tripwire (5.3) and its test, the self-halt | merged (#36, 7839c5b) |
+| **SIL** | `tools/sil/` fault campaigns, `.github/workflows/ci.yml` (`sil-fdir`, `sil-triplex`), the weekly workflow, `docs/sil.md`, the README's stage-3 metrics | this PR |
+| **ground** | `ground/src/view.rs`, `ground/web/` (Sensors and Voter views) | merged (#31, 6915b58) |
 
 **Shared files.** These files are edited by more than one PR. The owner
 reviews every other PR's hunks in the file and resolves conflicts there.

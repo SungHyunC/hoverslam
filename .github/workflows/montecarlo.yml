@@ -10,6 +10,14 @@ name: Monte Carlo SIL
 # re-flies locally with the command the report gives. A dispatch of a subset is gated by the
 # baseline comparison of the flights flown alone; the lower bound is judged on the full campaign
 # only. The report says so.
+#
+# The stage-3 campaigns of docs/fdir.md section 7.1 (tools/sil/fdir_campaign.py,
+# tools/sil/triplex_campaign.py; docs/sil.md, "Stage-3 campaigns"): sensor-fault 3000,
+# second-fault 300, pad 100, common drift 100, relay-fault 1000, fault-free control 1000 and
+# triplex 500 flights. One job builds the binaries; the campaigns fly in shards
+# (tools/sil/fdir_shards.py), every shard with the same binaries; one job per campaign merges
+# its shards' results and judges the campaign's gate (FDIR-23, FDIR-24, FDIR-13, FDIR-4, the
+# pad refusals, triplex 500 of 500).
 
 on:
   schedule:
@@ -18,6 +26,10 @@ on:
     inputs:
       flights:
         description: "Flights to fly, e.g. 1-100 (empty: all of each campaign)"
+        required: false
+        default: ""
+      campaigns:
+        description: "Campaigns, comma-separated (empty: all): precision_nominal, precision_relay_faults, fdir_sensor_faults, fdir_second_fault, fdir_pad, fdir_common_drift, fdir_relay_faults, fdir_control, triplex, voter_overhead"
         required: false
         default: ""
 
@@ -33,15 +45,33 @@ env:
   HS_BUILD_ROOT: ${{ github.workspace }}/.ci-build
 
 jobs:
+  plan:
+    name: plan the jobs
+    runs-on: ubuntu-26.04
+    outputs:
+      stage2: ${{ steps.plan.outputs.stage2 }}
+      shards: ${{ steps.plan.outputs.shards }}
+      campaigns: ${{ steps.plan.outputs.campaigns }}
+      voter: ${{ steps.plan.outputs.voter }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          CAMPAIGNS: ${{ inputs.campaigns }}
+          FLIGHTS: ${{ inputs.flights }}
+        run: python3 tools/sil/fdir_shards.py | tee -a "$GITHUB_OUTPUT"
+
   campaign:
     name: montecarlo (${{ matrix.campaign }})
+    needs: plan
+    if: ${{ needs.plan.outputs.stage2 != '[]' }}
     # Pinned like every job in ci.yml (docs/sil.md, "Determinism").
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        campaign: [precision_nominal, precision_relay_faults]
+        campaign: ${{ fromJSON(needs.plan.outputs.stage2) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,4 +102,170 @@ jobs:
           # truth logs, gzipped, only of the flights that did not succeed (montecarlo.py --keep-truth).
           path: out/montecarlo/${{ matrix.campaign }}
           if-no-files-found: error
+          retention-days: 90
+
+  build:
+    name: build hs-fsw, its nav replay, the relay, hs-sim and hs-voter (stage 3)
+    needs: plan
+    if: ${{ needs.plan.outputs.shards != '[]' || needs.plan.outputs.voter == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build
+        run: |
+          . scripts/env.sh
+          cmake -S fsw -B "$HS_BUILD_ROOT/fsw-faults" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
+          cmake --build "$HS_BUILD_ROOT/fsw-faults" --target hs_fsw hs_fsw_fault_relay hs_fsw_nav_replay
+          cargo build --release --locked -p hs-sim -p hs-voter
+          mkdir -p bin
+          cp "$HS_BUILD_ROOT/fsw-faults/hs-fsw" "$HS_BUILD_ROOT/fsw-faults/tests/hs-fsw-fault-relay" \
+             "$HS_BUILD_ROOT/fsw-faults/hs-fsw-nav-replay" "$CARGO_TARGET_DIR/release/hs-sim" \
+             "$CARGO_TARGET_DIR/release/hs-voter" bin/
+          sha256sum bin/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fdir-binaries
+          path: bin
+          if-no-files-found: error
+          retention-days: 7
+
+  shard:
+    name: ${{ matrix.campaign }} ${{ matrix.flights }}
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.shards != '[]' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdir-binaries
+          path: bin
+      - name: Host
+        run: chmod +x bin/* && nproc && python3 --version
+      - name: Fly the shard
+        env:
+          HS_FSW: bin/hs-fsw
+          HS_RELAY: bin/hs-fsw-fault-relay
+          HS_REPLAY: bin/hs-fsw-nav-replay
+          HS_SIM: bin/hs-sim
+          HS_VOTER: bin/hs-voter
+        run: |
+          out=out/shard/${{ matrix.campaign }}-${{ matrix.shard }}
+          # A shard's own gate (a subset) is not the campaign's: the merge job judges that. The
+          # shard fails only on a usage error or an interruption.
+          set +e
+          if [ "${{ matrix.campaign }}" = triplex ]; then
+            scripts/triplex-campaign.sh --no-build --flights ${{ matrix.flights }} --jobs 4 --out "$out"
+          else
+            scripts/fdir-campaign.sh --no-build --campaign tools/sil/campaigns/stage3/${{ matrix.campaign }}.toml \
+              --flights ${{ matrix.flights }} --jobs 4 --keep-flights failed --out "$out"
+          fi
+          rc=$?
+          echo "exit $rc"
+          [ $rc -le 1 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.campaign }}-${{ matrix.shard }}
+          path: |
+            out/shard/${{ matrix.campaign }}-${{ matrix.shard }}/results.jsonl
+            out/shard/${{ matrix.campaign }}-${{ matrix.shard }}/reference.jsonl
+            out/shard/${{ matrix.campaign }}-${{ matrix.shard }}/results.md
+            out/shard/${{ matrix.campaign }}-${{ matrix.shard }}/flights
+          if-no-files-found: error
+          retention-days: 30
+
+  voter-overhead:
+    # The voter's added wall time per cycle (docs/fdir.md section 7.5): the precision landing
+    # flown in real time, simplex then triplex, one flight at a time on a runner of its own.
+    name: voter overhead (real time)
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.voter == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75  # 30 real-time flights of about 45 s, one at a time, and their setup
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdir-binaries
+          path: bin
+      - name: Host
+        run: chmod +x bin/* && nproc && python3 --version
+      - name: Fly simplex and triplex in real time
+        env:
+          HS_FSW: bin/hs-fsw
+          HS_SIM: bin/hs-sim
+          HS_VOTER: bin/hs-voter
+        run: scripts/voter-overhead.sh --no-build --seeds 1-10 --out out/voter-overhead
+      - name: Report in the job summary
+        if: always()
+        run: |
+          f=out/voter-overhead/report.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voter-overhead
+          path: out/voter-overhead
+          if-no-files-found: warn
+          retention-days: 90
+
+  merge:
+    name: ${{ matrix.campaign }} (all shards, gate)
+    needs: [plan, shard]
+    if: ${{ !cancelled() && needs.plan.outputs.shards != '[]' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        campaign: ${{ fromJSON(needs.plan.outputs.campaigns) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdir-binaries
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-${{ matrix.campaign }}-*
+          path: out/shards
+      - name: Merge the shards and judge the gate
+        env:
+          FLIGHTS: ${{ inputs.flights }}
+        run: |
+          chmod +x bin/*
+          shards=$(ls -d out/shards/*/)
+          out=out/campaign/${{ matrix.campaign }}
+          if [ "${{ matrix.campaign }}" = triplex ]; then
+            python3 tools/sil/triplex_campaign.py --report-only --out "$out" ${FLIGHTS:+--flights "$FLIGHTS"} \
+              --merge $shards
+          else
+            python3 tools/sil/fdir_campaign.py --report-only --campaign tools/sil/campaigns/stage3/${{ matrix.campaign }}.toml \
+              --fsw bin/hs-fsw --sim bin/hs-sim --relay bin/hs-fsw-fault-relay --replay bin/hs-fsw-nav-replay \
+              --out "$out" ${FLIGHTS:+--flights "$FLIGHTS"} --merge $shards
+          fi
+      - name: Report in the job summary
+        if: always()
+        run: |
+          f=out/campaign/${{ matrix.campaign }}/results.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: campaign-${{ matrix.campaign }}
+          path: out/campaign/${{ matrix.campaign }}
+          if-no-files-found: warn
           retention-days: 90

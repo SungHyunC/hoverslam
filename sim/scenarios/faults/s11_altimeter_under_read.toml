@@ -1,6 +1,6 @@
 # S11: Altimeter B reads 0.4 m short from 0.8 m base height (#18's case, one unit).
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: TERMINAL_DESCENT, the last 2 s: from the first tick the descending base is at or below 0.8 m.
 # docs/fdir.md section 6: cross-comparison, 11 samples (0.11 s), masked before; lands within the limits, the legs confirm touchdown.
 

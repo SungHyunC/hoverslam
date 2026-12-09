@@ -1,6 +1,6 @@
 # S6: Receiver A offset ramped to (15, 0, 8) m over 60 s.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: HOVER, 0.5 s after its entry; isolated in DIVERT.
 # docs/fdir.md section 6: the east component passes 3 m 12 s after onset: isolated about 12.4 s after onset, masked before; the mission continues.
 

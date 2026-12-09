@@ -371,13 +371,14 @@ jobs:
 
   # The sensor-fault cases of fsw/tests/sil_faults.py: hs-fsw-fault-relay between
   # hs-sim and hs-fsw offsets or drops GNSS fixes or offsets the altimeter, and fsw
-  # must abort and land (docs/icd.md section 9.1). Seven cases in HOVER, and three
-  # on the LAND_AT mission named by the phase of their onset (DIVERT and
-  # TERMINAL_DESCENT), on seeds 1-3; fails if a run does not touch down inside hs-sim's limits or fsw
-  # reports HARD_IMPACT. The frames fsw received (the relay's records, which take
-  # the filter through INVALID, resets and recovery) go to the nav cross-check.
+  # must abort and land (docs/icd.md section 9.1). Seven cases in HOVER, and the
+  # stalled-descent case in TERMINAL_DESCENT (the three abort cases of docs/fdir.md
+  # section 4.5 fly in sil-fdir), on seeds 1-3; fails if a run does not touch down inside
+  # hs-sim's limits or fsw reports HARD_IMPACT. The frames fsw received (the relay's
+  # records, which take the filter through INVALID, resets and recovery) go to the nav
+  # cross-check.
   sil-faults:
-    name: sil-faults (hs-fsw + fault relay + hs-sim, 11 cases, seeds 1-3)
+    name: sil-faults (hs-fsw + fault relay + hs-sim, 8 cases, seeds 1-3)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -435,6 +436,54 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # The stage-3 per-push fault sample (docs/fdir.md section 7.1): the catalogue cases
+  # S1-S14, S9c, L1-L5 and C1 on seed 1 with measurement management on (hs-sim's per-unit and
+  # leg-switch faults) and the three abort cases of section 4.5 on seeds 1-3 (relay faults);
+  # every flight safe, each case's modes, faults and isolations, the NEES check after an IMU
+  # isolation. The frames fsw received go to the nav cross-check's fdir cells.
+  sil-fdir:
+    name: sil-fdir (46 fault flights, simplex, S1-S14 S9c L1-L5 C1, 4.5, height H1-H4)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build hs-fsw, its nav replay, the relay and hs-sim, fly the 46 flights
+        run: scripts/sil-fdir.sh --jobs 4 --out out/sil-fdir
+      - name: Report in the job summary
+        if: always()
+        run: if [ -f out/sil-fdir/report.md ]; then cat out/sil-fdir/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sil-fdir-report
+          path: |
+            out/sil-fdir/report.md
+            out/sil-fdir/results.json
+            out/sil-fdir/*/replay.json
+            out/sil-fdir/*/relay.json
+            out/sil-fdir/*/events.csv
+            out/sil-fdir/*/sim/summary.json
+            out/sil-fdir/*/*.log
+          if-no-files-found: warn
+      - name: Upload the frames fsw received (nav cross-check input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensor-logs-fdir
+          path: |
+            out/sil-fdir/*/*.hssens
+            !out/sil-fdir/S2/*.hssens
+            !out/sil-fdir/H*/*.hssens
+          if-no-files-found: error
+          retention-days: 14
+
   # The triplex voter (docs/fdir.md sections 6.3 and 7.4): three precision seeds flown in
   # simplex and in triplex with truth.csv byte-identical, and the channel-fault cases X1-X5
   # and X7 on seed 1 with the VoterStatus gates (FDIR-15 to FDIR-19).
@@ -484,11 +533,12 @@ jobs:
   # cells, and the committed synthetic logs of tools/nav/testdata/synthetic
   # (filter paths the flights miss) with the fault flights' logs. The dispersed
   # logs (10 of hover_dispersed.toml and 3 with a 30 s pad hold) carry sensor
-  # biases, which the hover logs do not. nav-crosscheck-summary merges the
-  # cells' summaries.
+  # biases, which the hover logs do not. The sil-fdir flights (stage 3's per-unit,
+  # leg and relay faults) have cells of their own. nav-crosscheck-summary merges
+  # the cells' summaries.
   nav-crosscheck:
     name: nav cross-check (${{ matrix.pass }} pass, ${{ matrix.logs }} logs)
-    needs: [sil-hover, sil-dispersed, sil-precision, sil-faults]
+    needs: [sil-hover, sil-dispersed, sil-precision, sil-faults, sil-fdir]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -496,7 +546,7 @@ jobs:
       fail-fast: false
       matrix:
         pass: [default, variant]
-        logs: [hover, dispersed, precision, faults]
+        logs: [hover, dispersed, precision, faults, fdir]
         include:
           - logs: hover
             expect: 10
@@ -504,10 +554,15 @@ jobs:
             expect: 13
           - logs: precision
             expect: 18
-          # 33 fault flights (11 cases x seeds 1-3) and 1 synthetic log.
+          # 24 sil-faults flights (8 cases x seeds 1-3) and 1 synthetic log.
           - logs: faults
-            expect: 34
+            expect: 25
             extra: tools/nav/testdata/synthetic
+          # The sil-fdir flights but S2 (29): the cross-check replays unit A's frames with
+          # management off, and S2's IMU A returns 1e300, which takes all three filters
+          # to NaN on the same frame (the comparison counts NaN as a difference).
+          - logs: fdir
+            expect: 29
           - pass: default
             config: ""
           - pass: variant
@@ -573,7 +628,7 @@ jobs:
             out/nav-crosscheck/**/*.json
           if-no-files-found: warn
 
-  # One summary and one status for the eight cross-check cells.
+  # One summary and one status for the ten cross-check cells.
   nav-crosscheck-summary:
     name: nav cross-check (all passes and logs)
     needs: [nav-crosscheck]
@@ -588,7 +643,7 @@ jobs:
       - name: Merge the summaries
         run: |
           for pass in default variant; do
-            for logs in hover dispersed precision faults; do
+            for logs in hover dispersed precision faults fdir; do
               f="out/nav-crosscheck-report-$pass-$logs/summary-cell.md"
               if [ -f "$f" ]; then cat "$f"; else echo "## Nav cross-check: $pass pass, $logs logs"; echo; echo "no summary (the cell failed before comparing)"; fi
               echo

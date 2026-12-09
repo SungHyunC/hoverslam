@@ -1,6 +1,6 @@
 # S14: Second fault in one kind: S3 on IMU A, then a 0.5 m/s^2 accelerometer bias on IMU B.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: A in HOVER (0.5 s after its entry), B in DIVERT (3 s after its entry).
 # docs/fdir.md section 6: IMU_DISAGREE, 60 ms: abort with an arrest, lands within the limits.
 

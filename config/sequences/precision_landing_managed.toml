@@ -1,0 +1,28 @@
+# The precision landing with measurement management on (docs/fdir.md sections 6 and 7.1):
+# config/sequences/precision_landing.toml with wait_nav_nominal on LAUNCH and LAND_AT at
+# T+16 s. With management on, fsw refuses LAUNCH with SENSORS_NOT_READY until the GNSS
+# calibration completes (about 2.95 s after start, docs/icd.md 8.3), so a fixed T+2 s LAUNCH
+# would be refused; LAUNCH waits for it instead, and LAND_AT comes about 2 s into HOVER.
+#
+# Flown by sil-fdir and the stage-3 Monte Carlo campaigns (simplex, management on) against
+# sim/scenarios/precision_landing.toml and its wind variants. The stage-2 gates fly
+# management off and keep config/sequences/precision_landing.toml.
+
+[[command]]
+met_us = 1_000_000          # [us] T+1 s
+cmd_seq = 1
+opcode = "ARM"
+
+[[command]]
+met_us = 2_000_000          # [us] T+2 s, held until NOMINAL and calibrated
+cmd_seq = 2
+opcode = "LAUNCH"
+target_altitude_m = 20.0    # [m] above the pad
+hover_duration_s = 30.0     # [s] LAND_AT ends the hover first
+wait_nav_nominal = true
+
+[[command]]
+met_us = 16_000_000         # [us] T+16 s, in HOVER
+cmd_seq = 3
+opcode = "LAND_AT"
+pad_id = 2                  # TP-1

@@ -120,6 +120,12 @@ pub enum LossKind {
 pub enum PhysicsEnd {
     /// Landed and settled for the settle time.
     Landed,
+    /// The engine was lit, but the vehicle never flew (it stayed on the pad, or
+    /// rose less than `ARM_MARGIN_M` and came back): at rest on the ground
+    /// with the engine off for the settle time. An abort before or at
+    /// liftoff ends here; every contact after liftoff was judged
+    /// (`Monitor::pad_contacts`).
+    SettledOnPad,
     /// Duration limit reached.
     DurationReached,
     /// Vehicle lost.
@@ -282,6 +288,17 @@ pub struct Monitor {
     flown: bool,
     /// Touchdowns so far, bounces and hops included.
     pub touchdown_count: u32,
+    /// Contacts after liftoff before the vehicle has flown (below
+    /// `ARM_MARGIN_M`): a scuff while the thrust builds, or the vehicle
+    /// coming back after an abort at liftoff. Not touchdowns (the landing is
+    /// still to come), but each is judged against the same limits, and one
+    /// outside them loses the vehicle (`LossKind::HardTouchdown`).
+    pub pad_contacts: Vec<Touchdown>,
+    /// The current pad contact has been judged; cleared after `REARM_TICKS`
+    /// without contact.
+    pad_contact_judged: bool,
+    /// The engine has produced thrust (at or above `SETTLED_THRUST_FRACTION`).
+    engine_lit: bool,
     /// Statistics.
     pub stats: FlightStats,
 }
@@ -317,6 +334,9 @@ impl Monitor {
             touchdown_envelope: None,
             flown: !s.initial.on_pad,
             touchdown_count: 0,
+            pad_contacts: Vec::new(),
+            pad_contact_judged: false,
+            engine_lit: false,
             stats: FlightStats::default(),
         }
     }
@@ -346,6 +366,9 @@ impl Monitor {
         if !in_contact {
             self.last_free = (o.vel, o.tilt);
         }
+        if o.throttle >= SETTLED_THRUST_FRACTION {
+            self.engine_lit = true;
+        }
         match self.phase {
             GroundPhase::OnPad => {
                 if in_contact {
@@ -363,9 +386,40 @@ impl Monitor {
                 if o.altitude > self.max_compression + ARM_MARGIN_M {
                     self.flown = true;
                 }
-                // Before the vehicle has flown, a leg contact is a scuff at
-                // liftoff, not a touchdown (gear failure and tip-over still
-                // apply, below).
+                // Before the vehicle has flown, a leg contact is not a
+                // touchdown: a scuff at liftoff, or the vehicle settling back
+                // after an abort at liftoff. Each such contact is judged
+                // against the touchdown limits all the same (gear failure and
+                // tip-over still apply, below).
+                if in_contact && !self.flown {
+                    self.airborne_ticks = 0;
+                    if !self.pad_contact_judged {
+                        self.pad_contact_judged = true;
+                        let td = self.assess(o, met);
+                        self.pad_contacts.push(td);
+                        if !td.ok() {
+                            return Self::lost(
+                                LossKind::HardTouchdown,
+                                format!(
+                                    "contact at t = {met:.3} s before the vehicle flew, outside limits: \
+                                     vertical {:.2} m/s (max {:.2}), lateral {:.2} m/s (max {:.2}), \
+                                     tilt {:.1} deg (max {:.1})",
+                                    td.vertical_speed_mps,
+                                    self.max_vertical,
+                                    td.lateral_speed_mps,
+                                    self.max_lateral,
+                                    td.tilt_rad.to_degrees(),
+                                    self.max_tilt.to_degrees()
+                                ),
+                            );
+                        }
+                    }
+                } else if !in_contact && !self.flown {
+                    self.airborne_ticks += 1;
+                    if self.airborne_ticks >= REARM_TICKS {
+                        self.pad_contact_judged = false;
+                    }
+                }
                 if in_contact && self.flown {
                     self.phase = GroundPhase::Landed;
                     self.airborne_ticks = 0;
@@ -444,14 +498,21 @@ impl Monitor {
             );
         }
 
-        if self.phase == GroundPhase::Landed {
+        // Landed, or never flown after the engine was lit (an abort before or
+        // at liftoff): at rest on the ground with the engine off ends the run.
+        let never_flew = !self.flown && self.engine_lit && self.phase != GroundPhase::Landed;
+        if self.phase == GroundPhase::Landed || never_flew {
             let settled = in_contact
                 && o.vel.norm() < SETTLED_SPEED_MPS
                 && o.omega.norm() < SETTLED_RATE_RADPS
                 && o.throttle < SETTLED_THRUST_FRACTION;
             self.settled_ticks = if settled { self.settled_ticks + 1 } else { 0 };
             if self.settled_ticks >= self.settle_ticks.max(1) {
-                return Some(PhysicsEnd::Landed);
+                return Some(if never_flew {
+                    PhysicsEnd::SettledOnPad
+                } else {
+                    PhysicsEnd::Landed
+                });
             }
         }
         if o.tick >= self.duration_ticks {

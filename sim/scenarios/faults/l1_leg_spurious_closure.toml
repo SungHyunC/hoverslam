@@ -1,6 +1,6 @@
 # L1: Leg 0's switch closes for 20 ms.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: HOVER, 0.5 s after its entry.
 # docs/fdir.md section 6: below the debounce: ignored; nothing changes.
 

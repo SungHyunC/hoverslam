@@ -155,3 +155,60 @@ fn duration_limit_ends_the_run() {
     );
     assert_eq!(sim.tick(), 500);
 }
+
+fn engine_on(throttle: f64) -> ActuatorCommand {
+    ActuatorCommand {
+        engine_on: true,
+        throttle,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_engine_lit_and_cut_on_the_pad_settles_on_the_pad() {
+    // An abort before liftoff: thrust below the weight, then the engine off.
+    let v = VehicleConfig::baseline();
+    let mut sim = Simulation::new(&v, &scenario(""), 1);
+    sim.command(engine_on(0.3));
+    for _ in 0..500 {
+        assert!(sim.step().is_none());
+    }
+    assert_eq!(sim.monitor().phase, GroundPhase::OnPad);
+    let end = run_unpowered(&mut sim, 10_000);
+    assert_eq!(end, Some(PhysicsEnd::SettledOnPad));
+    assert!(sim.monitor().touchdown.is_none());
+    assert!(sim.monitor().pad_contacts.is_empty());
+    assert!(sim.monitor().stats.liftoff_met_s.is_none());
+    // At rest with the engine off for the settle time (2 s), not the 20 s limit.
+    assert!(sim.tick() < 5_000, "{}", sim.tick());
+}
+
+#[test]
+fn a_hop_below_the_arm_height_is_a_judged_contact() {
+    // An abort at liftoff: the feet leave the pad, the engine is cut a few
+    // centimetres up and the vehicle comes back down. That contact is no
+    // touchdown (the vehicle never flew) but it is judged.
+    let v = VehicleConfig::baseline();
+    let mut sim = Simulation::new(&v, &scenario(""), 1);
+    sim.command(engine_on(1.0));
+    let mut ticks = 0;
+    while sim.monitor().phase != GroundPhase::Airborne {
+        assert!(sim.step().is_none());
+        ticks += 1;
+        assert!(ticks < 5_000, "no liftoff");
+    }
+    assert!(sim.monitor().stats.liftoff_met_s.is_some());
+    let end = run_unpowered(&mut sim, 10_000);
+    assert_eq!(end, Some(PhysicsEnd::SettledOnPad));
+    let m = sim.monitor();
+    assert!(m.touchdown.is_none());
+    assert!(m.stats.max_altitude_m < 0.15, "{}", m.stats.max_altitude_m);
+    assert!(!m.pad_contacts.is_empty());
+    let first = m.pad_contacts[0];
+    assert!(first.ok());
+    assert!(
+        first.vertical_speed_mps > 0.05,
+        "{}",
+        first.vertical_speed_mps
+    );
+}

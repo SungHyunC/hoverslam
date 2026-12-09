@@ -151,13 +151,14 @@ For each precision run the runner also reports, beyond `summary.json`:
 | `sil-hover` | `hover.toml` + `hover_demo` sequence, seeds 1-10 | the simulator's verdict; nav flight check ([nav.md](nav.md) 11.2) | `sil-hover-report`, `sensor-logs-hover` |
 | `sil-precision` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-10; `precision_headwind.toml` and `precision_crosswind.toml`, seeds 1-3 and 6 | the simulator's verdict (TP-1 `landing_position_ok` and `precision_landing_ok` included), the mode and fault gate and the bounds of [`tools/sil/precision_bounds.toml`](../tools/sil/precision_bounds.toml); also prints the host fingerprint | `sil-precision-report` (results table, track plot, reports, summaries, logs, `events.csv`, `libm-fingerprint.txt`), `sensor-logs-precision` |
 | `sil-dispersed` | `hover_dispersed.toml` + `hover_demo` sequence, seeds 1-10, and seeds 1-3 with the `hover_hold30` sequence (30 s on the pad before LAUNCH) | the simulator's verdict; nav flight check, dispersed campaign, and the drift test ([nav.md](nav.md) 11.2) | `sil-dispersed-report`, `sensor-logs-dispersed` |
-| `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults in hover"); in a step of its own, issue #18's altimeter under-read near the ground (`--cases altimeter-under-read`, seeds 1-3; not in the cross-check's logs) | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
+| `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, and the stalled-descent case on `precision_landing`, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults"); in a step of its own, issue #18's altimeter under-read near the ground (`--cases altimeter-under-read`, seeds 1-3; not in the cross-check's logs) | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
+| `sil-fdir` | the stage-3 per-push sample of [fdir.md](fdir.md) section 7.1 (`scripts/sil-fdir.sh`, `tools/sil/sil_fdir.py`, cases in [`tools/sil/fdir_cases.toml`](../tools/sil/fdir_cases.toml)): the catalogue cases S1-S14, S9c, L1-L5 and C1 of `sim/scenarios/faults/cases.toml` on seed 1 (hs-sim's per-unit and leg-switch faults, simplex, measurement management on; S3 with a ground ABORT 4 s into DIVERT, C1 a 60 s hover), the three abort cases of section 4.5 on seeds 1-3 (relay faults, the stage-2 precision mission, management off), and the long-mission height cases H1-H4 of section 4.3 on seeds 1-2 (hover to 50 m, 60 s of hover, a height fault 0.3 s after `DESCENT`; management off on unit A and on with every unit) | every flight safe (its class of section 7.2); each case's required and forbidden modes and faults; the isolation it names (unit, reason) within its latency bound, from a management replay of the frames fsw received; C1's monitor flag; the height cases land with at least the 40 kg propellant reserve; the 9-state NEES under the chi-square 99 % bound for 2 s after an IMU isolation | `sil-fdir-report` (report, `results.json`, summaries, events, replays), `sensor-logs-fdir` (the frames fsw received) |
 | `sil-triplex` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-3 in simplex and in triplex (hs-voter running three `hs-fsw --replica k`), the channel-fault cases X1-X5 and X7 of [fdir.md](fdir.md) section 6.3 and RT, a fault-free triplex flight in real time, on seed 1 (the real-time flights last, alongside each other only) (`scripts/sil-triplex.sh`, `tools/sil/sil_triplex.py`; each flight on its own 200-port slot above `--port-base`, default 26000, below the ephemeral port range) | the triplex `truth.csv` byte-identical to the simplex flight of its seed (X7, real time, excepted); fault-free: every vote UNANIMOUS and the replicas' downlinks byte-identical; the faulted channel isolated as the case says and every other channel LIVE, with no omission, answer time under 100 ms and planner wait under 1 s; no NO_MAJORITY; every deadline miss a host overrun (X7: at least one host overrun, no isolation); RT: the landing, no channel isolated and the downlinks byte-identical, its answer times, deadline misses and host overruns reported; each X3 flip, into a word the cycle carries forward, isolated; X4c answered once on the ground; the simulator's verdict | `sil-triplex-report` (report, voter summaries, logs) |
-| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 34 faults-cell logs (33 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
+| `nav-crosscheck` | ten cells, {default, variant} configuration × {hover, dispersed, precision, faults, fdir} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision, 25 faults-cell logs (24 flights and the synthetic log) and 29 fdir logs (the `sil-fdir` flights but S2 and the height cases, [nav.md](nav.md) 10.3; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
 | `nav-crosscheck-summary` | | every cross-check cell passed; merges their summaries into one job summary | |
 
 All jobs run on the `ubuntu-26.04` runner image, pinned in `ci.yml` (see Determinism); a
-new job must use it too. The four sensor-log artifacts fail their upload when they hold no
+new job must use it too. The five sensor-log artifacts fail their upload when they hold no
 log, and the cross-check fails unless each cell finds the expected number of logs, so a
 SIL job that stops recording cannot shrink the cross-check unnoticed.
 
@@ -560,9 +561,10 @@ campaign's own entries are drawn from.
 ### Weekly CI
 
 [`.github/workflows/montecarlo.yml`](../.github/workflows/montecarlo.yml) runs every Monday
-and on demand (`workflow_dispatch`, optionally with a `flights` subset), not per push: two
-jobs, one per campaign of [`tools/sil/campaigns/`](../tools/sil/campaigns), 1000 flights
-each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
+and on demand (`workflow_dispatch`, optionally with a `flights` subset and a `campaigns`
+list), not per push: two jobs, one per stage-2 campaign of
+[`tools/sil/campaigns/`](../tools/sil/campaigns), 1000 flights each (the stage-3 campaigns
+are below, "Stage-3 campaigns"), 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
 `results.md` into the job summary, uploads the campaign directory as
 `montecarlo-<campaign>` and fails on its gate.
 
@@ -695,6 +697,103 @@ jump, 250) and 98.76 % (receiver ramp, 241); per phase at onset 93.56 % (HOVER, 
 99.48 % (DIVERT, 576) and 99.18 % (TERMINAL_DESCENT, 363). The least propellant left at
 touchdown was 242.8 kg (relay) and 251.3 kg (nominal); the worst relay touchdown, over every
 contact, 0.58 m/s down, 0.39 m/s lateral and 1.9° of tilt.
+
+## Stage-3 campaigns
+
+The Monte Carlo campaigns of [fdir.md](fdir.md) section 7.1, flown by
+[`tools/sil/fdir_campaign.py`](../tools/sil/fdir_campaign.py) (`scripts/fdir-campaign.sh`) and
+[`tools/sil/triplex_campaign.py`](../tools/sil/triplex_campaign.py)
+(`scripts/triplex-campaign.sh`). The campaign files are in
+[`tools/sil/campaigns/stage3/`](../tools/sil/campaigns/stage3):
+
+| Campaign | Flights | Missions | Fault per flight | fsw | Gate |
+|---|---:|---|---|---|---|
+| `fdir_sensor_faults` | 3000 | precision, headwind, crosswind; hover (`DESCENT`), abort (`ABORT`) | one of S1-S8, S10-S12, L1-L4, unit uniform, phase-first | simplex, management on | FDIR-23: safe bound ≥ 99 % |
+| `fdir_second_fault` | 300 | as above | S13 or S14 (units drawn), or two single faults in turn | simplex, management on | FDIR-24: safe bound ≥ 97 % |
+| `fdir_pad` | 100 | precision, headwind, crosswind | S9 and L5 alternately, unit drawn | simplex, management on | every flight REFUSED |
+| `fdir_common_drift` | 100 | 60 s hover | C1: rate 0.02-0.1 m/s, direction and onset drawn | simplex, management on | reported (FDIR-10) |
+| `fdir_relay_faults` | 1000 | precision, headwind, crosswind (stage-2 sequence) | one relay fault (R2-R6), phase-first | simplex, management off | FDIR-13: safe bound ≥ 98 % |
+| `fdir_control` | 1000 | as the sensor-fault campaign | none | simplex, management on | FDIR-4: no isolation, no stage-3 fault |
+| `triplex` | 500 | precision (stage-2 sequence) | X1-X4 at a drawn frame tick | triplex, management off | every flight passes; `truth.csv` identical |
+
+**Phase-first onsets.** A flight draws its hs-sim seed, its phase (uniform over the
+campaign's list: `ASCENT/HOVER`, `DIVERT`, `TERMINAL_DESCENT`, `LAST_2S`, `DESCENT`,
+`ABORT`), the mission the phase needs, the case, the units and a fraction *u*. The runner
+first flies the fault-free flight of that mission and seed (the reference, in
+`<out>/reference.jsonl`), takes the phase's span from the first `truth.csv` row of each mode
+fsw commanded and from its first touchdown, and sets the onset *u* of the way into it,
+counted from the entry of the mode that opens the span: hs-sim's fault trigger `after =
+MODE` (the catalogue tables of `sim/scenarios/faults/`, with the unit and onset replaced),
+or the relay's `--after-mode MODE --after-s S`. `LAST_2S` is the last 2 s before the
+reference's touchdown. The second of a pair begins the first's latency bound
+([`tools/sil/fdir_cases.toml`](../tools/sil/fdir_cases.toml)) plus 0.5-2 s after the first.
+Each record keeps the phase, mission, case, units and the onset as flown, so the report
+splits the outcomes by phase, case and mission.
+
+**Classes and the bound.** Each flight gets one class of fdir.md section 7.2
+([`tools/sil/fdir_classes.py`](../tools/sil/fdir_classes.py)), judged at every contact. The
+bound is the one-sided 95 % Clopper-Pearson lower bound on the safe fraction (ON_TARGET +
+SAFE_ELSEWHERE; REFUSED in the pad campaign), judged on the full campaign only. An
+INVALID_RUN (a host failure: a port clash, a stalled host, telemetry events fsw sent that
+the runner did not receive) is flown again, up to three times, and not counted. An fsw
+that crashes in flight (a signal or an error exit) is LOST (`fsw_crash`), not INVALID_RUN;
+an fsw that hangs, or whose own cycle takes 2 s or more, exits 4 (`LOCKSTEP_LOST`) as a
+stalled host would and is still INVALID_RUN: the gate fails it (it reproduces on every
+retry, and `max_tool_failures` is 0), but the report names the host
+([#43](https://github.com/SungHyunC/hoverslam/issues/43)). With
+management on, hs-sim records the frames it sends and fsw's nav replay replays them with
+management on: its isolations are the flight's (FDIR-2). The detection latency of a fault
+is its onset (`summary.json` `faults`) to the first isolation of the faulted unit, to
+`LEG_SENSOR_FAULT` or `TOUCHDOWN_DISAGREE` for the legs, to monitor bit 0 for C1, or to the
+first detecting `FAULT_RAISED` for a relay fault.
+
+**Running.** Like `montecarlo.py`: every draw of flight *k* comes from the campaign seed and
+*k* alone, so `--flights K` re-flies it with its reference; results are appended to
+`<out>/results.jsonl` as they finish and a rerun resumes; `--plan-only` prints the draws.
+
+```sh
+scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_sensor_faults.toml --jobs 4
+scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_sensor_faults.toml --flights 17 \
+  --out out/fdir-campaign/refly-17
+scripts/triplex-campaign.sh --jobs 4 --out out/triplex-campaign
+```
+
+**Weekly CI.** The stage-3 jobs of [`montecarlo.yml`](../.github/workflows/montecarlo.yml)
+(input `campaigns` selects any of the nine campaigns and `voter_overhead`, `flights` a subset): one job builds
+hs-fsw, its nav replay, the relay, hs-sim and hs-voter; the campaigns fly in shards
+([`tools/sil/fdir_shards.py`](../tools/sil/fdir_shards.py): 300 sensor-fault flights a
+shard, 27 shards in all), each with those binaries, keeping the run directories of the
+flights that were not safe; one job per campaign merges its shards (`--report-only --merge`)
+and judges the gate. The flights are bit-identical to a local run of the same commit on the
+same image (Determinism), so a failed flight re-flies locally with the command its report
+gives.
+
+**Voter overhead.** [`tools/sil/voter_overhead.py`](../tools/sil/voter_overhead.py)
+(`scripts/voter-overhead.sh --seeds 1-10`) flies the precision landing in real time, simplex
+then triplex, one flight at a time, and takes the voter's added wall time per cycle as the
+difference of the medians and of the 99th percentiles of the round trip hs-sim measured
+(`summary.json` `link`: SensorFrame sent to ActuatorCommand accepted), triplex minus simplex
+of the same seed. The worst triplex round trip is given against the simplex median of the
+same seed, with each channel's largest answer (`voter.json`) and each replica's own largest
+cycle: all channels late while no replica's own cycle was is a host delay. The difference
+of the maxima is given under that name; it understates the worst cycle when the simplex
+flight had a slow cycle of its own. `--report-only --out DIR` writes the report again from
+a flown directory (a workflow artifact). A third flight per seed, simplex with
+measurement management on, gives fsw's worst cycle with management on (the largest cycle
+time of fsw's exit statistics, next to the management-off flight's). The report gives, per
+seed and over the seeds, the median, 99th percentile and largest round trip, the triplex
+cycles over 2 ms (hs-sim's `round_trips_over_2ms`) and the deadline misses, against the
+10 ms frame. A report's command carries no local path (`hs_sil.portable_command`). The workflow's `voter_overhead` job
+runs it on a runner of its own, so no other flight shares its cores.
+
+**FDIR-10's second clause.** [`tools/sil/drift_twins.py`](../tools/sil/drift_twins.py)
+(`scripts/drift-twins.sh --jobs 4`) flies the common-drift campaign as the workflow does,
+then each flight's fault-free twin: the same hs-sim seed, mission and configuration, no
+fault. The clause bounds the landing error the drift causes, the distance between the two
+first touchdown points, at 0.3 × the drift accumulated from onset to touchdown. The report
+gives that ratio per flight and, next to it, the ratio from the pad, which also holds the
+twin's own landing error. It exits 1 if any flight is above 0.3. It runs locally, not in
+the weekly workflow (100 more flights).
 
 ## Tools
 

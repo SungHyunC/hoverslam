@@ -1,6 +1,6 @@
 # S2: IMU A returns 1e300 from onset on.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: ASCENT, 3 s after its entry.
 # docs/fdir.md section 6: implausible, isolated after 3 frames (30 ms); the mission continues.
 

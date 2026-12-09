@@ -1,0 +1,29 @@
+# Stage-3 common-drift campaign (docs/fdir.md section 7.1, FDIR-10; tools/sil/fdir_campaign.py):
+# C1, every receiver drifting together, with a drawn rate (0.02 to 0.1 m/s, horizontal, the
+# direction uniform) and onset (0 to 20 s after liftoff), on the 60 s hover. No
+# cross-comparison can see it; the report gives the outcome classes and when monitor bit 0
+# set. Reported separately, outside the bound.
+#
+#   scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_common_drift.toml --jobs 4
+
+[campaign]
+name = "fdir_common_drift"
+type = "drift"
+flights = 100
+seed = 34
+management = true
+timeout_s = 240.0
+
+[[mission]]
+name = "hover60"
+role = "hover"
+scenario = "sim/scenarios/hover_dispersed.toml"
+sequence = "config/sequences/hover_60s.toml"
+sim_args = ["--duration-s", "120"]
+
+[faults.drift]
+rate_mps = [0.02, 0.1]
+onset_s = [0.0, 20.0]               # [s] after liftoff
+
+[gate]
+max_tool_failures = 0

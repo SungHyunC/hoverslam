@@ -1,0 +1,124 @@
+# precision_landing.toml with the receivers' own position biases off (every other dispersion
+# on): the catalogue case S9c (sim/scenarios/faults/cases.toml) injects a pad bias that must
+# land between calibration_limit_m (2 m east) and the cross-comparison's position threshold
+# (3 m east) on every seed. That window is 1 m wide, about the spread of two receivers' drawn
+# biases (sigma 0.3 m, bound 0.9 m each), so with the draws on, a 2.5 m bias is caught by
+# either check or by neither (docs/fdir.md section 6, S9 and S9c).
+#
+# Stage-2 precision landing: launch from the launch pad (LP-1), climb to
+# 20 m, divert to the target pad (TP-1, 50 m away in config/site.toml) and
+# land on it, in wind and light turbulence with every dispersion on.
+#
+# Flown by fsw with config/sequences/precision_landing.toml (the LAND_AT at
+# T+14 s matches [mission] land_at_met_s), or standalone by the built-in
+# controller:
+#
+#   hs-sim --scenario sim/scenarios/precision_landing.toml --standalone --seed 7
+#
+# The run is scored on the touchdown against TP-1 ([pass.landing], summary.json
+# "landing"): miss distance from the pad center, vertical and lateral speed,
+# tilt and propellant left.
+#
+# Wind, turbulence and dispersions are those of hover_dispersed.toml.
+
+[scenario]
+name = "precision_landing_gnss_unbiased"
+description = "precision_landing without the receivers' own position biases (catalogue case S9c)"
+seed = 1
+duration_s = 120.0                  # [s] hard limit; normally ends 2 s after landing
+settle_time_s = 2.0                 # [s] landed and settled this long ends the run
+
+[mission]
+arm_met_s = 1.0                     # [s]
+launch_met_s = 2.0                  # [s]
+target_altitude_m = 20.0            # [m] base height above the pad
+hover_duration_s = 30.0             # [s] long enough that LAND_AT always comes first
+target_pad_id = 2                   # [-] TP-1 (config/site.toml)
+land_at_met_s = 14.0                # [s] LAND_AT 2 (in HOVER, about 3 s after reaching 20 m)
+climb_rate_mps = 3.0                # [m/s] built-in controller only
+descent_rate_mps = 2.0              # [m/s] built-in controller only
+final_descent_rate_mps = 0.6        # [m/s] built-in controller only
+final_descent_height_m = 3.0        # [m]   built-in controller only
+divert_speed_mps = 4.0              # [m/s] built-in controller only
+terminal_gate_radius_m = 0.3        # [m]   built-in controller only
+
+[initial]
+on_pad = true                       # rest on the legs of LP-1 in static equilibrium
+
+[wind]
+steady_mps = [2.0, 1.0, 0.0]        # [m/s] world E, N, U
+gust_sigma_mps = [0.0, 0.0, 0.0]    # [m/s] off: Dryden below models the gusts (no second gust model on top)
+gust_time_constant_s = 2.0          # [s]
+
+[wind.turbulence]
+model = "dryden"                    # "none" or "dryden" (MIL-F-8785C, low-altitude form)
+w20_mps = 7.7                       # [m/s] wind speed at 20 ft: MIL-F-8785C "light" (7.7), "moderate" 15.4, "severe" 23.2
+# Deliberate stress level: light turbulence is defined for W20 = 7.7 m/s, three
+# times the 2.24 m/s steady wind above (sigma_u about 1.4 m/s at 20 m against a
+# 2.24 m/s mean). It is harsher than the mean wind implies on purpose. The wind
+# variants (precision_headwind.toml, precision_crosswind.toml) and the wind sweep
+# (tools/sil/wind_sweep.py, docs/sil.md) match W20 to the mean wind instead.
+min_airspeed_mps = 1.0              # [m/s] floor of the advection speed (Taylor hypothesis)
+
+[sensors]
+noise_scale = 1.0                   # [-] 0 = perfect sensors
+
+[sensors.imu]
+accel_bias_random_walk_mps2_rts = 1.0e-5   # [m/s^2/sqrt(s)]
+gyro_bias_random_walk_radps_rts = 1.0e-6   # [rad/s/sqrt(s)]
+
+[sensors.gnss]
+latency_s = 0.05                    # [s] measurement to availability
+first_fix_s = 0.0                   # [s]
+
+[sensors.gimbal_resolver]
+sigma_rad = 1.0e-4                  # [rad]
+
+[contact]
+stiffness_npm = 3.0e5               # [N/m] per leg
+damping_nspm = 1.5e4                # [N s/m] per leg
+friction_damping_nspm = 2.0e4       # [N s/m] per leg
+friction_coefficient = 0.8          # [-]
+max_compression_m = 0.15            # [m] gear failure beyond this
+tip_over_tilt_rad = 0.4363323129985824  # [rad] 25 deg
+
+[limits]
+max_horizontal_distance_m = 200.0   # [m] from the launch pad
+max_altitude_m = 200.0              # [m]
+
+[output]
+truth_log_hz = 100                  # [Hz] must divide 1000; 0 disables truth.csv
+
+[pass]
+hover_settle_s = 2.0                # [s] ignore the start of HOVER
+max_hover_altitude_error_m = 0.5    # [m] (LAND_AT ends the hover: only the error counts)
+# max_landing_position_error_m defaults to the target pad's landing_zone_radius_m (3 m for TP-1).
+require_landing = true
+
+[pass.landing]
+max_miss_distance_m = 1.0           # [m] base center from the TP-1 center
+# max_vertical_speed_mps, max_lateral_speed_mps and max_tilt_rad default to
+# [landing] in config/vehicle.toml.
+min_propellant_remaining_kg = 20.0  # [kg]
+
+[standalone]
+controller = "builtin"              # "builtin" or "script"
+
+[lockstep]
+transport_delay_ticks = 0           # [tick] extra actuator delay (ICD 6.2)
+
+[dispersions]
+enabled = true
+dry_mass_kg = { sigma = 8.0, bound = 24.0 }                      # [kg] 1 % of 800 kg
+propellant_kg = { sigma = 4.0, bound = 12.0 }                    # [kg] 1 % of 400 kg
+com_offset_lateral_m = { sigma = 0.01, bound = 0.03 }            # [m] per body axis x, y
+com_offset_axial_m = { sigma = 0.03, bound = 0.09 }              # [m] along body +z
+thrust_bias_fraction = { sigma = 0.01, bound = 0.03 }            # [-] of the thrust
+thrust_misalignment_rad = { sigma = 0.0017, bound = 0.0052 }     # [rad] per axis
+throttle_time_constant_fraction = { dist = "uniform", bound = 0.2 }  # [-] of 0.1 s
+gnss_position_bias_horizontal_m = { sigma = 0.0, bound = 0.0 }   # [m] per axis E, N: off (S9c)
+gnss_position_bias_vertical_m = { sigma = 0.0, bound = 0.0 }     # [m]: off (S9c)
+altimeter_bias_m = { sigma = 0.02, bound = 0.06 }                # [m]
+chamber_pressure_bias_pa = { sigma = 1.0e4, bound = 3.0e4 }      # [Pa] 0.5 % of full scale
+gimbal_resolver_bias_rad = { sigma = 5.0e-4, bound = 1.5e-3 }    # [rad] per axis
+imu_misalignment_rad = { sigma = 3.0e-4, bound = 5.0e-4 }        # [rad] per axis, IMUs B and C only (A is the reference): pairs stay within the 2 mrad residual of docs/fdir.md 3.3

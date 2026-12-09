@@ -1,6 +1,6 @@
 # S7: Receiver B offset ramped to (15, 0, 8) m over 20 s.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: DIVERT, 1 s after its entry.
 # docs/fdir.md section 6: about 4.4 s; the mission continues.
 

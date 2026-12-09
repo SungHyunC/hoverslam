@@ -22,6 +22,7 @@ Usage (normally through scripts/sil.sh, which builds the binaries first):
 from __future__ import annotations
 
 import argparse
+import binascii
 import concurrent.futures
 import csv
 import dataclasses
@@ -93,13 +94,10 @@ def _name(names: Sequence[str], value: int) -> str:
 
 
 def crc16_ccitt_false(data: bytes) -> int:
-    """CRC-16/CCITT-FALSE (docs/icd.md section 3)."""
-    crc = 0xFFFF
-    for byte in data:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc
+    """CRC-16/CCITT-FALSE (docs/icd.md section 3): binascii's CRC-CCITT (polynomial 0x1021, not
+    reflected) from 0xFFFF, in C. The event listener checks every telemetry datagram of a
+    flight, and a bitwise loop in Python fell behind fsw as fast as possible on a CI runner."""
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 # TelemetryEvent (APID 0x101): 6 B primary + 16 B secondary header, 25 B payload, 2 B CRC.
@@ -154,6 +152,9 @@ def _check_header(datagram: bytes, apid: int, size: int) -> bool:
     if datagram[2] >> 6 != 0b11 or int.from_bytes(datagram[4:6], "big") != size - 6 - 1:
         return False
     return crc16_ccitt_false(datagram[:-2]) == int.from_bytes(datagram[-2:], "big")
+
+
+_LANDED = FLIGHT_MODES.index("LANDED")  # TelemetryState payload byte 0 (offset 22): the mode
 
 
 def decode_state(datagram: bytes) -> dict[str, Any] | None:
@@ -221,10 +222,12 @@ class EventListener:
     def _take(self, data: bytes) -> None:
         if len(data) == _EVENT_SIZE and (event := decode_event(data)) is not None:
             self.events.append(event)
-        elif len(data) == _STATE_SIZE and (state := decode_state(data)) is not None:
-            # Datagrams on loopback arrive in order; keep the earliest tick in case they do not.
-            if state["mode"] == "LANDED" and (self.first_landed is None or state["tick"] < self.first_landed["tick"]):
-                self.first_landed = state
+        elif (len(data) == _STATE_SIZE and self.first_landed is None and data[22] == _LANDED
+              and (state := decode_state(data)) is not None):
+            # Only the first LANDED state is kept: the others are skipped before their CRC, so the
+            # thread keeps up with fsw's 4500 state packets of a long flight. Datagrams on
+            # loopback arrive in order.
+            self.first_landed = state
 
     def close(self) -> list[dict[str, Any]]:
         """Stop after draining what has arrived; the events in arrival order."""
@@ -291,6 +294,8 @@ class RunSpec:
     label: str | None = None
     # hs-sim --scenario for this run only (a generated copy); default Tools.scenario.
     scenario: Path | None = None
+    # hs-fsw --sequence for this run only; default Tools.sequence.
+    sequence: Path | None = None
     # A man-in-the-middle on the lockstep link: the hs-fsw-fault-relay executable and its
     # fault options (fsw/tests/fault_relay.cpp). fly() adds the port bases, --out and
     # --telemetry-forward. hs-sim then uses the slot's port base and hs-fsw the base
@@ -415,6 +420,26 @@ class Tools:
     vehicle: Path
     fsw_config: Path
     record_sensors: bool = False  # hs-sim --record-sensors <run>/sim/sensors.hssens
+
+
+def portable_command(command: str, cwd: Path | None = None) -> str:
+    """`command` for a committed report: each absolute path under `cwd` (default: the current
+    directory) made relative to it, and any other under the home directory written from `~`,
+    so no report carries a local path."""
+    base = (cwd or Path.cwd()).resolve()
+    home = Path.home().resolve()
+    out = []
+    for word in shlex.split(command):
+        key, eq, val = word.partition("=") if word.startswith("--") and "=" in word else ("", "", word)
+        if val.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", val):
+            pth = Path(val)
+            if pth.is_relative_to(base):
+                val = pth.relative_to(base).as_posix()
+            elif pth.is_relative_to(home):
+                val = "~/" + pth.relative_to(home).as_posix()
+        word = key + eq + val
+        out.append(word if re.fullmatch(r"[A-Za-z0-9_./=:,+@~%-]+", word) else shlex.quote(word))
+    return " ".join(out)
 
 
 def parse_seeds(text: str) -> list[int]:
@@ -1151,7 +1176,7 @@ def fly(
         str(tools.fsw),
         "--vehicle", str(tools.vehicle),
         "--config", str(tools.fsw_config),
-        "--sequence", str(tools.sequence),
+        "--sequence", str(spec.sequence or tools.sequence),
         "--port-base", str(fsw_base),
         *spec.fsw_args,
     ]

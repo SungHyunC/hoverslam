@@ -1,6 +1,6 @@
 # S10: Altimeter A reads 8 m long, for good.
 #
-# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing.toml).
+# Mission: precision (sim/scenarios/precision_landing.toml; fsw sequence: config/sequences/precision_landing_managed.toml, management on).
 # Onset: TERMINAL_DESCENT, 0.5 s after its entry.
 # docs/fdir.md section 6: cross-comparison, 5 samples (0.05 s); the mission continues.
 

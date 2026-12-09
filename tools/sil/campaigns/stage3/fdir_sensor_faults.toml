@@ -1,0 +1,57 @@
+# Stage-3 sensor-fault campaign (docs/fdir.md section 7.1, FDIR-23; tools/sil/fdir_campaign.py):
+# one airborne single fault per flight from the catalogue (S1-S8, S10-S12, L1-L4 of
+# sim/scenarios/faults/cases.toml, the case uniform, the unit uniform), with a phase-first
+# onset: the phase drawn uniformly, the onset uniformly within its span in the flight's
+# fault-free reference flight.
+# Missions: the precision landing, in its own wind and with the head- and crosswind of
+# stage 2, each with the scenario's per-seed dispersions (hs-sim draws each unit's bias,
+# misalignment and receiver bias per seed); a DESCENT draw flies the hover mission, an ABORT
+# draw the abort mission (a ground ABORT 4 s into DIVERT). Simplex, measurement management on.
+#
+#   scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_sensor_faults.toml --jobs 4
+
+[campaign]
+name = "fdir_sensor_faults"
+type = "sensor"
+flights = 3000
+seed = 31
+management = true
+timeout_s = 180.0                   # [s] wall clock per flight
+
+[[mission]]
+name = "precision"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "headwind"
+scenario = "sim/scenarios/precision_headwind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "crosswind"
+scenario = "sim/scenarios/precision_crosswind.toml"
+sequence = "config/sequences/precision_landing_managed.toml"
+weight = 1.0
+
+[[mission]]
+name = "hover"
+role = "hover"
+scenario = "sim/scenarios/hover_dispersed.toml"
+sequence = "config/sequences/hover_demo.toml"
+
+[[mission]]
+name = "abort"
+role = "abort"
+scenario = "sim/scenarios/precision_landing.toml"
+sequence = "config/sequences/precision_abort.toml"
+
+[faults]
+phases = ["ASCENT/HOVER", "DIVERT", "TERMINAL_DESCENT", "LAST_2S", "DESCENT", "ABORT"]
+cases = ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S10", "S11", "S12", "L1", "L2", "L3", "L4"]
+
+[gate]
+min_safe_lower_bound = 0.99         # FDIR-23: at most 20 unsafe flights in 3000
+max_tool_failures = 0

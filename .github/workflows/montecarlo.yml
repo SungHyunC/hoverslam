@@ -208,7 +208,7 @@ jobs:
           HS_FSW: bin/hs-fsw
           HS_SIM: bin/hs-sim
           HS_VOTER: bin/hs-voter
-        run: scripts/voter-overhead.sh --no-build --seeds 1-3 --out out/voter-overhead
+        run: scripts/voter-overhead.sh --no-build --seeds 1-10 --out out/voter-overhead
       - name: Report in the job summary
         if: always()
         run: |

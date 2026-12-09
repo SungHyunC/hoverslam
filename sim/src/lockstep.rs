@@ -159,6 +159,17 @@ fn median(v: &mut [u32]) -> u64 {
     u64::from(v[(v.len() - 1) / 2])
 }
 
+/// The 99th percentile of sorted `v` (the smallest value at or above 99 % of them), 0 when empty.
+fn p99_sorted(v: &[u32]) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    u64::from(v[(v.len() * 99).div_ceil(100) - 1])
+}
+
+/// A round trip above this counts in `LinkStats::round_trips_over_2ms` [us].
+const SLOW_ROUND_TRIP_US: u64 = 2000;
+
 /// Link statistics for the run summary.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct LinkStats {
@@ -180,6 +191,10 @@ pub struct LinkStats {
     pub mean_round_trip_us: f64,
     /// Median round trip [us], set by `LockstepLink::shutdown` (0 before).
     pub median_round_trip_us: u64,
+    /// 99th-percentile round trip [us], set by `LockstepLink::shutdown` (0 before).
+    pub p99_round_trip_us: u64,
+    /// Round trips longer than 2 ms.
+    pub round_trips_over_2ms: u64,
     /// SimHello transmissions.
     pub hellos_sent: u64,
     #[serde(skip)]
@@ -406,6 +421,9 @@ impl LockstepLink {
                         s.commands_received += 1;
                         s.round_trip_sum_us += rtt;
                         s.max_round_trip_us = s.max_round_trip_us.max(rtt);
+                        if rtt > SLOW_ROUND_TRIP_US {
+                            s.round_trips_over_2ms += 1;
+                        }
                         s.mean_round_trip_us =
                             s.round_trip_sum_us as f64 / s.commands_received as f64;
                         self.round_trips
@@ -434,6 +452,7 @@ impl LockstepLink {
     /// `shutdown_attempts` times). Returns fsw's report if it acked.
     pub fn shutdown(&mut self, reason: ShutdownReason, final_tick: u64) -> Option<FswReport> {
         self.stats.median_round_trip_us = median(&mut self.round_trips);
+        self.stats.p99_round_trip_us = p99_sorted(&self.round_trips);
         let msg = SimShutdown { reason, final_tick };
         let bytes = msg.encode(&meta(next(&mut self.seq.shutdown), final_tick));
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];
@@ -522,5 +541,9 @@ mod median_tests {
         assert_eq!(super::median(&mut [5]), 5);
         assert_eq!(super::median(&mut [9, 1, 5]), 5);
         assert_eq!(super::median(&mut [4, 1, 3, 2]), 2);
+        assert_eq!(super::p99_sorted(&[]), 0);
+        assert_eq!(super::p99_sorted(&[7]), 7);
+        let v: Vec<u32> = (1..=200).collect();
+        assert_eq!(super::p99_sorted(&v), 198);
     }
 }

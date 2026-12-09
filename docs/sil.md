@@ -764,12 +764,15 @@ same image (Determinism), so a failed flight re-flies locally with the command i
 gives.
 
 **Voter overhead.** [`tools/sil/voter_overhead.py`](../tools/sil/voter_overhead.py)
-(`scripts/voter-overhead.sh --seeds 1-3`) flies the precision landing in real time, simplex
+(`scripts/voter-overhead.sh --seeds 1-10`) flies the precision landing in real time, simplex
 then triplex, one flight at a time, and takes the voter's added wall time per cycle as the
 difference of the median and of the largest round trip hs-sim measured (`summary.json`
 `link`: SensorFrame sent to ActuatorCommand accepted). A third flight per seed, simplex with
 measurement management on, gives fsw's worst cycle with management on (the largest cycle
-time of fsw's exit statistics, next to the management-off flight's). The workflow's `voter_overhead` job
+time of fsw's exit statistics, next to the management-off flight's). The report gives, per
+seed and over the seeds, the median, 99th percentile and largest round trip, the triplex
+cycles over 2 ms (hs-sim's `round_trips_over_2ms`) and the deadline misses, against the
+10 ms frame. A report's command carries no local path (`hs_sil.portable_command`). The workflow's `voter_overhead` job
 runs it on a runner of its own, so no other flight shares its cores.
 
 ## Tools

@@ -212,7 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = load_log(log_path)
     for d in args.merge:
         records.update(load_log(d / RESULTS_LOG))
-    command = os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/triplex_campaign.py", *argv_list])
+    command = hs_sil.portable_command(os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/triplex_campaign.py", *argv_list]))
     todo = [k for k in wanted if k not in records or records[k].get("invalid")]
     interrupted = False
     if todo and not args.report_only:

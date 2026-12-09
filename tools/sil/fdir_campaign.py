@@ -920,7 +920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as e:
         print(f"fdir_campaign: {e}", file=sys.stderr)
         return hs_sil.EXIT_USAGE
-    command = os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/fdir_campaign.py", *argv_list])
+    command = hs_sil.portable_command(os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/fdir_campaign.py", *argv_list]))
     nav = None
     if campaign.management:
         import sil_fdir  # management_nav

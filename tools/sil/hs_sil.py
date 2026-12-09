@@ -419,6 +419,26 @@ class Tools:
     record_sensors: bool = False  # hs-sim --record-sensors <run>/sim/sensors.hssens
 
 
+def portable_command(command: str, cwd: Path | None = None) -> str:
+    """`command` for a committed report: each absolute path under `cwd` (default: the current
+    directory) made relative to it, and any other under the home directory written from `~`,
+    so no report carries a local path."""
+    base = (cwd or Path.cwd()).resolve()
+    home = Path.home().resolve()
+    out = []
+    for word in shlex.split(command):
+        key, eq, val = word.partition("=") if word.startswith("--") and "=" in word else ("", "", word)
+        if val.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", val):
+            pth = Path(val)
+            if pth.is_relative_to(base):
+                val = pth.relative_to(base).as_posix()
+            elif pth.is_relative_to(home):
+                val = "~/" + pth.relative_to(home).as_posix()
+        word = key + eq + val
+        out.append(word if re.fullmatch(r"[A-Za-z0-9_./=:,+@~%-]+", word) else shlex.quote(word))
+    return " ".join(out)
+
+
 def parse_seeds(text: str) -> list[int]:
     """'1-3,7,10-11' -> [1, 2, 3, 7, 10, 11]; order kept, duplicates rejected."""
     seeds: list[int] = []

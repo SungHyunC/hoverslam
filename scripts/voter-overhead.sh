@@ -4,7 +4,7 @@
 # time, simplex and triplex, one flight at a time, and report the added round trip per cycle.
 #
 #   scripts/voter-overhead.sh [--no-build] [voter_overhead.py options...]
-#   scripts/voter-overhead.sh --seeds 1-3 --out out/voter-overhead
+#   scripts/voter-overhead.sh --seeds 1-10 --out out/voter-overhead
 #
 # Exit code: 0 every flight landed and passed, 1 otherwise, 2 usage error.
 set -euo pipefail

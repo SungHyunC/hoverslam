@@ -109,6 +109,19 @@ class ParseSeeds(unittest.TestCase):
                 hs_sil.parse_seeds(bad)
 
 
+class PortableCommand(unittest.TestCase):
+    def test_local_paths_leave_the_command(self) -> None:
+        base, home = Path("/repo/hs"), Path.home().resolve()
+        cmd = (f"scripts/voter-overhead.sh --seeds 1 --out /repo/hs/out/vo --log={home}/cache/x "
+               "--note 'a b'")
+        self.assertEqual(hs_sil.portable_command(cmd, base),
+                         "scripts/voter-overhead.sh --seeds 1 --out out/vo --log=~/cache/x --note 'a b'")
+
+    def test_relative_command_is_unchanged(self) -> None:
+        cmd = "scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_pad.toml --flights 1-8"
+        self.assertEqual(hs_sil.portable_command(cmd, Path("/repo")), cmd)
+
+
 class ParseFswOutput(unittest.TestCase):
     def test_real_output(self) -> None:
         got = hs_sil.parse_fsw_output(FSW_STDOUT)

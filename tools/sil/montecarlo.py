@@ -1212,7 +1212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as e:
         print(f"montecarlo: {e}", file=sys.stderr)
         return hs_sil.EXIT_USAGE
-    command = os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/montecarlo.py", *argv_list])
+    command = hs_sil.portable_command(os.environ.get("HS_MC_COMMAND") or shlex.join(["tools/sil/montecarlo.py", *argv_list]))
     min_lb = args.min_lower_bound if args.min_lower_bound is not None else campaign.min_success_lower_bound
 
     todo = [k for k in wanted if k not in records or (args.retry_tool_failures and records[k]["outcome"] == TOOL)]

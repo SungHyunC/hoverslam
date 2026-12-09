@@ -882,11 +882,6 @@ std::optional<std::string> load_nav_config(const std::string& path, NavConfig& o
   Section root(&table, "", error);
   read_nav(root, n);
   root.finish();
-  if (!error.has_value() && n.management.enabled && !kNavManagementImplemented) {
-    error =
-        "management.enabled = true: measurement management (docs/nav.md section 12) is not "
-        "implemented in this build";
-  }
   if (!error.has_value()) {
     const std::int64_t have =
         static_cast<std::int64_t>(n.fusion.lag_frames - 1) * kNavFramePeriodUs;

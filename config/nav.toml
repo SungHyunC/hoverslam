@@ -79,9 +79,8 @@ reset_attitude_sigma_rad = 0.05     # [rad] attitude 1-sigma floor applied by a 
 [management]
 # Measurement management of the redundant sensors (docs/nav.md section 12):
 # validity, cross-comparison, isolation and fusion of units A, B and C.
-# false: the stage-2 filter on unit A only, bit for bit as before. Only the
-# Python reference implements true so far; hs-nav and fsw refuse it (exit 2)
-# until their ports land.
+# false: the stage-2 filter on unit A only, bit for bit as before. true is
+# implemented by the Python reference, hs-nav and fsw alike.
 enabled = false
 
 [imu_management]

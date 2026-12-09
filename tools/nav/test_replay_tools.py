@@ -755,13 +755,24 @@ class CrosscheckEndToEndTest(unittest.TestCase):
                             verdicts[label]["first_difference"])
 
     @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
-    def test_the_cpp_tool_on_the_management_vector_is_not_ported(self):
+    def test_the_cpp_tool_writes_the_references_management_records(self):
+        # FDIR-2 (docs/fdir.md) as the CI cells run it: fsw's C++ declared as writing management
+        # records and required to, on the management vector's tilt case: its records identical
+        # to Python's, Rust's and the vector's, byte for byte, and its filter records too.
         if not CPP_TOOL.is_file():
             raise FileNotFoundError(f"{CPP_TOOL} does not exist")
-        code, summary = self.managed_crosscheck(None, None, "--impl", f"cpp={shlex.quote(str(CPP_TOOL))}")
+        code, summary = self.managed_crosscheck(None, None, "--impl", f"cpp+management={shlex.quote(str(CPP_TOOL))}",
+                                                "--require-management", "rust", "--require-management", "cpp")
         self.assertEqual(code, 0, json.dumps(summary["cases"], indent=1)[:3000])
         (tilt,) = [c for c in summary["cases"] if c["name"] == "reference-vector-mm/tilt"]
-        self.assertEqual(tilt["not_ported"], ["cpp"])
+        self.assertEqual(tilt["not_ported"], [])
+        verdicts = {m["label"]: m for m in tilt["management"]}
+        for label in ("cpp vs Python reference", "cpp vs Rust", "cpp vs the vector"):
+            self.assertTrue(verdicts[label]["identical"], label)
+        for label in ("cpp vs Python reference", "cpp vs Rust"):
+            self.assertTrue(verdicts[label]["bytes_identical"], label)
+        pairs = self.pairs(summary, "reference-vector-mm/tilt")
+        self.assertTrue(all(p["verdict"] == "AGREE" and p["bit_identical"] for p in pairs.values()), pairs)
 
     @unittest.skipUnless(CPP_TOOL, "hs-fsw-nav-replay is not built (HS_FSW_NAV_REPLAY=PATH names it)")
     def test_the_cpp_tool_agrees_refuses_and_writes_its_own_code(self):

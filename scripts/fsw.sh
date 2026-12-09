@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Configure, build and test the C++ flight software out of tree.
-#   scripts/fsw.sh [debug|release|asan|asan-O0|tsan]   (default: debug)
+#   scripts/fsw.sh [debug|release|clang|asan|asan-O0|tsan]   (default: debug)
 # Build directory: $HS_BUILD_ROOT/fsw-<config> (default ~/.cache/hoverslam/fsw-<config>).
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
@@ -10,6 +10,13 @@ build_dir="$HS_BUILD_ROOT/fsw-$config"
 case "$config" in
   debug) args=(-DCMAKE_BUILD_TYPE=Debug) ;;
   release) args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo) ;;
+  clang)
+    # The release build with Clang instead of GCC: the second C++ compiler behind FDIR-2's
+    # "bit-identical" (the management vector replays bit for bit, -ffp-contract=off). CC and
+    # CXX override the compilers (default clang and clang++).
+    args=(-DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_COMPILER=${CC:-clang}"
+          "-DCMAKE_CXX_COMPILER=${CXX:-clang++}")
+    ;;
   asan)
     # Debug keeps the asserts. -O1, as ASan's documentation advises for speed (HS_SANITIZE
     # adds -fno-omit-frame-pointer for the stack traces): at -O0 the tests took 16 min of the
@@ -41,7 +48,7 @@ case "$config" in
     # high mmap randomization (vm.mmap_rnd_bits 32); without ASLR it runs.
     run=(setarch "$(uname -m)" -R)
     ;;
-  *) echo "usage: $0 [debug|release|asan|asan-O0|tsan]" >&2; exit 2 ;;
+  *) echo "usage: $0 [debug|release|clang|asan|asan-O0|tsan]" >&2; exit 2 ;;
 esac
 cmake -S "$REPO_ROOT/fsw" -B "$build_dir" -G Ninja "${args[@]}"
 "${run[@]}" cmake --build "$build_dir"

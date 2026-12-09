@@ -458,30 +458,41 @@ template <std::size_t M>
   return x;
 }
 
+/// Cholesky factor of S = H U + R with U = P Hᵀ (sections 6.1 and 8.2); U is returned too.
+template <std::size_t M>
+[[nodiscard]] bool innovation_factor(const Covariance& p, const Measurement<M>& meas,
+                                     Matrix<kErrorStates, M>& u, Matrix<M, M>& lo) noexcept {
+  u = multiply(p, transpose(meas.jacobian));  // U = P Hᵀ
+  Matrix<M, M> s = multiply(meas.jacobian, u);  // S = H U
+  for (std::size_t i = 0; i < M; ++i) {
+    s(i, i) += element(meas.r, i);
+  }
+  return cholesky(s, lo);
+}
+
 /// Gated Joseph-form update with injection and reset (sections 6.1 to 6.3). Returns true if
 /// the measurement was accepted (state and covariance updated), false if it was rejected
-/// (both unchanged).
+/// (both unchanged). `d2_out`, if given, receives the gate's d² once S has factored.
 template <std::size_t M>
-[[nodiscard]] bool update(State& x, Covariance& p, const Measurement<M>& meas,
-                          double gate) noexcept {
+[[nodiscard]] bool update(State& x, Covariance& p, const Measurement<M>& meas, double gate,
+                          std::optional<double>* d2_out = nullptr) noexcept {
   // 6.1: innovation, S and the gate.
   Vector<M> y{};
   for (std::size_t i = 0; i < M; ++i) {
     element(y, i) = element(meas.z, i) - element(meas.h, i);
   }
-  const Matrix<kErrorStates, M> u = multiply(p, transpose(meas.jacobian));  // U = P Hᵀ
-  Matrix<M, M> s = multiply(meas.jacobian, u);                              // S = H U
-  for (std::size_t i = 0; i < M; ++i) {
-    s(i, i) += element(meas.r, i);
-  }
+  Matrix<kErrorStates, M> u;
   Matrix<M, M> lo;
-  if (!cholesky(s, lo)) {
+  if (!innovation_factor(p, meas, u, lo)) {
     return false;
   }
   const Vector<M> w = forward(lo, y);
   double d2 = 0.0;
   for (std::size_t i = 0; i < M; ++i) {
     d2 += element(w, i) * element(w, i);
+  }
+  if (d2_out != nullptr) {
+    *d2_out = d2;
   }
   if (!(d2 <= gate)) {
     return false;
@@ -566,6 +577,36 @@ template <typename... T>
 
 }  // namespace
 
+// --- Building blocks of the measurement management (section 12) -----------------------------
+
+Matrix<3, 3> rotation(const Vector<4>& q) noexcept { return rot(q); }
+
+Vector<4> rotation_quaternion(const Vector<3>& phi) noexcept { return qexp(phi); }
+
+void propagate_one(const Params& params, State& x, Covariance& p, const Vector<3>& f_meas,
+                   const Vector<3>& w_meas, double dt) noexcept {
+  (void)propagate(params, x, p, f_meas, w_meas, dt);
+}
+
+bool gnss_position_factor(const Params& params, const State& x, const Covariance& p,
+                          Vector<3>& h, Matrix<3, 3>& lo) noexcept {
+  const Measurement<3> m = gnss_position(params, x, {0.0, 0.0, 0.0});
+  h = m.h;
+  Matrix<kErrorStates, 3> u;
+  return innovation_factor(p, m, u, lo);
+}
+
+bool altimeter_factor(const Params& params, const State& x, const Covariance& p, double& h,
+                      double& lo) noexcept {
+  const AltimeterModel a = altimeter(params, x, 0.0);
+  h = a.m.h[0];
+  Matrix<kErrorStates, 1> u;
+  Matrix<1, 1> l;
+  const bool ok = innovation_factor(p, a.m, u, l);
+  lo = l(0, 0);
+  return ok;
+}
+
 // --- Construction from the configuration files -----------------------------------------------
 
 std::optional<std::string> make_params(const VehicleConfig& vehicle, const SiteConfig& site,
@@ -620,6 +661,60 @@ std::optional<std::string> make_params(const VehicleConfig& vehicle, const SiteC
   p.confirm_fixes = nav.recovery.confirm_fixes;
   p.max_imu_hold_frames = nav.recovery.max_imu_hold_frames;
   p.reset_attitude_sigma_rad = nav.recovery.reset_attitude_sigma_rad;
+  // Section 12, as mm_ref.mgmt_params_from_config.
+  ManagementParams& m = p.management;
+  const auto units = [](const std::array<Vec3, kSensorUnits>& v) {
+    UnitVectors out_units{};
+    for (std::size_t u = 0; u < kManagedUnits; ++u) {
+      element(out_units, u) = element(v, u).to_array();
+    }
+    return out_units;
+  };
+  m.enabled = nav.management.enabled;
+  m.imu_mount_body_m = units(vehicle.imu_mount_body_m);
+  m.imu_misalignment_rad = units(vehicle.imu_misalignment_rad);
+  m.gyro_range_radps = vehicle.imu_gyro_range_radps;
+  m.accel_range_mps2 = vehicle.imu_accel_range_mps2;
+  m.accel_noise_density_mps2_rthz = vehicle.accel_noise_density_mps2_rthz;
+  m.gyro_noise_density_radps_rthz = vehicle.gyro_noise_density_radps_rthz;
+  m.accel_bias_instability_mps2 = vehicle.accel_bias_instability_mps2;
+  m.gyro_bias_instability_radps = vehicle.gyro_bias_instability_radps;
+  m.gnss_antenna_body_m = units(vehicle.gnss_antennas_body_m);
+  m.gnss_position_range_m = vehicle.gnss_position_range_m;
+  m.gnss_velocity_range_mps = vehicle.gnss_velocity_range_mps;
+  m.gnss_position_sigma_m = vehicle.gnss_position_sigma_m.to_array();
+  m.gnss_position_bias_sigma_m = vehicle.gnss_position_bias_sigma_m.to_array();
+  m.gnss_velocity_sigma_mps = vehicle.gnss_velocity_sigma_mps;
+  m.altimeter_mount_body_m = units(vehicle.altimeter_mounts_body_m);
+  m.altimeter_max_range_m = vehicle.altimeter_max_range_m;
+  m.altimeter_sigma_m = vehicle.altimeter_sigma_m;
+  m.altimeter_bias_sigma_m = vehicle.altimeter_bias_sigma_m;
+  m.imu_window = nav.imu_management.window_frames;
+  m.accel_threshold_mps2 = nav.imu_management.accel_threshold_mps2;
+  m.gyro_threshold_radps = nav.imu_management.gyro_threshold_radps;
+  m.imu_isolate = nav.imu_management.isolate_frames;
+  m.imu_implausible_isolate = nav.imu_management.implausible_isolate_frames;
+  m.imu_set_change_misalignment_rad = nav.imu_management.set_change_misalignment_rad;
+  m.gnss_window = nav.gnss_management.window_fixes;
+  m.gnss_position_threshold_m = nav.gnss_management.position_threshold_m.to_array();
+  m.gnss_velocity_threshold_mps = nav.gnss_management.velocity_threshold_mps;
+  m.gnss_isolate = nav.gnss_management.isolate_fixes;
+  m.gnss_implausible_isolate = nav.gnss_management.implausible_isolate_fixes;
+  m.calibration_fixes = nav.gnss_management.calibration_fixes;
+  m.calibration_limit_m = nav.gnss_management.calibration_limit_m.to_array();
+  m.gnss_set_change_sigma_m = nav.gnss_management.set_change_sigma_m.to_array();
+  m.gnss_tie_break_separation = nav.gnss_management.tie_break_separation;
+  m.altimeter_window = nav.altimeter_management.window_samples;
+  m.altimeter_threshold_m = nav.altimeter_management.threshold_m;
+  m.altimeter_isolate = nav.altimeter_management.isolate_samples;
+  m.altimeter_implausible_isolate = nav.altimeter_management.implausible_isolate_samples;
+  m.altimeter_set_change_sigma_m = nav.altimeter_management.set_change_sigma_m;
+  m.altimeter_tie_break_separation = nav.altimeter_management.tie_break_separation;
+  m.gnss_bias_limit_sigmas = nav.monitor.gnss_bias_limit_sigmas;
+  m.altimeter_bias_limit_sigmas = nav.monitor.altimeter_bias_limit_sigmas;
+  m.nis_window = nav.monitor.nis_window;
+  m.gnss_nis_limit = nav.monitor.gnss_nis_limit;
+  m.altimeter_nis_limit = nav.monitor.altimeter_nis_limit;
   out = p;
   return std::nullopt;
 }
@@ -888,7 +983,11 @@ void NavFilter::fuse_gnss(const Epoch& e) noexcept {
     }
     return;  // the fix is used up, not counted
   }
-  if (update(x_, p_, gnss_position(p, x_, e.gnss_position), p.gnss_position_chi2)) {
+  std::optional<double> d2;
+  const bool position_accepted =
+      update(x_, p_, gnss_position(p, x_, e.gnss_position), p.gnss_position_chi2, &d2);
+  note_gate(GatedUpdate::Kind::kGnssPosition, d2);
+  if (position_accepted) {
     count(Counter::kGnssPosAccepted);
     last_pos_time_us_ = e.gnss_time_us;
     reject_run_ = 0;
@@ -953,7 +1052,9 @@ void NavFilter::fuse_altimeter(const Epoch& e) noexcept {
   if (!usable) {
     return;
   }
-  const bool accepted = update(x_, p_, alt.m, params_.altimeter_chi2);
+  std::optional<double> d2;
+  const bool accepted = update(x_, p_, alt.m, params_.altimeter_chi2, &d2);
+  note_gate(GatedUpdate::Kind::kAltimeter, d2);
   count(accepted ? Counter::kAltimeterAccepted : Counter::kAltimeterRejected);
   // Altimeter with recovery (section 7.4).
   if (accepted) {
@@ -984,6 +1085,7 @@ const Record& NavFilter::step(const Frame& frame) noexcept {
     record_.met_us = frame.met_us;
     return record_;
   }
+  gated_size_ = 0;
   const V3& f = frame.imu_specific_force_mps2;
   const V3& w = frame.imu_angular_rate_radps;
   const bool imu_ok = frame.imu_valid && finite3(f) && finite3(w);
@@ -1029,6 +1131,45 @@ const Record& NavFilter::step(const Frame& frame) noexcept {
   have_prev_ = true;
   make_record(frame);
   return record_;
+}
+
+// -- section 12: what the measurement management reads and widens --
+
+void NavFilter::note_gate(GatedUpdate::Kind kind, std::optional<double> d2) noexcept {
+  // At most one epoch is fused per step (section 4.2), so the array never fills; a full array
+  // would drop the newest entry rather than write out of bounds.
+  if (d2.has_value() && gated_size_ < gated_.size()) {
+    element(gated_, gated_size_) = GatedUpdate{.kind = kind, .d2 = *d2};
+    ++gated_size_;
+  }
+}
+
+bool NavFilter::state_at(std::uint64_t tau, const V3& f, const V3& w, State& x,
+                         Covariance& p) const noexcept {
+  if (!initialized_ || tau < fused_met_us_) {
+    return false;
+  }
+  x = x_;
+  p = p_;
+  std::uint64_t t = fused_met_us_;
+  for (std::size_t i = 0; i < size_; ++i) {
+    const Epoch& e = buffered(i);
+    if (e.met_us > tau) {
+      break;
+    }
+    (void)propagate(params_, x, p, e.imu_f, e.imu_w, interval_s(e.met_us, t));
+    t = e.met_us;
+  }
+  if (t < tau) {
+    (void)propagate(params_, x, p, f, w, interval_s(tau, t));
+  }
+  return true;
+}
+
+void NavFilter::widen(std::size_t index, double variance) noexcept {
+  if (initialized_ && index < kErrorStates) {
+    p_(index, index) += variance;
+  }
 }
 
 // -- section 4.5: output --

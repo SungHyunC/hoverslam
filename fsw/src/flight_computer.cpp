@@ -293,7 +293,9 @@ void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexce
 
 msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
                                            const msgs::PacketMeta& meta) noexcept {
-  // Unit A of each sensor kind until measurement management lands (docs/nav.md section 12).
+  // Unit A of each sensor kind for the flight computer's own checks, with management on as
+  // well: the estimators read the fused frame (NavEstimator), these checks move onto it with
+  // the fsw FDIR PR (docs/fdir.md section 9.2).
   const SensorSample frame = unit_view(packet);
   const double met_s = static_cast<double>(meta.met_us) * 1e-6;
   double dt = kNominalDtS;

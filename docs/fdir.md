@@ -94,9 +94,9 @@ others exist in this PR.
 
 | Id | Requirement | Test |
 |---|---|---|
-| FDIR-1 | With measurement management off, the stage-2 flight is unchanged bit for bit: fsw, hs-nav and the Python reference read unit A only. | Two guards (nav.md section 12): the cross-check of `reference_vector.json` in every `nav-crosscheck` cell, and `test_mm_ref.py`'s management-off identity (`test_reference_vector_through_the_wire_layout`); the 62 CI `truth.csv` files compared byte for byte against `main` for this PR; *the hs-nav and fsw ports replay the management-off vector too* [Rust nav, fsw nav] |
-| FDIR-2 | Measurement management gives the same result in Python, Rust and C++, to the tolerance of the filter cross-check (nav.md section 8.3), with bit-identical events and health. | `test_mm_ref` against `reference_vector_mm.json` (every branch of section 12 taken, state and covariance to 8.3); *the hs-nav and fsw replays of the same vector* [Rust nav, fsw nav] |
-| FDIR-3 | Neither the filter nor fsw's backup estimator ever sees a sample that is not finite, out of range, out of sequence, or from an isolated unit. | `test_mm_ref` (the 1e300 sample and implausible isolation); *fsw unit test: the backup's input is the fused frame* [fsw nav] |
+| FDIR-1 | With measurement management off, the stage-2 flight is unchanged bit for bit: fsw, hs-nav and the Python reference read unit A only. | Two guards (nav.md section 12): the cross-check of `reference_vector.json` in every `nav-crosscheck` cell, and `test_mm_ref.py`'s management-off identity (`test_reference_vector_through_the_wire_layout`); the 62 CI `truth.csv` files compared byte for byte against `main` for this PR; fsw's `ManagementOff.IsTheStage2FilterBitForBit` (the managed filter with management off against `NavFilter` on the whole of `reference_vector.json`, bit for bit) [fsw nav]; *the hs-nav port replays the management-off vector too* [Rust nav] |
+| FDIR-2 | Measurement management gives the same result in Python, Rust and C++, to the tolerance of the filter cross-check (nav.md section 8.3), with bit-identical events and health. | `test_mm_ref` against `reference_vector_mm.json` (every branch of section 12 taken, state and covariance to 8.3); fsw's `ManagementReference.EveryCaseMatchesTheReference` (every management record identical, the filter's records bit-identical; built with GCC and with Clang in CI) [fsw nav]; the hs-nav replay of the same vector [Rust nav]; the management cases of the `nav-crosscheck` cells' `--vector` (Python, Rust and C++ management records identical, byte for byte as it happens, and identical to the vector's; `--require-management rust --require-management cpp`) |
+| FDIR-3 | Neither the filter nor fsw's backup estimator ever sees a sample that is not finite, out of range, out of sequence, or from an isolated unit. | `test_mm_ref` (the 1e300 sample and implausible isolation); fsw's `ClosedLoop.TheBackupReadsTheFusedFrame` (the backup's input is the fused frame: never a NaN sample nor an isolated unit's) and `ClosedLoop.ManagementExcludesTheAbsurdGyroSample` (the 1e300 rad/s sample, in one unit or all three) [fsw nav] |
 | FDIR-4 | A fault-free flight isolates nothing and raises no stage-3 fault. In particular, no false isolation in any CI campaign, nor in the weekly fault-free control (1000 flights). | *`sil-fdir` gate on every CI campaign; weekly control campaign* [SIL] |
 | FDIR-5 | A single sensor-unit fault of the catalogue (section 6.1), with an onset in any airborne phase, is isolated within the latency of section 6.1 or masked by the median. The mission then completes: `LAND_AT` lands on the target pad within the precision bounds and the touchdown limits. | *Catalogue cases in `sil-fdir` (per push, the phases of section 6) and the weekly Monte Carlo* [SIL] |
 | FDIR-6 | Isolation is latched for the flight. Every isolation sends `SENSOR_ISOLATED` with its reason, kind and unit, and `SensorHealth` shows it from the next 10 Hz sample. | `test_mm_ref` (every reason); *fsw telemetry test* [fsw FDIR] |
@@ -481,10 +481,25 @@ The fixes:
   than 0.5 m/s horizontally, the horizontal velocity is nulled first at up
   to 2.5 m/s², with the divert tracker's 16° tilt limit and a sink
   reference of at most 1 m/s. The stage-1 descent then follows from where
-  the vehicle stopped. It removes class L1.
+  the vehicle stopped. It removes class L1. **The limited arrest:** while
+  the IMU is lost (`IMU_INVALID` in flight) or `ENGINE_PRESSURE` or
+  `ATTITUDE_LIMIT` is active, the arrest asks only for what stage 1 flies:
+  the hover hold's tilt (`[attitude] max_tilt_cmd_rad`, 0.15 rad), the
+  lateral acceleration that tilt gives (g0 · tan of it), and the stage-1
+  1 m/s² rate limit on the descent reference (`[guidance]
+  descent_accel_mps2`) instead of the arrest's 2 m/s². The limit is
+  latched: once it applies it holds until the arrest ends, even if the
+  fault clears.
 * **F3, stalled-descent touchdown.** In a descending mode, touchdown is also
-  confirmed when the estimated height sits low, the vehicle has stopped and
-  the height reference has run below the estimate. It removes class L2.
+  confirmed when the estimated height sits low, the vehicle has stopped,
+  the height reference has run below the estimate, and the thrust measured
+  from the chamber pressure (the modelled throttle's while the reading is not
+  finite) is below (1 − `stall_thrust_margin`) = 0.94 of
+  the estimated weight, all for `stall_time_s`: the ground, not the engine,
+  holds the vehicle up. The configuration refuses a margin with
+  `stall_thrust_margin` · g0 · `stall_time_s` ≤ 2 · `speed_mps`, so a vehicle
+  in the air, which that thrust deficit accelerates downward, cannot meet the
+  rule for `stall_time_s`. It removes class L2.
 
 With all three, the same 1000 flights are **1000 of 1000 safe** (lower bound
 99.70 %), all 131 crashes are cleared, and the nominal campaign stays at
@@ -538,7 +553,8 @@ else of this section. It declares their keys: `fsw.toml` `[abort]`
 `arrest_timeout_s` 10, `arrest_gain_per_s` 1.0, `arrest_accel_limit_mps2`
 2.5, `arrest_max_tilt_rad` 0.28, `arrest_descent_speed_mps` 1.0,
 `arrest_descent_accel_mps2` 2.0) and `[touchdown]` (`stall_height_m` 1.5,
-`stall_ref_below_m` 0.5, `stall_time_s` 1.0). This document cites those
+`stall_ref_below_m` 0.5, `stall_time_s` 1.0, `stall_thrust_margin` 0.06).
+This document cites those
 keys and does not declare them. The rest is built by the stage-3 PRs of
 section 9.2:
 

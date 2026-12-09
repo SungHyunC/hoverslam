@@ -3,10 +3,15 @@
 //
 // Since protocol 4 the SensorFrame carries three units (A, B, C) of the IMU, the GNSS
 // receiver and the altimeter, unit-major (unit u, axis i at index 3u + i), and one touchdown
-// switch per leg (docs/fdir.md section 3, docs/icd.md section 4). Until measurement management
-// lands (docs/nav.md section 12, nav.toml management.enabled), fsw reads unit A only: the
-// navigation filter through nav::make_frame and the stage-1 backup estimator and the flight
-// computer through SensorSample, so stage-2 flights are unchanged bit for bit.
+// switch per leg (docs/fdir.md section 3, docs/icd.md section 4). With nav.toml
+// management.enabled = false fsw reads unit A only: the navigation filter through
+// nav::make_frame and the stage-1 backup estimator and the flight computer through
+// SensorSample, so stage-2 flights are unchanged bit for bit. With true, measurement
+// management (docs/nav.md section 12, nav::ManagedFilter) fuses the units into the frame the
+// filter and the backup read; the flight computer's own checks (FDIR's IMU, GNSS and altimeter
+// conditions, the tip-over evidence) still read unit A, so a unit-A fault that management
+// isolates still aborts until the fsw FDIR PR moves them onto the fused frame (docs/fdir.md
+// section 9.2).
 
 #include <array>
 #include <cstddef>

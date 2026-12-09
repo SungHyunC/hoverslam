@@ -134,6 +134,8 @@ std::optional<std::string> parse_sensor_log(std::span<const std::uint8_t> bytes,
       return "sensor log: record at byte " + std::to_string(at) +
              " is not a valid SensorFrame packet";
     }
+    out.packets.push_back(frame);
+    out.metas.push_back(meta);
     out.frames.push_back(make_frame(frame, meta));
     at += 2 + length;
   }

@@ -73,6 +73,7 @@ add_library(hs_fsw_core STATIC
   src/guidance/plan_worker.cpp
   src/guidance/tracker.cpp
   src/nav_estimator.cpp
+  src/nav/management.cpp
   src/nav/nav_filter.cpp
   src/nav/replay_files.cpp
   src/nav/replay_tool.cpp

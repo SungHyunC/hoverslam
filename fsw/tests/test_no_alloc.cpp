@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +41,7 @@
 #include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "support/fakes.hpp"
 #include "support/plant.hpp"
@@ -773,6 +775,90 @@ TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
   EXPECT_LT(cycle_bytes, kStackBudgetBytes);
   EXPECT_LT(fault_bytes, kStackBudgetBytes);
   EXPECT_LT(filter_bytes, kStackBudgetBytes);
+}
+
+// Measurement management on (docs/nav.md section 12), on a LAND_AT flight whose units fail
+// one after another: from MET 14 s (in HOVER) unit C is out in every kind (gyro 1e300 rad/s,
+// GNSS and altimeter NaN), so it is isolated as implausible; from MET 15 s receiver B reads
+// 4 m east and altimeter B 1 m long, so the pair disagrees and the tie-break (with state_at at
+// every epoch) isolates B: GNSS and the altimeters fly simplex, the divert-demo LAND_AT at
+// MET 16 s goes on to the target. Every cycle counted for allocations, and the cycle's stack
+// measured, as for management off.
+TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const FswConfig config = testing::repo_fsw_config();
+  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  nav::Params nav_params = testing::repo_nav_params(vehicle);
+  nav_params.management.enabled = true;
+  auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence,
+                                             testing::repo_site());
+  auto clock = std::make_unique<FakeClock>();
+  auto transport = std::make_unique<FakeTransport>(*clock);
+  auto exec = std::make_unique<Executive>(*fc, *transport, *clock, config.executive);
+  testing::PlantOptions options;
+  options.noise = true;
+  options.seed = 9;
+  auto plant = std::make_unique<testing::Plant>(vehicle, options);
+  transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
+  ASSERT_FALSE(exec->poll_once().has_value());
+
+  constexpr int kCycles = 5'000;
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  int lost = 0;
+  bool saw_terminal = false;
+  auto flight = [&] {
+    // Counted on the measuring thread only: its creation is not the GNC cycle's.
+    g_allocations = 0;
+    g_counting = true;
+    for (int i = 0; i < kCycles; ++i) {
+      msgs::SensorFrame frame = plant->sense();
+      const double t = plant->time_s();
+      if (t >= 14.0) {
+        frame.imu_angular_rate_radps.at(6) = 1e300;
+        frame.gnss_position_m.at(6) = kNan;
+        frame.altimeter_range_m.at(2) = kNan;
+      }
+      if (t >= 15.0) {
+        frame.gnss_position_m.at(3) += 4.0;
+        frame.altimeter_range_m.at(1) += 1.0;
+      }
+      transport->inject_msg(Link::kLockstep, frame, plant->meta());
+      (void)exec->poll_once();
+      const std::optional<msgs::ActuatorCommand> cmd = transport->last<msgs::ActuatorCommand>();
+      if (!cmd.has_value()) {
+        ++lost;
+        continue;
+      }
+      saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+      plant->advance(*cmd);
+    }
+    g_counting = false;
+  };
+
+  constexpr std::size_t kThreadStack = std::size_t{8} << 20U;
+  const std::size_t cycle_bytes = peak_stack_bytes(flight, kThreadStack);
+  const std::size_t allocations = g_allocations.load();
+  const nav::ManagementRecord& m = fc->estimator().management();
+  std::printf("[stack, management on] LAND_AT flight with isolations and the tie-break, %d "
+              "cycles: %zu allocations, %zu bytes of stack\n",
+              kCycles, allocations, cycle_bytes);
+  EXPECT_EQ(allocations, 0U);
+  EXPECT_EQ(lost, 0);
+  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(plant->touched_down());
+  EXPECT_LT(std::hypot(plant->position().x - 40.0, plant->position().y - 30.0), 1.0);
+  EXPECT_EQ(m.isolation.at(0).at(2), msgs::IsolationReason::kImplausible);
+  EXPECT_EQ(m.isolation.at(1).at(2), msgs::IsolationReason::kImplausible);
+  EXPECT_EQ(m.isolation.at(2).at(2), msgs::IsolationReason::kImplausible);
+  EXPECT_EQ(m.isolation.at(1).at(1), msgs::IsolationReason::kTieBreak);
+  EXPECT_EQ(m.isolation.at(2).at(1), msgs::IsolationReason::kTieBreak);
+  EXPECT_EQ(m.set_status.at(1), msgs::SensorSetStatus::kSimplex);
+  EXPECT_EQ(m.set_status.at(2), msgs::SensorSetStatus::kSimplex);
+  if (kAddressSanitizer) {
+    GTEST_SKIP() << "ASan's redzones enlarge every frame: stack use is measured in Debug and release";
+  }
+  RecordProperty("managed_cycle_stack_bytes", std::to_string(cycle_bytes));
+  EXPECT_LT(cycle_bytes, kStackBudgetBytes);
 }
 
 }  // namespace

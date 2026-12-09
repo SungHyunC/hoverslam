@@ -14,8 +14,8 @@ management of section 12 (mm_ref.py) first; the nav output is still format
 version 2, the filter's records, the --stats file lists the management
 events, and --management PATH writes every frame's management record as a JSON
 line (MgmtRecord.to_json; non-finite floats as "nan", "inf", "-inf"), as
-hs-nav-replay does, for the cross-check to compare exactly. fsw's C++ replay
-tool refuses such a nav.toml until its port lands.
+hs-nav-replay and hs-fsw-nav-replay do, for the cross-check to compare
+exactly.
 
 The configuration files default to the repository's config/vehicle.toml,
 site.toml and nav.toml. Every packet is decoded as strictly as the generated

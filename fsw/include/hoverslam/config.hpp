@@ -313,9 +313,6 @@ inline constexpr std::size_t kMaxSiteNameLength = 32;
 /// 1 to kMaxSiteNameLength printable ASCII characters (0x20-0x7E), not all spaces.
 [[nodiscard]] bool valid_site_name(std::string_view name) noexcept;
 
-/// Whether this build implements measurement management (docs/nav.md section 12): until
-/// it does, load_nav_config refuses management.enabled = true.
-inline constexpr bool kNavManagementImplemented = false;
 /// Largest comparison window and persistence count of the management sections.
 inline constexpr int kMaxManagementCount = 1000;
 

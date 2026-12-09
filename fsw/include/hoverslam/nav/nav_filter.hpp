@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "hoverslam/config.hpp"
@@ -65,7 +66,64 @@ enum class Counter : std::uint8_t {
   kNavResets = 10,
 };
 
-/// Every value the filter uses (docs/nav.md section 9.1), named as in hs_nav_ref.Params.
+/// Units per redundant sensor kind (docs/nav.md section 12).
+inline constexpr std::size_t kManagedUnits = 3;
+using UnitVectors = std::array<Vector<3>, kManagedUnits>;
+
+/// Every value measurement management uses (docs/nav.md sections 9.1 and 12), named as in
+/// mm_ref.MgmtParams. `enabled` false: the filter reads unit A only (section 12).
+struct ManagementParams {
+  bool enabled = false;
+  // config/vehicle.toml, per unit (unit A first)
+  UnitVectors imu_mount_body_m{};
+  UnitVectors imu_misalignment_rad{};
+  double gyro_range_radps = 0.0;
+  double accel_range_mps2 = 0.0;
+  double accel_noise_density_mps2_rthz = 0.0;
+  double gyro_noise_density_radps_rthz = 0.0;
+  double accel_bias_instability_mps2 = 0.0;
+  double gyro_bias_instability_radps = 0.0;
+  UnitVectors gnss_antenna_body_m{};
+  double gnss_position_range_m = 0.0;
+  double gnss_velocity_range_mps = 0.0;
+  Vector<3> gnss_position_sigma_m{};
+  Vector<3> gnss_position_bias_sigma_m{};
+  double gnss_velocity_sigma_mps = 0.0;
+  UnitVectors altimeter_mount_body_m{};
+  double altimeter_max_range_m = 0.0;
+  double altimeter_sigma_m = 0.0;
+  double altimeter_bias_sigma_m = 0.0;
+  // config/nav.toml
+  int imu_window = 1;
+  double accel_threshold_mps2 = 0.0;
+  double gyro_threshold_radps = 0.0;
+  int imu_isolate = 1;
+  int imu_implausible_isolate = 1;
+  double imu_set_change_misalignment_rad = 0.0;
+  int gnss_window = 1;
+  Vector<3> gnss_position_threshold_m{};
+  double gnss_velocity_threshold_mps = 0.0;
+  int gnss_isolate = 1;
+  int gnss_implausible_isolate = 1;
+  int calibration_fixes = 1;
+  Vector<3> calibration_limit_m{};
+  Vector<3> gnss_set_change_sigma_m{};
+  double gnss_tie_break_separation = 0.0;
+  int altimeter_window = 1;
+  double altimeter_threshold_m = 0.0;
+  int altimeter_isolate = 1;
+  int altimeter_implausible_isolate = 1;
+  double altimeter_set_change_sigma_m = 0.0;
+  double altimeter_tie_break_separation = 0.0;
+  double gnss_bias_limit_sigmas = 0.0;
+  double altimeter_bias_limit_sigmas = 0.0;
+  int nis_window = 1;
+  double gnss_nis_limit = 0.0;
+  double altimeter_nis_limit = 0.0;
+};
+
+/// Every value the filter uses (docs/nav.md section 9.1), named as in hs_nav_ref.Params, and
+/// the measurement management in front of it (section 12).
 struct Params {
   // config/vehicle.toml
   double g0_mps2 = 0.0;
@@ -115,6 +173,8 @@ struct Params {
   int confirm_fixes = 1;
   int max_imu_hold_frames = 1;
   double reset_attitude_sigma_rad = 0.0;
+  // config/vehicle.toml and nav.toml: measurement management (section 12)
+  ManagementParams management;
 };
 
 /// Params from the three configuration files (docs/nav.md section 9.1). `nav` must have
@@ -171,8 +231,38 @@ struct Record {
   Counts counts{};
 };
 
+/// One gated update of a GNSS position or an altimeter range whose S factored (accepted or
+/// not): the d² the gate compared (docs/nav.md section 6.1), for the NIS monitors of section
+/// 12.8.
+struct GatedUpdate {
+  enum class Kind : std::uint8_t { kGnssPosition, kAltimeter };
+  Kind kind = Kind::kGnssPosition;
+  double d2 = 0.0;
+};
+
+// --- Building blocks the measurement management shares with the filter (section 12) --------
+
+/// R(q), body -> world (section 1).
+[[nodiscard]] Matrix<3, 3> rotation(const Vector<4>& q) noexcept;
+/// Exp map of a rotation vector (section 3.2).
+[[nodiscard]] Vector<4> rotation_quaternion(const Vector<3>& phi) noexcept;
+/// One propagation step of state and covariance (section 3) over `dt` seconds.
+void propagate_one(const Params& params, State& x, Covariance& p, const Vector<3>& f_meas,
+                   const Vector<3>& w_meas, double dt) noexcept;
+/// h(x) of the GNSS position (section 5.1) and the Cholesky factor of S = H U, U = P Hᵀ,
+/// plus R (sections 6.1, 6.2 and 8.2). False if the factorization fails.
+[[nodiscard]] bool gnss_position_factor(const Params& params, const State& x,
+                                        const Covariance& p, Vector<3>& h,
+                                        Matrix<3, 3>& lo) noexcept;
+/// The same for the altimeter range (section 5.3).
+[[nodiscard]] bool altimeter_factor(const Params& params, const State& x, const Covariance& p,
+                                    double& h, double& lo) noexcept;
+
 class NavFilter {
  public:
+  /// Gated updates one step can make: one epoch is fused per step (section 4.2), with at
+  /// most one GNSS position and one altimeter update.
+  static constexpr std::size_t kMaxGatedUpdates = 4;
   /// `params` must satisfy docs/nav.md section 9.2 (load_nav_config checks the file). A lag
   /// outside [1, kMaxLagFrames] stops the program here (std::abort): the epoch buffer could not
   /// hold it, and a shorter lag would differ from the other implementations.
@@ -197,6 +287,28 @@ class NavFilter {
   /// Distance the fused CoM position moved at the last GNSS reset [m] (INFO NAV_RESET). The reset
   /// subtracts the estimated GNSS bias b_p (section 7.4), so the distance includes it.
   [[nodiscard]] double last_reset_shift_m() const noexcept { return last_reset_shift_m_; }
+
+  // --- For the measurement management in front of the filter (section 12) ---
+
+  /// Whether a frame with this met_us would be ignored (section 4.2, step 1).
+  [[nodiscard]] bool ignores(std::uint64_t met_us) const noexcept {
+    return have_prev_ && met_us <= prev_met_us_;
+  }
+  /// The stationary run as the last processed frame left it (section 5.4).
+  [[nodiscard]] std::uint32_t still_run() const noexcept { return still_run_; }
+  /// The gated GNSS position and altimeter updates of the last processed frame, in order.
+  [[nodiscard]] std::span<const GatedUpdate> gated_updates() const noexcept {
+    return std::span<const GatedUpdate>(gated_).first(gated_size_);
+  }
+  /// The filter's state at measurement time `tau` (section 12.11, step 1): the fused epoch
+  /// propagated through the buffered frames at or before `tau`, then on to `tau` with `f`, `w`
+  /// if `tau` is later than the time reached. False before initialization or if `tau` is
+  /// before the fused epoch.
+  [[nodiscard]] bool state_at(std::uint64_t tau, const Vector<3>& f, const Vector<3>& w,
+                              State& x, Covariance& p) const noexcept;
+  /// Adds `variance` to the fused-epoch covariance's diagonal element `index` (section 12.7);
+  /// nothing before initialization.
+  void widen(std::size_t index, double variance) noexcept;
 
  private:
   /// One buffered epoch (section 4.1).
@@ -276,6 +388,9 @@ class NavFilter {
   Record record_;
   Vector<3> output_accel_{};
   double last_reset_shift_m_ = 0.0;
+  std::array<GatedUpdate, kMaxGatedUpdates> gated_{};
+  std::size_t gated_size_ = 0;
+  void note_gate(GatedUpdate::Kind kind, std::optional<double> d2) noexcept;
 };
 
 }  // namespace hoverslam::nav

@@ -2,7 +2,8 @@
 
 // The flight estimator (docs/fsw/README.md, Estimation).
 //
-// The error-state EKF of docs/nav.md (nav::NavFilter) is the primary estimate: guidance and
+// The error-state EKF of docs/nav.md (nav::NavFilter, behind the measurement management of
+// section 12: nav::ManagedFilter) is the primary estimate: guidance and
 // control fly on its output whenever it is usable (NOMINAL or DEGRADED, and finite). The
 // stage-1 CascadedEstimator runs beside it on every frame as an independent backup, for the
 // cases in which the filter's estimate must not or cannot be used (docs/icd.md section 9.1):
@@ -11,6 +12,11 @@
 //     includes an estimate that is not finite (status());
 //   * the touchdown zone of a descent flown on the backup (FlightComputer::backup_required);
 //   * on the pad until the filter has aligned (UNINITIALIZED, ALIGNING).
+//
+// The backup reads the frame the filter reads (docs/fdir.md FDIR-3): with management on, the
+// fused frame of the units management has checked and not isolated (backup_sample()), so a
+// unit the filter no longer trusts never reaches the backup either; with management off, unit
+// A, as in stage 2.
 //
 // While the IMU is usable the backup gates its GNSS position and altimeter measurements
 // (CascadedEstimator), so the sensor fault that made the filter INVALID does not pull it too.
@@ -25,6 +31,7 @@
 #include "hoverslam/cycle_stats.hpp"
 #include "hoverslam/estimator.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 
 namespace hoverslam {
@@ -90,7 +97,7 @@ class NavEstimator {
   /// NOMINAL until it has rejected enough GNSS fixes to reset, and without GNSS for good. FDIR,
   /// the modes and telemetry read this status.
   [[nodiscard]] msgs::NavStatus status() const noexcept {
-    return finite_ ? filter_.status() : msgs::NavStatus::kInvalid;
+    return finite_ ? filter_.filter().status() : msgs::NavStatus::kInvalid;
   }
   /// Every number of filter_state() that guidance and control use (position, velocity,
   /// attitude, body rate, acceleration) and the bias estimates are finite. True before
@@ -98,20 +105,32 @@ class NavEstimator {
   [[nodiscard]] bool estimate_finite() const noexcept { return finite_; }
   /// The filter's output record of the last frame (docs/nav.md sections 4.5 and 10.2).
   [[nodiscard]] const nav::Record& record() const noexcept { return filter_.record(); }
-  [[nodiscard]] const nav::NavFilter& filter() const noexcept { return filter_; }
+  [[nodiscard]] const nav::NavFilter& filter() const noexcept { return filter_.filter(); }
+  /// Measurement management's record of the last frame (docs/nav.md section 12): the
+  /// SensorHealth fields, the frame's events and the fused frame.
+  [[nodiscard]] const nav::ManagementRecord& management() const noexcept {
+    return filter_.management();
+  }
+  /// The sample the backup read on the last frame (docs/fdir.md FDIR-3).
+  [[nodiscard]] const SensorSample& backup_input() const noexcept { return backup_input_; }
   /// The filter's output as a NavState (zero and not initialized before alignment).
   [[nodiscard]] const NavState& filter_state() const noexcept { return output_; }
   [[nodiscard]] const NavState& backup_state() const noexcept { return backup_.state(); }
   [[nodiscard]] const GateStats& backup_gates() const noexcept { return backup_.gate_stats(); }
-  /// Wall time of the filter step (nav::NavFilter::step) per frame; diagnostics only.
+  /// Wall time of the filter step (nav::ManagedFilter::step, management included) per frame; diagnostics only.
   [[nodiscard]] const CycleStats& filter_time() const noexcept { return filter_time_; }
   /// filter_time() of the steps that fused a GNSS fix (a position or velocity update, or a
   /// reset: docs/nav.md sections 4.4 and 7.4), the most expensive ones; diagnostics only.
   [[nodiscard]] const CycleStats& filter_gnss_time() const noexcept { return filter_gnss_time_; }
 
  private:
-  nav::NavFilter filter_;
+  /// The backup's sample of this frame: the fused frame with management on, unit A without.
+  [[nodiscard]] SensorSample backup_sample(const msgs::SensorFrame& frame) noexcept;
+
+  nav::ManagedFilter filter_;
   CascadedEstimator backup_;
+  SensorSample backup_input_;
+  std::uint32_t backup_altimeter_count_ = 0;  ///< The fused altimeter count the backup read.
   NavState output_;
   CycleStats filter_time_;
   CycleStats filter_gnss_time_;

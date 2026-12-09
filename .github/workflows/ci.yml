@@ -43,6 +43,18 @@ jobs:
       - name: Configure, build and test
         run: scripts/fsw.sh ${{ matrix.config }}
 
+  fsw-clang:
+    name: fsw (clang)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja and Clang
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - name: Toolchain versions
+        run: clang++ --version && cmake --version && ninja --version
+      - name: Configure, build and test with Clang (FDIR-2's second C++ compiler)
+        run: scripts/fsw.sh clang
+
   fsw-sanitizers:
     name: fsw (ASan + UBSan)
     runs-on: ubuntu-26.04
@@ -454,12 +466,14 @@ jobs:
             config: ""
           - pass: variant
             config: --vehicle tools/nav/testdata/variant/vehicle.toml --nav tools/nav/testdata/variant/nav.toml
+          # --vector adds the management vector's cases (docs/nav.md section 12.9) with
+          # management on: Python, Rust and fsw's C++ must all write the same records.
           - pass: default
             logs: hover
-            checks: --vector --conformance
+            checks: --vector --require-management rust --require-management cpp --conformance
           - pass: variant
             logs: hover
-            checks: --vector
+            checks: --vector --require-management rust --require-management cpp
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -491,7 +505,7 @@ jobs:
         run: |
           scripts/nav-crosscheck.sh --no-build --expect-logs ${{ matrix.expect }} ${{ matrix.checks }} \
             --jobs 4 --out out/nav-crosscheck ${{ matrix.config }} \
-            --impl "cpp=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
+            --impl "cpp+management=$HS_BUILD_ROOT/fsw-nav-replay/hs-fsw-nav-replay" \
             out/nav-logs/${{ matrix.logs }} ${{ matrix.extra }}
       - name: Label the summary
         if: always()

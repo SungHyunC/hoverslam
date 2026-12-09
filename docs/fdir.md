@@ -941,8 +941,8 @@ of propellant and three landed with 10 to 13 kg. The closed-loop case
 
 On an ordinary flight the bound does not bite and the rule costs what it
 did before it: the same faults on the hover mission (20 m, 10 s of hover,
-the fault 0.3 s after the `DESCENT` entry, seeds 1-2) land 17.5 to 28.3 s
-later than on main with 72 to 113 kg less propellant (141 to 175 kg left
+the fault 0.3 s after the `DESCENT` entry, seeds 1-2) land 19.6 to 28.3 s
+later than on main with 80 to 113 kg less propellant (141 to 175 kg left
 against 245 to 255 kg), every one within the limits. Altimeter A
 reading 30 m short with management off is the exception: the flight is
 the same as on main (the rule does not engage).

@@ -19,9 +19,11 @@
 #include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav/replay_files.hpp"
+#include "hoverslam/nav_estimator.hpp"
 #include "hoverslam/sensor_units.hpp"
 #include "support/json.hpp"
 #include "support/nav_vector.hpp"
+#include "support/repo_config.hpp"
 
 namespace hoverslam {
 namespace {
@@ -299,6 +301,179 @@ TEST_F(ManagementReference, EveryCaseMatchesTheReference) {
     want += cases[c]["expected"]["events"].size();
   }
   EXPECT_EQ(events_seen, want);
+}
+
+// --- Pins for the mutants the #35 review left alive -----------------------------------------
+
+/// The vector's case `name`, with its params and management, and a fresh managed filter.
+struct VectorCase {
+  nav::Params params;
+  const Json* frames = nullptr;
+};
+
+VectorCase vector_case(const Json& v, std::string_view name) {
+  const Json& cases = v["cases"];
+  for (std::size_t c = 0; c < cases.size(); ++c) {
+    if (cases[c]["name"].as_string() == name) {
+      VectorCase out;
+      out.params = test::params_from_json(cases[c]["params"]);
+      out.params.management = management_from_json(cases[c]["management"]);
+      out.frames = &cases[c]["frames"];
+      return out;
+    }
+  }
+  ADD_FAILURE() << "no case " << name;
+  return {};
+}
+
+// Section 12.1: an ignored frame (its MET not after the last processed one) changes nothing and
+// raises nothing, even right after a frame that raised events: its record repeats the previous
+// one without its events, so a repeated frame never sends SENSOR_ISOLATED twice.
+TEST_F(ManagementReference, AnIgnoredFrameAfterEventsRaisesNone) {
+  const VectorCase vc = vector_case(vec(), "main");
+  const Json& frames = *vc.frames;
+  const auto filter = std::make_unique<nav::ManagedFilter>(vc.params);
+  std::size_t repeated = 0;
+  for (std::size_t k = 0; k < frames.size(); ++k) {
+    const msgs::SensorFrame packet = packet_from_json(frames[k]);
+    const msgs::PacketMeta meta = meta_from_json(frames[k]);
+    (void)filter->step(packet, meta);
+    if (filter->management().event_count == 0) {
+      continue;
+    }
+    const nav::ManagementRecord before = filter->management();
+    const auto state_before = nav::encode_record(filter->record());
+    (void)filter->step(packet, meta);  // the same frame again: ignored
+    const nav::ManagementRecord& after = filter->management();
+    EXPECT_EQ(after.event_count, 0U) << "frame " << k;
+    EXPECT_EQ(after.set_status, before.set_status);
+    EXPECT_EQ(after.health, before.health);
+    EXPECT_EQ(after.isolation, before.isolation);
+    EXPECT_EQ(after.excluded, before.excluded);
+    EXPECT_EQ(after.monitor_flags, before.monitor_flags);
+    EXPECT_EQ(after.fused.imu_specific_force_mps2, before.fused.imu_specific_force_mps2);
+    EXPECT_EQ(after.fused.gnss_fix_count, before.fused.gnss_fix_count);
+    EXPECT_EQ(after.fused.altimeter_count, before.fused.altimeter_count);
+    EXPECT_EQ(nav::encode_record(filter->record()), state_before) << "frame " << k;
+    ++repeated;
+  }
+  EXPECT_GE(repeated, 5U);  // the case's isolations, calibration and monitor changes
+}
+
+// Section 12.8: an innovation monitor judges only a full window. With the limits at 0 every
+// window mean is beyond them, so each flag sets exactly on the frame whose gated update fills
+// its window, never before.
+TEST_F(ManagementReference, TheInnovationMonitorsWaitForAFullWindow) {
+  VectorCase vc = vector_case(vec(), "main");
+  vc.params.management.gnss_nis_limit = 0.0;
+  vc.params.management.altimeter_nis_limit = 0.0;
+  const auto window = static_cast<std::size_t>(vc.params.management.nis_window);
+  const Json& frames = *vc.frames;
+  const auto filter = std::make_unique<nav::ManagedFilter>(vc.params);
+  std::size_t gnss_updates = 0;
+  std::size_t alt_updates = 0;
+  std::size_t gnss_set_at = 0;
+  std::size_t alt_set_at = 0;
+  for (std::size_t k = 0; k < frames.size(); ++k) {
+    (void)filter->step(packet_from_json(frames[k]), meta_from_json(frames[k]));
+    for (const nav::GatedUpdate& g : filter->filter().gated_updates()) {
+      ++(g.kind == nav::GatedUpdate::Kind::kGnssPosition ? gnss_updates : alt_updates);
+    }
+    const std::uint8_t flags = filter->management().monitor_flags;
+    EXPECT_EQ((flags & nav::kGnssNisFlag) != 0, gnss_updates >= window) << "frame " << k;
+    EXPECT_EQ((flags & nav::kAltimeterNisFlag) != 0, alt_updates >= window) << "frame " << k;
+    if (gnss_set_at == 0 && (flags & nav::kGnssNisFlag) != 0) {
+      gnss_set_at = k;
+    }
+    if (alt_set_at == 0 && (flags & nav::kAltimeterNisFlag) != 0) {
+      alt_set_at = k;
+    }
+  }
+  EXPECT_GT(gnss_set_at, 0U);
+  EXPECT_GT(alt_set_at, 0U);
+}
+
+// Section 12.2: the plausible range is the part's range widened by 6 x (noise sigma + bias
+// sigma), the noise per sample (density x sqrt(100 Hz)). nav.md gives the altimeter's:
+// -0.24 m to 100.24 m.
+TEST_F(ManagementReference, TheRangeLimitsWidenTheRangesBySixSigma) {
+  const VectorCase vc = vector_case(vec(), "main");
+  const nav::ManagementParams& m = vc.params.management;
+  const nav::RangeLimits r = nav::range_limits(m);
+  EXPECT_NEAR(r.altimeter_low, -0.24, 1e-12);
+  EXPECT_NEAR(r.altimeter_high, 100.24, 1e-12);
+  const double root_rate = std::sqrt(100.0);
+  EXPECT_DOUBLE_EQ(r.accel, m.accel_range_mps2 + (6.0 * ((m.accel_noise_density_mps2_rthz *
+                                                          root_rate) +
+                                                         m.accel_bias_instability_mps2)));
+  EXPECT_DOUBLE_EQ(r.gyro, m.gyro_range_radps + (6.0 * ((m.gyro_noise_density_radps_rthz *
+                                                        root_rate) +
+                                                       m.gyro_bias_instability_radps)));
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_DOUBLE_EQ(r.gnss_position.at(i),
+                     m.gnss_position_range_m +
+                         (6.0 * (m.gnss_position_sigma_m.at(i) + m.gnss_position_bias_sigma_m.at(i))));
+  }
+  EXPECT_DOUBLE_EQ(r.gnss_velocity, m.gnss_velocity_range_mps + (6.0 * m.gnss_velocity_sigma_mps));
+}
+
+// FDIR-3 (docs/fdir.md) at the estimator: on every frame of the vector's main case the backup
+// reads the fused frame, including the frame on which management fused no IMU sample (the
+// backup's IMU is then invalid too), after the GNSS and altimeter isolations, and once every
+// altimeter and every receiver is isolated (from frame 900 and 950 all of them read NaN): the
+// backup then applies no altimeter sample and takes no new fix.
+TEST_F(ManagementReference, TheBackupReadsTheFusedFrameOnEveryFrame) {
+  const VectorCase vc = vector_case(vec(), "main");
+  const Json& frames = *vc.frames;
+  const VehicleConfig vehicle = testing::repo_vehicle();
+  const auto est = std::make_unique<NavEstimator>(vehicle, testing::repo_fsw_config().estimator,
+                                                  vc.params);
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr std::size_t kAltimetersOut = 900;
+  constexpr std::size_t kReceiversOut = 950;
+  std::uint32_t last_alt_count = 0;
+  std::size_t no_imu_frames = 0;
+  std::size_t mismatches = 0;
+  std::uint32_t fix_count_out = 0;
+  for (std::size_t k = 0; k < frames.size(); ++k) {
+    msgs::SensorFrame packet = packet_from_json(frames[k]);
+    if (k >= kAltimetersOut) {
+      packet.altimeter_range_m.fill(kNan);
+    }
+    if (k >= kReceiversOut) {
+      packet.gnss_position_m.fill(kNan);
+    }
+    est->update(packet, meta_from_json(frames[k]), 0.01);
+    const SensorSample& in = est->backup_input();
+    const nav::Frame& f = est->management().fused;
+    bool ok = in.imu_valid == f.imu_valid &&
+              (!f.imu_valid || (in.imu_specific_force_mps2 == f.imu_specific_force_mps2 &&
+                                in.imu_angular_rate_radps == f.imu_angular_rate_radps));
+    ok = ok && in.gnss_valid == f.gnss_valid && in.gnss_fix_count == f.gnss_fix_count &&
+         in.gnss_position_m == f.gnss_position_m && in.gnss_velocity_mps == f.gnss_velocity_mps;
+    const bool new_alt = f.altimeter_valid && f.altimeter_count != last_alt_count;
+    last_alt_count = f.altimeter_count;
+    ok = ok && in.altimeter_valid == new_alt &&
+         (!new_alt || in.altimeter_range_m == f.altimeter_range_m);
+    mismatches += ok ? 0U : 1U;
+    no_imu_frames += f.imu_valid ? 0U : 1U;
+    if (k == kReceiversOut + 10) {
+      fix_count_out = in.gnss_fix_count;
+    }
+    if (k >= kAltimetersOut + 5) {
+      EXPECT_FALSE(in.altimeter_valid) << "frame " << k;
+    }
+    if (k > kReceiversOut + 10) {
+      EXPECT_EQ(in.gnss_fix_count, fix_count_out) << "frame " << k;
+    }
+  }
+  const nav::ManagementRecord& m = est->management();
+  EXPECT_EQ(mismatches, 0U);
+  EXPECT_GE(no_imu_frames, 1U);
+  for (std::size_t u = 0; u < 3; ++u) {
+    EXPECT_EQ(m.health.at(1).at(u), msgs::UnitHealth::kIsolated) << "receiver " << u;
+    EXPECT_EQ(m.health.at(2).at(u), msgs::UnitHealth::kIsolated) << "altimeter " << u;
+  }
 }
 
 /// The stage-2 reference vector's single-unit frames as SensorFrames (A, B and C alike).

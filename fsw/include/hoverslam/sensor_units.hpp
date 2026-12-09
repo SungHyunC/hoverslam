@@ -8,7 +8,10 @@
 // nav::make_frame and the stage-1 backup estimator and the flight computer through
 // SensorSample, so stage-2 flights are unchanged bit for bit. With true, measurement
 // management (docs/nav.md section 12, nav::ManagedFilter) fuses the units into the frame the
-// filter and the backup read; the flight computer's own checks still read unit A.
+// filter and the backup read; the flight computer's own checks (FDIR's IMU, GNSS and altimeter
+// conditions, the tip-over evidence) still read unit A, so a unit-A fault that management
+// isolates still aborts until the fsw FDIR PR moves them onto the fused frame (docs/fdir.md
+// section 9.2).
 
 #include <array>
 #include <cstddef>

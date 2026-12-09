@@ -43,6 +43,18 @@ jobs:
       - name: Configure, build and test
         run: scripts/fsw.sh ${{ matrix.config }}
 
+  fsw-clang:
+    name: fsw (clang)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja and Clang
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - name: Toolchain versions
+        run: clang++ --version && cmake --version && ninja --version
+      - name: Configure, build and test with Clang (FDIR-2's second C++ compiler)
+        run: scripts/fsw.sh clang
+
   fsw-sanitizers:
     name: fsw (ASan + UBSan)
     runs-on: ubuntu-26.04

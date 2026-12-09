@@ -104,7 +104,9 @@ SensorSample NavEstimator::backup_sample(const msgs::SensorFrame& frame) noexcep
   }
   // The fused frame: the IMU sample of this frame, if management fused one; the latest fused
   // fix, which the backup takes once by its count; the fused altimeter sample only on the
-  // frame that fused it (the backup applies a valid altimeter sample every frame). The legs,
+  // frame that fused it (the backup applies a valid altimeter sample every frame; stage 2
+  // re-applies unit A's held sample every frame instead, which is the same at the
+  // repository's 100 Hz altimeter and weighs a slower one differently). The legs,
   // the chamber pressure and the gimbal are not managed sensors and come from the packet.
   const nav::Frame& f = filter_.fused();
   SensorSample s = unit_view(frame);

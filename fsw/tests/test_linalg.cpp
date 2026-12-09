@@ -1,5 +1,6 @@
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 #include <gtest/gtest.h>
@@ -28,7 +29,7 @@ TEST(Linalg, VectorBasics) {
   expect_near(cross(Vec3{1, 0, 0}, Vec3{0, 1, 0}), {0, 0, 1});
   EXPECT_DOUBLE_EQ(norm(Vec3{3.0, 4.0, 0.0}), 5.0);
   expect_near(normalized(Vec3{0, 0, 0}, Vec3{0, 0, 1}), {0, 0, 1});
-  EXPECT_FALSE(is_finite(Vec3{0, NAN, 0}));
+  EXPECT_FALSE(is_finite(Vec3{0, std::numeric_limits<double>::quiet_NaN(), 0}));
   EXPECT_EQ(Vec3::from(a.to_array()), a);
 }
 
@@ -69,7 +70,7 @@ TEST(Linalg, BodyAxisAndTilt) {
 TEST(Linalg, NormalizeKeepsScalarPositive) {
   const Quat q = normalized(Quat{-2.0, 0.0, 0.0, 0.0});
   EXPECT_DOUBLE_EQ(q.w, 1.0);
-  const Quat bad = normalized(Quat{NAN, 0, 0, 0});
+  const Quat bad = normalized(Quat{std::numeric_limits<double>::quiet_NaN(), 0, 0, 0});
   EXPECT_EQ(bad, Quat{});
   const auto f = Quat{}.to_float_array();
   EXPECT_FLOAT_EQ(f[0], 1.0F);

@@ -275,7 +275,12 @@ jump for good: NAV_INVALID switches the ABORT onto the backup, and the filter re
 times) on a thread whose stack it paints first, then steps the filter alone over the LAND_AT
 flight's frames, and reports the deepest use: 33.2 to 33.3 kB per cycle on both flights, in
 release and in Debug, 31.3 kB of it the filter's step. The test's budget is 64 KiB; the main
-thread's default stack is 8 MiB.
+thread's default stack is 8 MiB. With measurement management on,
+`StackUse.ManagementOnWithIsolationsAndTheTieBreak` flies the divert demo while unit C of
+every kind is isolated as implausible in HOVER and the tie-break then isolates receiver B and
+altimeter B (both kinds simplex, `state_at` at every epoch), and lands on the target: 0
+allocations in its 5,000 cycles and 35.4 kB of stack (Debug, GCC). The managed filter's 0.5 MB
+of fixed state lives inside the heap-allocated `FlightComputer`, not on the stack.
 
 **IMU loss in hover** (`ClosedLoop.ImuLossInHoverLandsUprightInLimits`, test plant, the IMU
 lost 2 s into HOVER for good). `IMU_INVALID` and `NAV_INVALID` are raised in the same cycle,
@@ -1190,7 +1195,7 @@ telemetry it saw as JSON (`--out`) and can record the frames fsw received (`--re
 | Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` (including `wait_nav_nominal`) |
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
 | Navigation filter | `NavReference.*` (every frame of the reference vector per nav.md §8.3; two runs bit-identical), `NavAgreement.*` (the §8.3 rules), `NavFilter.*` (configuration, alignment and status, frames that are not newer, IMU hold, late and replaced measurements), `ReplayFiles.*`, `ReplayTool.*`, `hs_fsw_nav_replay.help` |
-| Measurement management | `ManagementReference.*` (every case of `reference_vector_mm.json`: every management record identical, the filter's records per nav.md §8.3, FDIR-2), `ManagementOff.*` (management off is the stage-2 filter bit for bit, FDIR-1), `ClosedLoop.ManagementExcludesTheAbsurdGyroSample`, `ClosedLoop.TheBackupReadsTheFusedFrame` (FDIR-3), `NavConfig.AcceptsManagementEnabled` |
+| Measurement management | `ManagementReference.*` (every case of `reference_vector_mm.json`: every management record identical, the filter's records per nav.md §8.3, FDIR-2, with GCC and with Clang (`scripts/fsw.sh clang`); an ignored frame after events, the innovation monitors' full window, the range limits, the backup's input on every frame of the main case with every receiver and altimeter isolated at its end), `StackUse.ManagementOnWithIsolationsAndTheTieBreak` (0 allocations and the cycle's stack, management on, with isolations and the tie-break), `ManagementOff.*` (management off is the stage-2 filter bit for bit, FDIR-1), `ClosedLoop.ManagementExcludesTheAbsurdGyroSample`, `ClosedLoop.TheBackupReadsTheFusedFrame` (FDIR-3), `NavConfig.AcceptsManagementEnabled` |
 | Backup estimator | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating, innovation gates with and without the IMU |
 | Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*` (with `Guidance.ArrestHoldsTheVehicleAndSlowsTheDescent`), `AbortArrest.*`, `Touchdown.*`, `GroundStallDetector.*` against small plant models |
 | FDIR | `FaultMonitorTest.*` (including NAV_INVALID), `CycleStats.*` (the slowest cycle's MET, mode and planner units) |

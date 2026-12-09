@@ -954,6 +954,150 @@ TEST(LegSensors, AClosureShorterThanTheDebounceChangesNothing) {
   EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
 }
 
+// The thresholds of STUCK_CLOSED, one at a time. A switch stuck closed from the pad on is
+// disqualified on the first cycle that is both stuck_closed_after_liftoff_s (2 s) after the
+// ASCENT entry and above stuck_closed_height_m. The climb passes 1 m only about 2.2 s after
+// the ASCENT entry, so here the zone is lowered to 0.2 m, which it passes well before 2 s, and
+// the delay decides. A delay of 0 or of 10 s, or a liftoff time never set (MET 0, long before
+// the LAUNCH), moves the disqualification off 2 s.
+TEST(LegSensors, StuckClosedWaitsTheDelayAfterLiftoff) {
+  Rig rig(true, {}, [](FswConfig& c) { c.legs.stuck_closed_height_m = 0.2; });
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(1) = true; };
+  rig.run_for(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.nominal() && rig.calibrated(); }, 30.0));
+  rig.run_for(2.0);
+  ASSERT_GT(rig.t(), 4.0);  // the LAUNCH comes long after MET 0
+  ASSERT_EQ(rig.send(launch(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  double liftoff = -1.0;
+  double above = -1.0;
+  ASSERT_TRUE(rig.run_until(
+      [&] {
+        if (liftoff < 0.0 && rig.fc->mode() == FlightMode::kAscent) {
+          liftoff = rig.t();
+        }
+        if (above < 0.0 && rig.fc->height_m() > rig.config.legs.stuck_closed_height_m) {
+          above = rig.t();
+        }
+        return !rig.raised(FaultCode::kLegSensorFault).empty();
+      },
+      20.0));
+  ASSERT_GE(liftoff, 0.0);
+  EXPECT_LT(above - liftoff, 1.5);
+  EXPECT_NEAR(rig.t() - liftoff, rig.config.legs.stuck_closed_after_liftoff_s, 0.03);
+  EXPECT_EQ(static_cast<int>(rig.raised(FaultCode::kLegSensorFault)[0].value), 1 << 1);
+}
+
+// A switch that closes at 2 m in the descent is disqualified (STUCK_CLOSED: above the 1 m
+// stuck_closed_height_m), and the flight lands on the other legs. With the height at 3 m it
+// would count as a touchdown leg instead.
+TEST(LegSensors, AClosureAboveTheZoneIsStuckClosed) {
+  Rig rig;
+  rig.climb_and_hover(0.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  bool closed = false;
+  rig.fault = [&rig, &closed](msgs::SensorFrame& f) {
+    closed = closed || rig.fc->height_m() < 2.0;
+    if (closed) {
+      f.leg_contact.at(0) = true;
+    }
+  };
+  ASSERT_TRUE(rig.run_until([&] { return closed; }, 60.0));
+  rig.run_for(0.2);
+  EXPECT_GT(rig.fc->height_m(), rig.config.legs.stuck_closed_height_m);
+  const auto fault = rig.raised(FaultCode::kLegSensorFault);
+  ASSERT_EQ(fault.size(), 1U);
+  EXPECT_EQ(static_cast<int>(fault[0].value), 1 << 0);
+  EXPECT_TRUE(rig.lands());
+}
+
+// On the ground STUCK_CLOSED is not judged, whatever the estimate says: in IDLE, with every
+// receiver and altimeter reading 4 m high (common mode, so the estimate is above 1 m) and
+// every switch closed, nothing is disqualified. Without the airborne gate every leg would be.
+TEST(LegSensors, StuckClosedIsJudgedOnlyAirborne) {
+  Rig rig;
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (std::size_t unit = 0; unit < 3; ++unit) {
+      f.gnss_position_m.at((3 * unit) + 2) += 4.0;
+      f.altimeter_range_m.at(unit) += 4.0;
+    }
+  };
+  rig.run_for(5.0);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kIdle);
+  ASSERT_GT(rig.fc->height_m(), rig.config.legs.stuck_closed_height_m);
+  EXPECT_TRUE(rig.raised(FaultCode::kLegSensorFault).empty());
+  EXPECT_EQ(rig.fc->sensor_health().legs_closed, rig.vehicle.leg_count);
+}
+
+// OPEN_ON_PAD is judged in ARMED as in IDLE: a switch that opens after the ARM is
+// disqualified (SENSOR_ISOLATED 643: OPEN_ON_PAD, kind 4, leg 3).
+TEST(LegSensors, OpenOnThePadIsJudgedInArmed) {
+  Rig rig;
+  rig.run_for(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  rig.run_for(0.1);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kArmed);
+  ASSERT_TRUE(rig.raised(FaultCode::kLegSensorFault).empty());
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(3) = false; };
+  rig.run_for(0.1);
+  const auto fault = rig.raised(FaultCode::kLegSensorFault);
+  ASSERT_EQ(fault.size(), 1U);
+  EXPECT_EQ(static_cast<int>(fault[0].value), 1 << 3);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_FALSE(isolated.empty());
+  EXPECT_EQ(static_cast<int>(isolated.back().value), 643);
+}
+
+// A switch open for 0.1 s on the pad and closed again: every switch reads closed, yet the leg
+// stays disqualified, so LAUNCH is refused SENSORS_NOT_READY 3 on the disqualification alone,
+// and SensorHealth.legs_closed counts the three legs not disqualified.
+TEST(LegSensors, ADisqualifiedLegRefusesLaunchOnceClosedAgain) {
+  Rig rig;
+  rig.run_for(0.5);
+  const double t0 = rig.t();
+  rig.fault = [&rig, t0](msgs::SensorFrame& f) {
+    if (rig.t() < t0 + 0.1) {
+      f.leg_contact.at(2) = false;
+    }
+  };
+  rig.run_for(0.5);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.nominal() && rig.calibrated(); }, 30.0));
+  ASSERT_EQ(rig.raised(FaultCode::kLegSensorFault).size(), 1U);
+  const msgs::SensorHealth h = rig.fc->sensor_health();
+  EXPECT_TRUE(h.leg_disqualified.at(2));
+  EXPECT_EQ(h.legs_closed, rig.vehicle.leg_count - 1);
+  const msgs::TelemetryEvent e = rig.send(launch(++rig.seq));
+  EXPECT_EQ(e.nack_reason, NackReason::kSensorsNotReady);
+  EXPECT_EQ(static_cast<int>(e.value), kNotReadyLegs);
+}
+
+// The disqualification outlives the flight (docs/fdir.md section 3.8): a leg disqualified
+// STUCK_CLOSED in one flight refuses the next LAUNCH, after LANDED and IDLE, with value 3.
+TEST(LegSensors, TheDisqualificationOutlivesTheFlight) {
+  Rig rig;
+  rig.climb_and_hover(0.0);
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(1) = true; };
+  rig.run_for(1.0);
+  ASSERT_EQ(rig.raised(FaultCode::kLegSensorFault).size(), 1U);
+  EXPECT_EQ(rig.fc->sensor_health().legs_closed, 0);  // the stuck leg is not counted
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.lands());
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->mode() == FlightMode::kIdle; }, 30.0));
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.nominal() && rig.calibrated(); }, 30.0));
+  EXPECT_TRUE(rig.fc->sensor_health().leg_disqualified.at(1));
+  const msgs::TelemetryEvent e = rig.send(launch(++rig.seq));
+  EXPECT_EQ(e.nack_reason, NackReason::kSensorsNotReady);
+  EXPECT_EQ(static_cast<int>(e.value), kNotReadyLegs);
+}
+
 
 // --- The lower-height rule in closed loop (docs/fdir.md section 4.4, option A) ---------------
 

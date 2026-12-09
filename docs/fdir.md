@@ -105,9 +105,9 @@ others exist in this PR.
 | FDIR-9 | `LAUNCH` is refused with `SENSORS_NOT_READY` unless every kind is TRIPLEX, the GNSS calibration is complete and every leg sensor reads closed. A receiver whose calibration offset is beyond `calibration_limit_m` is isolated on the pad. | `test_mm_ref` (the latency case isolates receiver B by CALIBRATION); fsw's `Readiness.*` (values 1 and 2, the calibration isolation, the sequenced `LAUNCH` that is refused rather than waited for); value 3, the legs, with the leg disqualification [fsw FDIR] |
 | FDIR-10 | The filter monitors (nav.md section 12.8) warn and never change the estimate. A GNSS drift of 0.05 m/s common to all receivers sets monitor bit 0 within 50 s of its onset, and `LAND_AT` is refused from then on. Until then the landing error it causes is at most 0.3 × the drift accumulated since onset (section 3.7). | `study_tie_break.py --c1` (5 seeds: bit 0 after 39.5 to 47.9 s; 21 to 27 % of the drift in the position); *C1 in `sil-fdir`* [SIL] |
 | FDIR-11 | The engine is not cut on the height estimate alone: every cut needs two independent pieces of evidence, the stage-2 confirmation and one closed leg, or two closed legs and the stalled descent (F3) or a stopped descent (section 3.8). A sustained under-read of one or all altimeters never ends in `LANDED` above the ground: issue #18's case touches down within the limits or ends in `HARD_IMPACT`, never in a silent `LANDED`. | `TouchdownJudgeTest` (`test_legs.cpp`); `ClosedLoop.EstimateArrestedInTheAirDoesNotCutTheEngine`, `ClosedLoop.ALightContactOnOneLegLandsAtOnce`, `ClosedLoop.AltimeterUnderReadTouchesDownOnTheLegs`, `ClosedLoop.EstimateReadingLowNearTheGroundTouchesDownOnTheLegs`, `LandAt.AltimeterUnderReadInTerminalDescentTouchesDownOnTheLegs`; SIL `sil_faults.py --cases altimeter-under-read` (CI `sil-faults`); *catalogue case S11* (`sil-fdir`) |
-| FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone; until then a switch closed above the zone, or since the pad, never counts towards touchdown. One closure in the zone cuts nothing without the estimate's confirmation. One stuck open does not delay the engine cut beyond the touchdown limits. | `LegSensorsTest`, `TouchdownJudgeTest.ALegStuckClosedFromThePadOrAboveTheZoneDoesNotCount`, `TouchdownJudgeTest.ASingleClosureWithTheEstimateNotDownDoesNotCut`, `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`, `ClosedLoop.OneSwitchClosedWhileLeaningInTheAirIsNoCut`, `ClosedLoop.OneSwitchClosedInAFastDescentIsNoCut`, `LegSensors.OpenOnThePadIsDisqualifiedAndRefusesLaunch`, `LegSensors.StuckClosedInFlightIsDisqualifiedAndTheFlightLands`, `LegSensors.AClosureShorterThanTheDebounceChangesNothing`, `LegSensors.ManagementOffDisqualifiesNothing` (`test_fdir.cpp`); *catalogue cases L1-L5* (`sil-fdir`) |
+| FDIR-12 | A leg closure shorter than the debounce time changes nothing. A leg sensor stuck closed in flight is disqualified before the touchdown zone; until then a switch closed above the zone, or since the pad, never counts towards touchdown. One closure in the zone cuts nothing without the estimate's confirmation. One stuck open does not delay the engine cut beyond the touchdown limits. | `LegSensorsTest`, `TouchdownJudgeTest.ALegStuckClosedFromThePadOrAboveTheZoneDoesNotCount`, `TouchdownJudgeTest.ASingleClosureWithTheEstimateNotDownDoesNotCut`, `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`, `ClosedLoop.OneSwitchClosedWhileLeaningInTheAirIsNoCut`, `ClosedLoop.OneSwitchClosedInAFastDescentIsNoCut`, `LegSensors.OpenOnThePadIsDisqualifiedAndRefusesLaunch`, `LegSensors.StuckClosedInFlightIsDisqualifiedAndTheFlightLands`, `LegSensors.AClosureShorterThanTheDebounceChangesNothing`, `LegSensors.ManagementOffDisqualifiesNothing`, `LegSensors.StuckClosedWaitsTheDelayAfterLiftoff`, `LegSensors.AClosureAboveTheZoneIsStuckClosed`, `LegSensors.StuckClosedIsJudgedOnlyAirborne`, `LegSensors.OpenOnThePadIsJudgedInArmed`, `LegSensors.ADisqualifiedLegRefusesLaunchOnceClosedAgain`, `LegSensors.TheDisqualificationOutlivesTheFlight` (`test_fdir.cpp`); *catalogue cases L1-L5* (`sil-fdir`) |
 | FDIR-13 | An abort-class fault (stage-2 relay faults, `*_DISAGREE`, `NAV_INVALID`), with an onset in any airborne phase, ends in a touchdown within the limits at every contact. **Gate:** on the 1000-flight relay-fault campaign, the Clopper-Pearson one-sided 95 % lower bound on the safe fraction is at least **98.0 %**. It fails at the 13th unsafe flight. Stage 2 has 896 of 1000 (87.87 %, #26's relay baseline, flown on #29). With the safe abort's three fixes, 1000 of 1000 (99.70 %), so the gate has 12 flights of margin. The gate switches on when #30 and #26 have both merged, in the step of section 4.2 that raises #26's relay gate from 0.80 to 0.98. Until then the per-push abort cases are the test. | *Relay-fault Monte Carlo* [#30, #26, SIL]; per push: *R6 and R2 (z −8 m) in `DIVERT`, R3 in `TERMINAL_DESCENT`, seeds 1-3* [#30 in `sil-faults`, then SIL in `sil-fdir`] |
-| FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | The existing bumpless `ABORT` restart (section 4.4; 362 of 362 `TERMINAL_DESCENT` onsets landed in #30's investigation); the lower-height rule's bound: `AbortHeightRule.JustBelowTheCommitHeightADisagreementChangesNothing`, `AbortHeightRule.OnceCommittedTheOffsetIsFrozen`, `AbortHeightRule.JustAboveTheCommitHeightTheSourceMaySwitch` (`test_abort_height.cpp`), `AbortHeight.BelowTheCommitHeightADisagreementLeavesTheHeightSource` (`test_fdir.cpp`); SIL `sil_faults.py --cases terminal-altimeter-plus-8m` (R3 in `TERMINAL_DESCENT`, per push); *catalogue cases with an onset below commit* [SIL] |
+| FDIR-14 | Below the commit height, no fault changes the vertical profile. The landing continues on the best source left. | The existing bumpless `ABORT` restart (section 4.4; 362 of 362 `TERMINAL_DESCENT` onsets landed in #30's investigation); the lower-height rule's bound: `AbortHeightRule.JustBelowTheCommitHeightADisagreementChangesNothing`, `AbortHeightRule.OnceCommittedTheOffsetIsFrozen`, `AbortHeightRule.JustAboveTheCommitHeightTheSourceMaySwitch` (`test_abort_height.cpp`), `AbortHeight.BelowTheCommitHeightADisagreementLeavesTheHeightSource`, `AbortHeight.AnAbortFromDescentCarriesTheRuleOver` (`test_fdir.cpp`); SIL `sil_faults.py --cases terminal-altimeter-plus-8m` (R3 in `TERMINAL_DESCENT`, per push); *catalogue cases with an onset below commit* [SIL] |
 | FDIR-15 | A fault-free triplex flight is the simplex flight bit for bit (identical `truth.csv`). Every vote is UNANIMOUS, and the three replicas' downlinks are byte-identical: no host measurement enters the voted state or the telemetry (section 5.3). | *`sil-triplex`* [voter] |
 | FDIR-16 | A single channel fault (crash, hang, bit flip in any region, a corrupted or lost datagram) at any tick is isolated within the latency of section 6.3. A corrupted or lost datagram is recovered by retransmission instead, and a flipped word that is overwritten before the hash has no effect. Either way, the flight's `truth.csv` is identical to the fault-free flight's. | *`sil-triplex` channel cases, weekly triplex campaign* [voter] |
 | FDIR-17 | After one channel is isolated, the loss of a second (omission, or a self-halt on a non-finite value) leaves one channel flying, with `truth.csv` still identical. A finite commission between the two left is reported as `NO_MAJORITY`. | *`sil-triplex`* [voter] |
@@ -435,8 +435,8 @@ for `[legs] debounce_cycles` consecutive cycles (5, 50 ms).
 not disqualified. A leg is **disqualified** for the rest of the flight
 (`LEG_SENSOR_FAULT`, value the disqualified legs as bits):
 
-* **OPEN_ON_PAD**: it reads open on the pad before `LAUNCH`. This also
-  refuses the `LAUNCH`.
+* **OPEN_ON_PAD**: it reads open on the pad (`IDLE` or `ARMED`) before
+  `LAUNCH`. This also refuses the `LAUNCH` (management on only, as below).
 * **STUCK_CLOSED**: it reads closed (debounced) while the estimated base
   height is above `stuck_closed_height_m` (1 m), in an airborne mode, more
   than `stuck_closed_after_liftoff_s` (2 s) after liftoff.
@@ -445,6 +445,11 @@ A disqualification also sends `SENSOR_ISOLATED` with kind 4 (leg), the leg
 index as the unit and the reason, as for the other sensors.
 
 A spurious closure shorter than the debounce changes nothing.
+
+A disqualification is never cleared: it holds after `LANDED`, and every
+later `LAUNCH` is refused with `SENSORS_NOT_READY` 3 until fsw restarts,
+even with every switch reading closed again
+(`LegSensors.TheDisqualificationOutlivesTheFlight`).
 
 The disqualification applies only with management on; with it off it is
 skipped, as the launch checks are (section 3.7), and the flight is the
@@ -843,8 +848,12 @@ into the ground. The design is therefore:
   schedule on the **lower** of the two. An over-estimate of height is the
   dangerous direction; an under-estimate only costs time and propellant;
 * keep sinking at `touchdown_speed_mps` (0.5 m/s) **below an estimated
-  zero** until the legs close. An 8 m under-read costs 16 s, about 70 kg,
-  against at least 242 kg left in every flight of the campaign;
+  zero** until the legs close. Each metre the vehicle believes itself lower
+  costs about 1 / `touchdown_speed_mps` = 2 s at the hover flow (mass / isp:
+  3.4 kg/s at the reserve, 4.8 kg/s at liftoff), so about 2 s and 7 kg per
+  metre near the end of a flight: an 8 m under-read costs 16 s and about
+  60 kg. #30's campaign left at least 242 kg in every flight, a long hover
+  leaves far less, so the offset is bounded by the propellant (below);
 * cut the engine **only on the legs** (two closed, section 3.8);
 * make the switch between the heights **bumpless**: re-base the height
   reference on the new source and keep the current v_z, so that the step
@@ -860,13 +869,48 @@ window is full and |mean| exceeds `height_disagree_gate_m` (4 m) the rule
 engages for the rest of the descent. From then the flown height is the
 estimate plus an offset, `min(h_alt + min(mean, 0) − estimate, 0)`: the
 lower of the altimeter's and GNSS's heights where that is below the
-estimate, never above it. Without an altimeter height (out of range,
-invalid) the offset holds. Each change of the offset re-bases guidance's
-height reference by the same amount (bumpless). The flown height drives
-guidance and the vertical loop; the touchdown confirmation, the stalled
-descent and the impact monitor keep the estimate. The rule is reset on
-entering `ABORT` or `DESCENT` and outside them, so `TERMINAL_DESCENT`
-never sees it.
+estimate, never above it, and never lower than the propellant bound below.
+Without an altimeter height (out of range, invalid) the offset holds. Each
+change of the offset re-bases guidance's height reference by the same
+amount (bumpless). The flown height drives guidance and the vertical loop;
+the touchdown confirmation, the stalled descent and the impact monitor keep
+the estimate. The rule is reset outside `ABORT` and `DESCENT`, so
+`TERMINAL_DESCENT` never sees it. An `ABORT` from `DESCENT` carries the
+rule over (the window, the engagement, the offset, the bound and the
+commit), and guidance's `ABORT` restart starts from the flown height, so
+the flown height, the reference and the thrust do not step at the
+transition, above the commit height or below it
+(`AbortHeight.AnAbortFromDescentCarriesTheRuleOver`).
+
+**The propellant bound.** Every cycle above the commit height (section
+4.4) fsw computes what the propellant can pay for:
+
+    payable = touchdown_speed_mps × (propellant left − reserve − needed) / hover flow
+    needed  = hover flow × (the normal profile's time from the flown height + 6 s)
+
+with the hover flow mass / isp, the profile that of the mode
+(`descent_speed_mps` in `DESCENT`, `abort_descent_speed_mps` in `ABORT`),
+and 6 s the margin of the `DESCENT` propellant check. The bound is the
+smallest payable seen so far: it only shrinks, and the offset is clamped
+to it (offset ≥ −bound). When the bound shrinks below the offset the
+offset shrinks with it, re-based bumplessly like any other change; at a
+bound of 0 the rule flies the estimate. Below the commit height the bound
+freezes with the offset.
+
+The rule **engages on the disagreement alone**, whatever the bound: the
+engagement is the detection, and a bound below the 4 m gate still lowers
+the flown height by what the propellant pays for, which is never worse
+than flying the estimate.
+
+**What the bound gives up.** Where the propellant cannot pay the whole
+offset, the vehicle flies a height up to (offset − bound) above the lower
+source. If the lower source is the true one, the vehicle reaches the
+ground that much earlier on its profile, at the sink the profile has there
+rather than the floor sink; with the bound at 0 that is the estimate, the
+stage-2 flight, R3's exposure. The bound trades that protection, late in a
+long flight only, for landing above the reserve: unbounded, a 12 to 30 m
+disagreement after a 60 s hover ran the tanks dry or left 10 to 13 kg
+(long-mission set, below).
 
 Measured on the closed-loop rig (`LAND_AT`, seeds 1-8): one fix's GNSS
 minus altimeter has a standard deviation of about 1.0 m (extremes −3.6 and
@@ -882,14 +926,28 @@ with an offset of at most about 0.5 m and lands the vehicle
 the guard for an estimate that does follow the higher source
 (`AbortHeightRule.AnAltimeterReadingLongFliesGnssLevel`).
 
+The bound measured on a long mission: hover to 50 m, 60 s of hover, which
+`PROPELLANT_LOW` ends after about 34 s, and the fault 0.3 s after the
+`DESCENT` entry (altimeters 12 or 30 m long, or receivers 12, 20 or 30 m
+low; management off on unit A through the relay, management on every unit
+in hs-sim; seeds 1-2). The payable is about 0 at the `DESCENT` entry, so
+the rule changes nothing there: every flight lands as on main, with the
+same touchdown speed, landing time and propellant (78 to 80 kg left), and
+the same outcome class. Unbounded, five of the twelve lost the vehicle out
+of propellant and three landed with 10 to 13 kg. The closed-loop case
+`AbortHeight.TheOffsetIsBoundedByThePropellantAboveTheReserve` pins it: a
+20 m disagreement with 210 kg loaded, which without the bound lands with
+23 kg, below the reserve.
+
 ### 4.4 Commit
 
 `commit_height_m` (8 m, the gate height) is the bound of the lower-height
 rule (section 4.3). Above it the rule may switch the flown height to the
 lower source, bumplessly. Once the flown height is below it the offset is
-frozen for the rest of the descent, and in `TERMINAL_DESCENT` the rule does
-not run: below the commit height, and in `TERMINAL_DESCENT`, the height
-source never changes. Nothing else is added. An abort entered below it, or
+frozen for the rest of the descent (an `ABORT` from `DESCENT` carries it
+frozen, section 4.3), and in `TERMINAL_DESCENT` the rule does not run: below
+the commit height, and in `TERMINAL_DESCENT`, the height source never
+changes. Nothing else is added. An abort entered below it, or
 in `TERMINAL_DESCENT`, takes the existing `ABORT` transition, which
 restarts bumplessly, and with it fsw commits to landing:
 
@@ -1392,7 +1450,7 @@ isolated.
 | S11 | Altimeter reads 0.4 m short from 0.8 m base height (#18's case, one unit) | `TERMINAL_DESCENT`, last 2 s (precision) | cross-comparison: 11 samples, 0.11 s, masked before | lands within the limits; the legs confirm touchdown | `sil-fdir`; #18 closed-loop |
 | S12 | Altimeter returns NaN or a negative range beyond the margin | `DESCENT` (hover) | implausible, 3 samples | mission continues | `test_mm_ref` (altimeter C); `sil-fdir` |
 | S13 | Second fault in one kind: S5 on receiver A, then a 0.1 m/s east ramp on receiver B | A 0.5 s into `HOVER` (as S5), B at `LAND_AT` (precision) | B passes the threshold. The tie-break isolates B once the filter clearly agrees with A; `GNSS_DISAGREE` (abort) only if DUPLEX_DISAGREE outlasts the tie-break's decision time (0.7 s, FDIR-7) | lands within the limits (fail-safe): on target if the tie-break decides first, by the abort otherwise | `test_mm_ref` (tie-break, slow-ramp case); `study_tie_break.py`; `sil-fdir` |
-| S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `SENSOR_ISOLATED` 110 (A, CROSS_COMPARE) in `HOVER`; `IMU_DISAGREE` within 60 ms of B's onset (20 ms measured), and the abort. The filter flies the mean of B and C, which carries half of B's bias (0.25 m/s², nav.md 12.4 step 6), so its GNSS innovations grow: `NAV_MONITOR` with bit 2 (the GNSS NIS) 3.9 to 6.3 s after the abort, then a reset of 2.6 to 3.0 m (`NAV_RESET`) and `NAV_INVALID` for 0.3 s 7.6 to 8.9 s after it, which latches the backup for the rest of the ABORT (section 4.3); `NAV_MONITOR` clears about 2 s later | abort with an arrest, lands within the limits away from the pad (`SAFE_ELSEWHERE`, measured 29 to 30 m off TP-1). The arrest on the filter leaves 0.24 to 0.56 m/s of true horizontal speed 8 s after the abort, which the descent on the backup removes: touchdown 0.01 to 0.04 m/s lateral, 0.51 to 0.53 m/s vertical (seeds 1-4, management on) | `sil-fdir` |
+| S14 | Second fault in one kind: S3 on IMU A, then a 0.5 m/s² accelerometer bias on IMU B | A in `HOVER`, B in `DIVERT` (precision) | `SENSOR_ISOLATED` 110 (A, CROSS_COMPARE) in `HOVER`; `IMU_DISAGREE` within 60 ms of B's onset (20 ms measured), and the abort. The filter flies the mean of B and C, which carries half of B's bias (0.25 m/s², nav.md 12.4 step 6), so its GNSS innovations grow: `NAV_MONITOR` toggling bit 3 (the altimeter innovations) from 3.87 s after the abort, and bit 2 (the GNSS NIS) alone 5.15 to 6.25 s after it, then a reset of 2.6 to 3.0 m (`NAV_RESET`) and `NAV_INVALID` for 0.3 s 7.6 to 8.9 s after it, which latches the backup for the rest of the ABORT (section 4.3); `NAV_MONITOR` clears about 2 s later | abort with an arrest, lands within the limits away from the pad (`SAFE_ELSEWHERE`, measured 29 to 30 m off TP-1). The arrest on the filter leaves 0.24 to 0.56 m/s of true horizontal speed 8 s after the abort, which the descent on the backup removes: touchdown 0.01 to 0.04 m/s lateral, 0.51 to 0.53 m/s vertical (seeds 1-4, management on) | `sil-fdir` |
 
 The ids are the per-push sample's names.
 
@@ -1404,7 +1462,7 @@ The ids are the per-push sample's names.
 | L2 | One leg's switch stuck closed | `ASCENT`, from 2 s after liftoff (precision) | STUCK_CLOSED after the debounce, at once if above 1 m | `LEG_SENSOR_FAULT`; landing on the other legs | `sil-fdir` |
 | L3 | One leg's switch stuck open | `ASCENT` onset, effect at touchdown (precision) | at touchdown: the others close | lands as nominal | `ClosedLoop.TwoWorkingLegsConfirmTheTouchdown`; `sil-fdir` |
 | L4 | Every leg's switch stuck open (with three, the fourth confirms the estimate as in L3) | as L3 | `TOUCHDOWN_DISAGREE` after 0.5 s; the stalled descent (F3) confirms on the integrated thrust deficit | lands within the limits with about 37 kg of propellant or more at contact (1.97 s after contact with 78-91 kg, 2.87 s with 49.6 kg, 5.6 s with 37.6 kg); lighter, the engine burns on at its floor until the floor lifts the vehicle, which falls back at flameout: `HARD_IMPACT` (section 3.8) | `ClosedLoop.SwitchesStuckOpenTouchDownOnTheStalledDescent`, `ClosedLoop.SwitchesStuckOpenOnALowPropellantDescentTouchDown`, `ClosedLoop.SwitchesStuckOpenJustAboveTheF3LimitTouchDown`, `ClosedLoop.SwitchesStuckOpenBelowTheF3LimitBurnOutAndFall`, `ClosedLoop.ALightContactOnOneLegLandsAtOnce`; `sil-fdir` |
-| L5 | One leg open on the pad | pad | OPEN_ON_PAD before `LAUNCH` | `LAUNCH` refused | fsw command test; `sil-fdir` command case |
+| L5 | One leg open on the pad | pad | OPEN_ON_PAD before `LAUNCH` (management on) | `LAUNCH` refused with management on; with it off nothing is judged and the flight goes as in stage 2 | fsw command test; `sil-fdir` command case |
 
 ### 6.3 Channel faults (triplex)
 

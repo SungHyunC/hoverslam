@@ -660,7 +660,7 @@ struct StateAccess {
       case msgs::InjectRegion::kNavState:
         return name == "x.p.x" ? fc.estimator_.filter_.nav_.x_.p.data() : nullptr;
       case msgs::InjectRegion::kNavCovariance:
-        return name == "p.0.0" ? &fc.estimator_.filter_.nav_.p_.data[0] : nullptr;
+        return name == "p.0.0" ? fc.estimator_.filter_.nav_.p_.data.data() : nullptr;
       case msgs::InjectRegion::kBackupEstimator:
         return name == "axis_x.p" ? &fc.estimator_.backup_.axis_x_.p_ : nullptr;
       case msgs::InjectRegion::kController:

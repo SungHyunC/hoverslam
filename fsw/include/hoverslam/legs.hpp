@@ -69,6 +69,8 @@ class LegSensors {
   std::array<int, VehicleConfig::kMaxLegs> closed_cycles_{};
   std::uint32_t debounced_ = 0U;  ///< Switches closed for debounce_cycles.
   std::uint32_t armed_ = 0U;      ///< Legs whose switch has read open this flight.
+  /// Never cleared, not even by start_flight(): a disqualified leg stays out until fsw restarts,
+  /// so every later LAUNCH is refused SENSORS_NOT_READY 3 (docs/fdir.md section 3.8).
   std::uint32_t disqualified_ = 0U;
   std::uint32_t excluded_ = 0U;  ///< Closed above the touchdown zone, not open since.
 };

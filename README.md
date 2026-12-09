@@ -388,6 +388,31 @@ What stage 2 does not do yet, all on the stage-3 list:
   overrun is a fault with a defined response, but a replica that overruns would take a
   different branch from its peers.
 
+## Stage 3: fault tolerance (in progress)
+
+### Monte Carlo SIL
+
+`scripts/montecarlo.sh` flies a seeded campaign of SIL precision landings, each with its
+own dispersions (a drawn hs-sim seed) and, in the fault campaign, one sensor fault drawn
+from the `sil-faults` relay faults with a random onset, magnitude and duration. Each flight
+is classed from the simulator's truth and fsw's events, and the success fraction gets a
+one-sided 95 % Clopper-Pearson lower bound ([docs/sil.md](docs/sil.md), "Monte Carlo").
+A weekly workflow flies 1000 flights of each campaign and fails below the thresholds set
+from this first run (0.99 and 0.80). Flights 1-1000, development host:
+
+| Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `precision_nominal`: dispersions, no fault | 1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % on target | 99.70 % |
+| `precision_relay_faults`: one relay fault per flight | 1000 | 136 | 733 | 131 | 0 | 0 | 86.90 % safe landings | 85.01 % |
+
+Without a fault every flight lands on TP-1 inside the regression bounds. With one, 869
+land safely, most of them degraded (an abort into the fallback descent, off the pad), and
+131 touch down hard. 124 of the 131 had the fault begin during the divert, which the
+stage-2 fault cases (injected in HOVER only) never covered: 54 touch down over the lateral
+limit after the abort, 77 over the vertical limit, all of those under a GNSS offset with a
+vertical component. Every flight re-flies alone and bit-identically with
+`--flights K`.
+
 ## Live demo and tests
 
 **Live, from the dashboard** ([docs/demo.md](docs/demo.md)): `scripts/demo.sh`, then ARM
@@ -405,7 +430,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Simulator | 115 | `cargo test -p hs-sim` |
 | Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
-| SIL runner and stage-2 campaign tools | 79 | `python3 -m unittest discover -s tools/sil` |
+| SIL runner, stage-2 campaign tools and the Monte Carlo runner | 104 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, flight check, replay tools and cross-check (Python) | 67, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
@@ -421,7 +446,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | 0 | Repository, interface contract, code generator, CI | done |
 | 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind: navigation filter with sensor-bias estimation, on-board divert planning, sensor-fault campaign | done |
-| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI | next |
+| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI (weekly; the first campaign is above) | in progress |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
 
 ## Repository layout
@@ -433,7 +458,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | [`ground/`](ground) | Ground station, Rust (`hs-ground`), and the web dashboard in `ground/web` |
 | [`interface/`](interface) | `messages.toml`, generated golden vectors, the navigation reference vector |
 | [`tools/msggen/`](tools/msggen) | C++/Rust code generator |
-| [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`), precision-landing bounds and their derivation, results table, wind sweep, track and flight plots, the stage-2 results summary (Python standard library); [`tools/demo-gif/`](tools/demo-gif) the dashboard demo GIF ([docs/sil.md](docs/sil.md)) |
+| [`tools/sil/`](tools/sil) | SIL campaign runner (`hs_sil.py`), Monte Carlo runner (`montecarlo.py`) and its campaigns, precision-landing bounds and their derivation, results table, wind sweep, track and flight plots, the stage-2 results summary (Python standard library); [`tools/demo-gif/`](tools/demo-gif) the dashboard demo GIF ([docs/sil.md](docs/sil.md)) |
 | [`tools/nav/`](tools/nav) | Python reference of the navigation filter, its reference vector generator, the flight check and the cross-check driver |
 | [`crates/hs-nav/`](crates/hs-nav), [`tools/nav-replay/`](tools/nav-replay) | Rust navigation filter; `hs-nav-replay` and `hs-nav-compare` for the cross-check |
 | [`crates/hs-site/`](crates/hs-site), [`crates/hs-sensorlog/`](crates/hs-sensorlog) | Site config reader; sensor replay log and nav output formats |
@@ -477,8 +502,16 @@ base). Ctrl-C stops a campaign: running flights are stopped, the rest are skippe
 partial report marks them; the exit code is then 130.
 
 Every concurrent run gets its own UDP port slot, and `--sim-arg`/`--fsw-arg` pass options
-through to each run, which is the hook for stage 3 dispersions and fault injection
-(`python3 tools/sil/hs_sil.py --help`).
+through to each run (`python3 tools/sil/hs_sil.py --help`).
+
+**Monte Carlo campaigns** (the weekly `montecarlo` workflow): a seeded campaign of flights
+with the scenario's dispersions and, optionally, one drawn fault each; rerun the same
+command to resume after Ctrl-C ([docs/sil.md](docs/sil.md), "Monte Carlo").
+
+```sh
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_nominal.toml --jobs 4
+scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml --flights 17   --out out/montecarlo/refly-17             # one flight again, bit-identical
+```
 
 **Stage-2 precision landings** (the `sil-precision` CI job), the regression bounds, the
 results table, the wind-envelope sweep, the track and flight plots and the dashboard demo

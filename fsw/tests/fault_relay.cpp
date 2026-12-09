@@ -14,12 +14,15 @@
 // last TelemetryState to a JSON file when the run ends. With --record it also writes every
 // SensorFrame it passed to fsw, once per tick, as sensor-log records (docs/nav.md section
 // 10.1, without the 64-byte header: hs-sim's log of the same run has it), because hs-sim
-// records the frames before the relay changes them. fsw/tests/sil_faults.py drives it.
+// records the frames before the relay changes them. With --telemetry-forward it also passes
+// every telemetry datagram on, unchanged, to that loopback port, so a campaign runner
+// (tools/sil/montecarlo.py) still sees fsw's whole event and state stream.
+// fsw/tests/sil_faults.py and tools/sil/montecarlo.py drive it.
 //
 //   hs-fsw --port-base B ... &
 //   hs-fsw-fault-relay --sim-port-base A --fsw-port-base B --gnss-offset 15,0,8
 //       [--altimeter-offset 8] [--ramp-s 20] [--gnss-outage] [--after-hover-s 2]
-//       [--duration-s 3] [--out relay.json] &
+//       [--duration-s 3] [--out relay.json] [--telemetry-forward PORT] &
 //   hs-sim --port-base A ...
 
 #include <algorithm>
@@ -87,6 +90,7 @@ struct Options {
   double duration_s = std::numeric_limits<double>::infinity();
   std::string out;
   std::string record;
+  std::uint16_t telemetry_forward = 0;  ///< 0: telemetry is not passed on.
   double start_timeout_s = 60.0;
   double idle_timeout_s = 20.0;
 };
@@ -333,6 +337,9 @@ class Relay {
   }
 
   void telemetry(std::span<std::uint8_t> packet) {
+    if (o_.telemetry_forward != 0) {
+      send_to(telemetry_, o_.telemetry_forward, packet);
+    }
     const std::optional<std::uint16_t> apid = msgs::peek_apid(packet);
     msgs::PacketMeta meta{};
     if (apid == msgs::TelemetryEvent::kApid) {
@@ -397,6 +404,8 @@ int main(int argc, char** argv) {
       o.out = std::string(args[++i]);
     } else if (a == "--record" && more) {
       o.record = std::string(args[++i]);
+    } else if (a == "--telemetry-forward" && more) {
+      o.telemetry_forward = static_cast<std::uint16_t>(std::stoi(std::string(args[++i])));
     } else {
       ok = false;
     }
@@ -405,7 +414,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: hs-fsw-fault-relay --sim-port-base A --fsw-port-base B "
                  "[--gnss-offset X,Y,Z] [--altimeter-offset M] [--ramp-s S] [--gnss-outage] "
-                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH]\n");
+                 "[--after-hover-s S] [--duration-s S|inf] [--out PATH] [--record PATH] "
+                 "[--telemetry-forward PORT]\n");
     return 2;
   }
   Relay relay(o);

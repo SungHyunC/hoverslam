@@ -1,0 +1,72 @@
+name: Monte Carlo SIL
+
+# Weekly Monte Carlo campaigns (tools/sil/montecarlo.py, docs/sil.md "Monte Carlo"), not per
+# push: each campaign flies 1000 SIL flights. Each campaign is its own job on a 4-core runner
+# with 4 flights in parallel; the gate fails the job when the one-sided 95 % Clopper-Pearson
+# lower bound of the success fraction drops below the campaign's [gate] threshold, or on any
+# tool failure. Every flight is bit-identical to the same flight on the development host
+# (docs/sil.md, "Determinism"), so a failed flight re-flies locally with the command the
+# report gives.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"           # Mondays 04:23 UTC
+  workflow_dispatch:
+    inputs:
+      flights:
+        description: "Flights to fly, e.g. 1-100 (empty: all of each campaign)"
+        required: false
+        default: ""
+
+concurrency:
+  group: montecarlo-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  HS_BUILD_ROOT: ${{ github.workspace }}/.ci-build
+
+jobs:
+  campaign:
+    name: montecarlo (${{ matrix.campaign }})
+    # Pinned like every job in ci.yml (docs/sil.md, "Determinism").
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        campaign: [precision_nominal, precision_relay_faults]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .ci-build/target"
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Host
+        run: nproc && python3 --version && g++ --version | head -1 && rustc --version
+      - name: Build hs-fsw, the relay and hs-sim, fly the campaign
+        env:
+          FLIGHTS: ${{ inputs.flights }}
+        run: |
+          scripts/montecarlo.sh --campaign tools/sil/campaigns/${{ matrix.campaign }}.toml --jobs 4 \
+            --out out/montecarlo/${{ matrix.campaign }} ${FLIGHTS:+--flights "$FLIGHTS"}
+      - name: Report in the job summary
+        if: always()
+        run: |
+          f=out/montecarlo/${{ matrix.campaign }}/results.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload the report and the flights' outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: montecarlo-${{ matrix.campaign }}
+          # results.*, summary.md and, per flight, the summary, events, logs and commands; the
+          # truth logs only of the flights that did not succeed (montecarlo.py --keep-truth).
+          path: out/montecarlo/${{ matrix.campaign }}
+          if-no-files-found: error
+          retention-days: 90

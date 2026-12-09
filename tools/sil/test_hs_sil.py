@@ -748,6 +748,20 @@ json.dump(template, open(os.path.join(out, "summary.json"), "w"))
 """
 
 
+# A stand-in for hs-fsw-fault-relay: writes its arguments as relay.json (--out) and exits
+# with the code in its first argument.
+FAKE_RELAY = """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+code = int(args[0])
+if code == 0:
+    json.dump({"args": args, "fault_start_met_s": 15.0}, open(args[args.index("--out") + 1], "w"))
+else:
+    print("fault-relay: bind 127.0.0.1:45000 failed", file=sys.stderr)
+sys.exit(code)
+"""
+
+
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -812,6 +826,39 @@ class Campaign(unittest.TestCase):
         self.assertIn("--quiet", (self.tmp / "out/seed-0001/commands.txt").read_text())
         self.assertEqual(report["aggregate"]["passed"], 1)
         self.assertFalse(report["interrupted"])
+
+    def test_relay_between_the_pair(self) -> None:
+        relay = self.tmp / "fake-relay"
+        relay.write_text(FAKE_RELAY)
+        relay.chmod(relay.stat().st_mode | stat.S_IXUSR)
+        specs = [hs_sil.RunSpec(1, label="flight-00001", relay=(str(relay), "0", "--gnss-outage")),
+                 hs_sil.RunSpec(1, label="flight-00002", relay=(str(relay), "1")),
+                 hs_sil.RunSpec(1, label="flight-00003")]
+        with self.assertRaises(ValueError):  # a relay needs two port bases per slot
+            hs_sil.run_campaign(specs, self.tools, self.tmp / "out", 2, 45000, 2.0, hs_sil.Criteria(),
+                                log=io.StringIO())
+        seen: list[str] = []
+        report = hs_sil.run_campaign(specs, self.tools, self.tmp / "out", 2, 45000, 2.0, hs_sil.Criteria(),
+                                     log=io.StringIO(), slot_stride=400, on_result=lambda r: seen.append(r["name"]))
+        self.assertEqual(sorted(seen), ["flight-00001", "flight-00002", "flight-00003"])
+        ok, broken, plain = report["runs"]
+        self.assertTrue(ok["pass"], ok["failures"])
+        base = ok["port_base"]
+        self.assertEqual(ok["relay"]["fault_start_met_s"], 15.0)
+        self.assertEqual(ok["relay"]["args"][:2], ["0", "--gnss-outage"])
+        args = ok["relay"]["args"]
+        for opt, port in (("--sim-port-base", base), ("--fsw-port-base", base + 200),
+                          ("--telemetry-forward", base + 100)):
+            self.assertEqual(args[args.index(opt) + 1], str(port))
+        cmds = (self.tmp / "out/flight-00001/commands.txt").read_text().splitlines()
+        self.assertEqual(len(cmds), 3)  # fsw, relay, sim
+        self.assertIn(f"--port-base {base + 200}", cmds[0])
+        self.assertIn(f"--port-base {base} ", cmds[2])
+        self.assertFalse(broken["pass"])
+        self.assertEqual(broken["failures"], ["fault relay exit 1, no relay.json (fault-relay: bind 127.0.0.1:45000 failed)"])
+        self.assertTrue(plain["pass"], plain["failures"])
+        self.assertNotIn("relay", plain)
+        self.assertEqual(len((self.tmp / "out/flight-00003/commands.txt").read_text().splitlines()), 2)
 
     def test_record_sensors_passes_a_per_run_log_path(self) -> None:
         tools = dataclasses.replace(self.tools, record_sensors=True)

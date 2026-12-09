@@ -1660,13 +1660,16 @@ through the nav cross-check cells. Stage 3 keeps it under about 12 min:
 | `sil-fdir` | 29 flights of about 3 s each (C1 about 6 s), the catalogue cases with management on, with the mode, fault and NEES gates | about 2 min with the build, in parallel |
 | `sil-triplex` | 3 fault-free triplex flights, X1-X7 and RT | about 2 min, in parallel |
 | `sil-faults` | none: the three abort cases of 4.5 moved to `sil-fdir` (9 flights fewer) | under 30 s less |
-| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 28 logs, S2 excepted, nav.md section 10.3) | each cell stays under 3 min |
+| `nav-crosscheck` | the management vector in the Rust and C++ replays (seconds); the `sil-fdir` logs in two cells of their own (`fdir`, both passes; 28 logs, S2 excepted, nav.md section 10.3) | the fdir cells took 2.2 and 3.6 min with their builds (default, variant), the others 2.0 to 2.7 min; the cells end before the fsw jobs do |
 | fsw and Rust tests | management, legs, digest, voter-core unit tests | under 1 min in the existing jobs |
 
 The new jobs run beside the existing ones and are shorter than the current
 longest path, so the total stays near 9 min. The weekly campaigns run in a
 separate scheduled workflow (the Monte Carlo runner's), with
 `--port-base 47000` and its own ports per flight (sil.md, "Port bases").
+Measured on the SIL PR's branch: `sil-fdir` took 1.8 min with its build, and
+the whole CI run 10.6 min, its longest path the fsw jobs (debug and
+clang-tidy), not the cross-check.
 
 ### 7.5 README metrics
 

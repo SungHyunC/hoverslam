@@ -29,7 +29,7 @@ on:
         required: false
         default: ""
       campaigns:
-        description: "Campaigns, comma-separated (empty: all): precision_nominal, precision_relay_faults, fdir_sensor_faults, fdir_second_fault, fdir_pad, fdir_common_drift, fdir_relay_faults, fdir_control, triplex"
+        description: "Campaigns, comma-separated (empty: all): precision_nominal, precision_relay_faults, fdir_sensor_faults, fdir_second_fault, fdir_pad, fdir_common_drift, fdir_relay_faults, fdir_control, triplex, voter_overhead"
         required: false
         default: ""
 
@@ -52,6 +52,7 @@ jobs:
       stage2: ${{ steps.plan.outputs.stage2 }}
       shards: ${{ steps.plan.outputs.shards }}
       campaigns: ${{ steps.plan.outputs.campaigns }}
+      voter: ${{ steps.plan.outputs.voter }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -106,7 +107,7 @@ jobs:
   build:
     name: build hs-fsw, its nav replay, the relay, hs-sim and hs-voter (stage 3)
     needs: plan
-    if: ${{ needs.plan.outputs.shards != '[]' }}
+    if: ${{ needs.plan.outputs.shards != '[]' || needs.plan.outputs.voter == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -185,6 +186,41 @@ jobs:
             out/shard/${{ matrix.campaign }}-${{ matrix.shard }}/flights
           if-no-files-found: error
           retention-days: 30
+
+  voter-overhead:
+    # The voter's added wall time per cycle (docs/fdir.md section 7.5): the precision landing
+    # flown in real time, simplex then triplex, one flight at a time on a runner of its own.
+    name: voter overhead (real time)
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.voter == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdir-binaries
+          path: bin
+      - name: Host
+        run: chmod +x bin/* && nproc && python3 --version
+      - name: Fly simplex and triplex in real time
+        env:
+          HS_FSW: bin/hs-fsw
+          HS_SIM: bin/hs-sim
+          HS_VOTER: bin/hs-voter
+        run: scripts/voter-overhead.sh --no-build --seeds 1-3 --out out/voter-overhead
+      - name: Report in the job summary
+        if: always()
+        run: |
+          f=out/voter-overhead/report.md
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voter-overhead
+          path: out/voter-overhead
+          if-no-files-found: warn
+          retention-days: 90
 
   merge:
     name: ${{ matrix.campaign }} (all shards, gate)

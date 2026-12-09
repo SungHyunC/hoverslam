@@ -561,9 +561,10 @@ campaign's own entries are drawn from.
 ### Weekly CI
 
 [`.github/workflows/montecarlo.yml`](../.github/workflows/montecarlo.yml) runs every Monday
-and on demand (`workflow_dispatch`, optionally with a `flights` subset), not per push: two
-jobs, one per campaign of [`tools/sil/campaigns/`](../tools/sil/campaigns), 1000 flights
-each, 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
+and on demand (`workflow_dispatch`, optionally with a `flights` subset and a `campaigns`
+list), not per push: two jobs, one per stage-2 campaign of
+[`tools/sil/campaigns/`](../tools/sil/campaigns), 1000 flights each (the stage-3 campaigns
+are below, "Stage-3 campaigns"), 4 at a time on the pinned `ubuntu-26.04` image (a 4-core runner). Each job writes
 `results.md` into the job summary, uploads the campaign directory as
 `montecarlo-<campaign>` and fails on its gate.
 
@@ -696,6 +697,78 @@ jump, 250) and 98.76 % (receiver ramp, 241); per phase at onset 93.56 % (HOVER, 
 99.48 % (DIVERT, 576) and 99.18 % (TERMINAL_DESCENT, 363). The least propellant left at
 touchdown was 242.8 kg (relay) and 251.3 kg (nominal); the worst relay touchdown, over every
 contact, 0.58 m/s down, 0.39 m/s lateral and 1.9° of tilt.
+
+## Stage-3 campaigns
+
+The Monte Carlo campaigns of [fdir.md](fdir.md) section 7.1, flown by
+[`tools/sil/fdir_campaign.py`](../tools/sil/fdir_campaign.py) (`scripts/fdir-campaign.sh`) and
+[`tools/sil/triplex_campaign.py`](../tools/sil/triplex_campaign.py)
+(`scripts/triplex-campaign.sh`). The campaign files are in
+[`tools/sil/campaigns/stage3/`](../tools/sil/campaigns/stage3):
+
+| Campaign | Flights | Missions | Fault per flight | fsw | Gate |
+|---|---:|---|---|---|---|
+| `fdir_sensor_faults` | 3000 | precision, headwind, crosswind; hover (`DESCENT`), abort (`ABORT`) | one of S1-S8, S10-S12, L1-L4, unit uniform, phase-first | simplex, management on | FDIR-23: safe bound ≥ 99 % |
+| `fdir_second_fault` | 300 | as above | S13 or S14 (units drawn), or two single faults in turn | simplex, management on | FDIR-24: safe bound ≥ 97 % |
+| `fdir_pad` | 100 | precision, headwind, crosswind | S9 and L5 alternately, unit drawn | simplex, management on | every flight REFUSED |
+| `fdir_common_drift` | 100 | 60 s hover | C1: rate 0.02-0.1 m/s, direction and onset drawn | simplex, management on | reported (FDIR-10) |
+| `fdir_relay_faults` | 1000 | precision, headwind, crosswind (stage-2 sequence) | one relay fault (R2-R6), phase-first | simplex, management off | FDIR-13: safe bound ≥ 98 % |
+| `fdir_control` | 1000 | as the sensor-fault campaign | none | simplex, management on | FDIR-4: no isolation, no stage-3 fault |
+| `triplex` | 500 | precision (stage-2 sequence) | X1-X4 at a drawn frame tick | triplex, management off | every flight passes; `truth.csv` identical |
+
+**Phase-first onsets.** A flight draws its hs-sim seed, its phase (uniform over the
+campaign's list: `ASCENT/HOVER`, `DIVERT`, `TERMINAL_DESCENT`, `LAST_2S`, `DESCENT`,
+`ABORT`), the mission the phase needs, the case, the units and a fraction *u*. The runner
+first flies the fault-free flight of that mission and seed (the reference, in
+`<out>/reference.jsonl`), takes the phase's span from the first `truth.csv` row of each mode
+fsw commanded and from its first touchdown, and sets the onset *u* of the way into it,
+counted from the entry of the mode that opens the span: hs-sim's fault trigger `after =
+MODE` (the catalogue tables of `sim/scenarios/faults/`, with the unit and onset replaced),
+or the relay's `--after-mode MODE --after-s S`. `LAST_2S` is the last 2 s before the
+reference's touchdown. The second of a pair begins the first's latency bound
+([`tools/sil/fdir_cases.toml`](../tools/sil/fdir_cases.toml)) plus 0.5-2 s after the first.
+Each record keeps the phase, mission, case, units and the onset as flown, so the report
+splits the outcomes by phase, case and mission.
+
+**Classes and the bound.** Each flight gets one class of fdir.md section 7.2
+([`tools/sil/fdir_classes.py`](../tools/sil/fdir_classes.py)), judged at every contact. The
+bound is the one-sided 95 % Clopper-Pearson lower bound on the safe fraction (ON_TARGET +
+SAFE_ELSEWHERE; REFUSED in the pad campaign), judged on the full campaign only. An
+INVALID_RUN (a host failure: a port clash, a stalled host, telemetry events fsw sent that
+the runner did not receive) is flown again, up to three times, and not counted. With
+management on, hs-sim records the frames it sends and fsw's nav replay replays them with
+management on: its isolations are the flight's (FDIR-2). The detection latency of a fault
+is its onset (`summary.json` `faults`) to the first isolation of the faulted unit, to
+`LEG_SENSOR_FAULT` or `TOUCHDOWN_DISAGREE` for the legs, to monitor bit 0 for C1, or to the
+first detecting `FAULT_RAISED` for a relay fault.
+
+**Running.** Like `montecarlo.py`: every draw of flight *k* comes from the campaign seed and
+*k* alone, so `--flights K` re-flies it with its reference; results are appended to
+`<out>/results.jsonl` as they finish and a rerun resumes; `--plan-only` prints the draws.
+
+```sh
+scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_sensor_faults.toml --jobs 4
+scripts/fdir-campaign.sh --campaign tools/sil/campaigns/stage3/fdir_sensor_faults.toml --flights 17 \
+  --out out/fdir-campaign/refly-17
+scripts/triplex-campaign.sh --jobs 4 --out out/triplex-campaign
+```
+
+**Weekly CI.** The stage-3 jobs of [`montecarlo.yml`](../.github/workflows/montecarlo.yml)
+(input `campaigns` selects any of the nine campaigns and `voter_overhead`, `flights` a subset): one job builds
+hs-fsw, its nav replay, the relay, hs-sim and hs-voter; the campaigns fly in shards
+([`tools/sil/fdir_shards.py`](../tools/sil/fdir_shards.py): 300 sensor-fault flights a
+shard, 27 shards in all), each with those binaries, keeping the run directories of the
+flights that were not safe; one job per campaign merges its shards (`--report-only --merge`)
+and judges the gate. The flights are bit-identical to a local run of the same commit on the
+same image (Determinism), so a failed flight re-flies locally with the command its report
+gives.
+
+**Voter overhead.** [`tools/sil/voter_overhead.py`](../tools/sil/voter_overhead.py)
+(`scripts/voter-overhead.sh --seeds 1-3`) flies the precision landing in real time, simplex
+then triplex, one flight at a time, and takes the voter's added wall time per cycle as the
+difference of the median and of the largest round trip hs-sim measured (`summary.json`
+`link`: SensorFrame sent to ActuatorCommand accepted). The workflow's `voter_overhead` job
+runs it on a runner of its own, so no other flight shares its cores.
 
 ## Tools
 

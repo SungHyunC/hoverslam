@@ -5,7 +5,8 @@ Reads CAMPAIGNS (comma-separated; empty: all) and FLIGHTS (a range flown in one 
 campaign; empty: every flight, in shards of SHARD_FLIGHTS) from the environment and prints,
 for $GITHUB_OUTPUT, `stage2=<json>` (the stage-2 campaigns of tools/sil/montecarlo.py, one job
 each), `shards=<json>` (the stage-3 shards: campaign, shard, flights) and `campaigns=<json>`
-(the stage-3 campaigns, one merge job each). A shard of the sensor-fault campaign flies 300
+(the stage-3 campaigns, one merge job each) and `voter=true|false` (the voter overhead in real
+time, tools/sil/voter_overhead.py, on its own runner: selected as `voter_overhead`). A shard of the sensor-fault campaign flies 300
 flights and their 300 fault-free reference flights: about 15 to 20 min on a 4-core runner.
 """
 
@@ -31,6 +32,7 @@ SHARD_FLIGHTS = {
     "fdir_control": 250,
     "triplex": 125,
 }
+VOTER = "voter_overhead"
 
 
 def total(campaign: str) -> int:
@@ -44,7 +46,7 @@ def shards(campaigns: list[str], flights: str) -> list[dict[str, str]]:
     out = []
     for c in campaigns:
         if c not in SHARD_FLIGHTS:
-            raise SystemExit(f"fdir_shards: unknown campaign {c!r}; known: {', '.join(STAGE2 + tuple(SHARD_FLIGHTS))}")
+            raise SystemExit(f"fdir_shards: unknown campaign {c!r}; known: {', '.join(STAGE2 + tuple(SHARD_FLIGHTS) + (VOTER,))}")
         if flights:
             out.append({"campaign": c, "shard": "1", "flights": flights})
             continue
@@ -55,12 +57,13 @@ def shards(campaigns: list[str], flights: str) -> list[dict[str, str]]:
 
 
 def main() -> int:
-    sel = [c.strip() for c in os.environ.get("CAMPAIGNS", "").split(",") if c.strip()] or [*STAGE2, *SHARD_FLIGHTS]
+    sel = [c.strip() for c in os.environ.get("CAMPAIGNS", "").split(",") if c.strip()] or [*STAGE2, *SHARD_FLIGHTS, VOTER]
     flights = os.environ.get("FLIGHTS", "").strip()
-    stage3 = [c for c in sel if c not in STAGE2]
+    stage3 = [c for c in sel if c not in STAGE2 and c != VOTER]
     print("stage2=" + json.dumps([c for c in sel if c in STAGE2]))
     print("shards=" + json.dumps(shards(stage3, flights)))
     print("campaigns=" + json.dumps(stage3))
+    print("voter=" + json.dumps(VOTER in sel))
     return 0
 
 

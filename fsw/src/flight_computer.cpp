@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -148,6 +149,7 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       touchdown_(config.touchdown),
       stall_(config.touchdown),
       arrest_(config.abort),
+      height_rule_(config.abort),
       impact_(config.touchdown, vehicle),
       legs_(config.legs, vehicle.leg_count),
       judge_(config.touchdown, config.legs),
@@ -188,6 +190,25 @@ double FlightComputer::propellant_needed_kg(FlightMode mode, double met_s, doubl
   const double descent_s = std::max(height_m, 0.0) / config_.guidance.descent_speed_mps;
   const double margin_s = mode == FlightMode::kDivert ? kDivertHoldMarginS : kDescentMarginS;
   return vehicle_.propellant_reserve_kg + (hover_flow_kgps * (descent_s + margin_s));
+}
+
+double FlightComputer::payable_offset_m(FlightMode mode, double flown_m,
+                                        double vz_mps) const noexcept {
+  // Each metre of offset adds about 1 / touchdown_speed_mps seconds at the hover flow: the
+  // vehicle believes itself lower and finishes at the floor sink. What the propellant above the
+  // reserve and the normal profile from the flown height (with the DESCENT check's margin)
+  // leaves, converted back into metres at the floor sink.
+  const double hover_flow_kgps = mass_kg_ / vehicle_.isp_s;
+  guidance::LandAtConfig profile = land_at_.config();
+  profile.descent_speed_mps = mode == FlightMode::kAbort ? config_.guidance.abort_descent_speed_mps
+                                                         : config_.guidance.descent_speed_mps;
+  const double needed_kg =
+      vehicle_.propellant_reserve_kg +
+      (hover_flow_kgps *
+       (guidance::descent_profile_time_s(profile, std::max(flown_m, 0.0), vz_mps) +
+        kDescentMarginS));
+  const double spare_kg = (mass_kg_ - vehicle_.dry_mass_kg) - needed_kg;
+  return std::max(spare_kg, 0.0) / hover_flow_kgps * config_.guidance.touchdown_speed_mps;
 }
 
 double FlightComputer::height_m() const noexcept {
@@ -406,6 +427,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
   fi.planner_overrun = land_cmd_.planner_overrun;  // last cycle's handoff
   faults_.update(fi, events_);
+  judge_leg_sensors(now_mode, met_s, fi.height_m);
 
   // 4. Mode transitions.
   const FlightMode before = modes_.mode();
@@ -532,6 +554,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
       attitude_.reset_trim();  // each flight learns its own trim
       legs_.start_flight();
       judge_.start_flight();
+      liftoff_met_s_ = met_s;
       leg_contact_reported_ = false;
       faults_.set(msgs::FaultCode::kTouchdownDisagree, false, 0.0F, events_,
                   msgs::Severity::kWarning);
@@ -552,6 +575,32 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // arrests the horizontal velocity first (AbortArrest; control() flies it).
   // Limited to the stage-1 demands (the hover hold's tilt, the stage-1 descent rate limit)
   // without the IMU and after ENGINE_PRESSURE or ATTITUDE_LIMIT (AbortArrest).
+  // The lower-height rule (docs/fdir.md section 4.3): DESCENT and ABORT fly the lower of the
+  // GNSS and altimeter heights once they disagree beyond the gate, above the commit height.
+  // Every change of its offset re-bases the guidance reference, so it moves the target and not
+  // the sink rate. A new descent starts it afresh; other modes fly the estimate.
+  // Reset in every other mode, so a descent entered from one starts afresh. The only entry from
+  // one landing-here mode into the other, an ABORT from DESCENT, carries the rule over (its
+  // offset, engagement, commit and bound): the ABORT restarts from the flown height, and the
+  // source never changes below the commit height (FDIR-14). The offset is bounded by what the
+  // propellant above the reserve pays for.
+  const bool land_here = mode == FlightMode::kAbort || mode == FlightMode::kDescent;
+  if (!land_here || crashed_) {
+    height_rule_.reset();
+  }
+  double flown = height;
+  if (land_here && !crashed_) {
+    const double offset_before = height_rule_.offset();
+    const std::optional<double> gnss_h =
+        new_fix ? gnss_base_height_m(sensed, nav.attitude, vehicle_) : std::nullopt;
+    const double payable = height_rule_.committed()
+                               ? AbortHeightRule::kNoBoundM
+                               : payable_offset_m(mode, height + offset_before, vz);
+    const double offset = height_rule_.update(
+        gnss_h, altimeter_base_height_m(sensed, nav.attitude, vehicle_), height, payable);
+    guidance_.rebase(offset - offset_before);
+    flown = height + offset;
+  }
   const bool arrest_limit = imu_degraded_ || faults_.active(msgs::FaultCode::kEnginePressure) ||
                             faults_.active(msgs::FaultCode::kAttitudeLimit);
   const bool arresting =
@@ -560,7 +609,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
                      arrest_limit);
   guidance_.set_arrest(arresting, arrest_.limited());
   guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
-                                   modes_.target_altitude_m(), height, vz, nav.position_m, dt);
+                                   modes_.target_altitude_m(), flown, vz, nav.position_m, dt);
   if (is_land_at_mode(mode)) {
     land_cmd_ =
         land_at_.update(mode == FlightMode::kTerminalDescent, met_s, nav.position_m,
@@ -643,6 +692,11 @@ int FlightComputer::sensors_not_ready() const noexcept {
   if (!m.gnss_calibrated) {
     return kNotReadyCalibration;
   }
+  // Every leg sensor reads closed (debounced) and none is disqualified (OPEN_ON_PAD).
+  const std::uint32_t legs = (1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U;
+  if ((legs_.debounced() & legs) != legs || legs_.disqualified() != 0U) {
+    return kNotReadyLegs;
+  }
   return 0;
 }
 
@@ -668,6 +722,55 @@ void FlightComputer::report_management_events() noexcept {
       severity = msgs::Severity::kWarning;
     }
     events_.info(e.code, severity, static_cast<float>(e.value));
+  }
+}
+
+void FlightComputer::judge_leg_sensors(FlightMode mode, double met_s, double height) noexcept {
+  // Disqualified for the rest of the flight (docs/fdir.md section 3.8): a switch open on the pad
+  // before LAUNCH (once the switches have had a debounce to read closed), or closed (debounced)
+  // in an airborne mode above stuck_closed_height_m more than stuck_closed_after_liftoff_s
+  // after liftoff. Before the touchdown judgement of the same cycle. With management off it is
+  // skipped, as the launch checks are: the stage-2 flight (FDIR-1).
+  if (!estimator_.managed()) {
+    return;
+  }
+  const std::uint32_t legs = (1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U;
+  const std::uint32_t debounced = legs_.debounced() & legs;
+  std::uint32_t open_on_pad = 0U;
+  std::uint32_t stuck_closed = 0U;
+  const bool on_pad = mode == FlightMode::kIdle || mode == FlightMode::kArmed;
+  if (on_pad && std::cmp_greater_equal(cycles_, config_.legs.debounce_cycles)) {
+    open_on_pad = legs & ~debounced;
+  }
+  if (FlightModeMachine::is_airborne(mode) &&
+      met_s - liftoff_met_s_ > config_.legs.stuck_closed_after_liftoff_s &&
+      height > config_.legs.stuck_closed_height_m) {
+    stuck_closed = debounced;
+  }
+  const std::uint32_t fresh = (open_on_pad | stuck_closed) & ~legs_.disqualified();
+  if (fresh == 0U) {
+    return;
+  }
+  legs_.disqualify(fresh);
+  const auto all = static_cast<float>(legs_.disqualified());
+  // Raised once; a later disqualification reports the new mask in its own event.
+  if (faults_.active(msgs::FaultCode::kLegSensorFault)) {
+    events_.fault(msgs::FaultCode::kLegSensorFault, true, msgs::Severity::kWarning, all);
+  } else {
+    faults_.set(msgs::FaultCode::kLegSensorFault, true, all, events_, msgs::Severity::kWarning);
+  }
+  constexpr std::uint32_t kLegKind = 4;  // SENSOR_ISOLATED's kind for a leg (icd.md 7.1)
+  for (std::uint32_t leg = 0; std::cmp_less(leg, vehicle_.leg_count); ++leg) {
+    const std::uint32_t bit = 1U << leg;
+    if ((fresh & bit) == 0U) {
+      continue;
+    }
+    const msgs::IsolationReason reason = (open_on_pad & bit) != 0U
+                                             ? msgs::IsolationReason::kOpenOnPad
+                                             : msgs::IsolationReason::kStuckClosed;
+    const std::uint32_t value = (static_cast<std::uint32_t>(reason) * 100U) + (kLegKind * 10U) + leg;
+    events_.info(msgs::InfoCode::kSensorIsolated, msgs::Severity::kWarning,
+                 static_cast<float>(value));
   }
 }
 
@@ -780,7 +883,8 @@ void FlightComputer::control(double dt) noexcept {
   // the altimeter and GNSS (with the thrust model as the estimator's prediction input).
   const double cos_tilt = std::max(body_z_in_world(nav.attitude).z, 0.5);
   const VerticalOutput v = vertical_.update(
-      guidance_out_.height_ref_m, guidance_out_.vz_ref_mps, guidance_out_.az_ref_mps2, height_m(),
+      guidance_out_.height_ref_m, guidance_out_.vz_ref_mps, guidance_out_.az_ref_mps2,
+      flown_height_m(),
       nav.velocity_mps.z, mass_kg_, cos_tilt, guidance_out_.integrate, dt);
   output_.engine_on = guidance_out_.engine_on;
   output_.throttle = v.throttle;
@@ -965,7 +1069,10 @@ msgs::SensorHealth FlightComputer::sensor_health() const noexcept {
   for (std::size_t i = 0; i < h.leg_disqualified.size(); ++i) {
     h.leg_disqualified.at(i) = (legs_.disqualified() & (1U << i)) != 0U;
   }
-  h.legs_closed = static_cast<std::uint8_t>(legs_.closed());
+  // Debounced closed among the legs not disqualified (docs/messages.md SensorHealth).
+  h.legs_closed = static_cast<std::uint8_t>(
+      std::popcount(legs_.debounced() & ~legs_.disqualified() &
+                    ((1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U)));
   // The filter's GNSS and altimeter biases, zero until it has aligned (as in TelemetryState).
   for (std::size_t i = 0; i < 3; ++i) {
     element(h.gnss_bias_est_m, i) = static_cast<float>(element(rec.state.bp, i));

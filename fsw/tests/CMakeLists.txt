@@ -2,6 +2,7 @@ include(GoogleTest)
 
 # Unit, integration and closed-loop tests.
 add_executable(hs_fsw_tests
+  test_abort_height.cpp
   test_app.cpp
   test_closed_loop.cpp
   test_commands.cpp

@@ -51,6 +51,9 @@ class Guidance {
 
   /// Call every cycle. `entered` is true in the first cycle of `mode`. `height` and
   /// `vz` are the estimated base height and vertical speed, `position` the CoM estimate.
+  /// Moves the height reference by `dh` (the lower-height rule's re-base): the target moves,
+  /// the sink rate does not.
+  void rebase(double dh) noexcept { height_ref_ += dh; }
   [[nodiscard]] GuidanceOutput update(msgs::FlightMode mode, bool entered, double time_in_mode_s,
                                       double target_height_m, double height, double vz,
                                       const Vec3& position, double dt) noexcept;

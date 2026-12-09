@@ -14,6 +14,7 @@
 
 #include <toml++/toml.hpp>
 
+#include "hoverslam/abort_height.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 
@@ -429,6 +430,10 @@ void read_fsw(Section& root, FswConfig& c) {
   ab.number("arrest_max_tilt_rad", c.abort.arrest_max_tilt_rad, 0.01, 0.5);
   ab.number("arrest_descent_speed_mps", c.abort.arrest_descent_speed_mps, 0.01, 10.0);
   ab.number("arrest_descent_accel_mps2", c.abort.arrest_descent_accel_mps2, 0.01, 10.0);
+  ab.integer("height_disagree_fixes", c.abort.height_disagree_fixes, 1,
+             static_cast<int>(AbortHeightRule::kMaxFixes));
+  ab.number("height_disagree_gate_m", c.abort.height_disagree_gate_m, 0.1, 100.0);
+  ab.number("commit_height_m", c.abort.commit_height_m, 0.0, 100.0);
   ab.finish();
 
   Section f = root.sub("faults");

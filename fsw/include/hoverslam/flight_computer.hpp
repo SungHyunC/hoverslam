@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 
+#include "hoverslam/abort_height.hpp"
 #include "hoverslam/command_handler.hpp"
 #include "hoverslam/command_sequence.hpp"
 #include "hoverslam/config.hpp"
@@ -116,6 +117,13 @@ class FlightComputer {
   [[nodiscard]] const NavState& nav() const noexcept { return estimator_.state(); }
   [[nodiscard]] const NavEstimator& estimator() const noexcept { return estimator_; }
   [[nodiscard]] double height_m() const noexcept;
+  /// The height guidance and the vertical controller fly: height_m(), lowered by the
+  /// lower-height rule in DESCENT and ABORT (AbortHeightRule, docs/fdir.md section 4.3).
+  /// The lower-height rule of DESCENT and ABORT (docs/fdir.md section 4.4).
+  [[nodiscard]] const AbortHeightRule& height_rule() const noexcept { return height_rule_; }
+  [[nodiscard]] double flown_height_m() const noexcept {
+    return height_m() + height_rule_.offset();
+  }
   [[nodiscard]] double mass_kg() const noexcept { return mass_kg_; }
   /// Planner work units done in the last cycle (0 outside DIVERT, and with the planner
   /// thread, which does the work outside the cycle).
@@ -166,6 +174,10 @@ class FlightComputer {
   /// Horizontal distance from the position estimate to the nearest pad centre, and whether
   /// it is within that pad's landing zone plus the launch margin.
   /// Propellant PROPELLANT_LOW requires in `mode` (reserve included), kg.
+  /// The lower-height rule's offset the propellant above the reserve pays for (docs/fdir.md
+  /// section 4.3), from the flown height in DESCENT or ABORT.
+  [[nodiscard]] double payable_offset_m(msgs::FlightMode mode, double flown_m,
+                                        double vz_mps) const noexcept;
   [[nodiscard]] double propellant_needed_kg(msgs::FlightMode mode, double met_s, double height_m,
                                             double vz_mps) const noexcept;
   [[nodiscard]] bool on_a_pad(double& distance_m) const noexcept;
@@ -192,6 +204,9 @@ class FlightComputer {
   void track_impact(const SensorSample& frame, bool new_fix, bool descending, double height,
                     bool source_changed) noexcept;
   /// LEG_CONTACT, the leg-contact latch of the descent and the legs-and-IMU tip-over count.
+  /// The leg sensor FDIR (docs/fdir.md section 3.8, FDIR-12): OPEN_ON_PAD before LAUNCH,
+  /// STUCK_CLOSED airborne; disqualifies, raises LEG_SENSOR_FAULT and sends SENSOR_ISOLATED.
+  void judge_leg_sensors(msgs::FlightMode mode, double met_s, double height) noexcept;
   void track_legs(bool descending, double height, double tilt, bool foot_down) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
@@ -216,6 +231,7 @@ class FlightComputer {
   TouchdownDetector touchdown_;
   GroundStallDetector stall_;  ///< Touchdown on a stalled descent (height estimate biased high).
   AbortArrest arrest_;         ///< Arrest before DESCENT and ABORT descend from a moving state.
+  AbortHeightRule height_rule_;  ///< The lower-height rule of DESCENT and ABORT.
   ImpactMonitor impact_;
   LegSensors legs_;
   TouchdownJudge judge_;
@@ -249,6 +265,7 @@ class FlightComputer {
   int tipped_fixes_ = 0;  ///< Consecutive GNSS fixes with the antenna far below upright.
   bool leg_contact_seen_ = false;      ///< A leg has closed (debounced) in this descent.
   bool leg_contact_reported_ = false;  ///< LEG_CONTACT sent this flight.
+  double liftoff_met_s_ = 0.0;  ///< MET of the last ASCENT entry (STUCK_CLOSED waits after it).
   int tilted_on_legs_ = 0;  ///< Consecutive cycles leaning past the limit after a leg contact.
 };
 

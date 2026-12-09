@@ -65,6 +65,7 @@ add_library(hs_fsw_core STATIC
   src/fault_monitor.cpp
   src/flight_computer.cpp
   src/flight_mode_machine.cpp
+  src/abort_height.cpp
   src/guidance.cpp
   src/guidance/divert.cpp
   src/guidance/land_at.cpp

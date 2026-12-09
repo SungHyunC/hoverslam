@@ -58,6 +58,8 @@ constexpr std::string_view kUsage =
     "  --test-port                 replica only: accept ReplicaInjectFault on P_k + 3 (tests)\n"
     "  --voter-pid <pid>           replica only: hs-voter's PID; exit if it is not the parent\n"
     "  --dry-run                   load the configuration, print a summary and exit\n"
+    "  --region-word <region:field>  print the word of a named field of an injection region\n"
+    "                              (ReplicaInjectFault, docs/fdir.md 6.3) and exit\n"
     "  --version                   print version and interface hashes\n"
     "  -h, --help                  print this help\n";
 
@@ -75,7 +77,27 @@ struct Options {
   std::optional<pid_t> voter_pid;
   bool test_port = false;
   bool dry_run = false;
+  std::string region_word;  ///< --region-word: "<region>:<field>".
 };
+
+std::optional<msgs::InjectRegion> parse_region(std::string_view name) {
+  if (name == "nav_state") {
+    return msgs::InjectRegion::kNavState;
+  }
+  if (name == "nav_covariance") {
+    return msgs::InjectRegion::kNavCovariance;
+  }
+  if (name == "backup_estimator") {
+    return msgs::InjectRegion::kBackupEstimator;
+  }
+  if (name == "controller") {
+    return msgs::InjectRegion::kController;
+  }
+  if (name == "guidance") {
+    return msgs::InjectRegion::kGuidance;
+  }
+  return std::nullopt;
+}
 
 void print_version(std::ostream& out) {
   out << "hs-fsw 0.2.0 protocol " << msgs::kProtocolVersion << " schema 0x" << std::hex
@@ -220,6 +242,8 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
         return ExitCode::kUsage;
       }
       opt.voter_pid = pid;
+    } else if (arg == "--region-word") {
+      opt.region_word = std::string(value);
     } else if (arg == "--handshake-timeout") {
       double seconds = 0.0;
       if (!parse_number(value, seconds) || seconds < 0.0) {
@@ -304,6 +328,23 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       << nav.fusion.max_gnss_latency_s << " s\n"
       << "sequence: " << sequence.size() << " commands, port base " << opt.port_base << '\n';
   if (opt.dry_run) {
+    return ExitCode::kOk;
+  }
+  if (!opt.region_word.empty()) {
+    // The X3 cases' targets (tools/sil/sil_triplex.py): a named field's word, from the
+    // registered layout of this build.
+    const std::string_view spec = opt.region_word;
+    const std::size_t colon = spec.find(':');
+    const auto region = parse_region(spec.substr(0, colon));
+    const auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence, site);
+    const auto word = colon == std::string_view::npos || !region.has_value()
+                          ? std::nullopt
+                          : region_word(*fc, *region, spec.substr(colon + 1));
+    if (!word.has_value()) {
+      err << "hs-fsw: unknown --region-word '" << spec << "'\n";
+      return ExitCode::kUsage;
+    }
+    out << "region-word " << *word << '\n';
     return ExitCode::kOk;
   }
   if (opt.replica.has_value()) {

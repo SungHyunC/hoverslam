@@ -40,6 +40,7 @@ import dataclasses
 import filecmp
 import json
 import queue
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -66,13 +67,29 @@ T_SECOND = 20_000
 FLIP_BIT = 52  # The lowest exponent bit: the value doubles or halves.
 # The flipped double of each region: one the cycle carries forward rather than recomputes
 # (a recomputed word leaves no trace, which fdir.md section 6.3 allows but proves little).
-FLIP_WORD = {
-    "nav_state": 0,  # p.x
-    "nav_covariance": 0,  # P[0][0]
-    "backup_estimator": 22,  # the x-axis Kalman position, after the 22 doubles of its output
-    "controller": 0,  # the vertical integrator
-    "guidance": 19,  # a LAND_AT value held through DIVERT (words 0-5 are recomputed each cycle)
+# Named fields of the registered layout (replica.cpp, StateAccess::named_field): hs-fsw
+# --region-word gives each one's word in the build flown, so a layout change cannot move a
+# case onto another field.
+FLIP_FIELD = {
+    "nav_state": "x.p.x",  # the position's x
+    "nav_covariance": "p.0.0",  # P[0][0]
+    "backup_estimator": "axis_x.p",  # the x-axis Kalman position
+    "controller": "vertical.integral",  # the vertical integrator
+    "guidance": "land_at.pad.x",  # the target pad's x, held through DIVERT
 }
+
+
+def region_words(fsw: str) -> dict[str, int]:
+    """The word of each FLIP_FIELD in this hs-fsw build (hs-fsw --region-word)."""
+    words = {}
+    for region, field in FLIP_FIELD.items():
+        r = subprocess.run([fsw, "--region-word", f"{region}:{field}"], capture_output=True, text=True,
+                           check=False, timeout=60)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("region-word ")]
+        if r.returncode != 0 or not lines:
+            raise RuntimeError(f"hs-fsw --region-word {region}:{field}: exit {r.returncode}: {r.stderr.strip()}")
+        words[region] = int(lines[-1].split()[1])
+    return words
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,16 +124,19 @@ def iso(**faults: Sequence[str]) -> tuple[tuple[str, frozenset[str]], ...]:
     return tuple((k, frozenset(v)) for k, v in sorted(faults.items()))
 
 
-def channel_cases() -> list[Case]:
+def channel_cases(words: dict[str, int] | None = None) -> list[Case]:
+    """The channel cases. `words`: each X3 region's word (region_words()); without it (the
+    tests that only plan) the word is 0."""
     cases = [
         Case("X1", "replica B crashes",
              ("--inject", f"B:crash:{T_DIVERT}"), isolated=iso(B=["EXITED"])),
         Case("X2", "replica B hangs",
              ("--inject", f"B:hang:{T_DIVERT}", "--injected-hang", "B"), isolated=iso(B=["OMISSION"])),
     ]
-    for region, word in FLIP_WORD.items():
+    for region, field in FLIP_FIELD.items():
+        word = (words or {}).get(region, 0)
         cases.append(Case(
-            f"X3-{region}", f"bit {FLIP_BIT} of word {word} of replica C's {region} flips",
+            f"X3-{region}", f"bit {FLIP_BIT} of {field} (word {word}) of replica C's {region} flips",
             ("--inject", f"C:bitflip:{T_DIVERT}:{region}:{word}:{FLIP_BIT}"),
             isolated=iso(C=["DIGEST_MISCOMPARE", "MISCOMPARE", "EXITED"])))
     cases += [
@@ -338,7 +358,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.error(f"--seeds {args.seeds!r}")
     if not seeds or args.jobs < 1 or args.port_base < 1024 or args.port_base + args.jobs * SLOT_PORTS > 65535:
         p.error("--seeds must name a seed, --jobs be >= 1 and the port slots lie inside 1024-65535")
-    cases = channel_cases()
+    try:
+        words = region_words(args.fsw) if args.cases != "none" else None
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"sil-triplex: {e}", file=sys.stderr)
+        return 2
+    cases = channel_cases(words)
     if args.cases == "none":
         cases = []
     elif args.cases != "all":

@@ -427,7 +427,8 @@ struct StateAccess {
     fields(v, l.closed_cycles_, l.debounced_, l.armed_, l.disqualified_, l.excluded_);
     auto& j = fc.judge_;
     fields(v, j.stopped_cycles_, j.estimate_only_s_, j.disagree_, j.raised_);
-    fields(v, fc.leg_contact_seen_, fc.leg_contact_reported_, fc.tilted_on_legs_);
+    fields(v, fc.leg_contact_seen_, fc.leg_contact_reported_, fc.tilted_on_legs_,
+           fc.liftoff_met_s_);
   }
   /// 7. The navigation filter: nominal state, covariance, the fixed-lag buffer, the counts,
   /// the status, divergence and recovery; the estimator's selection and output.
@@ -545,7 +546,7 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 1158400>());
+  static_assert(pinned<FlightComputer, 1158416>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());

@@ -864,5 +864,180 @@ TEST(FusedFrame, UnitAReadingLyingOverInTheArrestCutsNothing) {
 
 
 
+
+// --- Leg sensors (FDIR-12, docs/fdir.md section 3.8) ---------------------------------------
+
+// A switch open on the pad before LAUNCH (L5) is disqualified (OPEN_ON_PAD): LEG_SENSOR_FAULT
+// with the leg's bit, SENSOR_ISOLATED with kind 4, and LAUNCH refused SENSORS_NOT_READY 3.
+TEST(LegSensors, OpenOnThePadIsDisqualifiedAndRefusesLaunch) {
+  Rig rig;
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(2) = false; };
+  rig.run_for(0.5);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kArm)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.nominal() && rig.calibrated(); }, 30.0));
+  const auto fault = rig.raised(FaultCode::kLegSensorFault);
+  ASSERT_EQ(fault.size(), 1U);
+  EXPECT_EQ(fault[0].severity, msgs::Severity::kWarning);
+  EXPECT_EQ(static_cast<int>(fault[0].value), 1 << 2);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_EQ(isolated.size(), 1U);
+  EXPECT_EQ(static_cast<int>(isolated[0].value), 642);  // OPEN_ON_PAD, kind 4, leg 2
+  EXPECT_LT(fault[0].event_id, isolated[0].event_id);
+  const msgs::SensorHealth h = rig.fc->sensor_health();
+  EXPECT_TRUE(h.leg_disqualified.at(2));
+  EXPECT_FALSE(h.leg_disqualified.at(0));
+  EXPECT_EQ(h.legs_closed, 3);
+  const msgs::TelemetryEvent e = rig.send(launch(++rig.seq));
+  EXPECT_EQ(e.nack_reason, NackReason::kSensorsNotReady);
+  EXPECT_EQ(static_cast<int>(e.value), kNotReadyLegs);
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kArmed);
+}
+
+// A fault-free pad: every leg reads closed, none is disqualified, LAUNCH goes.
+TEST(LegSensors, AFaultFreePadReadsEveryLegClosed) {
+  Rig rig;
+  rig.run_for(0.5);
+  EXPECT_EQ(rig.fc->sensor_health().legs_closed, rig.vehicle.leg_count);
+  rig.climb_and_hover(0.5);
+  EXPECT_TRUE(rig.raised(FaultCode::kLegSensorFault).empty());
+}
+
+// A switch stuck closed from liftoff on (L1) is disqualified in the climb, once 2 s after
+// liftoff and above 1 m (STUCK_CLOSED); the LAND_AT flight lands on target on the other legs.
+TEST(LegSensors, StuckClosedInFlightIsDisqualifiedAndTheFlightLands) {
+  Rig rig;
+  rig.climb_and_hover(0.0);
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(1) = true; };
+  rig.run_for(1.0);
+  ASSERT_EQ(rig.raised(FaultCode::kLegSensorFault).size(), 1U);
+  EXPECT_EQ(static_cast<int>(rig.raised(FaultCode::kLegSensorFault)[0].value), 1 << 1);
+  const auto isolated = rig.infos(msgs::InfoCode::kSensorIsolated);
+  ASSERT_EQ(isolated.size(), 1U);
+  EXPECT_EQ(static_cast<int>(isolated[0].value), 541);  // STUCK_CLOSED, kind 4, leg 1
+  EXPECT_TRUE(rig.fc->sensor_health().leg_disqualified.at(1));
+  ASSERT_EQ(rig.send(land_at(++rig.seq)).kind, msgs::EventKind::kCmdAck);
+  EXPECT_TRUE(rig.lands());
+  EXPECT_LT(off_pad_m(rig, kTargetPad), 1.0);
+}
+
+// With management off the leg FDIR is skipped, as the launch checks are (the stage-2 flight):
+// a switch open on the pad is not disqualified and LAUNCH goes.
+TEST(LegSensors, ManagementOffDisqualifiesNothing) {
+  Rig rig(false);
+  rig.fault = [](msgs::SensorFrame& f) { f.leg_contact.at(2) = false; };
+  rig.climb_and_hover(0.5);
+  EXPECT_TRUE(rig.raised(FaultCode::kLegSensorFault).empty());
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kSensorIsolated).empty());
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
+}
+
+// A closure shorter than the debounce (40 ms of the 50 ms) in HOVER changes nothing.
+TEST(LegSensors, AClosureShorterThanTheDebounceChangesNothing) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  const double t0 = rig.t();
+  rig.fault = [&rig, t0](msgs::SensorFrame& f) {
+    if (rig.t() < t0 + 0.04) {
+      f.leg_contact.at(3) = true;
+    }
+  };
+  rig.run_for(1.0);
+  EXPECT_TRUE(rig.raised(FaultCode::kLegSensorFault).empty());
+  EXPECT_EQ(rig.fc->sensor_health().leg_disqualified, (std::array<bool, 8>{}));
+  EXPECT_EQ(rig.fc->mode(), FlightMode::kHover);
+}
+
+
+// --- The lower-height rule in closed loop (docs/fdir.md section 4.4, option A) ---------------
+
+// Every altimeter reads 8 m long (common mode: management sees three agreeing units) from the
+// ABORT on. The 10-fix mean of GNSS minus altimeter crosses the 4 m gate within a second and the
+// rule engages. The filter already flies GNSS level (its innovation gate holds the altimeters
+// off), so the lower height is within half a metre of the estimate: the rule never raises the
+// flown height, and its re-base keeps the descent smooth to the ground.
+TEST(AbortHeight, AltimetersReadingLongInAbortEngageTheRuleAndLand) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kAbort);
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (double& r : f.altimeter_range_m) {
+      r += 8.0;
+    }
+  };
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->height_rule().engaged(); }, 2.0));
+  EXPECT_LT(rig.fc->height_rule().disagreement_m(), -4.0);
+  double lowest = 0.0;
+  double highest = -1.0;
+  const bool landed = rig.run_until(
+      [&] {
+        lowest = std::min(lowest, rig.fc->height_rule().offset());
+        highest = std::max(highest, rig.fc->height_rule().offset());
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      60.0);
+  EXPECT_LE(highest, 0.0);
+  EXPECT_GT(lowest, -1.0);
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+  EXPECT_TRUE(rig.plant->touched_down());
+}
+
+// Every receiver reads 8 m high: the rule engages, but the lower height is the altimeters',
+// which the estimate already flies, so the flown height is never raised above the estimate.
+TEST(AbortHeight, ReceiversReadingHighInAbortNeverRaiseTheFlownHeight) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (std::size_t u = 0; u < 3; ++u) {
+      f.gnss_position_m.at((3 * u) + 2) += 8.0;
+    }
+  };
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->height_rule().engaged(); }, 2.0));
+  EXPECT_GT(rig.fc->height_rule().disagreement_m(), 4.0);
+  bool raised = false;
+  const bool landed = rig.run_until(
+      [&] {
+        raised = raised || rig.fc->height_rule().offset() > 0.0;
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      60.0);
+  EXPECT_FALSE(raised);
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+}
+
+// The same receivers reading high, from below the commit height (8 m) on: the rule is
+// committed before it could engage, the flown height stays the estimate, and the vehicle
+// touches down on the legs.
+TEST(AbortHeight, BelowTheCommitHeightADisagreementLeavesTheHeightSource) {
+  Rig rig;
+  rig.climb_and_hover(1.0);
+  ASSERT_EQ(rig.send(command(++rig.seq, msgs::CommandOpcode::kAbort)).kind,
+            msgs::EventKind::kCmdAck);
+  ASSERT_TRUE(rig.run_until([&] { return rig.fc->height_m() < 7.0; }, 60.0));
+  ASSERT_EQ(rig.fc->mode(), FlightMode::kAbort);
+  rig.fault = [](msgs::SensorFrame& f) {
+    for (std::size_t u = 0; u < 3; ++u) {
+      f.gnss_position_m.at((3 * u) + 2) += 8.0;
+    }
+  };
+  bool moved = false;
+  const bool landed = rig.run_until(
+      [&] {
+        moved = moved || rig.fc->height_rule().offset() != 0.0;
+        return rig.fc->mode() == FlightMode::kLanded;
+      },
+      60.0);
+  EXPECT_FALSE(moved);
+  EXPECT_FALSE(rig.fc->height_rule().engaged());
+  EXPECT_TRUE(landed);
+  EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
+}
+
 }  // namespace
 }  // namespace hoverslam

@@ -119,6 +119,8 @@ class FlightComputer {
   [[nodiscard]] double height_m() const noexcept;
   /// The height guidance and the vertical controller fly: height_m(), lowered by the
   /// lower-height rule in DESCENT and ABORT (AbortHeightRule, docs/fdir.md section 4.3).
+  /// The lower-height rule of DESCENT and ABORT (docs/fdir.md section 4.4).
+  [[nodiscard]] const AbortHeightRule& height_rule() const noexcept { return height_rule_; }
   [[nodiscard]] double flown_height_m() const noexcept {
     return height_m() + height_rule_.offset();
   }
@@ -198,6 +200,9 @@ class FlightComputer {
   void track_impact(const SensorSample& frame, bool new_fix, bool descending, double height,
                     bool source_changed) noexcept;
   /// LEG_CONTACT, the leg-contact latch of the descent and the legs-and-IMU tip-over count.
+  /// The leg sensor FDIR (docs/fdir.md section 3.8, FDIR-12): OPEN_ON_PAD before LAUNCH,
+  /// STUCK_CLOSED airborne; disqualifies, raises LEG_SENSOR_FAULT and sends SENSOR_ISOLATED.
+  void judge_leg_sensors(msgs::FlightMode mode, double met_s, double height) noexcept;
   void track_legs(bool descending, double height, double tilt, bool foot_down) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
@@ -256,6 +261,7 @@ class FlightComputer {
   int tipped_fixes_ = 0;  ///< Consecutive GNSS fixes with the antenna far below upright.
   bool leg_contact_seen_ = false;      ///< A leg has closed (debounced) in this descent.
   bool leg_contact_reported_ = false;  ///< LEG_CONTACT sent this flight.
+  double liftoff_met_s_ = 0.0;  ///< MET of the last ASCENT entry (STUCK_CLOSED waits after it).
   int tilted_on_legs_ = 0;  ///< Consecutive cycles leaning past the limit after a leg contact.
 };
 

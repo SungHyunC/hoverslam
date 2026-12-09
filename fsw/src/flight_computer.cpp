@@ -1,6 +1,7 @@
 #include "hoverslam/flight_computer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -407,6 +408,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   fi.overrun = static_cast<double>(timing_.last_us) > config_.executive.cycle_budget_s * 1e6;
   fi.planner_overrun = land_cmd_.planner_overrun;  // last cycle's handoff
   faults_.update(fi, events_);
+  judge_leg_sensors(now_mode, met_s, fi.height_m);
 
   // 4. Mode transitions.
   const FlightMode before = modes_.mode();
@@ -533,6 +535,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
       attitude_.reset_trim();  // each flight learns its own trim
       legs_.start_flight();
       judge_.start_flight();
+      liftoff_met_s_ = met_s;
       leg_contact_reported_ = false;
       faults_.set(msgs::FaultCode::kTouchdownDisagree, false, 0.0F, events_,
                   msgs::Severity::kWarning);
@@ -662,6 +665,11 @@ int FlightComputer::sensors_not_ready() const noexcept {
   if (!m.gnss_calibrated) {
     return kNotReadyCalibration;
   }
+  // Every leg sensor reads closed (debounced) and none is disqualified (OPEN_ON_PAD).
+  const std::uint32_t legs = (1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U;
+  if ((legs_.debounced() & legs) != legs || legs_.disqualified() != 0U) {
+    return kNotReadyLegs;
+  }
   return 0;
 }
 
@@ -687,6 +695,55 @@ void FlightComputer::report_management_events() noexcept {
       severity = msgs::Severity::kWarning;
     }
     events_.info(e.code, severity, static_cast<float>(e.value));
+  }
+}
+
+void FlightComputer::judge_leg_sensors(FlightMode mode, double met_s, double height) noexcept {
+  // Disqualified for the rest of the flight (docs/fdir.md section 3.8): a switch open on the pad
+  // before LAUNCH (once the switches have had a debounce to read closed), or closed (debounced)
+  // in an airborne mode above stuck_closed_height_m more than stuck_closed_after_liftoff_s
+  // after liftoff. Before the touchdown judgement of the same cycle. With management off it is
+  // skipped, as the launch checks are: the stage-2 flight (FDIR-1).
+  if (!estimator_.managed()) {
+    return;
+  }
+  const std::uint32_t legs = (1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U;
+  const std::uint32_t debounced = legs_.debounced() & legs;
+  std::uint32_t open_on_pad = 0U;
+  std::uint32_t stuck_closed = 0U;
+  const bool on_pad = mode == FlightMode::kIdle || mode == FlightMode::kArmed;
+  if (on_pad && cycles_ >= static_cast<std::uint32_t>(config_.legs.debounce_cycles)) {
+    open_on_pad = legs & ~debounced;
+  }
+  if (FlightModeMachine::is_airborne(mode) &&
+      met_s - liftoff_met_s_ > config_.legs.stuck_closed_after_liftoff_s &&
+      height > config_.legs.stuck_closed_height_m) {
+    stuck_closed = debounced;
+  }
+  const std::uint32_t fresh = (open_on_pad | stuck_closed) & ~legs_.disqualified();
+  if (fresh == 0U) {
+    return;
+  }
+  legs_.disqualify(fresh);
+  const auto all = static_cast<float>(legs_.disqualified());
+  // Raised once; a later disqualification reports the new mask in its own event.
+  if (faults_.active(msgs::FaultCode::kLegSensorFault)) {
+    events_.fault(msgs::FaultCode::kLegSensorFault, true, msgs::Severity::kWarning, all);
+  } else {
+    faults_.set(msgs::FaultCode::kLegSensorFault, true, all, events_, msgs::Severity::kWarning);
+  }
+  constexpr std::uint32_t kLegKind = 4;  // SENSOR_ISOLATED's kind for a leg (icd.md 7.1)
+  for (std::uint32_t leg = 0; leg < static_cast<std::uint32_t>(vehicle_.leg_count); ++leg) {
+    const std::uint32_t bit = 1U << leg;
+    if ((fresh & bit) == 0U) {
+      continue;
+    }
+    const msgs::IsolationReason reason = (open_on_pad & bit) != 0U
+                                             ? msgs::IsolationReason::kOpenOnPad
+                                             : msgs::IsolationReason::kStuckClosed;
+    const std::uint32_t value = (static_cast<std::uint32_t>(reason) * 100U) + (kLegKind * 10U) + leg;
+    events_.info(msgs::InfoCode::kSensorIsolated, msgs::Severity::kWarning,
+                 static_cast<float>(value));
   }
 }
 
@@ -985,7 +1042,10 @@ msgs::SensorHealth FlightComputer::sensor_health() const noexcept {
   for (std::size_t i = 0; i < h.leg_disqualified.size(); ++i) {
     h.leg_disqualified.at(i) = (legs_.disqualified() & (1U << i)) != 0U;
   }
-  h.legs_closed = static_cast<std::uint8_t>(legs_.closed());
+  // Debounced closed among the legs not disqualified (docs/messages.md SensorHealth).
+  h.legs_closed = static_cast<std::uint8_t>(
+      std::popcount(legs_.debounced() & ~legs_.disqualified() &
+                    ((1U << static_cast<unsigned>(vehicle_.leg_count)) - 1U)));
   // The filter's GNSS and altimeter biases, zero until it has aligned (as in TelemetryState).
   for (std::size_t i = 0; i < 3; ++i) {
     element(h.gnss_bias_est_m, i) = static_cast<float>(element(rec.state.bp, i));

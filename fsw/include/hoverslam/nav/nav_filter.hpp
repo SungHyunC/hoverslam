@@ -142,7 +142,7 @@ struct Frame {
   std::uint64_t altimeter_time_met_us = 0;
 };
 
-[[nodiscard]] Frame make_frame(const msgs::SensorFrame& frame,
+[[nodiscard]] Frame make_frame(const msgs::SensorFrame& packet,
                                const msgs::PacketMeta& meta) noexcept;
 
 /// Nominal state (section 2). All zero before initialization.

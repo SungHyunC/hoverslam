@@ -20,6 +20,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/sensor_units.hpp"
 
 namespace hoverslam::testing {
 
@@ -68,8 +69,10 @@ class Plant {
   }
 
   /// SensorFrame for the current tick (call after advance(), or at t = 0).
+  /// Units B and C carry unit A's sample, as in the stage-3 sim stub; every leg switch reads
+  /// open.
   [[nodiscard]] msgs::SensorFrame sense() {
-    msgs::SensorFrame f{};
+    SensorSample f{};
     const double avg_s = static_cast<double>(kDivider) * kDt;
     Vec3 force = tick_ == 0 ? rotate_inverse(attitude_, -gravity()) : imu_force_;
     Vec3 rate = imu_rate_;
@@ -125,7 +128,7 @@ class Plant {
     f.engine_chamber_pressure_pa =
         (throttle_ * v_.chamber_pressure_max_pa) + noise(v_.chamber_pressure_sigma_pa);
     f.gimbal_angle_meas_rad = gimbal_;
-    return f;
+    return replicate_units(f);
   }
 
   [[nodiscard]] msgs::PacketMeta meta() const noexcept {

@@ -132,7 +132,7 @@ fn gnss_noise_rate_and_latency() {
     p.gnss.latency_s = 0.05;
     let mut gnss = Gnss::new(&v, &p, 9, 1000);
     let s = hover_state(10.0);
-    let antenna_z = 10.0 + v.sensors.gnss.antenna_body_m[2];
+    let antenna_z = 10.0 + v.sensors.gnss.antenna_body_m[0][2];
     let (mut ex, mut ez, mut evx) = (Stats::new(), Stats::new(), Stats::new());
     let mut fixes = 0;
     for tick in 0..2_000_000u64 {
@@ -178,7 +178,7 @@ fn altimeter_noise_range_limit_and_slant_geometry() {
     let v = VehicleConfig::baseline();
     let p = SensorParams::default();
     let mut alt = Altimeter::new(&v, &p, 3, 1000);
-    let mount = v.sensors.altimeter.mount_body_m[2];
+    let mount = v.sensors.altimeter.mount_body_m[0][2];
     let s = hover_state(20.0);
     let mut e = Stats::new();
     for _ in 0..40_000 {
@@ -195,8 +195,11 @@ fn altimeter_noise_range_limit_and_slant_geometry() {
         q: Quat::from_axis_angle(Vec3::X, 25f64.to_radians()),
         ..hover_state(20.0)
     };
-    let mount_world_z =
-        Plant::point_world(&tilted, Vec3::from_array(v.sensors.altimeter.mount_body_m)).z;
+    let mount_world_z = Plant::point_world(
+        &tilted,
+        Vec3::from_array(v.sensors.altimeter.mount_body_m[0]),
+    )
+    .z;
     let r = alt.true_range(&tilted).unwrap();
     assert!((r - mount_world_z / 25f64.to_radians().cos()).abs() < 1e-12);
     // Beyond the 30 deg incidence limit: no return.
@@ -241,16 +244,21 @@ fn frames_on_the_pad_read_one_g_up() {
     let mut fz = Stats::new();
     for f in &fr[1..] {
         fz.add(f.imu_specific_force_mps2[2]);
-        assert!(f.imu_valid);
-        assert!(f.altimeter_valid);
-        assert!(f.altimeter_range_m < 0.1);
+        assert_eq!(f.imu_valid, [true; 3]);
+        assert_eq!(f.altimeter_valid, [true; 3]);
+        assert!(f.altimeter_range_m[0] < 0.1);
+        // Every leg rests on the pad, its switch closed.
+        assert_eq!(
+            f.leg_contact,
+            [true, true, true, true, false, false, false, false]
+        );
     }
     assert!((fz.mean() - 9.80665).abs() < 2e-3, "mean {}", fz.mean());
     // GNSS: first fix at tick 0, delivered after the 50 ms latency.
-    assert!(!fr[0].gnss_valid);
-    assert!(fr[5].gnss_valid);
-    assert_eq!(fr[5].gnss_fix_count, 1);
-    assert_eq!(fr[499].gnss_fix_count, 50);
+    assert!(!fr[0].gnss_valid[0]);
+    assert!(fr[5].gnss_valid[0]);
+    assert_eq!(fr[5].gnss_fix_count, [1; 3]);
+    assert_eq!(fr[499].gnss_fix_count, [50; 3]);
 }
 
 #[test]
@@ -330,7 +338,7 @@ fn vehicle_file_rejects_bad_altimeter_specs() {
             "max_incidence_rad = 0.5235987755982988",
             "max_incidence_rad = 2.0",
         ),
-        ("schema_version = 3", "schema_version = 2"),
+        ("schema_version = 4", "schema_version = 2"),
         ("leg_count = 4", "leg_count = 2"),
         ("leg_count = 4", "leg_count = 9"),
         (
@@ -352,14 +360,14 @@ fn a_schema_2_vehicle_file_says_the_leg_layout_moved() {
     // A schema-2 file has no leg layout in [geometry]; the schema is reported, not the key.
     let base = include_str!("../../config/vehicle.toml");
     let old: String = base
-        .replace("schema_version = 3", "schema_version = 2")
+        .replace("schema_version = 4", "schema_version = 2")
         .lines()
         .filter(|l| !l.starts_with("leg_count") && !l.starts_with("first_leg_azimuth_rad"))
         .map(|l| format!("{l}\n"))
         .collect();
     let err = format!("{:#}", VehicleConfig::parse(&old).unwrap_err());
     assert!(
-        err.contains("unsupported vehicle schema_version 2 (this build reads 3)"),
+        err.contains("unsupported vehicle schema_version 2 (this build reads 4)"),
         "{err}"
     );
     assert!(err.contains("schema 2 is no longer supported"), "{err}");

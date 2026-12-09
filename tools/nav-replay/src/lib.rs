@@ -90,10 +90,10 @@ impl Config {
             accel_bias_instability_mps2: v.sensors.imu.accel_bias_instability_mps2,
             gnss_position_sigma_m: v.sensors.gnss.position_sigma_m,
             gnss_velocity_sigma_mps: v.sensors.gnss.velocity_sigma_mps,
-            gnss_antenna_body_m: v.sensors.gnss.antenna_body_m,
+            gnss_antenna_body_m: v.sensors.gnss.antenna_body_m[0],
             altimeter_max_range_m: v.sensors.altimeter.max_range_m,
             altimeter_sigma_m: v.sensors.altimeter.sigma_m,
-            altimeter_mount_body_m: v.sensors.altimeter.mount_body_m,
+            altimeter_mount_body_m: v.sensors.altimeter.mount_body_m[0],
         };
         Ok(Self {
             params: Params::from_config(&vehicle_values, &s, &n),

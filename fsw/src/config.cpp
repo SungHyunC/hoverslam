@@ -21,6 +21,8 @@ namespace hoverslam {
 namespace {
 
 constexpr double kInf = std::numeric_limits<double>::infinity();
+/// Smallest positive double: a strictly positive lower bound for Section::number.
+constexpr double kTinyPositive = std::numeric_limits<double>::denorm_min();
 constexpr double kHalfPi = 1.5707963267948966;
 constexpr double kFrameRateHz = 100.0;  ///< SensorFrame rate (docs/icd.md section 5).
 constexpr std::size_t kMaxPads = 16;
@@ -113,6 +115,55 @@ class Section {
       ++i;
     }
     out = Vec3::from(values);
+  }
+
+  void boolean(std::string_view key, bool& out) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const std::optional<bool> value = node->value_exact<bool>();
+    if (!value.has_value()) {
+      fail(key, "must be a boolean");
+      return;
+    }
+    out = *value;
+  }
+
+  /// Array of kSensorUnits arrays of 3 finite numbers (one per sensor unit, unit A first).
+  void vec3_per_unit(std::string_view key, std::array<Vec3, kSensorUnits>& out) {
+    const toml::node* node = take(key);
+    if (node == nullptr) {
+      return;
+    }
+    const toml::array* arr = node->as_array();
+    if (arr == nullptr || arr->size() != kSensorUnits) {
+      fail(key, "must be an array of 3 arrays of 3 numbers");
+      return;
+    }
+    std::array<Vec3, kSensorUnits> values{};
+    std::size_t u = 0;
+    for (const toml::node& unit : *arr) {
+      const toml::array* inner = unit.as_array();
+      if (inner == nullptr || inner->size() != 3) {
+        fail(key, "must be an array of 3 arrays of 3 numbers");
+        return;
+      }
+      std::array<double, 3> v{};
+      std::size_t i = 0;
+      for (const toml::node& item : *inner) {
+        const std::optional<double> value = number_value(item);
+        if (!value.has_value() || !std::isfinite(*value)) {
+          fail(key, "must be an array of 3 arrays of 3 finite numbers");
+          return;
+        }
+        element(v, i) = *value;
+        ++i;
+      }
+      element(values, u) = Vec3::from(v);
+      ++u;
+    }
+    out = values;
   }
 
   /// Array of tables `key` (`[[key]]`). A missing or non-array key is an error.
@@ -255,21 +306,37 @@ void read_vehicle(Section& root, VehicleConfig& v) {
   imu.number("gyro_bias_instability_radps", v.gyro_bias_instability_radps, 0.0);
   imu.number("accel_noise_density_mps2_rthz", v.accel_noise_density_mps2_rthz, 0.0);
   imu.number("accel_bias_instability_mps2", v.accel_bias_instability_mps2, 0.0);
+  imu.number("gyro_range_radps", v.imu_gyro_range_radps, kTinyPositive);
+  imu.number("accel_range_mps2", v.imu_accel_range_mps2, kTinyPositive);
+  imu.vec3_per_unit("mount_body_m", v.imu_mount_body_m);
+  imu.vec3_per_unit("misalignment_rad", v.imu_misalignment_rad);
   imu.finish();
   Section gnss = sensors.sub("gnss");
   gnss.number("rate_hz", v.gnss_rate_hz, 1e-3);
   gnss.vec3("position_sigma_m", v.gnss_position_sigma_m, 1e-6);
   gnss.number("velocity_sigma_mps", v.gnss_velocity_sigma_mps, 1e-6);
-  gnss.vec3("antenna_body_m", v.gnss_antenna_body_m);
+  gnss.vec3("position_bias_sigma_m", v.gnss_position_bias_sigma_m, 0.0);
+  gnss.number("position_range_m", v.gnss_position_range_m, kTinyPositive);
+  gnss.number("velocity_range_mps", v.gnss_velocity_range_mps, kTinyPositive);
+  gnss.vec3_per_unit("antenna_body_m", v.gnss_antennas_body_m);
+  Vec3 latency{};
+  gnss.vec3("latency_s", latency, 0.0);
+  v.gnss_latency_s = latency.to_array();
   gnss.finish();
+  v.gnss_antenna_body_m = v.gnss_antennas_body_m[0];
   Section altimeter = sensors.sub("altimeter");
   altimeter.number("rate_hz", v.altimeter_rate_hz, 1e-3, kFrameRateHz);
   altimeter.number("max_range_m", v.altimeter_max_range_m, 0.0);
   altimeter.number("max_incidence_rad", v.altimeter_max_incidence_rad, 0.0, kHalfPi);
   altimeter.number("sigma_m", v.altimeter_sigma_m, 1e-6);
+  altimeter.number("bias_sigma_m", v.altimeter_bias_sigma_m, 0.0);
   altimeter.number("dropout_probability", v.altimeter_dropout_probability, 0.0, 1.0);
-  altimeter.vec3("mount_body_m", v.altimeter_mount_body_m);
+  altimeter.vec3_per_unit("mount_body_m", v.altimeter_mounts_body_m);
   altimeter.finish();
+  v.altimeter_mount_body_m = v.altimeter_mounts_body_m[0];
+  Section legs = sensors.sub("legs");
+  legs.number("closure_compression_m", v.leg_closure_compression_m, kTinyPositive);
+  legs.finish();
   Section pressure = sensors.sub("chamber_pressure");
   pressure.number("sigma_pa", v.chamber_pressure_sigma_pa, 0.0);
   pressure.finish();
@@ -354,6 +421,15 @@ void read_fsw(Section& root, FswConfig& c) {
   f.number("altimeter_persist_s", c.faults.altimeter_persist_s, 0.0);
   f.integer("imu_persist_cycles", c.faults.imu_persist_cycles, 1, 100);
   f.finish();
+
+  // Stage 3 (docs/fdir.md section 10): declared and validated, read by no flight code yet.
+  Section lg = root.sub("legs");
+  lg.integer("debounce_cycles", c.legs.debounce_cycles, 1, 100);
+  lg.number("stuck_closed_height_m", c.legs.stuck_closed_height_m, 0.0, 100.0);
+  lg.number("stuck_closed_after_liftoff_s", c.legs.stuck_closed_after_liftoff_s, 0.0, 60.0);
+  lg.integer("legs_required", c.legs.legs_required, 1, 8);
+  lg.number("touchdown_disagree_s", c.legs.touchdown_disagree_s, 0.0, 10.0);
+  lg.finish();
 
   Section dv = root.sub("divert");
   dv.number("gate_height_m", c.divert.gate_height_m, 1.0, 50.0);
@@ -644,9 +720,55 @@ constexpr double kMaxDurationS = 3600.0;
 /// Strictly positive and finite: the lower bound of Section::number is inclusive.
 constexpr double kTiny = std::numeric_limits<double>::denorm_min();
 
+/// The management and monitor sections (docs/nav.md section 9.2), the same checks as
+/// crates/hs-navcfg and tools/nav.
+void read_nav_management(Section& root, NavConfig& n) {
+  constexpr int kMaxCount = kMaxManagementCount;
+  Section m = root.sub("management");
+  m.boolean("enabled", n.management.enabled);
+  m.finish();
+  Section i = root.sub("imu_management");
+  i.integer("window_frames", n.imu_management.window_frames, 1, kMaxCount);
+  i.number("accel_threshold_mps2", n.imu_management.accel_threshold_mps2, kTiny);
+  i.number("gyro_threshold_radps", n.imu_management.gyro_threshold_radps, kTiny);
+  i.integer("isolate_frames", n.imu_management.isolate_frames, 1, kMaxCount);
+  i.integer("implausible_isolate_frames", n.imu_management.implausible_isolate_frames, 1,
+            kMaxCount);
+  i.number("set_change_misalignment_rad", n.imu_management.set_change_misalignment_rad, 0.0);
+  i.finish();
+  Section g = root.sub("gnss_management");
+  g.integer("window_fixes", n.gnss_management.window_fixes, 1, kMaxCount);
+  g.vec3("position_threshold_m", n.gnss_management.position_threshold_m, kTiny);
+  g.number("velocity_threshold_mps", n.gnss_management.velocity_threshold_mps, kTiny);
+  g.integer("isolate_fixes", n.gnss_management.isolate_fixes, 1, kMaxCount);
+  g.integer("implausible_isolate_fixes", n.gnss_management.implausible_isolate_fixes, 1,
+            kMaxCount);
+  g.integer("calibration_fixes", n.gnss_management.calibration_fixes, 1, kMaxCount);
+  g.vec3("calibration_limit_m", n.gnss_management.calibration_limit_m, kTiny);
+  g.vec3("set_change_sigma_m", n.gnss_management.set_change_sigma_m, 0.0);
+  g.number("tie_break_separation", n.gnss_management.tie_break_separation, kTiny, 1.0);
+  g.finish();
+  Section a = root.sub("altimeter_management");
+  a.integer("window_samples", n.altimeter_management.window_samples, 1, kMaxCount);
+  a.number("threshold_m", n.altimeter_management.threshold_m, kTiny);
+  a.integer("isolate_samples", n.altimeter_management.isolate_samples, 1, kMaxCount);
+  a.integer("implausible_isolate_samples", n.altimeter_management.implausible_isolate_samples,
+            1, kMaxCount);
+  a.number("set_change_sigma_m", n.altimeter_management.set_change_sigma_m, 0.0);
+  a.number("tie_break_separation", n.altimeter_management.tie_break_separation, kTiny, 1.0);
+  a.finish();
+  Section mo = root.sub("monitor");
+  mo.number("gnss_bias_limit_sigmas", n.monitor.gnss_bias_limit_sigmas, kTiny);
+  mo.number("altimeter_bias_limit_sigmas", n.monitor.altimeter_bias_limit_sigmas, kTiny);
+  mo.integer("nis_window", n.monitor.nis_window, 1, kMaxCount);
+  mo.number("gnss_nis_limit", n.monitor.gnss_nis_limit, kTiny);
+  mo.number("altimeter_nis_limit", n.monitor.altimeter_nis_limit, kTiny);
+  mo.finish();
+}
+
 void read_nav(Section& root, NavConfig& n) {
   Section nav = root.sub("nav");
-  nav.integer("schema_version", n.schema_version, 2, 2);
+  nav.integer("schema_version", n.schema_version, 3, 3);
   nav.finish();
   Section a = root.sub("alignment");
   a.integer("frames", n.alignment.frames, 1, 10000);
@@ -696,6 +818,7 @@ void read_nav(Section& root, NavConfig& n) {
   r.integer("max_imu_hold_frames", n.recovery.max_imu_hold_frames, 1, int_max);
   r.number("reset_attitude_sigma_rad", n.recovery.reset_attitude_sigma_rad, kTiny);
   r.finish();
+  read_nav_management(root, n);
 }
 
 }  // namespace
@@ -710,6 +833,11 @@ std::optional<std::string> load_nav_config(const std::string& path, NavConfig& o
   Section root(&table, "", error);
   read_nav(root, n);
   root.finish();
+  if (!error.has_value() && n.management.enabled && !kNavManagementImplemented) {
+    error =
+        "management.enabled = true: measurement management (docs/nav.md section 12) is not "
+        "implemented in this build";
+  }
   if (!error.has_value()) {
     const std::int64_t have =
         static_cast<std::int64_t>(n.fusion.lag_frames - 1) * kNavFramePeriodUs;

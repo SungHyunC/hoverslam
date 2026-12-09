@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/sensor_units.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -255,10 +256,13 @@ class Relay {
 
   void from_sim(std::span<std::uint8_t> packet) {
     const std::optional<std::uint16_t> apid = msgs::peek_apid(packet);
-    msgs::SensorFrame frame{};
+    msgs::SensorFrame packet_frame{};
     msgs::PacketMeta meta{};
     if (apid == msgs::SensorFrame::kApid &&
-        msgs::decode(packet, frame, meta) == msgs::DecodeError::kOk) {
+        msgs::decode(packet, packet_frame, meta) == msgs::DecodeError::kOk) {
+      // The faults are common-mode: applied to unit A and copied to units B and C, which the
+      // stage-3 sim stub fills with unit A's sample (docs/fdir.md section 6.6).
+      SensorSample frame = unit_view(packet_frame);
       // Count each tick once: a SensorFrame retransmitted on a slow host is the same frame.
       const bool new_tick = !counted_any_ || meta.tick > last_counted_tick_;
       counted_any_ = true;
@@ -305,7 +309,7 @@ class Relay {
       }
       if (changed) {
         msgs::SensorFrame::Buffer out{};
-        msgs::encode_into(frame, meta, out);
+        msgs::encode_into(replicate_units(frame), meta, out);
         record(meta.tick, out);
         send_to(from_sim_, static_cast<std::uint16_t>(o_.fsw_base + kLockstepRx), out);
         return;

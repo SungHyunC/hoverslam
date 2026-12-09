@@ -102,10 +102,10 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
 
   error = load_vehicle_config(
       write_temp("schema.toml",
-                 std::regex_replace(base, std::regex("schema_version = 3"), "schema_version = 2")),
+                 std::regex_replace(base, std::regex("schema_version = 4"), "schema_version = 2")),
       v);
   ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("unsupported vehicle.schema_version 2 (this build reads 3)"),
+  EXPECT_NE(error->find("unsupported vehicle.schema_version 2 (this build reads 4)"),
             std::string::npos)
       << *error;
   EXPECT_NE(error->find("moved from the scenario's [contact] to [geometry]"), std::string::npos)
@@ -113,8 +113,8 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
 
   error = load_vehicle_config(
       write_temp("vec.toml",
-                 std::regex_replace(base, std::regex("antenna_body_m = \\[0.0, 0.0, 2.8\\]"),
-                                    "antenna_body_m = [0.0, 2.8]")),
+                 std::regex_replace(base, std::regex("antenna_body_m = \\[\\[0.0, 0.0, 2.8\\]"),
+                                    "antenna_body_m = [[0.0, 2.8]")),
       v);
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("array of 3"), std::string::npos) << *error;
@@ -260,8 +260,18 @@ TEST(NavConfig, RejectsWhatHsNavcfgRejects) {
   rejects("tilt_sigma_rad = 5.0e-4", "tilt_sigma_rad = 0.0", "out of range");
   rejects("max_tilt_rad = 0.5235987755982988", "max_tilt_rad = 1.6", "out of range");
   rejects("initial_yaw_rad = 0.0 ", "initial_yaw_rad = 4.0 ", "out of range");
-  rejects("schema_version = 2 ", "schema_version = 1 ", "out of range");
-  rejects("schema_version = 2 ", "schema_version = 3 ", "out of range");
+  rejects("schema_version = 3 ", "schema_version = 2 ", "out of range");
+  rejects("schema_version = 3 ", "schema_version = 4 ", "out of range");
+  rejects("enabled = false", "enabled = true", "not implemented in this build");
+  rejects("enabled = false", "enabled = 1", "must be a boolean");
+  rejects("threshold_m = 0.25 ", "threshold_m = 0.0 ", "out of range");
+  rejects("isolate_fixes = 3 ", "isolate_fixes = 1001 ", "out of range");
+  rejects(R"(\[monitor\])", "[monitor]\nextra = 1", "unknown key 'monitor.extra'");
+  rejects("tie_break_separation = 0.25 ", "tie_break_separation = 1.5 ", "out of range");
+  rejects("set_change_misalignment_rad = 0.002 ", "set_change_misalignment_rad = -0.002 ",
+          "out of range");
+  rejects(R"(set_change_sigma_m = \[0.1, 0.1, 0.2\])", "set_change_sigma_m = [0.1, -0.1, 0.2]",
+          "in range");
   rejects("altimeter_bias_sigma_m = 0.02 ", "", "'alignment.altimeter_bias_sigma_m' is missing");
   rejects(R"(gnss_bias_sigma_m = \[0.3, 0.3, 0.5\])", "gnss_bias_sigma_m = [0.3, 0.0, 0.5]",
           "in range");
@@ -375,6 +385,25 @@ TEST(FswConfig, DefaultsMatchTheShippedFile) {
   EXPECT_DOUBLE_EQ(file.divert.launch_pad_margin_m, defaults.divert.launch_pad_margin_m);
   EXPECT_DOUBLE_EQ(file.estimator.gnss_gate_chi2, defaults.estimator.gnss_gate_chi2);
   EXPECT_DOUBLE_EQ(file.estimator.altimeter_gate_chi2, defaults.estimator.altimeter_gate_chi2);
+  EXPECT_EQ(file.legs.debounce_cycles, defaults.legs.debounce_cycles);
+  EXPECT_DOUBLE_EQ(file.legs.stuck_closed_height_m, defaults.legs.stuck_closed_height_m);
+  EXPECT_DOUBLE_EQ(file.legs.stuck_closed_after_liftoff_s,
+                   defaults.legs.stuck_closed_after_liftoff_s);
+  EXPECT_EQ(file.legs.legs_required, defaults.legs.legs_required);
+  EXPECT_DOUBLE_EQ(file.legs.touchdown_disagree_s, defaults.legs.touchdown_disagree_s);
+}
+
+TEST(FswConfig, RejectsAStage3KeyOutOfRange) {
+  // The stage-3 sections are declared before any code reads them (docs/fdir.md section 10);
+  // they are still validated strictly.
+  const std::string base = read_file(testing::repo_path("fsw/config/fsw.toml"));
+  FswConfig c;
+  const auto error = load_fsw_config(
+      write_temp("fsw_legs.toml",
+                 std::regex_replace(base, std::regex("legs_required = 2"), "legs_required = 0")),
+      c);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_NE(error->find("legs_required"), std::string::npos) << *error;
 }
 
 TEST(FswConfig, RejectsAnEmptyPlanThrottleBand) {

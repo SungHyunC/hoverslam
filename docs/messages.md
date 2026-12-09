@@ -5,8 +5,8 @@
 Generated from `interface/messages.toml`. Framing, timing and link behavior are in
 [icd.md](icd.md). Offsets are payload offsets; add 22 (6 B primary + 16 B secondary header) for the offset within the packet. All values big-endian.
 
-- Protocol version: `3`
-- Schema hash: `0xB3B40E936094675C`
+- Protocol version: `4`
+- Schema hash: `0x4D218508461F8EC5`
 
 ## Packets
 
@@ -16,13 +16,21 @@ Generated from `interface/messages.toml`. Framing, timing and link behavior are 
 | `0x011` | [FswHelloAck](#fswhelloack) | TM | fsw -> sim (lockstep) | 35 | strict |
 | `0x012` | [SimShutdown](#simshutdown) | TM | sim -> fsw (lockstep) | 33 | strict |
 | `0x013` | [FswShutdownAck](#fswshutdownack) | TM | fsw -> sim (lockstep) | 40 |  |
-| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 179 |  |
+| `0x020` | [SensorFrame](#sensorframe) | TM | sim -> fsw (lockstep) | 461 |  |
 | `0x021` | [ActuatorCommand](#actuatorcommand) | TM | fsw -> sim (lockstep) | 50 | strict |
 | `0x030` | [TruthState](#truthstate) | TM | sim -> ground (truth, optional) | 161 |  |
 | `0x100` | [TelemetryState](#telemetrystate) | TM | fsw -> ground (downlink) | 248 | open |
 | `0x101` | [TelemetryEvent](#telemetryevent) | TM | fsw -> ground (downlink) | 49 | open |
 | `0x102` | [GuidancePlan](#guidanceplan) | TM | fsw -> ground (downlink) | 359 | open |
 | `0x180` | [Command](#command) | TC | ground -> fsw (uplink) | 38 | strict |
+| `0x103` | [SensorHealth](#sensorhealth) | TM | fsw -> ground (downlink) | 216 | open |
+| `0x140` | [VoterStatus](#voterstatus) | TM | voter -> ground (downlink, triplex) | 178 | open |
+| `0x040` | [CommandStamp](#commandstamp) | TM | voter -> replica (triplex) | 111 | strict |
+| `0x041` | [CommandStampAck](#commandstampack) | TM | replica -> voter (triplex) | 29 | strict |
+| `0x042` | [ReplicaStatus](#replicastatus) | TM | replica -> voter (triplex) | 63 | strict |
+| `0x043` | [ReplicaControl](#replicacontrol) | TM | voter -> replica (triplex) | 47 | strict |
+| `0x044` | [ReplicaControlAck](#replicacontrolack) | TM | replica -> voter (triplex) | 29 | strict |
+| `0x050` | [ReplicaInjectFault](#replicainjectfault) | TM | SIL runner -> replica (test port, triplex) | 43 | strict |
 
 Enum decode (`enum_decode` in messages.toml, icd.md section 7): a `strict` decoder rejects a packet whose enum field holds an undefined value; an `open` decoder keeps the raw value and decodes the rest.
 
@@ -79,26 +87,28 @@ fsw confirms shutdown and reports run statistics, then exits 0.
 
 ### SensorFrame
 
-APID `0x020`, link sim -> fsw (lockstep), payload 155 B, packet 179 B.
+APID `0x020`, link sim -> fsw (lockstep), payload 437 B, packet 461 B.
 
-Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n.
+Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n. Every redundant sensor has three units A, B, C (docs/fdir.md section 3); a per-unit array holds unit A first, and a 3-vector per unit is unit-major: unit u, axis i at index 3u + i.
 
 | Offset | Field | Type | Unit | Frame | Description |
 |---|---|---|---|---|---|
-| 0 | `imu_specific_force_mps2` | `f64[3]` | m/s^2 | body | Accelerometer specific force, averaged over the last fsw period. |
-| 24 | `imu_angular_rate_radps` | `f64[3]` | rad/s | body | Gyro angular rate of body w.r.t. world, averaged over the last fsw period. |
-| 48 | `imu_valid` | `bool` |  |  | IMU self-test OK. |
-| 49 | `gnss_position_m` | `f64[3]` | m | world | GNSS antenna position (latest fix). |
-| 73 | `gnss_velocity_mps` | `f64[3]` | m/s | world | GNSS velocity (latest fix). |
-| 97 | `gnss_valid` | `bool` |  |  | A valid fix is available. |
-| 98 | `gnss_fix_count` | `u32` |  |  | Increments on every new fix; equal values mean stale data. |
-| 102 | `gnss_time_met_us` | `u64` | us |  | MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. |
-| 110 | `altimeter_range_m` | `f64` | m | body | Laser slant range along body -z from the sensor mount to the ground plane (latest sample). |
-| 118 | `altimeter_valid` | `bool` |  |  | The latest sample has a return within the sensor's range and incidence limits (no dropout). |
-| 119 | `altimeter_count` | `u32` |  |  | Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame. |
-| 123 | `altimeter_time_met_us` | `u64` | us |  | MET at which the latest altimeter sample was taken. 0 before the first sample. |
-| 131 | `engine_chamber_pressure_pa` | `f64` | Pa |  | Measured chamber pressure (thrust ~ proportional). |
-| 139 | `gimbal_angle_meas_rad` | `f64[2]` | rad | body | Measured gimbal angles about body x and y (resolver). |
+| 0 | `imu_specific_force_mps2` | `f64[9]` | m/s^2 | unit | Per IMU unit: accelerometer specific force in the unit's own axes at its mount (vehicle.toml sensors.imu.mount_body_m, misalignment_rad), averaged over the last fsw period. |
+| 72 | `imu_angular_rate_radps` | `f64[9]` | rad/s | unit | Per IMU unit: gyro angular rate of body w.r.t. world in the unit's own axes, averaged over the last fsw period. |
+| 144 | `imu_valid` | `bool[3]` |  |  | Per IMU unit: the unit's self-test is OK and it delivered this sample. |
+| 147 | `imu_count` | `u32[3]` |  |  | Per IMU unit: increments on every sample the unit delivers; an unchanged value means a repeated (stale) sample. |
+| 159 | `gnss_position_m` | `f64[9]` | m | world | Per receiver: position of its antenna (latest fix). |
+| 231 | `gnss_velocity_mps` | `f64[9]` | m/s | world | Per receiver: velocity of its antenna (latest fix). |
+| 303 | `gnss_valid` | `bool[3]` |  |  | Per receiver: a valid fix is available. |
+| 306 | `gnss_fix_count` | `u32[3]` |  |  | Per receiver: increments on every new fix; equal values mean stale data. |
+| 318 | `gnss_time_met_us` | `u64[3]` | us |  | Per receiver: MET at which its latest fix was measured (valid at this time, before the receiver latency). 0 while that receiver's gnss_valid is false. |
+| 342 | `altimeter_range_m` | `f64[3]` | m | unit | Per altimeter: laser slant range along body -z from its mount to the ground plane (latest sample). |
+| 366 | `altimeter_valid` | `bool[3]` |  |  | Per altimeter: the latest sample has a return within the sensor's range and incidence limits (no dropout). |
+| 369 | `altimeter_count` | `u32[3]` |  |  | Per altimeter: increments on every new sample, valid or not; equal values mean the same sample as the previous frame. |
+| 381 | `altimeter_time_met_us` | `u64[3]` | us |  | Per altimeter: MET at which its latest sample was taken. 0 before the first sample. |
+| 405 | `leg_contact` | `bool[8]` |  |  | Per landing leg, in the order of the leg layout of vehicle.toml [geometry] (leg_count, at most 8): the leg's touchdown switch is closed (the leg is compressed beyond sensors.legs.closure_compression_m). Entries past the vehicle's leg_count are false. |
+| 413 | `engine_chamber_pressure_pa` | `f64` | Pa |  | Measured chamber pressure (thrust ~ proportional). |
+| 421 | `gimbal_angle_meas_rad` | `f64[2]` | rad | body | Measured gimbal angles about body x and y (resolver). |
 
 ### ActuatorCommand
 
@@ -232,6 +242,154 @@ Ground command. Arguments not used by the opcode must be zero.
 | 9 | `hover_duration_s` | `f32` | s |  | LAUNCH: time to hold altitude before descent (0..60). |
 | 13 | `pad_id` | `u8` |  |  | LAND_AT: id of the target pad in config/site.toml (1..255). |
 
+### SensorHealth
+
+APID `0x103`, link fsw -> ground (downlink), payload 192 B, packet 216 B, enum decode open.
+
+Sensor redundancy, measurement management, filter monitors and the estimated sensor biases at 10 Hz (fsw cycles with (tick / 10) % 10 == 3). Per-kind arrays are IMU, GNSS, altimeter; per-unit arrays are unit A, B, C.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `management_enabled` | `bool` |  |  | nav.toml management.enabled: false runs the stage-2 path on unit A only, and every health field below reads NOT_MANAGED or 0. |
+| 1 | `set_status` | `SensorSetStatus[3]` |  |  | Redundancy state of the IMUs, the receivers and the altimeters. |
+| 4 | `imu_health` | `UnitHealth[3]` |  |  | Per IMU unit. |
+| 7 | `gnss_health` | `UnitHealth[3]` |  |  | Per receiver. |
+| 10 | `altimeter_health` | `UnitHealth[3]` |  |  | Per altimeter. |
+| 13 | `imu_isolation` | `IsolationReason[3]` |  |  | Per IMU unit: why it was isolated; NONE while it is not. |
+| 16 | `gnss_isolation` | `IsolationReason[3]` |  |  | Per receiver. |
+| 19 | `altimeter_isolation` | `IsolationReason[3]` |  |  | Per altimeter. |
+| 22 | `imu_test_statistic` | `f32[3]` |  |  | Per IMU unit: the largest cross-comparison statistic of a pair it belongs to, as a fraction of its threshold (1 = at the threshold; docs/nav.md section 12.3); 0 when not compared. |
+| 34 | `gnss_test_statistic` | `f32[3]` |  |  | Per receiver, as imu_test_statistic. |
+| 46 | `altimeter_test_statistic` | `f32[3]` |  |  | Per altimeter, as imu_test_statistic. |
+| 58 | `imu_excluded` | `u32[3]` |  |  | Per IMU unit: samples not used since boot (no sample or implausible). |
+| 70 | `gnss_excluded` | `u32[3]` |  |  | Per receiver: new fixes not used since boot. |
+| 82 | `altimeter_excluded` | `u32[3]` |  |  | Per altimeter: new samples not used since boot. |
+| 94 | `gnss_calibrated` | `bool` |  |  | The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5). |
+| 95 | `gnss_calibration_m` | `f32[9]` | m | world | Per receiver: its calibration offset, E N U, unit-major; 0 until calibrated. |
+| 131 | `leg_contact` | `bool[8]` |  |  | Per leg of the [geometry] layout: the raw switch state of the latest SensorFrame; entries past leg_count are false. |
+| 139 | `leg_disqualified` | `bool[8]` |  |  | Per leg of the [geometry] layout: the sensor is disqualified for the rest of the flight (LEG_SENSOR_FAULT); entries past leg_count are false. |
+| 147 | `legs_closed` | `u8` |  |  | Debounced closed legs among those not disqualified (docs/fdir.md section 3.8). |
+| 148 | `monitor_flags` | `u32` |  |  | Navigation-filter monitor flags, bits of docs/nav.md section 12.8 (bit 0 GNSS bias implausible, 1 altimeter bias implausible, 2 GNSS innovations too large, 3 altimeter innovations too large). |
+| 152 | `gnss_bias_est_m` | `f32[3]` | m | world | The filter's GNSS position bias estimate b_p, E N U (docs/nav.md section 2); 0 until aligned. |
+| 164 | `gnss_bias_sigma_m` | `f32[3]` | m | world | 1-sigma of b_p. |
+| 176 | `altimeter_bias_est_m` | `f32` | m |  | The filter's altimeter range bias estimate b_h. |
+| 180 | `altimeter_bias_sigma_m` | `f32` | m |  | 1-sigma of b_h. |
+| 184 | `gimbal_trim_rad` | `f32[2]` | rad | body | The attitude loop's learned gimbal trim about body x and y (docs/fsw/README.md, gimbal trim). |
+
+### VoterStatus
+
+APID `0x140`, link voter -> ground (downlink, triplex), payload 154 B, packet 178 B, enum decode open.
+
+The voter's state at 10 Hz of simulated time (frames with (tick / 10) % 10 == 7) and on every channel state change. Per-channel arrays are A, B, C. Sent only in triplex.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `channel_state` | `ChannelState[3]` |  |  | Per channel. |
+| 3 | `channel_fault` | `ChannelFault[3]` |  |  | Per channel: why it was last isolated; NONE if never. |
+| 6 | `isolated_tick` | `u64[3]` | tick |  | Per channel: tick of the vote that isolated it last; 0 if never. |
+| 30 | `miscompares` | `u32[3]` |  |  | Per channel: votes in which its command or digest differed from the majority. |
+| 42 | `omissions` | `u32[3]` |  |  | Per channel: frames it did not answer within the deadline. |
+| 54 | `retransmissions` | `u32[3]` |  |  | Per channel: frames the voter sent again because no answer came within 20 ms (a corrupted link datagram is recovered this way). |
+| 66 | `rejoins` | `u32[3]` |  |  | Per channel: successful re-integrations. |
+| 78 | `lag_frames` | `u32[3]` |  |  | Per channel: frames between the live tick and the last frame it answered (catch-up progress; 0 when in step). |
+| 90 | `answer_time_max_us` | `u32[3]` | us |  | Per channel: longest wall time from fan-out to its answer since boot (host measurement). |
+| 102 | `telemetry_channel` | `ChannelId` |  |  | The channel whose downlink the voter relays to the ground. |
+| 103 | `last_vote` | `VoteResult` |  |  | Outcome of the latest vote. |
+| 104 | `votes` | `u32` |  |  | Frames voted since the start. |
+| 108 | `no_majority_votes` | `u32` |  |  | Votes that ended NO_MAJORITY. |
+| 112 | `pacing` | `PacingMode` |  |  | Pacing of the run (sets the deadline rule, docs/fdir.md section 5.4). |
+| 113 | `last_stamp_acked` | `u32[3]` |  |  | Per channel: highest CommandStamp.stamp_seq it acknowledged. |
+| 125 | `loop_overrun_mask` | `u8` |  |  | Channels whose latest cycle overran its budget (LOOP_OVERRUN, judged by the voter from ReplicaStatus.exec_time_us; A = bit 0). Replicas raise no LOOP_OVERRUN in triplex. |
+| 126 | `loop_overruns` | `u32[3]` |  |  | Per channel: cycles over budget since boot (ReplicaStatus.overruns). |
+| 138 | `host_overruns` | `u32` |  |  | Real time: votes in which every live channel answered after the deadline (a host overrun: counted, never an isolation). |
+| 142 | `planner_wait_max_us` | `u32[3]` | us |  | Per channel: longest ReplicaStatus.planner_wait_us since boot. |
+
+### CommandStamp
+
+APID `0x040`, link voter -> replica (triplex), payload 87 B, packet 111 B, enum decode strict.
+
+An input the voter decides for every replica, with the tick at which all of them apply it: a ground Command, or the real-time plan decision. Sent to each live replica and repeated every 20 ms of wall time until acknowledged; the voter sends no SensorFrame with a tick >= apply_tick to a replica before that replica acknowledged the stamp (CommandStampAck). The voter records every stamp for re-integration (docs/fdir.md section 5.8).
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `stamp_seq` | `u32` |  |  | Voter's stamp counter, from 1, +1 per new stamp; a retransmission repeats it. |
+| 4 | `kind` | `StampKind` |  |  | What the stamp carries. |
+| 5 | `plan_due_tick` | `u64` | tick |  | PLAN_TAKE, PLAN_LATE: the handoff cycle N + K the decision is for (ReplicaStatus.plan_due_tick); equal to apply_tick. 0 for COMMAND. |
+| 13 | `apply_tick` | `u64` | tick |  | The replicas push the command into their command handler at the start of the cycle of the SensorFrame with this tick, as if it had arrived over the uplink just before that frame. |
+| 21 | `command_length` | `u16` | byte |  | COMMAND: number of valid bytes in command_bytes, the length of the uplinked datagram (the voter drops and counts an uplink datagram longer than 64 bytes instead of truncating it). 0 for the plan kinds. |
+| 23 | `command_bytes` | `u8[64]` |  |  | COMMAND: the uplinked Command datagram exactly as the voter received it, zero-padded; each replica decodes it with its own uplink path (a bad CRC is dropped, an unknown opcode is nacked UNKNOWN_OPCODE). All zero for the plan kinds. |
+
+### CommandStampAck
+
+APID `0x041`, link replica -> voter (triplex), payload 5 B, packet 29 B, enum decode strict.
+
+A replica has queued a CommandStamp. Sent for every CommandStamp received, retransmissions included.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `channel` | `ChannelId` |  |  | The replica's channel. |
+| 1 | `stamp_seq` | `u32` |  |  | CommandStamp.stamp_seq received. |
+
+### ReplicaStatus
+
+APID `0x042`, link replica -> voter (triplex), payload 39 B, packet 63 B, enum decode strict.
+
+Sent by a replica right after each ActuatorCommand, with the same header tick. The voter votes state_digest and plan_due_tick with the command; the fields marked host measure the host and are not voted.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `channel` | `ChannelId` |  |  | The replica's channel. |
+| 1 | `state_digest` | `u64` |  |  | FNV-1a 64 over the replica's deterministic state after this cycle (docs/fdir.md section 5.3): equal on every healthy replica. Never covers a wall-clock measurement. |
+| 9 | `last_stamp_seq` | `u32` |  |  | Highest CommandStamp.stamp_seq applied so far. |
+| 13 | `last_control_seq` | `u32` |  |  | Highest ReplicaControl.control_seq applied so far. |
+| 17 | `role` | `ReplicaRole` |  |  | The role the replica applied to this frame. |
+| 18 | `plan_due_tick` | `u64` | tick |  | Handoff cycle N + K of the pending plan request (docs/fsw/guidance.md, planner thread and handoff); 0 with no request pending. Deterministic, voted. |
+| 26 | `plan_ready` | `bool` |  |  | Host: this replica's planner had finished the pending request when the cycle ended. Real-time triplex: the voter's PLAN_TAKE or PLAN_LATE decision is the majority of these (docs/fdir.md section 5.3). Not voted. |
+| 27 | `planner_wait_us` | `u32` | us |  | Host: wall time this cycle waited for the plan at its handoff cycle (as fast as possible, or on a PLAN_TAKE); 0 otherwise. Not voted. |
+| 31 | `exec_time_us` | `u32` | us |  | Host: this cycle's execution time, without planner_wait_us. Not voted; the voter judges LOOP_OVERRUN from it (docs/fdir.md section 5.3). |
+| 35 | `overruns` | `u32` |  |  | Host: cycles over budget since boot. Not voted. |
+
+### ReplicaControl
+
+APID `0x043`, link voter -> replica (triplex), payload 23 B, packet 47 B, enum decode strict.
+
+The voter's instructions to one replica: its role while catching up, and the channels isolated so far with the tick from which every live replica reports them. Repeated every 20 ms of wall time until the replica's ReplicaControlAck; the voter sends no SensorFrame with a tick >= isolated_apply_tick or >= live_from_tick to that replica before the ack (docs/fdir.md section 5.5).
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `control_seq` | `u32` |  |  | Voter's control counter per replica, from 1, +1 per new instruction. |
+| 4 | `channel` | `ChannelId` |  |  | The channel the replica is (a replica refuses a ReplicaControl for another channel). |
+| 5 | `role` | `ReplicaRole` |  |  | CATCHING_UP while the replica replays recorded frames, LIVE otherwise. |
+| 6 | `live_from_tick` | `u64` | tick |  | First tick that is live for this replica; frames before it are replayed and get as-fast-as-possible rules. 0 for a replica live from the start; u64 max while not yet known. |
+| 14 | `isolated_mask` | `u8` |  |  | Channels isolated by the voter (A = bit 0). |
+| 15 | `isolated_apply_tick` | `u64` | tick |  | Tick at which every live replica raises CHANNEL_ISOLATED with isolated_mask (docs/fdir.md section 5.5); 0 with an empty mask. |
+
+### ReplicaControlAck
+
+APID `0x044`, link replica -> voter (triplex), payload 5 B, packet 29 B, enum decode strict.
+
+A replica has applied a ReplicaControl. Sent for every ReplicaControl received, retransmissions included.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `channel` | `ChannelId` |  |  | The replica's channel. |
+| 1 | `control_seq` | `u32` |  |  | ReplicaControl.control_seq received. |
+
+### ReplicaInjectFault
+
+APID `0x050`, link SIL runner -> replica (test port, triplex), payload 19 B, packet 43 B, enum decode strict.
+
+Inject a channel fault into one replica at an exact tick (docs/fdir.md section 6.3). Test builds and SIL only: a replica without --test-port never binds the port.
+
+| Offset | Field | Type | Unit | Frame | Description |
+|---|---|---|---|---|---|
+| 0 | `inject_seq` | `u32` |  |  | Injection counter; a repeat of an already armed inject_seq changes nothing. |
+| 4 | `kind` | `InjectKind` |  |  | What to inject. |
+| 5 | `apply_tick` | `u64` | tick |  | The injection happens at the start of the cycle of the SensorFrame with this tick. |
+| 13 | `region` | `InjectRegion` |  |  | BIT_FLIP: the state region. |
+| 14 | `word_index` | `u32` |  |  | BIT_FLIP: index of the 64-bit word in the region (taken modulo the region's size). |
+| 18 | `bit` | `u8` |  |  | BIT_FLIP: bit 0..63 of that word. |
+
 ## Enums
 
 ### FlightMode
@@ -281,6 +439,7 @@ Why a command was rejected. Encoded as `u8`.
 | 8 | `TARGET_UNREACHABLE` | `TargetUnreachable` | LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits. |
 | 9 | `NAV_NOT_READY` | `NavNotReady` | LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]). |
 | 10 | `FAULT_ACTIVE` | `FaultActive` | LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults. |
+| 11 | `SENSORS_NOT_READY` | `SensorsNotReady` | LAUNCH: the sensor set is not ready to fly (docs/fdir.md section 3.7): a sensor kind is not TRIPLEX, the GNSS calibration is not complete, or a leg sensor does not read closed on the pad. value: the first failed check (docs/icd.md section 7.1). Not sent while measurement management is off. |
 
 ### CommandSource
 
@@ -328,11 +487,19 @@ Fault identifiers. Also bit positions (value - 1) in TelemetryState.active_fault
 | 3 | `ALTIMETER_INVALID` | `AltimeterInvalid` | Altimeter invalid while below its max range. |
 | 4 | `ENGINE_PRESSURE` | `EnginePressure` | Chamber pressure inconsistent with the commanded throttle. |
 | 5 | `ATTITUDE_LIMIT` | `AttitudeLimit` | Tilt from vertical beyond the safety limit. |
-| 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. |
+| 6 | `LOOP_OVERRUN` | `LoopOverrun` | GNC cycle exceeded its time budget. Simplex only: a triplex replica never raises it (a host measurement must not enter the voted state); the voter judges it per channel (VoterStatus.loop_overrun_mask, docs/fdir.md section 5.3). |
 | 7 | `LOCKSTEP_LOST` | `LockstepLost` | No SensorFrame from the simulator within the timeout. |
 | 8 | `PROPELLANT_LOW` | `PropellantLow` | Estimated propellant below the landing reserve. |
 | 9 | `NAV_INVALID` | `NavInvalid` | nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID. |
 | 10 | `PLANNER_OVERRUN` | `PlannerOverrun` | In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan. |
+| 11 | `IMU_DISAGREE` | `ImuDisagree` | Two IMUs are left and disagree beyond the cross-comparison threshold; neither can be isolated (docs/nav.md section 12.4). Abort-class. value: the pair's test statistic. |
+| 12 | `GNSS_DISAGREE` | `GnssDisagree` | Two GNSS receivers are left, disagree, and the filter cannot tell which is wrong; GNSS is not fused while it lasts (docs/nav.md section 12.5). Abort-class. value: the pair's test statistic. |
+| 13 | `ALTIMETER_DISAGREE` | `AltimeterDisagree` | Two altimeters are left, disagree, and the filter cannot tell which is wrong; the altimeter is not fused while it lasts (docs/nav.md section 12.6). Warning. value: the pair's test statistic. |
+| 14 | `SENSOR_REDUNDANCY_LOW` | `SensorRedundancyLow` | A sensor kind is down to one usable unit or none (docs/fdir.md section 3.6). Warning in flight; blocks LAUNCH and LAND_AT, and abandons a running DIVERT when the kind is IMU or GNSS (DIVERT_ABANDONED, reason 6). value: SensorHealth.set_status of the worst kind. |
+| 15 | `NAV_MONITOR` | `NavMonitor` | A navigation-filter monitor flag is set (docs/nav.md section 12.8), for example an implausible GNSS bias estimate. Warning; blocks LAND_AT. value: SensorHealth.monitor_flags. |
+| 16 | `LEG_SENSOR_FAULT` | `LegSensorFault` | A landing-leg touchdown sensor is disqualified for the rest of the flight: closed while airborne, or open on the pad before LAUNCH (docs/fdir.md section 3.8). Warning. value: the disqualified legs as bits (leg k is bit k). |
+| 17 | `TOUCHDOWN_DISAGREE` | `TouchdownDisagree` | The touchdown evidence disagrees: the estimate says the vehicle is down and the leg sensors say it is not, or the reverse, beyond the allowed time (docs/fdir.md section 3.8). Warning; the response belongs to fsw's touchdown judgement. value: estimated base height [m]. |
+| 18 | `CHANNEL_ISOLATED` | `ChannelIsolated` | Triplex only: the voter isolated a flight-software channel. Raised by every live replica at the tick the voter stamped (docs/fdir.md section 5.5). Warning; never command-blocking, so a channel loss changes no command or flight. value: the isolated channels as bits (A = bit 0). |
 
 ### InfoCode
 
@@ -350,12 +517,17 @@ Code of an INFO event (TelemetryEvent.code). `value` carries the detail named he
 | 7 | `PROPELLANT_DESCENT` | `PropellantDescent` | Descent started early on low propellant. value: propellant remaining [kg]. |
 | 8 | `HARD_IMPACT` | `HardImpact` | Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s]. |
 | 9 | `IMU_DEGRADED` | `ImuDegraded` | IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m]. |
-| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1). |
+| 10 | `DIVERT_ABANDONED` | `DivertAbandoned` | DIVERT -> DESCENT because the first plan was infeasible, failed or not ready at its handoff cycle, the gate was not reached, nav_status became DEGRADED, or (stage 3) the IMU or GNSS was down to one usable unit (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1). |
 | 11 | `NAV_RESET` | `NavReset` | The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m]. |
 | 12 | `IMPACT_SINK_RATE` | `ImpactSinkRate` | Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s]. |
 | 13 | `IMPACT_HORIZONTAL_SPEED` | `ImpactHorizontalSpeed` | Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s]. |
 | 14 | `IMPACT_TILT` | `ImpactTilt` | Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad]. |
 | 15 | `IMPACT_TIP_OVER` | `ImpactTipOver` | Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes. |
+| 16 | `SENSOR_ISOLATED` | `SensorIsolated` | Measurement management isolated a sensor unit for the rest of the flight (docs/nav.md section 12). value: reason x 100 + kind x 10 + unit, with kind 1 IMU, 2 GNSS, 3 altimeter, 4 leg, unit 0..2 (A = 0) or the leg index 0..7 and reason an IsolationReason. |
+| 17 | `GNSS_CALIBRATED` | `GnssCalibrated` | The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5). value: largest calibration offset component [m]. |
+| 18 | `NAV_MONITOR_CHANGE` | `NavMonitorChange` | SensorHealth.monitor_flags changed (docs/nav.md section 12.8). value: the new flags. |
+| 19 | `LEG_CONTACT` | `LegContact` | First debounced leg contact of a descent inside the touchdown zone (docs/fdir.md section 3.8). value: legs closed. |
+| 20 | `CHANNEL_REJOINED` | `ChannelRejoined` | Triplex only: a restarted channel caught up by replay and rejoined the vote (docs/fdir.md section 5.8). value: channel (A = 0). |
 
 ### NavStatus
 
@@ -412,4 +584,133 @@ Why the simulator is ending the run. Encoded as `u8`.
 | 2 | `FSW_TIMEOUT` | `FswTimeout` | fsw did not answer a SensorFrame within the lockstep timeout. |
 | 3 | `VEHICLE_LOST` | `VehicleLost` | Crash or out-of-bounds; the run is a failure. |
 | 4 | `SIM_ERROR` | `SimError` | Internal simulator error. |
+
+### UnitHealth
+
+State of one redundant sensor unit in measurement management (docs/nav.md section 12). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NOT_MANAGED` | `NotManaged` | Measurement management is off: unit A is used as the only unit, units B and C are not read. |
+| 1 | `OK` | `Ok` | The unit's latest sample passed every check and was used. |
+| 2 | `NO_SAMPLE` | `NoSample` | The unit had no usable sample at its latest opportunity: invalid flag, stale count, or no fix or sample for the epoch. Not a fault by itself. |
+| 3 | `IMPLAUSIBLE` | `Implausible` | The unit's latest sample was excluded as not finite, out of the sensor's range or out of sequence (docs/nav.md section 12.2). |
+| 4 | `SUSPECT` | `Suspect` | Cross-comparison names this unit as the odd one out and the persistence count is running. |
+| 5 | `ISOLATED` | `Isolated` | Isolated for the rest of the flight (latched). |
+
+### IsolationReason
+
+Why measurement management isolated a unit (docs/nav.md section 12). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | Not isolated. |
+| 1 | `CROSS_COMPARE` | `CrossCompare` | 2-of-3 cross-comparison: the unit disagreed with both others while they agreed, for the persistence count. |
+| 2 | `IMPLAUSIBLE` | `Implausible` | Consecutive implausible samples (not finite, out of range, out of sequence). |
+| 3 | `TIE_BREAK` | `TieBreak` | Two units left and disagreeing: the filter's innovation gate accepted the other unit and rejected this one. |
+| 4 | `CALIBRATION` | `Calibration` | GNSS only: the unit's calibration offset on the pad was beyond its limit. |
+| 5 | `STUCK_CLOSED` | `StuckClosed` | Leg sensor: closed while the vehicle was airborne. |
+| 6 | `OPEN_ON_PAD` | `OpenOnPad` | Leg sensor: open on the pad before LAUNCH. |
+
+### SensorSetStatus
+
+Redundancy state of one sensor kind (docs/nav.md section 12.1). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NOT_MANAGED` | `NotManaged` | Measurement management is off: unit A only, as in stage 2. |
+| 1 | `TRIPLEX` | `Triplex` | Three units not isolated: a single fault is isolated by 2-of-3 comparison. |
+| 2 | `DUPLEX` | `Duplex` | Two units not isolated, agreeing: a fault is detected, isolated only by the tie-break. |
+| 3 | `DUPLEX_DISAGREE` | `DuplexDisagree` | Two units not isolated and disagreeing beyond the persistence count; see the kind's DISAGREE fault. |
+| 4 | `SIMPLEX` | `Simplex` | One unit not isolated: no cross-comparison, only the validity checks and the filter's gates. |
+| 5 | `NONE` | `None` | Every unit isolated. |
+
+### ChannelId
+
+Flight-software channel of the triplex configuration (docs/fdir.md section 5). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `A` | `A` | Channel A. |
+| 1 | `B` | `B` | Channel B. |
+| 2 | `C` | `C` | Channel C. |
+
+### ChannelState
+
+The voter's view of one channel (docs/fdir.md section 5). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `OFFLINE` | `Offline` | No handshake yet, or the process is gone. |
+| 1 | `LIVE` | `Live` | In the vote. |
+| 2 | `ISOLATED` | `Isolated` | Out of the vote; its outputs are ignored until it rejoins. |
+| 3 | `CATCHING_UP` | `CatchingUp` | Restarted and replaying the recorded inputs; not in the vote yet. |
+
+### ChannelFault
+
+Why the voter isolated a channel (docs/fdir.md section 5.5). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | Not isolated. |
+| 1 | `MISCOMPARE` | `Miscompare` | Its ActuatorCommand differed bitwise from the majority. |
+| 2 | `DIGEST_MISCOMPARE` | `DigestMiscompare` | Its ReplicaStatus.state_digest or plan_due_tick differed from the majority. |
+| 3 | `OMISSION` | `Omission` | No answer within the deadline: real time, more than the lag limit behind the leading live replica; as fast as possible, a hang injected by the test port (an uninjected afap omission is a host stall and ends the run, docs/fdir.md section 5.4). A crash is detected from the process exit. |
+| 4 | `REJOIN_FAILED` | `RejoinFailed` | While catching up, an answer differed from the recorded vote. |
+| 5 | `HANDSHAKE` | `Handshake` | Refused the handshake or answered it with a different protocol or schema. |
+| 6 | `EXITED` | `Exited` | Its process exited (the voter's waitpid): a crash, or a replica that halted itself on a non-finite state or command (docs/fdir.md section 5.5). |
+
+### ReplicaRole
+
+How a replica treats the frames it receives (docs/fdir.md section 5.8). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `LIVE` | `Live` | Live frames. In real-time pacing the replica takes or drops a plan at its handoff cycle as the voter's PLAN_TAKE or PLAN_LATE stamp says, never on its own clock (docs/fdir.md section 5.3). |
+| 1 | `CATCHING_UP` | `CatchingUp` | Replayed frames: as-fast-as-possible rules apply to every tick before ReplicaControl.live_from_tick, and the recorded stamps replay every decision the live replicas took. |
+
+### StampKind
+
+What a CommandStamp carries (docs/fdir.md sections 5.3 and 5.6). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `COMMAND` | `Command` | A ground Command, in command_bytes. |
+| 1 | `PLAN_TAKE` | `PlanTake` | Real-time triplex: at plan_due_tick every replica waits for its own plan and takes it (the majority reported it ready). |
+| 2 | `PLAN_LATE` | `PlanLate` | Real-time triplex: at plan_due_tick every replica treats the plan as late (the majority did not report it ready) and applies the planner-overrun response. |
+
+### VoteResult
+
+Outcome of the voter's latest vote (docs/fdir.md section 5.4). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `UNANIMOUS` | `Unanimous` | Every live channel answered the same. |
+| 1 | `MAJORITY` | `Majority` | Two of three agreed; the third differed or did not answer. |
+| 2 | `DUPLEX_AGREE` | `DuplexAgree` | Two live channels, agreeing. |
+| 3 | `SINGLE` | `Single` | One answer used: one live channel, or the other did not answer. |
+| 4 | `NO_MAJORITY` | `NoMajority` | Answers differ with no majority; the voter forwarded the lowest live channel's command (docs/fdir.md section 5.4). |
+
+### InjectKind
+
+Test-only channel fault injected through a replica's test port (docs/fdir.md section 6.3). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NONE` | `None` | Nothing. |
+| 1 | `CRASH` | `Crash` | The process terminates at the start of apply_tick, before answering it. |
+| 2 | `HANG` | `Hang` | The process stops answering at the start of apply_tick and never resumes. |
+| 3 | `BIT_FLIP` | `BitFlip` | Flip one bit of the replica's state at the start of apply_tick: bit `bit` of 64-bit word `word_index` of region `region`. |
+
+### InjectRegion
+
+State region of a BIT_FLIP injection; fsw maps each to a fixed object (docs/fdir.md section 6.3). Encoded as `u8`.
+
+| Value | Name | Rust | Description |
+|---|---|---|---|
+| 0 | `NAV_STATE` | `NavState` | The navigation filter's fused nominal state (20 doubles, docs/nav.md section 2). |
+| 1 | `NAV_COVARIANCE` | `NavCovariance` | The navigation filter's fused covariance (361 doubles, row-major). |
+| 2 | `BACKUP_ESTIMATOR` | `BackupEstimator` | The backup estimator's state. |
+| 3 | `CONTROLLER` | `Controller` | The controllers' integrators and the gimbal trim. |
+| 4 | `GUIDANCE` | `Guidance` | The divert guidance and the active plan. |
 

@@ -9,6 +9,12 @@ C++ filters against.
     python3 tools/nav/replay_ref.py out/sil/seed-0001/sim/sensors.hssens out/nav/seed-0001.python.hsnav
     python3 tools/nav/replay_ref.py --nav my-nav.toml --stats stats.json LOG OUTPUT
 
+With nav.toml management.enabled = true the frames go through the measurement
+management of section 12 (mm_ref.py) first; the nav output is still format
+version 2, the filter's records, and the --stats file lists the management
+events. The Rust and C++ replay tools refuse such a nav.toml until their
+ports land.
+
 The configuration files default to the repository's config/vehicle.toml,
 site.toml and nav.toml. Every packet is decoded as strictly as the generated
 codecs do (navfiles.py), so a log hs-nav-replay refuses is refused here too.
@@ -36,6 +42,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import hs_nav_ref as ref  # noqa: E402
+import mm_ref  # noqa: E402
 import navfiles  # noqa: E402
 
 ROOT = HERE.parent.parent
@@ -55,6 +62,7 @@ class Config:
     vehicle_hash: int
     site_hash: int
     nav_hash: int
+    mgmt: mm_ref.MgmtParams | None = None
 
 
 def load_config(vehicle: Path, site: Path, nav: Path) -> Config:
@@ -68,9 +76,10 @@ def load_config(vehicle: Path, site: Path, nav: Path) -> Config:
         hashes.append(navfiles.config_hash(data))
     try:
         params = ref.params_from_config(*docs)
+        mgmt = mm_ref.mgmt_params_from_config(docs[0], docs[2])
     except (KeyError, StopIteration, TypeError, ValueError) as e:
         raise ConfigError(f"configuration {vehicle}, {site}, {nav}: {type(e).__name__}: {e}") from None
-    return Config(params, *hashes)
+    return Config(params, *hashes, mgmt)
 
 
 @dataclass
@@ -99,7 +108,8 @@ class ReplayStats:
 def replay(log: bytes, config: Config, out) -> ReplayStats:
     """Writes the nav output of the whole sensor log `log` to the binary stream `out`."""
     start = time.perf_counter()
-    header, frames = navfiles.read_sensor_log(log)
+    managed = config.mgmt is not None and config.mgmt.enabled
+    header, frames = navfiles.read_sensor_log(log, per_unit=managed)
     schema = navfiles.schema_hash()
     warnings = []
     for what, logged, given in (("vehicle.toml", header.vehicle_hash, config.vehicle_hash),
@@ -112,7 +122,7 @@ def replay(log: bytes, config: Config, out) -> ReplayStats:
         navfiles.PYTHON_REFERENCE, navfiles.fnv1a64(log), config.vehicle_hash, config.site_hash,
         config.nav_hash, schema,
     ).encode())
-    nav = ref.NavFilter(config.params)
+    nav = mm_ref.ManagedNavFilter(config.params, config.mgmt) if managed else ref.NavFilter(config.params)
     ignored, last_met, step_s, record = 0, None, 0.0, None
     for frame in frames:
         if last_met is not None and frame["met_us"] <= last_met:
@@ -120,7 +130,11 @@ def replay(log: bytes, config: Config, out) -> ReplayStats:
         else:
             last_met = frame["met_us"]
         t0 = time.perf_counter()
-        record = nav.step(frame)
+        if managed:
+            record, mr = nav.step(frame)
+            warnings.extend(f"management at met {frame['met_us']} us: {name} {value:g}" for name, value in mr.events)
+        else:
+            record = nav.step(frame)
         step_s += time.perf_counter() - t0
         out.write(navfiles.encode_nav_record(record))
     return ReplayStats(len(frames), ignored, time.perf_counter() - start, step_s, record, warnings)

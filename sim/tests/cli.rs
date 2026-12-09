@@ -207,19 +207,19 @@ fn record_sensors_writes_every_frame_with_the_config_hashes() {
         assert_eq!(meta.met_us, 10_000 * n);
         assert_eq!(meta.seq_count, n as u16);
         // 100 Hz altimeter: a new sample, taken at the frame tick, in every frame.
-        assert_eq!(f.altimeter_count, last_alt_count + 1);
-        assert_eq!(f.altimeter_time_met_us, meta.met_us);
-        last_alt_count = f.altimeter_count;
+        assert_eq!(f.altimeter_count[0], last_alt_count + 1);
+        assert_eq!(f.altimeter_time_met_us[0], meta.met_us);
+        last_alt_count = f.altimeter_count[0];
         // 10 Hz GNSS from t = 0 with 50 ms latency: the first fix arrives at
         // 50 ms and every fix is 50 ms old when it arrives.
         if meta.met_us < 50_000 {
-            assert!(!f.gnss_valid);
-            assert_eq!(f.gnss_time_met_us, 0);
+            assert!(!f.gnss_valid[0]);
+            assert_eq!(f.gnss_time_met_us, [0; 3]);
         } else {
-            assert!(f.gnss_valid);
-            let age = meta.met_us - f.gnss_time_met_us;
+            assert_eq!(f.gnss_valid, [true; 3]);
+            let age = meta.met_us - f.gnss_time_met_us[0];
             assert!((50_000..150_000).contains(&age), "fix age {age} us");
-            assert_eq!(f.gnss_time_met_us % 100_000, 0);
+            assert_eq!(f.gnss_time_met_us[0] % 100_000, 0);
         }
         n += 1;
     }

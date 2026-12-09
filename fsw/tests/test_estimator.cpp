@@ -34,8 +34,8 @@ class Synth {
   explicit Synth(const VehicleConfig& v, bool noise = false, std::uint64_t seed = 3)
       : v_(v), noise_(noise), rng_(seed) {}
 
-  msgs::SensorFrame frame(Truth& t) {
-    msgs::SensorFrame f{};
+  SensorSample frame(Truth& t) {
+    SensorSample f{};
     const Vec3 g{0.0, 0.0, -v_.g0_mps2};
     const double avg = 1.0 / std::sqrt(kDt);
     f.imu_specific_force_mps2 =
@@ -208,7 +208,7 @@ double pitch_over(const VehicleConfig& vehicle, const EstimatorConfig& config, d
     const double theta = std::clamp((time - 2.0) / 1.0, 0.0, 1.0) * theta_end;
     t.w = (time >= 2.0 && time < 3.0) ? Vec3{0.0, theta_end, 0.0} : Vec3{};
     t.a = Vec3{vehicle.g0_mps2 * std::tan(theta), 0.0, 0.0};
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.gnss_valid = gnss;
     est.update(f, kDt);
     if (time >= 3.0) {
@@ -277,7 +277,7 @@ TEST_F(EstimatorTest, InvalidImuHoldsAttitudeAndSkipsPrediction) {
   Synth synth(vehicle);
   Truth t;
   est.update(synth.frame(t), kDt);
-  msgs::SensorFrame bad = synth.frame(t);
+  SensorSample bad = synth.frame(t);
   bad.imu_valid = false;
   bad.imu_angular_rate_radps = {1.0, 1.0, 1.0};
   bad.imu_specific_force_mps2 = {NAN, 0.0, 0.0};
@@ -293,7 +293,7 @@ TEST_F(EstimatorTest, ImuOutageIsCountedAndEndsWithTheNextGoodSample) {
   est.update(synth.frame(t), kDt);
   EXPECT_EQ(est.state().imu_outage_cycles, 0U);
   for (std::uint32_t i = 1; i <= 3; ++i) {
-    msgs::SensorFrame bad = synth.frame(t);
+    SensorSample bad = synth.frame(t);
     bad.imu_valid = false;
     est.update(bad, kDt);
     EXPECT_EQ(est.state().imu_outage_cycles, i);
@@ -315,7 +315,7 @@ TEST_F(EstimatorTest, ImuFreeModelPredictsTheGimbalTorque) {
   est.set_thrust_estimate(thrust, mass);
   constexpr int kSteps = 30;  // 0.3 s: short against the 3 s GNSS observer
   for (int i = 0; i < kSteps; ++i) {
-    msgs::SensorFrame bad = synth.frame(t);
+    SensorSample bad = synth.frame(t);
     bad.imu_valid = false;
     bad.gimbal_angle_meas_rad = {dx, 0.0};
     est.update(bad, kDt);
@@ -339,7 +339,7 @@ TEST_F(EstimatorTest, LongImuOutageStaysUprightAndInPlaceWithGnssAndAltimeter) {
   const double mass = vehicle.wet_mass_kg();
   est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
   for (int i = 0; i < 1000; ++i) {
-    msgs::SensorFrame bad = synth.frame(t);
+    SensorSample bad = synth.frame(t);
     bad.imu_valid = false;
     est.update(bad, kDt);
   }
@@ -378,7 +378,7 @@ TEST_F(EstimatorTest, GatesRejectAJumpedFixAndAnOffsetAltimeterWhileTheImuIsVali
   EXPECT_EQ(nominal.altimeter_rejected, 0U);
 
   for (int i = 0; i < 100; ++i) {  // 10 fixes off by (15, 0, 8) m
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 8.0}).to_array();
     est.update(f, kDt);
   }
@@ -386,7 +386,7 @@ TEST_F(EstimatorTest, GatesRejectAJumpedFixAndAnOffsetAltimeterWhileTheImuIsVali
   EXPECT_LT(norm(est.state().position_m - t.p), 0.01);
 
   for (int i = 0; i < 100; ++i) {  // the altimeter reads 8 m long
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.altimeter_range_m += 8.0;
     est.update(f, kDt);
   }
@@ -413,7 +413,7 @@ TEST_F(EstimatorTest, GatesStayOnThroughADropoutShorterThanThePersistence) {
   const double mass = vehicle.wet_mass_kg();
   est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
   for (int i = 0; i < 9; ++i) {  // frames 300 to 308; frame 300 brings a new fix
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.imu_valid = false;
     f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 8.0}).to_array();
     est.update(f, kDt);
@@ -439,7 +439,7 @@ TEST_F(EstimatorTest, GatesAreOffOnceTheImuIsLost) {
   est.set_thrust_estimate(mass * vehicle.g0_mps2, mass);
   est.set_imu_lost(true);
   for (int i = 0; i < 100; ++i) {
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.imu_valid = false;
     f.gnss_position_m = (Vec3::from(f.gnss_position_m) + Vec3{15.0, 0.0, 0.0}).to_array();
     est.update(f, kDt);
@@ -455,7 +455,7 @@ TEST_F(EstimatorTest, AltimeterIgnoredWhenInvalidOrTilted) {
   Truth t;
   est.update(synth.frame(t), kDt);
   for (int i = 0; i < 300; ++i) {
-    msgs::SensorFrame f = synth.frame(t);
+    SensorSample f = synth.frame(t);
     f.altimeter_range_m = 50.0;  // garbage, but flagged invalid
     f.altimeter_valid = false;
     est.update(f, kDt);

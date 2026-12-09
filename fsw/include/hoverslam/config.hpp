@@ -18,16 +18,19 @@
 
 namespace hoverslam {
 
+/// Units of each redundant sensor kind: A, B, C (docs/fdir.md section 3).
+inline constexpr std::size_t kSensorUnits = 3;
+
 /// Mirror of config/vehicle.toml (schema_version 3). SI units.
 struct VehicleConfig {
   /// The `[vehicle] schema_version` this build reads.
-  static constexpr int kSchemaVersion = 3;
+  static constexpr int kSchemaVersion = 4;
   /// Fewest and most landing legs `[geometry] leg_count` may give (fixed storage, no heap).
   static constexpr int kMinLegs = 3;
   static constexpr int kMaxLegs = 8;
 
   std::string name = "hopper-1";
-  int schema_version = 3;
+  int schema_version = 4;
 
   // [mass]
   double dry_mass_kg = 800.0;
@@ -72,11 +75,23 @@ struct VehicleConfig {
   double gyro_bias_instability_radps = 1.0e-5;
   double accel_noise_density_mps2_rthz = 1.0e-3;
   double accel_bias_instability_mps2 = 1.0e-4;
+  double imu_gyro_range_radps = 8.726646259971648;
+  double imu_accel_range_mps2 = 156.9064;
+  std::array<Vec3, kSensorUnits> imu_mount_body_m{};        ///< per unit, unit A first
+  std::array<Vec3, kSensorUnits> imu_misalignment_rad{};    ///< per unit, unit A first
 
   // [sensors.gnss]
   double gnss_rate_hz = 10.0;
   Vec3 gnss_position_sigma_m{0.5, 0.5, 1.0};
   double gnss_velocity_sigma_mps = 0.05;
+  Vec3 gnss_position_bias_sigma_m{0.3, 0.3, 0.5};
+  double gnss_position_range_m = 10000.0;
+  double gnss_velocity_range_mps = 200.0;
+  /// Per receiver, unit A first.
+  std::array<Vec3, kSensorUnits> gnss_antennas_body_m{
+      Vec3{0.0, 0.0, 2.8}, Vec3{0.4, 0.0, 2.6}, Vec3{-0.2, 0.34641016151377546, 2.6}};
+  std::array<double, kSensorUnits> gnss_latency_s{0.05, 0.05, 0.05};
+  /// Unit A's antenna (gnss_antennas_body_m[0]): the one the stage-2 filter uses.
   Vec3 gnss_antenna_body_m{0.0, 0.0, 2.8};
 
   // [sensors.altimeter]
@@ -84,8 +99,16 @@ struct VehicleConfig {
   double altimeter_max_range_m = 100.0;
   double altimeter_max_incidence_rad = 0.5235987755982988;
   double altimeter_sigma_m = 0.02;
+  double altimeter_bias_sigma_m = 0.02;
   double altimeter_dropout_probability = 0.0;
+  /// Per altimeter, unit A first.
+  std::array<Vec3, kSensorUnits> altimeter_mounts_body_m{
+      Vec3{0.0, 0.0, -3.0}, Vec3{0.3, 0.0, -3.0}, Vec3{-0.15, 0.25980762113533157, -3.0}};
+  /// Unit A's mount (altimeter_mounts_body_m[0]): the one the stage-2 filter uses.
   Vec3 altimeter_mount_body_m{0.0, 0.0, -3.0};
+
+  // [sensors.legs]
+  double leg_closure_compression_m = 0.002;
 
   // [sensors.chamber_pressure]
   double chamber_pressure_sigma_pa = 5000.0;
@@ -212,6 +235,16 @@ struct DivertSettings {
   double launch_pad_margin_m = 1.0;
 };
 
+/// Leg touchdown switches ([legs], docs/fdir.md section 3.8). Stage 3: declared, not read
+/// by any flight code yet.
+struct LegsConfig {
+  int debounce_cycles = 5;
+  double stuck_closed_height_m = 1.0;
+  double stuck_closed_after_liftoff_s = 2.0;
+  int legs_required = 2;
+  double touchdown_disagree_s = 0.5;
+};
+
 /// Mirror of fsw/config/fsw.toml.
 struct FswConfig {
   ExecutiveConfig executive;
@@ -222,6 +255,7 @@ struct FswConfig {
   GuidanceConfig guidance;
   TouchdownConfig touchdown;
   FaultConfig faults;
+  LegsConfig legs;
   DivertSettings divert;
 };
 
@@ -251,10 +285,16 @@ inline constexpr std::size_t kMaxSiteNameLength = 32;
 /// 1 to kMaxSiteNameLength printable ASCII characters (0x20-0x7E), not all spaces.
 [[nodiscard]] bool valid_site_name(std::string_view name) noexcept;
 
-/// Mirror of config/nav.toml (schema_version 2): navigation filter tuning
+/// Whether this build implements measurement management (docs/nav.md section 12): until
+/// it does, load_nav_config refuses management.enabled = true.
+inline constexpr bool kNavManagementImplemented = false;
+/// Largest comparison window and persistence count of the management sections.
+inline constexpr int kMaxManagementCount = 1000;
+
+/// Mirror of config/nav.toml (schema_version 3): navigation filter tuning
 /// (docs/nav.md section 9). The defaults document the shipped file.
 struct NavConfig {
-  int schema_version = 2;
+  int schema_version = 3;
   struct Alignment {
     int frames = 100;
     double initial_yaw_rad = 0.0;
@@ -301,6 +341,43 @@ struct NavConfig {
     int max_imu_hold_frames = 10;
     double reset_attitude_sigma_rad = 0.05;
   } recovery;
+  struct Management {
+    bool enabled = false;
+  } management;
+  struct ImuManagement {
+    int window_frames = 10;
+    double accel_threshold_mps2 = 0.08;
+    double gyro_threshold_radps = 0.005;
+    int isolate_frames = 5;
+    int implausible_isolate_frames = 3;
+    double set_change_misalignment_rad = 0.002;
+  } imu_management;
+  struct GnssManagement {
+    int window_fixes = 5;
+    Vec3 position_threshold_m{3.0, 3.0, 6.0};
+    double velocity_threshold_mps = 0.3;
+    int isolate_fixes = 3;
+    int implausible_isolate_fixes = 3;
+    int calibration_fixes = 20;
+    Vec3 calibration_limit_m{2.0, 2.0, 3.5};
+    Vec3 set_change_sigma_m{0.1, 0.1, 0.2};
+    double tie_break_separation = 0.25;
+  } gnss_management;
+  struct AltimeterManagement {
+    int window_samples = 10;
+    double threshold_m = 0.25;
+    int isolate_samples = 5;
+    int implausible_isolate_samples = 3;
+    double set_change_sigma_m = 0.02;
+    double tie_break_separation = 0.25;
+  } altimeter_management;
+  struct Monitor {
+    double gnss_bias_limit_sigmas = 5.0;
+    double altimeter_bias_limit_sigmas = 5.0;
+    int nis_window = 20;
+    double gnss_nis_limit = 8.0;
+    double altimeter_nis_limit = 4.0;
+  } monitor;
 };
 
 /// SensorFrame period the nav filter is configured for [us] (docs/nav.md section 9.2).

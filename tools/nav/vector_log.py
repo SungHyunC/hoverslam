@@ -41,7 +41,7 @@ def vector_sensor_log(vector: dict) -> bytes:
         fsw_rate_divider=gen.DIVIDER,
     )
     return navfiles.encode_sensor_log(
-        header, (navfiles.encode_packet(layout, f, seq) for seq, f in enumerate(vector["frames"]))
+        header, (navfiles.encode_packet(layout, navfiles.to_wire(f), seq) for seq, f in enumerate(vector["frames"]))
     )
 
 

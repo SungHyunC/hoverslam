@@ -11,7 +11,7 @@ fn repo_root() -> PathBuf {
 #[test]
 fn another_vehicle_schema_is_refused() {
     let text = std::fs::read_to_string(repo_root().join("config/vehicle.toml")).expect("vehicle");
-    let old = text.replace("schema_version = 3", "schema_version = 2");
+    let old = text.replace("schema_version = 4", "schema_version = 2");
     assert_ne!(old, text);
     let path =
         std::env::temp_dir().join(format!("guidance-ref-schema-{}.toml", std::process::id()));

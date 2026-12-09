@@ -105,23 +105,58 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The filter's view of a decoded `SensorFrame` packet.
+    /// The filter's view of a decoded `SensorFrame` packet: unit A of each
+    /// kind (measurement management off, docs/nav.md section 12).
     pub fn from_packet(meta: &PacketMeta, f: &SensorFrame) -> Self {
+        Self::from_packet_unit(meta, f, 0)
+    }
+
+    /// The `SensorFrame` whose units A, B and C of each kind all carry this
+    /// frame's sample (the stage-3 sim stub's layout); no leg contact, no
+    /// engine or gimbal readings, IMU counts zero.
+    pub fn to_packet(&self) -> SensorFrame {
+        let v9 = |a: &Vec3| {
+            let mut out = [0.0; 9];
+            for chunk in out.chunks_exact_mut(3) {
+                chunk.copy_from_slice(a);
+            }
+            out
+        };
+        SensorFrame {
+            imu_specific_force_mps2: v9(&self.imu_specific_force_mps2),
+            imu_angular_rate_radps: v9(&self.imu_angular_rate_radps),
+            imu_valid: [self.imu_valid; 3],
+            gnss_position_m: v9(&self.gnss_position_m),
+            gnss_velocity_mps: v9(&self.gnss_velocity_mps),
+            gnss_valid: [self.gnss_valid; 3],
+            gnss_fix_count: [self.gnss_fix_count; 3],
+            gnss_time_met_us: [self.gnss_time_met_us; 3],
+            altimeter_range_m: [self.altimeter_range_m; 3],
+            altimeter_valid: [self.altimeter_valid; 3],
+            altimeter_count: [self.altimeter_count; 3],
+            altimeter_time_met_us: [self.altimeter_time_met_us; 3],
+            ..SensorFrame::default()
+        }
+    }
+
+    /// The single-unit view of unit `u` (0 = A) of each kind.
+    pub fn from_packet_unit(meta: &PacketMeta, f: &SensorFrame, u: usize) -> Self {
+        let v3 = |a: &[f64; 9]| [a[3 * u], a[3 * u + 1], a[3 * u + 2]];
         Self {
             tick: meta.tick,
             met_us: meta.met_us,
-            imu_valid: f.imu_valid,
-            imu_specific_force_mps2: f.imu_specific_force_mps2,
-            imu_angular_rate_radps: f.imu_angular_rate_radps,
-            gnss_position_m: f.gnss_position_m,
-            gnss_velocity_mps: f.gnss_velocity_mps,
-            gnss_valid: f.gnss_valid,
-            gnss_fix_count: f.gnss_fix_count,
-            gnss_time_met_us: f.gnss_time_met_us,
-            altimeter_range_m: f.altimeter_range_m,
-            altimeter_valid: f.altimeter_valid,
-            altimeter_count: f.altimeter_count,
-            altimeter_time_met_us: f.altimeter_time_met_us,
+            imu_valid: f.imu_valid[u],
+            imu_specific_force_mps2: v3(&f.imu_specific_force_mps2),
+            imu_angular_rate_radps: v3(&f.imu_angular_rate_radps),
+            gnss_position_m: v3(&f.gnss_position_m),
+            gnss_velocity_mps: v3(&f.gnss_velocity_mps),
+            gnss_valid: f.gnss_valid[u],
+            gnss_fix_count: f.gnss_fix_count[u],
+            gnss_time_met_us: f.gnss_time_met_us[u],
+            altimeter_range_m: f.altimeter_range_m[u],
+            altimeter_valid: f.altimeter_valid[u],
+            altimeter_count: f.altimeter_count[u],
+            altimeter_time_met_us: f.altimeter_time_met_us[u],
         }
     }
 }

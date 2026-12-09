@@ -32,7 +32,7 @@ pub struct VehicleConfig {
 
 /// The `[vehicle] schema_version` this reader understands (hs-sim's and fsw's). It reads only
 /// a few keys, but refuses a file of another schema rather than guess what those keys mean.
-pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
+pub const VEHICLE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Deserialize)]
 struct File {
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn rejects_bad_files() {
         assert!(VehicleConfig::parse("[mass]\ndry_kg = 1.0").is_err());
-        let old = BUILTIN_VEHICLE_TOML.replace("schema_version = 3", "schema_version = 2");
+        let old = BUILTIN_VEHICLE_TOML.replace("schema_version = 4", "schema_version = 2");
         assert_ne!(old, BUILTIN_VEHICLE_TOML);
         let err = VehicleConfig::parse(&old).unwrap_err().to_string();
         assert!(

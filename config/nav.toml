@@ -9,7 +9,7 @@
 # every nav output file.
 
 [nav]
-schema_version = 2                  # [-] bump when keys are added, renamed or removed
+schema_version = 3                  # [-] bump when keys are added, renamed or removed (3: measurement management and monitors)
 
 [alignment]
 # Pad alignment (docs/nav.md section 7): average the first `frames` valid IMU
@@ -75,3 +75,51 @@ altimeter_reject_limit = 20         # [-] consecutive altimeter rejections that 
 confirm_fixes = 3                   # [-] accepted GNSS positions after a reset that confirm it
 max_imu_hold_frames = 10            # [-] consecutive frames without a usable IMU sample before INVALID (fsw IMU_INVALID persistence)
 reset_attitude_sigma_rad = 0.05     # [rad] attitude 1-sigma floor applied by a GNSS reset
+
+[management]
+# Measurement management of the redundant sensors (docs/nav.md section 12):
+# validity, cross-comparison, isolation and fusion of units A, B and C.
+# false: the stage-2 filter on unit A only, bit for bit as before. Only the
+# Python reference implements true so far; hs-nav and fsw refuse it (exit 2)
+# until their ports land.
+enabled = false
+
+[imu_management]
+# IMU units, compared every frame (docs/nav.md section 12.3; thresholds derived
+# in docs/fdir.md section 3.4).
+window_frames = 10                  # [-] frames averaged per pair test (100 ms)
+accel_threshold_mps2 = 0.08         # [m/s^2] per axis, on the window mean of a pair's difference
+gyro_threshold_radps = 0.005        # [rad/s] per axis, likewise
+isolate_frames = 5                  # [-] consecutive frames a unit is the odd one out before it is isolated
+implausible_isolate_frames = 3      # [-] consecutive implausible samples before isolation
+set_change_misalignment_rad = 0.002 # [rad] residual misalignment between two units: (this x g0)^2 is added to the accelerometer bias variance when the set of IMUs changes
+
+[gnss_management]
+# Receivers, compared at every fused GNSS epoch (docs/nav.md section 12.5).
+window_fixes = 5                    # [-] common epochs averaged per pair test (0.5 s at 10 Hz)
+position_threshold_m = [3.0, 3.0, 6.0]  # [m] E N U, on the window mean of a pair's calibrated difference
+velocity_threshold_mps = 0.3        # [m/s] per axis
+isolate_fixes = 3                   # [-] consecutive epochs a receiver is the odd one out before it is isolated
+implausible_isolate_fixes = 3       # [-] consecutive implausible fixes before isolation
+calibration_fixes = 20              # [-] stationary epochs with three fixes averaged for the relative calibration (2 s)
+calibration_limit_m = [2.0, 2.0, 3.5]  # [m] E N U: a larger calibration offset isolates the receiver
+set_change_sigma_m = [0.1, 0.1, 0.2]   # [m] E N U: added to the GNSS bias sigma when the set of receivers changes
+tie_break_separation = 0.25         # [-] the tie-break isolates only if the closer receiver's window-mean d^2 is at most this fraction of the gate
+
+[altimeter_management]
+# Altimeters, compared at every fused altimeter epoch (docs/nav.md section 12.6).
+window_samples = 10                 # [-] common epochs averaged per pair test (0.1 s at 100 Hz)
+threshold_m = 0.25                  # [m] on the window mean of a pair's height difference
+isolate_samples = 5                 # [-] consecutive epochs an altimeter is the odd one out before it is isolated
+implausible_isolate_samples = 3     # [-] consecutive implausible samples before isolation
+set_change_sigma_m = 0.02           # [m] added to the altimeter bias sigma when the set of altimeters changes
+tie_break_separation = 0.25         # [-] likewise for the altimeter tie-break
+
+[monitor]
+# Monitors on the filter (docs/nav.md section 12.8). Warnings: they set flags,
+# they change no estimate.
+gnss_bias_limit_sigmas = 5.0        # [-] |b_p| beyond this many alignment.gnss_bias_sigma_m, per axis
+altimeter_bias_limit_sigmas = 5.0   # [-] |b_h| beyond this many alignment.altimeter_bias_sigma_m
+nis_window = 20                     # [-] latest gated updates averaged per sensor
+gnss_nis_limit = 8.0                # [-] mean GNSS position d^2 over the window (3 degrees of freedom: 3 expected)
+altimeter_nis_limit = 4.0           # [-] mean altimeter d^2 over the window (1 degree of freedom: 1 expected)

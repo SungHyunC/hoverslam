@@ -251,6 +251,12 @@ and every recording of it read "FAKE VEHICLE".
   build still reads format 1; older builds refuse format 2 files with a
   version error.
 
+* Protocol 4 (stage 3 contract, docs/fdir.md): the telemetry source accepts
+  `SensorHealth` (fsw, 10 Hz) and `VoterStatus` (hs-voter, triplex only) and
+  counts them in the link statistics; they are not exported to CSV or
+  shown yet (the Sensors and Voter views come with the ground PR of
+  docs/fdir.md section 9). `TelemetryEvent` names the new info codes.
+
 * Protocol 3 (stage 2): `state.csv` gains 29 columns after `events_dropped`
   (`nav_status`, the navigation sigmas and bias estimates, the six
   accept/reject counters, `target_pad_id`, `guidance_status`,

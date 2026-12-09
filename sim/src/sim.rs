@@ -242,11 +242,13 @@ impl Simulation {
 
     /// Samples the sensors at the current tick.
     pub fn sensor_frame(&mut self) -> SensorFrame {
+        let compression = self.plant.leg_compressions(&self.state);
         self.sensors.frame(
             self.tick,
             &self.state,
             self.engine.thrust_n(),
             self.engine.gimbal,
+            &compression,
         )
     }
 

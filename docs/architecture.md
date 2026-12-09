@@ -97,7 +97,12 @@ flowchart TB
   ground read it with the same checks, so a pad id means the same place to all
   three.
 * **Navigation**: [nav.md](nav.md) specifies the stage-2 filter precisely
-  enough for the C++ (fsw) and Rust (replay) implementations to agree to 1e-9.
+  enough for the C++ (fsw) and Rust (replay) implementations to agree to 1e-9,
+  and the stage-3 measurement management of the redundant sensors in front
+  of it (section 12).
+* **Fault tolerance**: [fdir.md](fdir.md) is the stage-3 contract: the fault
+  model and requirements, the redundant sensors, the triplex fsw behind
+  hs-voter, the fault catalogue and the Monte Carlo acceptance.
   `hs-sim --record-sensors` records the `SensorFrame` stream fsw received;
   each implementation replays it (the Python reference, `hs-nav-replay` for
   the Rust filter in `crates/hs-nav`, `hs-fsw-nav-replay` for fsw's C++
@@ -148,5 +153,5 @@ docs/                ICD, architecture, message reference, dev setup
 |---|---|---|
 | 1. Hover demo | Ascend, hover, descend, land on the pad | this baseline |
 | 2. Precision landing | Divert to an offset pad, terminal guidance | fsw guidance; sim wind/terrain; `TruthState` scoring |
-| 3. Monte Carlo SIL in CI, fault injection, triple-redundant fsw with voting | Many parallel runs | `--port-base` per run, seeded dispersions, `FaultCode`s, a voter between three fsw instances and the sim |
+| 3. Monte Carlo SIL in CI, fault injection, triple-redundant fsw with voting | Many parallel runs; three units of each sensor; three fsw replicas | `--port-base` per run, seeded dispersions, the per-unit `SensorFrame` and `SensorHealth`, `FaultCode`s, hs-voter between the sim and three fsw replicas ([fdir.md](fdir.md)) |
 | 4. Sensor node on a microcontroller | IMU node in `no_std` Rust | `hs-msgs` is already `no_std` |

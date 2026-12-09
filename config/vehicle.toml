@@ -9,7 +9,7 @@
 
 [vehicle]
 name = "hopper-1"
-schema_version = 3                  # [-] bump when keys are added, renamed or removed (2: altimeter rate, incidence, dropout; 3: leg layout)
+schema_version = 4                  # [-] bump when keys are added, renamed or removed (2: altimeter rate, incidence, dropout; 3: leg layout; 4: three units of each sensor, sensor ranges and biases, leg sensors)
 
 [mass]
 dry_kg = 800.0                      # [kg] structure, engine, avionics, landing gear
@@ -53,17 +53,39 @@ air_density_kgpm3 = 1.225           # [kg/m^3] constant (low altitude)
 [environment]
 g0_mps2 = 9.80665                   # [m/s^2] standard gravity, also used for Isp
 
+# Redundant sensors (docs/fdir.md section 3): three units A, B, C of each kind,
+# the same part. The part's specification (noise, bias, range) is one value per
+# kind; what differs per unit (mount, misalignment, antenna, latency) is a list
+# with unit A first. Units B and C sit away from unit A so that one local cause
+# (a shock, a connector, multipath) does not reach all three.
+
 [sensors.imu]
 gyro_noise_density_radps_rthz = 1.0e-4    # [rad/s/sqrt(Hz)] white noise
 gyro_bias_instability_radps = 1.0e-5      # [rad/s]
 accel_noise_density_mps2_rthz = 1.0e-3    # [m/s^2/sqrt(Hz)] white noise
 accel_bias_instability_mps2 = 1.0e-4      # [m/s^2]
+gyro_range_radps = 8.726646259971648      # [rad/s] +/-500 deg/s per axis: a sample beyond it is implausible
+accel_range_mps2 = 156.9064               # [m/s^2] +/-16 g per axis
+# Per unit: position of the unit relative to the CoM, body frame, on the avionics
+# plate (unit A at the nominal CoM, as in stage 2)...
+mount_body_m = [[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [-0.025, 0.04330127018922193, 0.0]]  # [m]
+# ...and its calibrated misalignment: the rotation vector from body axes to the
+# unit's axes (v_unit = R(Exp(m))^T v_body, docs/nav.md section 12.3).
+misalignment_rad = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]  # [rad]
 
 [sensors.gnss]
 rate_hz = 10.0                      # [Hz] fix rate
 position_sigma_m = [0.5, 0.5, 1.0]  # [m] 1-sigma noise, world E, N, U
 velocity_sigma_mps = 0.05           # [m/s] 1-sigma noise per axis
-antenna_body_m = [0.0, 0.0, 2.8]    # [m] antenna position relative to the CoM, body frame
+position_bias_sigma_m = [0.3, 0.3, 0.5]  # [m] 1-sigma of a receiver's position bias, E N U (single-frequency part; the dispersed scenarios draw it)
+position_range_m = 10000.0          # [m] largest plausible |component| of a fix (world)
+velocity_range_mps = 200.0          # [m/s] largest plausible |component| of a velocity
+# Per receiver: antenna position relative to the CoM, body frame (separate
+# antennas on the upper stage, unit A on the axis as in stage 2)...
+antenna_body_m = [[0.0, 0.0, 2.8], [0.4, 0.0, 2.6], [-0.2, 0.34641016151377546, 2.6]]  # [m]
+# ...and its nominal latency from measurement to delivery, at most
+# fusion.max_gnss_latency_s of nav.toml.
+latency_s = [0.05, 0.05, 0.05]      # [s]
 
 [sensors.altimeter]
 # Downward laser rangefinder. The beam points along body -z (docs/icd.md
@@ -72,8 +94,18 @@ rate_hz = 100.0                     # [Hz] sample rate; must divide the 100 Hz S
 max_range_m = 100.0                 # [m] range beyond which altimeter_valid is false
 max_incidence_rad = 0.5235987755982988  # [rad] 30 deg: no return when the beam is further than this from vertical
 sigma_m = 0.02                      # [m] 1-sigma noise
+bias_sigma_m = 0.02                 # [m] 1-sigma of a unit's range bias (the dispersed scenarios draw it)
 dropout_probability = 0.0           # [-] chance that a sample within range and incidence returns nothing (altimeter_valid false)
-mount_body_m = [0.0, 0.0, -3.0]     # [m] sensor position relative to the CoM, body frame (base)
+# Per altimeter: sensor position relative to the CoM, body frame, on the base
+# (unit A on the axis as in stage 2).
+mount_body_m = [[0.0, 0.0, -3.0], [0.3, 0.0, -3.0], [-0.15, 0.25980762113533157, -3.0]]  # [m]
+
+[sensors.legs]
+# One touchdown switch per landing leg, in the order of the leg layout
+# (docs/fdir.md section 3.8). The switch closes when its leg is compressed by
+# more than this; on the pad each leg carries a quarter of the weight and is
+# compressed by about 10 mm.
+closure_compression_m = 0.002       # [m]
 
 [sensors.chamber_pressure]
 sigma_pa = 5000.0                   # [Pa] 1-sigma noise

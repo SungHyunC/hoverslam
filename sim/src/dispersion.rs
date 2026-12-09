@@ -341,10 +341,14 @@ impl Draw {
         }
         let off = self.com_offset_m;
         v.geometry.com_height_above_base_m += off[2];
+        // The IMU units stay where they are: the stage-3 sim stub models unit A
+        // at the CoM (docs/fdir.md section 3.2), so their mounts are not read.
         for i in 0..3 {
             v.engine.gimbal_point_body_m[i] -= off[i];
-            v.sensors.gnss.antenna_body_m[i] -= off[i];
-            v.sensors.altimeter.mount_body_m[i] -= off[i];
+            for unit in 0..crate::config::SENSOR_UNITS {
+                v.sensors.gnss.antenna_body_m[unit][i] -= off[i];
+                v.sensors.altimeter.mount_body_m[unit][i] -= off[i];
+            }
         }
         v.engine.throttle_time_constant_s *= 1.0 + self.throttle_time_constant_fraction;
         v

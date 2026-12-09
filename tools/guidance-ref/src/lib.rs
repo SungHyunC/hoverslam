@@ -80,7 +80,7 @@ pub struct VehicleLimits {
 }
 
 /// The `[vehicle] schema_version` [`read_vehicle`] understands (hs-sim's and fsw's).
-pub const VEHICLE_SCHEMA_VERSION: i64 = 3;
+pub const VEHICLE_SCHEMA_VERSION: i64 = 4;
 
 pub fn read_vehicle(path: &Path) -> Result<VehicleLimits> {
     let text =

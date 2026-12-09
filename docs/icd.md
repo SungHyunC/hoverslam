@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| Status | Baseline for stage 2 (navigation filter and divert to a target pad); the stage-2 behaviour behind `LAND_AT` is not implemented yet (section 8.1) |
-| Protocol version | 3 (`meta.protocol_version` in `interface/messages.toml`). 3 added the altimeter and GNSS timing fields to `SensorFrame`, `Command.pad_id` and `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes, the navigation and guidance fields of `TelemetryState` and the `GuidancePlan` message. 2 made `TelemetryEvent.code` the `InfoCode` enum and the downlink messages decode enums open (section 7) |
+| Status | Baseline for stage 2 (navigation filter and divert to a target pad), with the stage-3 contract (fault tolerance, [fdir.md](fdir.md)): the messages, codes and ports of stage 3 are defined; fsw reads unit A of each sensor, sends `SensorHealth` with measurement management off and raises none of the stage-3 codes yet (fdir.md section 9) |
+| Protocol version | 4 (`meta.protocol_version` in `interface/messages.toml`). 4 made `SensorFrame` carry three units of the IMU, the GNSS receiver and the altimeter and one touchdown switch per leg (section 6.2), and added `SensorHealth`, the triplex messages (`CommandStamp`, `CommandStampAck`, `ReplicaStatus`, `ReplicaControl`, `ReplicaControlAck`, `ReplicaInjectFault`, `VoterStatus`), the `NackReason` `SENSORS_NOT_READY`, the fault codes 11-18 (10 is the planner thread's), the info codes 16-20 and the enums of measurement management and the voter. 3 added the altimeter and GNSS timing fields to `SensorFrame`, `Command.pad_id` and `LAND_AT`, the `DIVERT` and `TERMINAL_DESCENT` modes, the navigation and guidance fields of `TelemetryState` and the `GuidancePlan` message. 2 made `TelemetryEvent.code` the `InfoCode` enum and the downlink messages decode enums open (section 7) |
 | Packet definitions | [`interface/messages.toml`](../interface/messages.toml) (normative), [messages.md](messages.md) (generated field tables) |
-| Related | [nav.md](nav.md): navigation filter, sensor replay log and nav output formats; [`config/site.toml`](../config/site.toml): landing pads (section 11) |
-| Parties | `hs-sim` (simulator, Rust), `hs-fsw` (flight software, C++), `hs-ground` (ground station, Rust + web dashboard) |
+| Related | [nav.md](nav.md): navigation filter, measurement management, sensor replay log and nav output formats; [fdir.md](fdir.md): stage-3 fault tolerance, triplex fsw and the voter; [`config/site.toml`](../config/site.toml): landing pads (section 11) |
+| Parties | `hs-sim` (simulator, Rust), `hs-fsw` (flight software, C++), `hs-ground` (ground station, Rust + web dashboard); in triplex (stage 3) `hs-voter` (Rust) between them and three `hs-fsw` replicas |
 
 This document fixes how the three processes talk to each other: transport,
 framing, timing, the lockstep protocol, telemetry and commanding. Field-level
@@ -52,10 +52,21 @@ Carlo) by giving each run its own base.
 |---|---|---|---|---|
 | 47100 | +0 | fsw | `SimHello`, `SensorFrame`, `SimShutdown` | sim |
 | 47101 | +1 | sim | `FswHelloAck`, `ActuatorCommand`, `FswShutdownAck` | fsw |
-| 47200 | +100 | ground | `TelemetryState`, `TelemetryEvent`, `GuidancePlan` | fsw |
+| 47200 | +100 | ground | `TelemetryState`, `TelemetryEvent`, `GuidancePlan`, `SensorHealth`; in triplex also `VoterStatus` | fsw (in triplex: hs-voter) |
 | 47201 | +101 | fsw | `Command` | ground |
 | 47210 | +110 | ground | `TruthState` (optional) | sim |
 | 47280 (TCP) | +180 | ground | HTTP + WebSocket for the web dashboard | browser |
+
+**Triplex** (fdir.md section 5.1): hs-voter binds +0 and +101 and sends to
++1 and +100 in fsw's place, so hs-sim and hs-ground do not change. Replica
+`k` (channel A = 0, B = 1, C = 2) uses the block `P_k = base + 120 + 10k`:
+
+| Port (default) | Offset | Bound by | Receives | Sent by |
+|---|---|---|---|---|
+| 47220, 47230, 47240 | `P_k` + 0 | replica `k` | `SimHello`, `SensorFrame`, `SimShutdown`, `CommandStamp`, `ReplicaControl` | voter |
+| 47221, 47231, 47241 | `P_k` + 1 | voter | `FswHelloAck`, `ActuatorCommand`, `ReplicaStatus`, `CommandStampAck`, `ReplicaControlAck`, `FswShutdownAck` | replica `k` |
+| 47222, 47232, 47242 | `P_k` + 2 | voter | replica `k`'s downlink (`TelemetryState`, `TelemetryEvent`, `GuidancePlan`, `SensorHealth`) | replica `k` |
+| 47223, 47233, 47243 | `P_k` + 3 | replica `k`, only with `--test-port` | `ReplicaInjectFault` | SIL runner |
 
 Senders send to the fixed destination port, not to the source address of the
 last datagram. fsw and sim send telemetry whether or not anyone listens
@@ -124,13 +135,25 @@ buffers with no allocation.
 | `0x020` | `SensorFrame` | TM | sim → fsw | 100 Hz (every 10th tick) |
 | `0x021` | `ActuatorCommand` | TM | fsw → sim | 100 Hz (one per `SensorFrame`) |
 | `0x030` | `TruthState` | TM | sim → ground | 50 Hz |
+| `0x040` | `CommandStamp` | TM | voter → replica (triplex) | per ground command, repeated every 20 ms until acked |
+| `0x041` | `CommandStampAck` | TM | replica → voter (triplex) | once per `CommandStamp` received |
+| `0x042` | `ReplicaStatus` | TM | replica → voter (triplex) | 100 Hz (one per `ActuatorCommand`) |
+| `0x043` | `ReplicaControl` | TM | voter → replica (triplex) | on a role or isolation change, repeated every 20 ms until its `ReplicaControlAck`; no frame at or after its `isolated_apply_tick` or `live_from_tick` goes to that replica before the ack (fdir.md section 5.5) |
+| `0x044` | `ReplicaControlAck` | TM | replica → voter (triplex) | once per `ReplicaControl` received, retransmissions included |
+| `0x050` | `ReplicaInjectFault` | TM | SIL runner → replica (test port) | on test action |
 | `0x100` | `TelemetryState` | TM | fsw → ground | 50 Hz |
 | `0x101` | `TelemetryEvent` | TM | fsw → ground | on event |
 | `0x102` | `GuidancePlan` | TM | fsw → ground | 2 Hz while a plan exists |
+| `0x103` | `SensorHealth` | TM | fsw → ground | 10 Hz |
+| `0x140` | `VoterStatus` | TM | voter → ground (triplex) | 10 Hz and on every channel-state change |
 | `0x180` | `Command` | TC | ground → fsw | on operator action |
 
-APID ranges: `0x010–0x02F` lockstep, `0x030–0x0FF` simulator outputs,
-`0x100–0x17F` fsw downlink, `0x180–0x1FF` uplink, `0x7FF` reserved (idle).
+APID ranges: `0x010–0x02F` lockstep, `0x030–0x03F` simulator outputs,
+`0x040–0x04F` voter ↔ replica, `0x050–0x05F` test injection,
+`0x060–0x0FF` reserved, `0x100–0x13F` fsw downlink, `0x140–0x14F` voter
+downlink, `0x150–0x17F` reserved downlink, `0x180–0x1FF` uplink, `0x7FF`
+reserved (idle). Stage 3 narrowed the simulator range from `0x030–0x0FF`
+and the fsw downlink range from `0x100–0x17F`; no APID in use moved.
 APIDs and enum values are never reused; retired ones stay reserved.
 
 ## 5. Time base
@@ -220,6 +243,25 @@ time and counts any other as late (nav.md section 4.3). The GNSS latency MUST
 be at most `fusion.max_gnss_latency_s` of `config/nav.toml` (60 ms), which
 hs-sim checks at startup against the scenario (nav.md section 4.1).
 
+**Redundant sensors (protocol 4).** Each IMU, GNSS and altimeter field is
+an array over three units, A, B and C, of the same part (fdir.md section 3;
+`vehicle.toml` `[sensors.*]` gives each unit's mount, misalignment, antenna
+and latency). A per-unit array holds unit A first; a 3-vector per unit is
+unit-major, unit `u` and axis `i` at index `3u + i`. Each unit carries its
+own valid flag, sample count and measurement time, and the timing rules
+above apply to each unit separately. `imu_count` tells a new IMU sample from
+a repeated one, as `gnss_fix_count` and `altimeter_count` do for theirs. An
+IMU unit's specific force and rate are in the unit's own axes at its mount.
+
+`leg_contact` holds one touchdown switch per landing leg, in the order of
+the leg layout of `vehicle.toml` `[geometry]`: closed while that leg is
+compressed beyond `[sensors.legs] closure_compression_m`. Entries past the
+vehicle's leg count are false.
+
+Until measurement management is enabled (`nav.toml` `management.enabled`,
+nav.md section 12), fsw and the replay tools read unit A only, and hs-sim
+fills units B and C with unit A's sample (fdir.md section 3.2).
+
 **Sensor replay log.** `hs-sim --record-sensors <path>` writes every
 `SensorFrame` packet the sim sends, byte for byte, with a header holding the
 vehicle, site and scenario config hashes (section 11.3). The format, and the nav output
@@ -299,6 +341,17 @@ request at cycle N.
   point is the planned touchdown on the pad; a new
   `plan_id` replaces the previous plan. fsw keeps no plan, and sends none,
   outside `DIVERT` and `TERMINAL_DESCENT` and after landing.
+* `SensorHealth` is sent on cycles with `(tick / 10) % 10 == 3`, giving
+  **10 Hz**: per sensor kind the redundancy state, per unit its health,
+  isolation reason, test statistic and excluded count, the GNSS calibration,
+  the leg switches, the navigation-filter monitor flags, the bias estimates
+  `b_p` and `b_h` with their sigmas, and the gimbal trim (fdir.md section 8).
+  With measurement management off, every health field reads `NOT_MANAGED`
+  or 0, and the leg, bias and trim fields are filled in.
+* In triplex, the replicas' downlinks are byte-identical (their host fields
+  read 0). hs-voter relays the first copy of each (APID, sequence count)
+  from any live replica unchanged (fdir.md section 5.7) and adds `VoterStatus` on frames with `(tick / 10) % 10 == 7`
+  (10 Hz) and on every channel-state change.
 * `TelemetryEvent` is sent in the cycle the event occurs. fsw keeps a bounded
   event queue (32 entries) and sends at most 8 events per cycle; on overflow
   the oldest event is dropped and `TelemetryState.events_dropped` increments.
@@ -309,16 +362,17 @@ request at cycle N.
   `messages.toml` (section 7.1), so the ground can name each event.
 * **Undefined enum values.** Every message declares `enum_decode` in
   `messages.toml`, and msggen generates the matching Rust and C++ decoders:
-  * `open`: `TelemetryState`, `TelemetryEvent` and `GuidancePlan`, the
-    downlink the ground only displays. A decoder keeps an enum value the schema does not define
+  * `open`: `TelemetryState`, `TelemetryEvent`, `GuidancePlan`,
+    `SensorHealth` and `VoterStatus`, the downlink the ground only displays. A decoder keeps an enum value the schema does not define
     (for example an `InfoCode` added by a newer fsw), decodes the rest of the
     packet and re-encodes it unchanged; framing, CRC and bool checks still
     apply. hs-ground shows the value as `UNKNOWN(n)`, with `n` the decimal
     wire value, in its log, CSV export and dashboard, and counts it as a
     decode warning (`warnings` in the link statistics), never as a rejected
     packet.
-  * `strict` (the default): `Command` and every sim ↔ fsw lockstep message,
-    whose values drive behaviour. A packet with an undefined value is
+  * `strict` (the default): `Command`, every sim ↔ fsw lockstep message and
+    every voter ↔ replica and test-injection message, whose values drive
+    behaviour. A packet with an undefined value is
     rejected (`BadEnum`) like a CRC error and counted as a decode error. fsw
     drops such a `Command` without a nack (section 8.2); in lockstep the
     retransmission and timeout rules of section 6.3 apply, so a persistent
@@ -362,12 +416,21 @@ request at cycle N.
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
 | 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: the peak sink rate below 1 m, the horizontal speed at contact, or the tilt at touchdown confirmation over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Contact is a cycle with the estimated base height below 1 m in which the descent is arrested: \|vz\| below fsw's `touchdown.speed_mps` with the lowest foot (the lowest of the `vehicle.toml` legs, `leg_count` on the `leg_footprint_radius_m` circle from `first_leg_azimuth_rad`, on the base plane, rotated by the estimated attitude; the feet are taken at the base height while the IMU is invalid) below `touchdown.height_m`, so a landing on one leg counts; no contact is taken on a cycle on which the estimate source changed (filter to backup or back, section 9.1), whose height and vertical speed step. All of these use the estimate fsw flies on that cycle, after the source selection. The horizontal speed at contact is the largest estimated horizontal speed of the CoM over the contact cycle and the 5 cycles before it (50 ms: on the navigation filter the descent is arrested 1-4 cycles after the first foot touches, docs/sil.md). It stays frozen while the vehicle is on its feet, so rocking or pivoting about a planted foot afterwards is judged only by the tilt and tip-over checks; the contact is released, and the next one judged, when the lowest foot rises more than 0.10 m above `touchdown.height_m` or the base leaves the 1 m zone. A released contact's horizontal speed is kept: the judged value is the largest over every contact this descent, so a soft re-contact after a hop does not hide a harder first one (an estimate glitch's brief contact is kept too, which errs toward reporting). The sink rate is the largest estimated sink rate below 1 m this descent, never frozen. Engine off, the mode stays ABORT and never becomes LANDED. Followed by one `IMPACT_*` event (codes 12-15) per criterion that fired, in code order. At touchdown confirmation all four criteria are evaluated; ground contact faster than the limit before confirmation emits only `IMPACT_SINK_RATE` (12), and a tip-over before confirmation only `IMPACT_TIP_OVER` (15) (both, if both fire in the same cycle) | peak sink rate below 1 m [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight (`IMU_INVALID` while airborne): fsw aborts and flies the fallback descent of section 9.1 without the IMU | base height when IMU_INVALID was raised [m] |
-| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible, failed or not ready in time, the gate above the pad was not reached, or `nav_status` became `DEGRADED` | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended, 5 first plan not ready at its handoff cycle (real-time pacing: `PLANNER_OVERRUN`, section 6.5) |
+| 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible, failed or not ready in time, the gate above the pad was not reached, `nav_status` became `DEGRADED`, or the IMU or GNSS was down to one usable unit | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended, 5 first plan not ready at its handoff cycle (real-time pacing: `PLANNER_OVERRUN`, section 6.5), 6 the IMU or GNSS down to one usable unit or none (`SENSOR_REDUNDANCY_LOW`, fdir.md section 3.6; stage 3, not raised by the fsw of this protocol) |
 | 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4). Rate-limited: sent for the first reset of an `INVALID` episode (a reset makes the filter `INVALID`; the episode ends when `nav_status` leaves `INVALID`), then for a later reset of the same episode only if the last `NAV_RESET` is at least 1 s of MET old. `nav_resets` counts every reset | magnitude of the position change of the reset that sent it [m]; the reset takes the estimated receiver bias off the fix (nav.md section 7.4), so the change includes it |
 | 12 | `IMPACT_SINK_RATE` | CRITICAL | after `HARD_IMPACT`: the peak sink rate below 1 m was over `max_touchdown_speed_mps` (at touchdown confirmation, or ground contact faster than it) | peak sink rate [m/s] |
 | 13 | `IMPACT_HORIZONTAL_SPEED` | CRITICAL | after `HARD_IMPACT`: the horizontal speed at contact (the largest over every contact this descent) was over `max_touchdown_lateral_mps` | horizontal speed at contact [m/s] |
 | 14 | `IMPACT_TILT` | CRITICAL | after `HARD_IMPACT`: the tilt at touchdown confirmation was over `max_touchdown_tilt_rad` | tilt [rad] |
 | 15 | `IMPACT_TIP_OVER` | CRITICAL | after `HARD_IMPACT`: the vehicle tipped over (GNSS antenna check) | consecutive low GNSS fixes |
+| 16 | `SENSOR_ISOLATED` | WARNING | measurement management isolated a sensor unit for the rest of the flight (nav.md section 12.2) | `reason × 100 + kind × 10 + unit`: reason an `IsolationReason`, kind 1 IMU, 2 GNSS, 3 altimeter, 4 leg, unit 0..3 (A = 0) |
+| 17 | `GNSS_CALIBRATED` | INFO | the receivers' relative calibration on the pad is complete (nav.md section 12.5) | largest calibration offset component [m] |
+| 18 | `NAV_MONITOR_CHANGE` | WARNING if a flag is set, else INFO | `SensorHealth.monitor_flags` changed (nav.md section 12.8) | the new flags |
+| 19 | `LEG_CONTACT` | INFO | first debounced leg contact of a descent inside the touchdown zone (fdir.md section 3.8) | legs closed |
+| 20 | `CHANNEL_REJOINED` | INFO | triplex: a restarted channel caught up by replay and rejoined the vote (fdir.md section 5.8) | channel (A = 0) |
+
+Codes 16 to 20 belong to stage 3: the fsw of this protocol sends none of
+them, because measurement management is off and triplex is not built yet
+(fdir.md section 9).
 
 **NACK reasons** (`NackReason`, field `nack_reason` of `CMD_NACK`):
 
@@ -384,11 +447,12 @@ request at cycle N.
 | 8 | `TARGET_UNREACHABLE` | `LAND_AT`: the pad fails guidance's acceptance checks (section 8.1: glide slope, time of flight, thrust floor, propellant). `value`: the reasons, bits of fsw's `PdgReason` (docs/fsw/guidance.md): 0x01 invalid input, 0x02 unreachable, 0x04 glide slope, 0x08 propellant, 0x10 solver failure, 0x20 constraint check, 0x40 ceiling |
 | 9 | `NAV_NOT_READY` | `LAUNCH` or `LAND_AT`: `nav_status` is not `NOMINAL` (still aligning, `DEGRADED` or `INVALID`); or for `LAUNCH`, the position estimate is not on a pad (section 8.1; `value`: horizontal distance to the nearest pad center [m]) |
 | 10 | `FAULT_ACTIVE` | `LAUNCH` or `LAND_AT`: a fault is active. `value`: `TelemetryState.active_faults` |
+| 11 | `SENSORS_NOT_READY` | `LAUNCH`: the sensor set is not ready to fly (fdir.md section 3.7). `value`: the first failed check, 1 a sensor kind is not TRIPLEX, 2 the GNSS calibration is not complete, 3 a leg sensor does not read closed or is disqualified. Only with measurement management on, checked after `NAV_NOT_READY` |
 
 fsw checks in this order and nacks with the first failure: `QUEUE_FULL` (on
 arrival), `UNKNOWN_OPCODE` (on arrival, see section 8.2), `STALE_SEQUENCE`,
 `BAD_ARGUMENT`, `INVALID_IN_MODE`, then for `LAUNCH` and `LAND_AT`
-`FAULT_ACTIVE`, then for `LAUNCH` `NAV_NOT_READY`, and for `LAND_AT`
+`FAULT_ACTIVE`, then for `LAUNCH` `NAV_NOT_READY` and `SENSORS_NOT_READY`, and for `LAND_AT`
 `UNKNOWN_PAD`, `NAV_NOT_READY` and `TARGET_UNREACHABLE`. A duplicate `cmd_seq`
 re-emits the original outcome, `value` included, before any check (section
 8.2). `value` is 0 for every other ack and nack.
@@ -407,7 +471,7 @@ fault cleared:
 | 3 | `ALTIMETER_INVALID` | WARNING | altimeter invalid while airborne below its check height | base height [m] |
 | 4 | `ENGINE_PRESSURE` | CRITICAL | chamber pressure inconsistent with the commanded throttle | measured throttle [1] |
 | 5 | `ATTITUDE_LIMIT` | CRITICAL | tilt from vertical beyond the safety limit while airborne and the IMU is valid (without the IMU the tilt is not observable; `IMU_INVALID` covers it) | tilt [rad] |
-| 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget | |
+| 6 | `LOOP_OVERRUN` | WARNING | the previous GNC cycle exceeded its time budget. Simplex only: a triplex replica never raises it, since a host measurement must not enter the voted state; the voter judges overruns per channel (`VoterStatus.loop_overrun_mask`, fdir.md section 5.3) | |
 | 7 | `LOCKSTEP_LOST` | CRITICAL | no packet from the sim for 2 s (section 6.3, `lockstep_timeout_s`) | seconds without a packet |
 | 8 | `PROPELLANT_LOW` | WARNING | propellant below what a landing from here needs | propellant remaining [kg] |
 | 9 | `NAV_INVALID` | CRITICAL | `nav_status` is `INVALID` (nav.md section 7.4, or an estimate that is not finite: section 9.1); raised in the cycle it becomes `INVALID`, cleared in the cycle it leaves it. Response in section 9.1 | consecutive cycles `INVALID` |
@@ -613,7 +677,7 @@ BOOT → IDLE ⇄ ARMED → ASCENT → HOVER → DESCENT ───────�
 | `ASCENT`, `HOVER` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event) |
 | `ASCENT`, `HOVER` | `DIVERT` | `LAND_AT` accepted (section 8.1) |
 | `DIVERT` | `TERMINAL_DESCENT` | the vehicle reaches the terminal gate above the target pad (gate thresholds belong to fsw) |
-| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, or not ready at its handoff cycle in real time (`PLANNER_OVERRUN`), the gate not reached within fsw's limit, or `nav_status` `DEGRADED` (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is. A re-plan not ready at its handoff cycle is dropped and the active plan kept: no mode change |
+| `DIVERT` | `DESCENT` | `PROPELLANT_LOW` (`PROPELLANT_DESCENT` event; in `DIVERT` it is evaluated against what the divert still needs: reserve + the active plan's propellant left + the terminal descent from the gate, docs/fsw/guidance.md); the first full plan infeasible or failed, or not ready at its handoff cycle in real time (`PLANNER_OVERRUN`), the gate not reached within fsw's limit, `nav_status` `DEGRADED`, or (stage 3) the IMU or GNSS down to one usable unit (`SENSOR_REDUNDANCY_LOW`, reason 6) (`DIVERT_ABANDONED` event, reason in `value`, section 7.1); the vehicle lands where it is. A re-plan not ready at its handoff cycle is dropped and the active plan kept: no mode change |
 | `DESCENT`, `TERMINAL_DESCENT`, `ABORT` | `LANDED` | touchdown confirmed within the `vehicle.toml` limits |
 | `ASCENT`, `HOVER`, `DESCENT`, `DIVERT`, `TERMINAL_DESCENT` | `ABORT` | `ABORT` command, or a fault that requires an abort: `IMU_INVALID`, `GNSS_LOST`, `ENGINE_PRESSURE`, `ATTITUDE_LIMIT`, `NAV_INVALID` |
 | `LANDED` | `IDLE` | `landed_settle_s` (5 s) after entering `LANDED`, on a timer: fsw does not check that the vehicle has settled |
@@ -761,8 +825,12 @@ above and the command rules are part of this interface.
 5. A change to the keys of `config/vehicle.toml` or `config/site.toml` bumps
    its `schema_version`, and every reader (crates/hs-site, sim/src/config.rs,
    fsw/src/config.cpp) is updated in the same change. `vehicle.toml` is at
-   schema 2 (stage 2 added the altimeter's `rate_hz`, `max_incidence_rad` and
+   schema 4 (stage 3 made the IMU, GNSS and altimeter sections per unit and
+   added the leg sensors, one per leg of the `[geometry]` layout, fdir.md
+   section 3; schema 3 moved the leg layout into `[geometry]`; schema 2,
+   stage 2, added the altimeter's `rate_hz`, `max_incidence_rad` and
    `dropout_probability`).
+   `config/nav.toml` follows the same rule (nav.md section 9.1).
 
 ## 11. Site configuration
 

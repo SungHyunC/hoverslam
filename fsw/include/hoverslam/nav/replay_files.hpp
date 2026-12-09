@@ -26,7 +26,8 @@ inline constexpr std::size_t kReplayHeaderSize = 64;
 inline constexpr std::size_t kNavRecordSize =
     25 + (8 * kNominalStates) + (8 * kCovarianceEntries) + (4 * kCounters);
 static_assert(kNavRecordSize == 1749, "docs/nav.md section 10.2: the record of format version 2");
-inline constexpr std::uint16_t kSensorLogVersion = 1;
+/// 2 since the SensorFrame carries three units of each sensor kind (protocol 4).
+inline constexpr std::uint16_t kSensorLogVersion = 2;
 /// 2 since the filter has 19 error states (1 was the 15-state filter). This tool only writes nav
 /// output; its readers (hs-sensorlog, tools/nav/navfiles.py) refuse other versions.
 inline constexpr std::uint16_t kNavOutputVersion = 2;

@@ -27,7 +27,7 @@ GOLDEN = ROOT / "interface" / "golden" / "vectors.toml"
 
 FILE_HEADER_SIZE = 64
 SENSOR_LOG_MAGIC = b"HSSNS\0\r\n"
-SENSOR_LOG_VERSION = 1
+SENSOR_LOG_VERSION = 2  # 2: three units of each sensor kind per SensorFrame (protocol 4)
 NAV_OUTPUT_MAGIC = b"HSNAV\0\r\n"
 NAV_OUTPUT_VERSION = 2  # 2: 19 error states (GNSS and altimeter biases)
 MAX_DATAGRAM_SIZE = 1024  # largest record a sensor log may hold (section 10.1)
@@ -174,6 +174,41 @@ def decode_packet(layout: MessageLayout, pkt: bytes) -> dict:
     return frame
 
 
+# The single-unit SensorFrame fields of the stage-2 filter (docs/nav.md section 11.1) and how
+# each is stored per unit on the wire since protocol 4: 3 = a vector of 3 components per unit
+# (unit-major: unit u, axis i at index 3u + i), 1 = one value per unit.
+UNITS = 3
+UNIT_FIELDS = {
+    "imu_specific_force_mps2": 3, "imu_angular_rate_radps": 3, "imu_valid": 1,
+    "gnss_position_m": 3, "gnss_velocity_mps": 3, "gnss_valid": 1, "gnss_fix_count": 1,
+    "gnss_time_met_us": 1, "altimeter_range_m": 1, "altimeter_valid": 1, "altimeter_count": 1,
+    "altimeter_time_met_us": 1,
+}
+
+
+def unit_view(wire: dict, unit: int = 0) -> dict:
+    """The single-unit frame of the stage-2 filter (section 11.1) for unit `unit` (0 = A) of
+    each kind of a decoded SensorFrame: what fsw and hs-nav read with management off."""
+    out = {"tick": wire["tick"], "met_us": wire["met_us"]}
+    for name, n in UNIT_FIELDS.items():
+        v = wire[name]
+        out[name] = list(v[n * unit : n * unit + 3]) if n == 3 else v[unit]
+    return out
+
+
+def to_wire(frame: dict) -> dict:
+    """The SensorFrame fields whose units A, B and C all carry the single-unit `frame` (the
+    stage-3 sim stub's layout); fields `frame` lacks, such as the leg switches, stay absent
+    and encode as zero."""
+    out = {k: v for k, v in frame.items() if k not in UNIT_FIELDS}
+    for name, n in UNIT_FIELDS.items():
+        if name not in frame:
+            continue
+        v = frame[name]
+        out[name] = list(v) * UNITS if n == 3 else [v] * UNITS
+    return out
+
+
 def encode_packet(layout: MessageLayout, frame: dict, seq_count: int = 0) -> bytes:
     """One packet of `frame` ({"tick", "met_us", fields}); fields it lacks are zero."""
     values = []
@@ -230,8 +265,10 @@ class SensorLogHeader:
         return SensorLogHeader(protocol, schema, vehicle, site, seed, rate, divider, scenario)
 
 
-def read_sensor_log(data: bytes, layout: MessageLayout | None = None) -> tuple[SensorLogHeader, list[dict]]:
-    """The header and the decoded SensorFrames of a whole sensor log."""
+def read_sensor_log(data: bytes, layout: MessageLayout | None = None,
+                    per_unit: bool = False) -> tuple[SensorLogHeader, list[dict]]:
+    """The header and the decoded SensorFrames of a whole sensor log: the single-unit view of
+    unit A (unit_view) unless `per_unit`, which returns every wire field."""
     layout = layout or message_layout("SensorFrame")
     header = SensorLogHeader.decode(data)
     frames = []
@@ -243,7 +280,8 @@ def read_sensor_log(data: bytes, layout: MessageLayout | None = None) -> tuple[S
         if at + 2 + n > len(data):
             break  # a truncated last record ends the file: the recorder was stopped
         try:
-            frames.append(decode_packet(layout, data[at + 2 : at + 2 + n]))
+            frame = decode_packet(layout, data[at + 2 : at + 2 + n])
+            frames.append(frame if per_unit or layout.name != "SensorFrame" else unit_view(frame))
         except DecodeError as e:
             raise FormatError(f"record {len(frames)} at byte {at}: not a valid {layout.name} ({e})") from None
         at += 2 + n

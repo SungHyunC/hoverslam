@@ -160,7 +160,7 @@ impl Gnss {
         let tick_rate = f64::from(rate_hz);
         Self {
             rng: Rng::new(seed, stream::GNSS),
-            antenna: Vec3::from_array(g.antenna_body_m),
+            antenna: Vec3::from_array(g.antenna_body_m[0]),
             pos_sigma: Vec3::from_array(g.position_sigma_m) * p.noise_scale,
             vel_sigma: g.velocity_sigma_mps * p.noise_scale,
             period_ticks: ((tick_rate / g.rate_hz).round() as u64).max(1),
@@ -242,7 +242,7 @@ impl Altimeter {
         Self {
             rng: Rng::new(seed, stream::ALTIMETER),
             dropout_rng: Rng::new(seed, stream::ALTIMETER_DROPOUT),
-            mount: Vec3::from_array(a.mount_body_m),
+            mount: Vec3::from_array(a.mount_body_m[0]),
             sigma: a.sigma_m * p.noise_scale,
             max_range: a.max_range_m,
             min_cos_incidence: a.max_incidence_rad.cos(),
@@ -331,6 +331,24 @@ pub struct Sensors {
     max_thrust: f64,
     chamber_bias: f64,
     resolver_bias: [f64; 2],
+    leg_closure_m: f64,
+}
+
+/// Copies unit A's three components into every unit's slot of a unit-major
+/// `SensorFrame` array (unit u, axis i at index 3u + i).
+fn per_unit3(a: Vec3) -> [f64; 9] {
+    let a = a.to_array();
+    let mut out = [0.0; 9];
+    for chunk in out.chunks_exact_mut(3) {
+        chunk.copy_from_slice(&a);
+    }
+    out
+}
+
+/// IMU sample count at physics tick `tick`: one sample per frame, the first
+/// (tick 0) counted as 1; wraps at 2^32.
+fn tick_count(tick: u64) -> u32 {
+    (tick / u64::from(crate::FSW_RATE_DIVIDER)).wrapping_add(1) as u32
 }
 
 /// The seed of the sensor-noise streams: `seed` itself for salt 0, else the
@@ -368,6 +386,7 @@ impl Sensors {
             max_thrust: v.engine.max_thrust_n,
             chamber_bias: 0.0,
             resolver_bias: [0.0; 2],
+            leg_closure_m: v.sensors.legs.closure_compression_m,
         }
     }
 
@@ -379,8 +398,21 @@ impl Sensors {
         self.resolver_bias = d.gimbal_resolver_bias_rad;
     }
 
-    /// Builds the `SensorFrame` for the state at `tick`.
-    pub fn frame(&mut self, tick: u64, s: &State, thrust_n: f64, gimbal: [f64; 2]) -> SensorFrame {
+    /// Builds the `SensorFrame` for the state at `tick`; `leg_compression_m`
+    /// is each leg's compression in the order of the leg layout.
+    ///
+    /// Stage-3 stub (docs/fdir.md section 9): one unit of each kind is
+    /// simulated, as in stage 2, and units B and C report unit A's sample. A
+    /// leg switch is closed when its leg is compressed beyond
+    /// `[sensors.legs] closure_compression_m`.
+    pub fn frame(
+        &mut self,
+        tick: u64,
+        s: &State,
+        thrust_n: f64,
+        gimbal: [f64; 2],
+        leg_compression_m: &[f64],
+    ) -> SensorFrame {
         self.gnss.deliver(tick);
         let (sf, rate) = self.imu.sample();
         let alt = self.altimeter.update(tick, s);
@@ -390,23 +422,30 @@ impl Sensors {
         } else {
             0.0
         };
+        let gnss_time = if self.gnss.latest.is_some() {
+            crate::met_us(fix.tick)
+        } else {
+            0
+        };
+        let mut leg_contact = [false; crate::config::MAX_LEGS as usize];
+        for (closed, &c) in leg_contact.iter_mut().zip(leg_compression_m) {
+            *closed = c > self.leg_closure_m;
+        }
         SensorFrame {
-            imu_specific_force_mps2: sf.to_array(),
-            imu_angular_rate_radps: rate.to_array(),
-            imu_valid: true,
-            gnss_position_m: fix.position.to_array(),
-            gnss_velocity_mps: fix.velocity.to_array(),
-            gnss_valid: self.gnss.latest.is_some(),
-            gnss_fix_count: self.gnss.fix_count,
-            gnss_time_met_us: if self.gnss.latest.is_some() {
-                crate::met_us(fix.tick)
-            } else {
-                0
-            },
-            altimeter_range_m: alt.range,
-            altimeter_valid: alt.valid,
-            altimeter_count: self.altimeter.count,
-            altimeter_time_met_us: crate::met_us(alt.tick),
+            imu_specific_force_mps2: per_unit3(sf),
+            imu_angular_rate_radps: per_unit3(rate),
+            imu_valid: [true; 3],
+            imu_count: [tick_count(tick); 3],
+            gnss_position_m: per_unit3(fix.position),
+            gnss_velocity_mps: per_unit3(fix.velocity),
+            gnss_valid: [self.gnss.latest.is_some(); 3],
+            gnss_fix_count: [self.gnss.fix_count; 3],
+            gnss_time_met_us: [gnss_time; 3],
+            altimeter_range_m: [alt.range; 3],
+            altimeter_valid: [alt.valid; 3],
+            altimeter_count: [self.altimeter.count; 3],
+            altimeter_time_met_us: [crate::met_us(alt.tick); 3],
+            leg_contact,
             engine_chamber_pressure_pa: biased(self.chamber.sample(pc_true), self.chamber_bias),
             gimbal_angle_meas_rad: [
                 biased(self.resolver.sample(gimbal[0]), self.resolver_bias[0]),

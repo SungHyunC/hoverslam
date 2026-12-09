@@ -34,6 +34,7 @@
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav/replay_files.hpp"
 #include "hoverslam/nav/replay_tool.hpp"
+#include "hoverslam/sensor_units.hpp"
 #include "support/json.hpp"
 
 namespace hoverslam {
@@ -392,10 +393,10 @@ const std::array<ParamField, 45> kParamFields{{
     {"accel_bias_instability_mps2", "vehicle", "sensors.imu.accel_bias_instability_mps2", &nav::Params::accel_bias_instability_mps2},
     {"gnss_position_sigma_m", "vehicle", "sensors.gnss.position_sigma_m", &nav::Params::gnss_position_sigma_m},
     {"gnss_velocity_sigma_mps", "vehicle", "sensors.gnss.velocity_sigma_mps", &nav::Params::gnss_velocity_sigma_mps},
-    {"gnss_antenna_body_m", "vehicle", "sensors.gnss.antenna_body_m", &nav::Params::gnss_antenna_body_m},
+    {"gnss_antenna_body_m", "vehicle", "sensors.gnss.antenna_body_m[0]", &nav::Params::gnss_antenna_body_m},
     {"altimeter_max_range_m", "vehicle", "sensors.altimeter.max_range_m", &nav::Params::altimeter_max_range_m},
     {"altimeter_sigma_m", "vehicle", "sensors.altimeter.sigma_m", &nav::Params::altimeter_sigma_m},
-    {"altimeter_mount_body_m", "vehicle", "sensors.altimeter.mount_body_m", &nav::Params::altimeter_mount_body_m},
+    {"altimeter_mount_body_m", "vehicle", "sensors.altimeter.mount_body_m[0]", &nav::Params::altimeter_mount_body_m},
     {"launch_pad_position_m", "site", "position_m", &nav::Params::launch_pad_position_m},
     {"alignment_frames", "nav", "alignment.frames", &nav::Params::alignment_frames},
     {"initial_yaw_rad", "nav", "alignment.initial_yaw_rad", &nav::Params::initial_yaw_rad},
@@ -912,13 +913,14 @@ std::vector<std::uint8_t> make_sensor_log(const nav::Params& p, int frames,
   std::vector<std::uint8_t> log(64, 0);
   const std::string magic("HSSNS\0\r\n", 8);
   std::copy(magic.begin(), magic.end(), log.begin());
-  log.at(9) = 1;  // version
+  log.at(9) = nav::kSensorLogVersion;
   log.at(11) = static_cast<std::uint8_t>(msgs::kProtocolVersion);
   for (int n = 0; n < frames; ++n) {
-    msgs::SensorFrame f{};
-    f.imu_valid = true;
-    f.imu_specific_force_mps2 = {0.0, 0.0, p.g0_mps2};
-    f.altimeter_count = static_cast<std::uint32_t>(n);
+    SensorSample s;
+    s.imu_valid = true;
+    s.imu_specific_force_mps2 = {0.0, 0.0, p.g0_mps2};
+    s.altimeter_count = static_cast<std::uint32_t>(n);
+    const msgs::SensorFrame f = replicate_units(s);
     msgs::PacketMeta meta;
     meta.tick = static_cast<std::uint64_t>(n) * 10;
     meta.met_us = static_cast<std::uint64_t>(n) * 10'000;

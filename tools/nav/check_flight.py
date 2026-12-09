@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import hs_nav_ref as ref  # noqa: E402
+import navfiles  # noqa: E402
 
 ROOT = HERE.parent.parent
 SENSOR_LOG = Path("sim") / "sensors.hssens"
@@ -94,7 +95,7 @@ POOLED_MIN_RUNS = 10  # the pooled bound applies to campaigns of at least this m
 DRIFT_TEST_MPS = 0.02
 
 SENSOR_LOG_MAGIC = b"HSSNS\0\r\n"
-SENSOR_LOG_VERSION = 1
+SENSOR_LOG_VERSION = navfiles.SENSOR_LOG_VERSION
 HEADER_SIZE = 64
 PRIMARY_HEADER = 6
 SECONDARY_HEADER = 16
@@ -121,7 +122,8 @@ def sensor_frame_layout() -> tuple[int, list[tuple[str, str, int]]]:
 
 
 def read_sensor_log(path: Path) -> tuple[dict, list[dict]]:
-    """Header fields and the SensorFrames (docs/nav.md section 10.1) as reference-filter frames."""
+    """Header fields and the SensorFrames (docs/nav.md section 10.1) as reference-filter frames:
+    unit A of each sensor kind (navfiles.unit_view), what the filter reads with management off."""
     apid, fields = sensor_frame_layout()
     fmt = ">" + "".join(f"{n}{c}" if n > 1 else c for _, c, n in fields)
     payload_size = struct.calcsize(fmt)
@@ -155,7 +157,7 @@ def read_sensor_log(path: Path) -> tuple[dict, list[dict]]:
         for name, _, count in fields:
             frame[name] = list(values[i : i + count]) if count > 1 else values[i]
             i += count
-        frames.append(frame)
+        frames.append(navfiles.unit_view(frame))
     return header, frames
 
 

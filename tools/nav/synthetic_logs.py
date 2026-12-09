@@ -107,7 +107,7 @@ def synthetic_logs() -> dict[str, bytes]:
     )
     return {
         name: navfiles.encode_sensor_log(
-            header, (navfiles.encode_packet(layout, f, seq) for seq, f in enumerate(make()))
+            header, (navfiles.encode_packet(layout, navfiles.to_wire(f), seq) for seq, f in enumerate(make()))
         )
         for name, make in LOGS.items()
     }

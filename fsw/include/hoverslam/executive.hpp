@@ -38,6 +38,7 @@ struct ExecutiveCounters {
   std::uint64_t unknown_opcodes = 0;   ///< Commands nacked UNKNOWN_OPCODE (section 8.2).
   std::uint64_t plans_sent = 0;        ///< GuidancePlan packets.
   std::uint64_t telemetry_sent = 0;
+  std::uint64_t health_sent = 0;       ///< SensorHealth packets.
   std::uint64_t events_sent = 0;
 };
 
@@ -46,6 +47,10 @@ class Executive {
   /// GuidancePlan goes out on fsw cycles with (tick / divider) % 50 == 25 (docs/icd.md 7).
   static constexpr std::uint64_t kPlanPeriodCycles = 50;
   static constexpr std::uint64_t kPlanPhaseCycles = 25;
+  /// SensorHealth every 10th cycle (10 Hz), on cycles 3, 13, ... so that it shares no cycle
+  /// with GuidancePlan or the voter's VoterStatus (docs/icd.md section 7).
+  static constexpr std::uint64_t kHealthPeriodCycles = 10;
+  static constexpr std::uint64_t kHealthPhaseCycles = 3;
   enum class Phase : std::uint8_t { kHandshake, kRunning, kLinger, kDone };
 
   Executive(FlightComputer& fc, Transport& transport, const Clock& clock,
@@ -75,6 +80,7 @@ class Executive {
   void on_command(std::span<const std::uint8_t> datagram) noexcept;
   void send_state() noexcept;
   void send_plan() noexcept;
+  void send_sensor_health() noexcept;
   void send_events(std::size_t max_events) noexcept;
   void check_deadlines(Clock::time_point now) noexcept;
   void lockstep_lost(Clock::time_point now) noexcept;
@@ -110,6 +116,7 @@ class Executive {
   std::uint16_t seq_command_ = 0;
   std::uint16_t seq_shutdown_ack_ = 0;
   std::uint16_t seq_state_ = 0;
+  std::uint16_t seq_health_ = 0;
   std::uint16_t seq_event_ = 0;
   std::uint16_t seq_plan_ = 0;
 };

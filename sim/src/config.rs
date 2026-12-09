@@ -11,11 +11,14 @@ use serde::Deserialize;
 use crate::math::Vec3;
 
 /// `[vehicle] schema_version` this reader understands.
-pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
+pub const VEHICLE_SCHEMA_VERSION: u32 = 4;
 /// Fewest landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMinLegs`).
 pub const MIN_LEGS: u32 = 3;
 /// Most landing legs `[geometry] leg_count` may give (fsw's `VehicleConfig::kMaxLegs`).
 pub const MAX_LEGS: u32 = 8;
+
+/// Units of each redundant sensor kind (A, B, C; docs/fdir.md section 3).
+pub const SENSOR_UNITS: usize = 3;
 
 /// The whole vehicle file.
 #[derive(Debug, Clone, Deserialize)]
@@ -149,8 +152,18 @@ pub struct SensorsSection {
     pub gnss: GnssSection,
     /// `[sensors.altimeter]`
     pub altimeter: AltimeterSection,
+    /// `[sensors.legs]`
+    pub legs: LegsSection,
     /// `[sensors.chamber_pressure]`
     pub chamber_pressure: ChamberPressureSection,
+}
+
+/// `[sensors.legs]`: one touchdown switch per landing leg.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegsSection {
+    /// Leg compression beyond which the switch closes [m].
+    pub closure_compression_m: f64,
 }
 
 /// `[sensors.imu]`
@@ -165,6 +178,14 @@ pub struct ImuSection {
     pub accel_noise_density_mps2_rthz: f64,
     /// Accelerometer bias instability [m/s^2].
     pub accel_bias_instability_mps2: f64,
+    /// Gyro measurement range per axis [rad/s].
+    pub gyro_range_radps: f64,
+    /// Accelerometer measurement range per axis [m/s^2].
+    pub accel_range_mps2: f64,
+    /// Per unit: position relative to the CoM, body frame [m].
+    pub mount_body_m: [[f64; 3]; SENSOR_UNITS],
+    /// Per unit: rotation vector from body axes to the unit's axes [rad].
+    pub misalignment_rad: [[f64; 3]; SENSOR_UNITS],
 }
 
 /// `[sensors.gnss]`
@@ -177,8 +198,16 @@ pub struct GnssSection {
     pub position_sigma_m: [f64; 3],
     /// 1-sigma velocity noise per axis [m/s].
     pub velocity_sigma_mps: f64,
-    /// Antenna position relative to the CoM, body frame [m].
-    pub antenna_body_m: [f64; 3],
+    /// 1-sigma of a receiver's position bias, E N U [m].
+    pub position_bias_sigma_m: [f64; 3],
+    /// Largest plausible |component| of a fix [m].
+    pub position_range_m: f64,
+    /// Largest plausible |component| of a velocity [m/s].
+    pub velocity_range_mps: f64,
+    /// Per receiver: antenna position relative to the CoM, body frame [m].
+    pub antenna_body_m: [[f64; 3]; SENSOR_UNITS],
+    /// Per receiver: nominal latency [s].
+    pub latency_s: [f64; SENSOR_UNITS],
 }
 
 /// `[sensors.altimeter]`: downward laser rangefinder, beam along body -z.
@@ -193,10 +222,12 @@ pub struct AltimeterSection {
     pub max_incidence_rad: f64,
     /// 1-sigma noise [m].
     pub sigma_m: f64,
+    /// 1-sigma of a unit's range bias [m].
+    pub bias_sigma_m: f64,
     /// Probability that an in-range sample returns nothing [-].
     pub dropout_probability: f64,
-    /// Sensor position relative to the CoM, body frame [m].
-    pub mount_body_m: [f64; 3],
+    /// Per unit: sensor position relative to the CoM, body frame [m].
+    pub mount_body_m: [[f64; 3]; SENSOR_UNITS],
 }
 
 /// `[sensors.chamber_pressure]`
@@ -321,6 +352,37 @@ impl VehicleConfig {
         ensure!(
             (0.0..=1.0).contains(&a.dropout_probability),
             "altimeter dropout probability must be in [0, 1]"
+        );
+        ensure!(a.bias_sigma_m >= 0.0, "altimeter bias sigma must be >= 0");
+        let imu = &self.sensors.imu;
+        ensure!(
+            imu.gyro_range_radps > 0.0 && imu.accel_range_mps2 > 0.0,
+            "IMU ranges must be > 0"
+        );
+        let g = &self.sensors.gnss;
+        ensure!(
+            g.position_bias_sigma_m.iter().all(|&s| s >= 0.0),
+            "gnss position bias sigma must be >= 0"
+        );
+        ensure!(
+            g.position_range_m > 0.0 && g.velocity_range_mps > 0.0,
+            "gnss ranges must be > 0"
+        );
+        ensure!(
+            g.latency_s.iter().all(|&l| l >= 0.0),
+            "gnss latency must be >= 0"
+        );
+        let all_finite = |v: &[[f64; 3]; SENSOR_UNITS]| v.iter().flatten().all(|x| x.is_finite());
+        ensure!(
+            all_finite(&imu.mount_body_m)
+                && all_finite(&imu.misalignment_rad)
+                && all_finite(&g.antenna_body_m)
+                && all_finite(&a.mount_body_m),
+            "sensor mounts and misalignments must be finite"
+        );
+        ensure!(
+            self.sensors.legs.closure_compression_m > 0.0,
+            "leg closure compression must be > 0"
         );
         ensure!(
             self.geometry.com_height_above_base_m > 0.0,

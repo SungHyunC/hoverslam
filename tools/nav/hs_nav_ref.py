@@ -400,8 +400,31 @@ NAV_KEYS = {
         "max_imu_hold_frames": "int",
         "reset_attitude_sigma_rad": "float",
     },
+    # Measurement management and monitors (section 12).
+    "management": {"enabled": "bool"},
+    "imu_management": {
+        "window_frames": "int", "accel_threshold_mps2": "float", "gyro_threshold_radps": "float",
+        "isolate_frames": "int", "implausible_isolate_frames": "int",
+        "set_change_misalignment_rad": "float",
+    },
+    "gnss_management": {
+        "window_fixes": "int", "position_threshold_m": "float3", "velocity_threshold_mps": "float",
+        "isolate_fixes": "int", "implausible_isolate_fixes": "int", "calibration_fixes": "int",
+        "calibration_limit_m": "float3", "set_change_sigma_m": "float3",
+        "tie_break_separation": "float",
+    },
+    "altimeter_management": {
+        "window_samples": "int", "threshold_m": "float", "isolate_samples": "int",
+        "implausible_isolate_samples": "int", "set_change_sigma_m": "float",
+        "tie_break_separation": "float",
+    },
+    "monitor": {
+        "gnss_bias_limit_sigmas": "float", "altimeter_bias_limit_sigmas": "float",
+        "nis_window": "int", "gnss_nis_limit": "float", "altimeter_nis_limit": "float",
+    },
 }
-NAV_SCHEMA_VERSION = 2
+NAV_SCHEMA_VERSION = 3
+MAX_MANAGEMENT_COUNT = 1000  # section 9.2: windows and persistence counts, at most
 MAX_LAG_FRAMES = 64
 MAX_DURATION_S = 3600.0  # section 9.2: max_gnss_latency_s and gnss_outage_degraded_s, at most
 
@@ -427,6 +450,10 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
             if k not in nav[sec]:
                 fail(f"'{sec}.{k}' is missing")
             v = nav[sec][k]
+            if kind == "bool":
+                if not isinstance(v, bool):
+                    fail(f"'{sec}.{k}' must be a boolean")
+                continue
             vals = v if kind == "float3" else [v]
             if kind == "float3" and not (isinstance(v, list) and len(v) == 3):
                 fail(f"'{sec}.{k}' must be an array of 3 numbers")
@@ -495,10 +522,30 @@ def validate_nav(nav: dict, frame_period_us: int = FRAME_PERIOD_US) -> None:
         if r[k] < 1:
             fail(f"recovery.{k} must be >= 1")
     pos("recovery", "reset_attitude_sigma_rad")
+    # Section 12: windows and persistence counts in [1, 1000], thresholds, limits and
+    # sigma multiples > 0, set-change sigmas >= 0, tie-break separations in (0, 1].
+    for sec, keys in NAV_KEYS.items():
+        if sec not in ("imu_management", "gnss_management", "altimeter_management", "monitor"):
+            continue
+        for k, kind in keys.items():
+            v = nav[sec][k]
+            if kind == "int":
+                if not 1 <= v <= MAX_MANAGEMENT_COUNT:
+                    fail(f"{sec}.{k} must be in [1, {MAX_MANAGEMENT_COUNT}]")
+            elif k == "tie_break_separation":
+                if not (math.isfinite(v) and 0.0 < v <= 1.0):
+                    fail(f"{sec}.{k} must be in (0, 1]")
+            elif k in ("set_change_sigma_m", "set_change_misalignment_rad"):
+                for e in (v if kind == "float3" else [v]):
+                    if not (math.isfinite(e) and e >= 0):
+                        fail(f"{sec}.{k} must be finite and >= 0")
+            else:
+                for e in (v if kind == "float3" else [v]):
+                    pos(sec, k, e)
 
 
 # The config/vehicle.toml schema this reference reads (fsw's and hs-sim's).
-VEHICLE_SCHEMA_VERSION = 3
+VEHICLE_SCHEMA_VERSION = 4
 
 
 def params_from_config(vehicle: dict, site: dict, nav: dict) -> Params:
@@ -524,10 +571,10 @@ def params_from_config(vehicle: dict, site: dict, nav: dict) -> Params:
         accel_bias_instability_mps2=float(imu["accel_bias_instability_mps2"]),
         gnss_position_sigma_m=[float(x) for x in gnss["position_sigma_m"]],
         gnss_velocity_sigma_mps=float(gnss["velocity_sigma_mps"]),
-        gnss_antenna_body_m=[float(x) for x in gnss["antenna_body_m"]],
+        gnss_antenna_body_m=[float(x) for x in gnss["antenna_body_m"][0]],
         altimeter_max_range_m=float(alt["max_range_m"]),
         altimeter_sigma_m=float(alt["sigma_m"]),
-        altimeter_mount_body_m=[float(x) for x in alt["mount_body_m"]],
+        altimeter_mount_body_m=[float(x) for x in alt["mount_body_m"][0]],
         launch_pad_position_m=[float(x) for x in launch["position_m"]],
         alignment_frames=int(a["frames"]),
         initial_yaw_rad=float(a["initial_yaw_rad"]),

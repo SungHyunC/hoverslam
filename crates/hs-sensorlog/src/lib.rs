@@ -14,8 +14,9 @@ use std::io::{self, Read, Write};
 
 /// Sensor log magic.
 pub const SENSOR_LOG_MAGIC: [u8; 8] = *b"HSSNS\0\r\n";
-/// Sensor log format version.
-pub const SENSOR_LOG_VERSION: u16 = 1;
+/// Sensor log format version: 2 since the SensorFrame carries three units of
+/// each sensor kind (protocol 4, docs/nav.md section 11.1).
+pub const SENSOR_LOG_VERSION: u16 = 2;
 /// Nav output magic.
 pub const NAV_OUTPUT_MAGIC: [u8; 8] = *b"HSNAV\0\r\n";
 /// Nav output format version: 2 since the filter estimates the GNSS and
@@ -551,7 +552,7 @@ mod tests {
         let mut packets = Vec::new();
         for i in 0..3u64 {
             let f = SensorFrame {
-                gnss_fix_count: i as u32,
+                gnss_fix_count: [i as u32; 3],
                 ..Default::default()
             };
             let p = f.encode(&PacketMeta {
@@ -585,7 +586,7 @@ mod tests {
         bad[0] = b'X';
         assert!(SensorLogReader::new(&bad[..]).is_err());
         let mut bad = good;
-        bad[9] = 2;
+        bad[9] = 1; // version 1: the single-unit SensorFrame of protocol 3
         assert!(SensorLogReader::new(&bad[..]).is_err());
         let mut bad = good;
         bad[13] = 1;

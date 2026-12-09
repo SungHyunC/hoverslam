@@ -76,21 +76,7 @@ fn sensor_log(frames: &[Frame], header: &SensorLogHeader) -> Vec<u8> {
             tick: f.tick,
             met_us: f.met_us,
         };
-        let packet = SensorFrame {
-            imu_specific_force_mps2: f.imu_specific_force_mps2,
-            imu_angular_rate_radps: f.imu_angular_rate_radps,
-            imu_valid: f.imu_valid,
-            gnss_position_m: f.gnss_position_m,
-            gnss_velocity_mps: f.gnss_velocity_mps,
-            gnss_valid: f.gnss_valid,
-            gnss_fix_count: f.gnss_fix_count,
-            gnss_time_met_us: f.gnss_time_met_us,
-            altimeter_range_m: f.altimeter_range_m,
-            altimeter_valid: f.altimeter_valid,
-            altimeter_count: f.altimeter_count,
-            altimeter_time_met_us: f.altimeter_time_met_us,
-            ..SensorFrame::default()
-        };
+        let packet = f.to_packet();
         let n = packet.encode_into(&meta, &mut buf).unwrap();
         w.write_packet(&buf[..n]).unwrap();
     }
@@ -254,7 +240,7 @@ fn replay_refuses_an_invalid_packet_and_names_the_record() {
     let mut log = fx.log.clone();
     let start = log_record(9) + 2;
     let packet = &mut log[start..start + SensorFrame::PACKET_SIZE];
-    packet[HEADER_SIZE + 48] = 2; // imu_valid
+    packet[HEADER_SIZE + 144] = 2; // imu_valid[0]
     let body = packet.len() - 2;
     let crc = hs_msgs::crc16_ccitt_false(&packet[..body]);
     packet[body..].copy_from_slice(&crc.to_be_bytes());
@@ -718,7 +704,7 @@ fn replay_cli_refuses_or_reads_the_conformance_logs() {
                 assert_eq!(len, nav_record(7), "{what}");
             } else {
                 assert!(
-                    text(&o.stderr).contains("at byte 969"),
+                    text(&o.stderr).contains("at byte 2379"),
                     "{what}: {}",
                     text(&o.stderr)
                 );

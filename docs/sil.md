@@ -20,6 +20,12 @@ run cannot leave an earlier campaign's outputs to be scored or cross-checked. It
 the run's ground port (port base + 100, which no ground station uses in SIL) and decodes
 fsw's `TelemetryEvent` packets into `events.csv` (mode changes, faults, command acks);
 the telemetry state on the same port is discarded.
+**Port bases.** The runner's default port base is 41000. Every other process defaults to
+47100 (icd.md section 2), the base an interactive session (the demo, a ground station)
+uses. A campaign flown at `--port-base 47000`, as fdir.md section 7.4 has the weekly
+campaigns do, puts slot 0 at 47000-47199 (47000-47399 with the 400-port fault slots), which
+covers 47100. That does no harm in CI, but locally a campaign at that base must not run
+beside an interactive session on the default ports.
 `report.json` records the command that ran the campaign (`config.command`), which the
 results table quotes.
 

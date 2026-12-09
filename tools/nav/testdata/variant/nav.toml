@@ -18,7 +18,7 @@
 # every nav output file.
 
 [nav]
-schema_version = 2                  # [-] bump when keys are added, renamed or removed
+schema_version = 3                  # [-] bump when keys are added, renamed or removed (3: measurement management and monitors)
 
 [alignment]
 # Pad alignment (docs/nav.md section 7): average the first `frames` valid IMU
@@ -83,3 +83,40 @@ altimeter_reject_limit = 17         # [-] consecutive altimeter rejections that 
 confirm_fixes = 2                   # [-] accepted GNSS positions after a reset that confirm it
 max_imu_hold_frames = 11            # [-] consecutive frames without a usable IMU sample before INVALID (fsw IMU_INVALID persistence)
 reset_attitude_sigma_rad = 0.04     # [rad] attitude 1-sigma floor applied by a GNSS reset
+
+[management]
+enabled = false
+
+[imu_management]
+window_frames = 9
+accel_threshold_mps2 = 0.085
+gyro_threshold_radps = 0.0047
+isolate_frames = 6
+implausible_isolate_frames = 4
+set_change_misalignment_rad = 0.0021
+
+[gnss_management]
+window_fixes = 7
+position_threshold_m = [2.9, 3.1, 5.7]
+velocity_threshold_mps = 0.33
+isolate_fixes = 5
+implausible_isolate_fixes = 2
+calibration_fixes = 21
+calibration_limit_m = [1.9, 2.1, 3.6]
+set_change_sigma_m = [0.13, 0.11, 0.23]
+tie_break_separation = 0.3
+
+[altimeter_management]
+window_samples = 13
+threshold_m = 0.27
+isolate_samples = 7
+implausible_isolate_samples = 5
+set_change_sigma_m = 0.024
+tie_break_separation = 0.2
+
+[monitor]
+gnss_bias_limit_sigmas = 4.5
+altimeter_bias_limit_sigmas = 5.5
+nis_window = 19
+gnss_nis_limit = 7.5
+altimeter_nis_limit = 4.25

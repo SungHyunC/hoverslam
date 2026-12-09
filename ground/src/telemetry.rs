@@ -26,7 +26,10 @@ use crate::view::{describe_event, EventView, PlanView, StateView, TruthView, Upl
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`, `GuidancePlan`.
+    /// fsw downlink port (+100): `TelemetryState`, `TelemetryEvent`,
+    /// `GuidancePlan`, `SensorHealth`, and in triplex the voter's `VoterStatus`
+    /// (docs/fdir.md section 5.7). The last two are counted per APID; their
+    /// dashboard views come with the stage-3 ground PR.
     Telemetry,
     /// sim truth port (+110): `TruthState`.
     Truth,
@@ -61,6 +64,8 @@ impl Source {
             (Self::Telemetry, AnyPacket::TelemetryState(_))
                 | (Self::Telemetry, AnyPacket::TelemetryEvent(_))
                 | (Self::Telemetry, AnyPacket::GuidancePlan(_))
+                | (Self::Telemetry, AnyPacket::SensorHealth(_))
+                | (Self::Telemetry, AnyPacket::VoterStatus(_))
                 | (Self::Truth, AnyPacket::TruthState(_))
                 | (Self::Uplink, AnyPacket::Command(_))
         )
@@ -633,6 +638,18 @@ mod tests {
         assert!(p.ingest(Source::Telemetry, ms(0), &t, &mut out).is_none());
         assert_eq!(p.rejected().unexpected_apid, 1);
         assert!(p.ingest(Source::Truth, ms(0), &t, &mut out).is_some());
+    }
+
+    #[test]
+    fn stage3_downlink_is_accepted_and_counted() {
+        let mut p = Processor::default();
+        let mut out = Vec::new();
+        let h = hs_msgs::SensorHealth::default().encode(&PacketMeta::default());
+        let v = hs_msgs::VoterStatus::default().encode(&PacketMeta::default());
+        assert!(p.ingest(Source::Telemetry, ms(0), &h, &mut out).is_some());
+        assert!(p.ingest(Source::Telemetry, ms(0), &v, &mut out).is_some());
+        assert!(p.ingest(Source::Truth, ms(0), &h, &mut out).is_none());
+        assert_eq!(p.rejected().total(), 1);
     }
 
     #[test]

@@ -380,6 +380,11 @@ What stage 2 does not do yet, all on the stage-3 list:
   (#24).
 * **No redundancy.** One GNSS receiver and one IMU. A lost or wrong sensor is handled by
   falling back to the stage-1 estimator or to an abort, not by voting.
+* **Faults after LAND_AT.** The sensor-fault cases above begin in HOVER. With one random
+  relay fault per flight and onsets in every phase, 869 of 1000 precision landings were
+  safe (95 % lower bound 85.0 %, the Monte Carlo runner of #26): faults in DIVERT end in an abort that touches down too
+  fast sideways, and receiver faults with a vertical component too fast downwards
+  ([docs/fdir.md](docs/fdir.md) section 4).
 * **The planner thread is not isolated from the loop.** It runs below the loop at
   niceness +1 under Linux's time-sharing scheduler, which only lowers its share of the
   processor: a solve still delays some DIVERT cycles (Real time, above). The handoff cycles
@@ -389,6 +394,26 @@ What stage 2 does not do yet, all on the stage-3 list:
   different branch from its peers.
 
 ## Stage 3: fault tolerance (in progress)
+
+The contract is [docs/fdir.md](docs/fdir.md): fail-operational after the first fault,
+fail-safe where possible after a second. It covers three units of each sensor with
+measurement management in front of both estimators
+([docs/nav.md](docs/nav.md) section 12), touchdown switches on the legs, three fsw
+replicas voted bit for bit by hs-voter, a safe abort in every phase, and a fault catalogue
+flown by a weekly Monte Carlo. The interface (protocol 4) and the configuration are in
+place, with the management specification's Python reference. Until the later PRs land,
+fsw reads unit A of each sensor and flies the stage-2 software unchanged.
+
+The metrics this section will carry (docs/fdir.md section 7.5):
+
+* the sensor-fault Monte Carlo (3000 flights, one random fault each, onsets in every
+  phase): the safe fraction with its Clopper-Pearson 95 % lower bound (target at least
+  99 %), split by outcome and by phase;
+* the relay-fault campaign against the stage-2 baseline of 869 of 1000 (bound 85.0 %);
+* false isolations in 1000 fault-free flights (target 0);
+* the triplex campaign: channel faults isolated, with flights identical to the fault-free
+  ones;
+* the detection latency of each catalogue case, and the voter's overhead per cycle.
 
 ### Monte Carlo SIL
 
@@ -432,11 +457,11 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 |---|---|---|
 | Flight software (C++) | 315 CTest cases (5 disabled), in Debug, RelWithDebInfo and ASan + UBSan, plus clang-tidy | `scripts/fsw.sh debug` |
 | Simulator | 116 | `cargo test -p hs-sim` |
-| Ground station | 81, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
+| Ground station | 82, plus the dashboard's strict TypeScript build and 3 `npm test` cases | `cargo test -p hs-ground` |
 | Message codecs and generator | 18 + 6, plus the generated-code drift check | `cargo test -p hs-msgs -p msggen` |
 | SIL runner, stage-2 campaign tools and the Monte Carlo runner | 117 | `python3 -m unittest discover -s tools/sil` |
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
-| Navigation reference, flight check, replay tools and cross-check (Python) | 67, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
+| Navigation reference, measurement management, flight check, replay tools and cross-check (Python) | 77, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
 | End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to per-run and median regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 21 SIL sensor-fault flights (seven cases, seeds 1-3) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
 
@@ -450,7 +475,7 @@ Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/
 | 0 | Repository, interface contract, code generator, CI | done |
 | 1 | Hover demo: arm, launch to a target altitude, hover, descend, land | done |
 | 2 | Precision landing on an offset pad with wind: navigation filter with sensor-bias estimation, on-board divert planning, sensor-fault campaign | done |
-| 3 | Fault tolerance: an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI (weekly; the first campaign is above) | in progress |
+| 3 | Fault tolerance ([docs/fdir.md](docs/fdir.md)): an IMU sample range check, a plausibility monitor on the receiver-bias estimate, the touchdown fix of #18 (#20 is done: the lowest foot from the four legs), deterministic tests of the planner's solver rules (#24), redundant receivers and IMUs and a triple-redundant fsw with voting, the divert planner out of the 100 Hz loop; Monte Carlo SIL in CI (weekly; the first campaign is above) | contract in place; in progress |
 | 4 | (optional) Sensor node on a microcontroller in `no_std` Rust | planned |
 
 ## Repository layout

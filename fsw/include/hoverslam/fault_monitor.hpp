@@ -83,7 +83,7 @@ class FaultMonitor {
     double true_s = 0.0;
     double false_s = 0.0;
   };
-  static constexpr std::size_t kCount = 11;  // FaultCode values 0..10
+  static constexpr std::size_t kCount = 19;  // FaultCode values 0..18
   static_assert(msgs::is_valid(static_cast<msgs::FaultCode>(kCount - 1)) &&
                     !msgs::is_valid(static_cast<msgs::FaultCode>(kCount)),
                 "kCount must cover every FaultCode");

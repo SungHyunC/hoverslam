@@ -287,8 +287,10 @@ void FlightComputer::process_commands(std::uint64_t met_us, double met_s) noexce
   commands_.process([&](const msgs::Command& c) { return execute_command(c, met_s); }, events_);
 }
 
-msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
+msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
                                            const msgs::PacketMeta& meta) noexcept {
+  // Unit A of each sensor kind until measurement management lands (docs/nav.md section 12).
+  const SensorSample frame = unit_view(packet);
   const double met_s = static_cast<double>(meta.met_us) * 1e-6;
   double dt = kNominalDtS;
   if (cycles_ > 0) {
@@ -324,6 +326,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // 2. Estimation. The navigation filter and the stage-1 backup both step on the frame. The
   // filter is the source unless it is not usable (aligning, INVALID) or backup_required()
   // (docs/icd.md section 9.1).
+  leg_contact_ = frame.leg_contact;
   const bool new_fix = frame.gnss_valid && frame.gnss_fix_count != last_fix_count_;
   if (frame.gnss_valid) {
     last_fix_count_ = frame.gnss_fix_count;
@@ -336,7 +339,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   // The trim cancels an angle bias beta = -trim; the IMU-free model starts from its torque.
   const std::array<double, 2>& trim = attitude_.trim_rad();
   estimator_.set_gimbal_bias({-std::get<0>(trim), -std::get<1>(trim)});
-  estimator_.update(frame, meta, dt);
+  estimator_.update(packet, meta, dt);
   const bool on_backup_before = estimator_.on_backup();
   estimator_.select(backup_required());
   report_nav_resets(met_s);
@@ -479,7 +482,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& frame,
   return output_;
 }
 
-void FlightComputer::track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending,
+void FlightComputer::track_impact(const SensorSample& frame, bool new_fix, bool descending,
                                   double height, bool source_changed) noexcept {
   const NavState& nav = estimator_.state();
   // Without the IMU the attitude is not observable: contact is then judged with the feet at
@@ -718,6 +721,27 @@ msgs::TelemetryState FlightComputer::telemetry() const noexcept {
     t.predicted_touchdown_m = {static_cast<float>(touchdown.x), static_cast<float>(touchdown.y)};
   }
   return t;
+}
+
+msgs::SensorHealth FlightComputer::sensor_health() const noexcept {
+  const nav::Record& rec = estimator_.record();
+  msgs::SensorHealth h{};
+  // Management off: unit A only, nothing managed (the zero values NOT_MANAGED, NONE, 0).
+  h.management_enabled = false;
+  h.leg_contact = leg_contact_;
+  // The filter's GNSS and altimeter biases, zero until it has aligned (as in TelemetryState).
+  for (std::size_t i = 0; i < 3; ++i) {
+    element(h.gnss_bias_est_m, i) = static_cast<float>(element(rec.state.bp, i));
+    element(h.gnss_bias_sigma_m, i) =
+        static_cast<float>(std::sqrt(rec.covariance(nav::kGnssBias + i, nav::kGnssBias + i)));
+  }
+  h.altimeter_bias_est_m = static_cast<float>(rec.state.bh);
+  h.altimeter_bias_sigma_m =
+      static_cast<float>(std::sqrt(rec.covariance(nav::kAltBias, nav::kAltBias)));
+  const std::array<double, 2>& trim = attitude_.trim_rad();
+  h.gimbal_trim_rad = {static_cast<float>(std::get<0>(trim)),
+                       static_cast<float>(std::get<1>(trim))};
+  return h;
 }
 
 bool FlightComputer::guidance_plan(msgs::GuidancePlan& out) const noexcept {

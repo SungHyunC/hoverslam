@@ -204,6 +204,15 @@ impl Plant {
         self.com_height - mass * self.g0 / (self.legs.len() as f64 * self.k_leg)
     }
 
+    /// Compression of each leg [m] (0 when its tip is above the ground), in
+    /// the order of [`Plant::legs`].
+    pub fn leg_compressions(&self, s: &State) -> Vec<f64> {
+        self.legs
+            .iter()
+            .map(|&r_b| (-(s.pos.z + s.q.rotate(r_b).z)).max(0.0))
+            .collect()
+    }
+
     /// Ground reaction of the legs: for each leg tip below z = 0, normal force
     /// `N = k d − c ḋ` (no adhesion, `N ≥ 0`) and horizontal friction
     /// `−c_f v_tip`, capped at `μ N`.

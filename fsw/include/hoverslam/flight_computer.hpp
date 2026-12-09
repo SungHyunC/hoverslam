@@ -30,6 +30,7 @@
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav_estimator.hpp"
+#include "hoverslam/sensor_units.hpp"
 
 namespace hoverslam {
 
@@ -54,8 +55,8 @@ class FlightComputer {
   FlightComputer(const VehicleConfig& vehicle, const FswConfig& config, const nav::Params& nav,
                  std::span<const SequenceEntry> sequence, SiteConfig site);
 
-  /// Runs one GNC cycle on `frame` (header `meta`) and returns the actuator command.
-  [[nodiscard]] msgs::ActuatorCommand step(const msgs::SensorFrame& frame,
+  /// Runs one GNC cycle on `packet` (header `meta`) and returns the actuator command.
+  [[nodiscard]] msgs::ActuatorCommand step(const msgs::SensorFrame& packet,
                                            const msgs::PacketMeta& meta) noexcept;
 
   /// Queues an uplinked command for the next cycle (QUEUE_FULL nack on overflow).
@@ -74,6 +75,10 @@ class FlightComputer {
 
   /// Snapshot for TelemetryState, as of the end of the last cycle.
   [[nodiscard]] msgs::TelemetryState telemetry() const noexcept;
+  /// Snapshot for SensorHealth (docs/icd.md section 7), as of the end of the last cycle. Until
+  /// measurement management lands (docs/nav.md section 12) every health field reads
+  /// NOT_MANAGED or 0; the leg switches, the filter's b_p and b_h and the gimbal trim are real.
+  [[nodiscard]] msgs::SensorHealth sensor_health() const noexcept;
   /// The plan being flown, for GuidancePlan (docs/icd.md section 7); false without one.
   [[nodiscard]] bool guidance_plan(msgs::GuidancePlan& out) const noexcept;
 
@@ -149,7 +154,7 @@ class FlightComputer {
   void report_hard_impact(unsigned causes, double tilt_rad) noexcept;
   /// Feeds the ImpactMonitor from the selected estimate (`height` and the attitude: this
   /// cycle's, after the source selection) and counts the GNSS tip-over fixes.
-  void track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending, double height,
+  void track_impact(const SensorSample& frame, bool new_fix, bool descending, double height,
                     bool source_changed) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
@@ -187,6 +192,7 @@ class FlightComputer {
   CycleTiming timing_;
   std::uint32_t cycles_ = 0;
   std::uint32_t last_fix_count_ = 0;
+  std::array<bool, VehicleConfig::kMaxLegs> leg_contact_{};  ///< Raw leg switches of the last frame.
   std::uint32_t seen_transitions_ = 0;
   double met_s_ = 0.0;
   double mass_kg_;

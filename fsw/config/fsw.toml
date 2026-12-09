@@ -75,6 +75,17 @@ altimeter_persist_s = 0.5       # [s]
 imu_persist_cycles = 10         # [-] consecutive unusable IMU samples (100 ms) before IMU_INVALID;
                                 #     shorter dropouts coast with the gimbal centred
 
+# Stage 3 (docs/fdir.md section 10). Declared and validated now so that the stage-3 PRs
+# do not each change this file's keys; read by no code until the PR named on the section
+# lands. The abort's keys belong to the safe-abort PR, which declares them.
+
+[legs]                          # leg touchdown switches (docs/fdir.md 3.8; fsw FDIR and touchdown PRs)
+debounce_cycles = 5             # [-] consecutive closed cycles (50 ms) before a switch counts
+stuck_closed_height_m = 1.0     # [m] closed above this estimated base height: STUCK_CLOSED...
+stuck_closed_after_liftoff_s = 2.0  # [s] ...once this long after liftoff
+legs_required = 2               # [-] debounced closed qualified legs needed for the engine cut
+touchdown_disagree_s = 0.5      # [s] TOUCHDOWN_DISAGREE after the estimate and the legs disagree this long
+
 [divert]                        # LAND_AT guidance (docs/fsw/guidance.md)
 gate_height_m = 8.0             # [m] terminal gate: base height above the target pad
 gate_radius_m = 1.0             # [m] DIVERT -> TERMINAL_DESCENT within this of the gate...

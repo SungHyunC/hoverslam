@@ -1254,7 +1254,9 @@ TEST_F(ClosedLoop, TipOverIsAHardImpact) {
                                          const FlightComputer&) {
     armed = armed || p.base_height() > 2.0;
     if (armed && p.base_height() < 0.6) {
-      frame.gnss_position_m[2] -= 3.2;
+      for (std::size_t u = 0; u < kFrameUnits; ++u) {
+        frame.gnss_position_m.at((3 * u) + 2) -= 3.2;
+      }
     }
   };
   const FlightResult r =

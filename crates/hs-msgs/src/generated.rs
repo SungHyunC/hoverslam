@@ -6,9 +6,9 @@ use crate::wire::{
 };
 
 /// `meta.protocol_version` of interface/messages.toml.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-pub const SCHEMA_HASH: u64 = 0xB3B40E936094675C;
+pub const SCHEMA_HASH: u64 = 0x4D218508461F8EC5;
 
 /// Flight-software mode (state machine state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -205,11 +205,13 @@ pub enum NackReason {
     NavNotReady = 9,
     /// LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
     FaultActive = 10,
+    /// LAUNCH: the sensor set is not ready to fly (docs/fdir.md section 3.7): a sensor kind is not TRIPLEX, the GNSS calibration is not complete, or a leg sensor does not read closed on the pad. value: the first failed check (docs/icd.md section 7.1). Not sent while measurement management is off.
+    SensorsNotReady = 11,
 }
 
 impl NackReason {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 11] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull, Self::UnknownOpcode, Self::NotImplemented, Self::UnknownPad, Self::TargetUnreachable, Self::NavNotReady, Self::FaultActive];
+    pub const ALL: [Self; 12] = [Self::None, Self::InvalidInMode, Self::BadArgument, Self::StaleSequence, Self::QueueFull, Self::UnknownOpcode, Self::NotImplemented, Self::UnknownPad, Self::TargetUnreachable, Self::NavNotReady, Self::FaultActive, Self::SensorsNotReady];
 
     /// Wire value.
     pub const fn to_repr(self) -> u8 {
@@ -230,6 +232,7 @@ impl NackReason {
             8 => Some(Self::TargetUnreachable),
             9 => Some(Self::NavNotReady),
             10 => Some(Self::FaultActive),
+            11 => Some(Self::SensorsNotReady),
             _ => None,
         }
     }
@@ -248,6 +251,7 @@ impl NackReason {
             Self::TargetUnreachable => "TARGET_UNREACHABLE",
             Self::NavNotReady => "NAV_NOT_READY",
             Self::FaultActive => "FAULT_ACTIVE",
+            Self::SensorsNotReady => "SENSORS_NOT_READY",
         }
     }
 }
@@ -499,7 +503,7 @@ pub enum FaultCode {
     EnginePressure = 4,
     /// Tilt from vertical beyond the safety limit.
     AttitudeLimit = 5,
-    /// GNC cycle exceeded its time budget.
+    /// GNC cycle exceeded its time budget. Simplex only: a triplex replica never raises it (a host measurement must not enter the voted state); the voter judges it per channel (VoterStatus.loop_overrun_mask, docs/fdir.md section 5.3).
     LoopOverrun = 6,
     /// No SensorFrame from the simulator within the timeout.
     LockstepLost = 7,
@@ -509,11 +513,27 @@ pub enum FaultCode {
     NavInvalid = 9,
     /// In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan.
     PlannerOverrun = 10,
+    /// Two IMUs are left and disagree beyond the cross-comparison threshold; neither can be isolated (docs/nav.md section 12.4). Abort-class. value: the pair's test statistic.
+    ImuDisagree = 11,
+    /// Two GNSS receivers are left, disagree, and the filter cannot tell which is wrong; GNSS is not fused while it lasts (docs/nav.md section 12.5). Abort-class. value: the pair's test statistic.
+    GnssDisagree = 12,
+    /// Two altimeters are left, disagree, and the filter cannot tell which is wrong; the altimeter is not fused while it lasts (docs/nav.md section 12.6). Warning. value: the pair's test statistic.
+    AltimeterDisagree = 13,
+    /// A sensor kind is down to one usable unit or none (docs/fdir.md section 3.6). Warning in flight; blocks LAUNCH and LAND_AT, and abandons a running DIVERT when the kind is IMU or GNSS (DIVERT_ABANDONED, reason 6). value: SensorHealth.set_status of the worst kind.
+    SensorRedundancyLow = 14,
+    /// A navigation-filter monitor flag is set (docs/nav.md section 12.8), for example an implausible GNSS bias estimate. Warning; blocks LAND_AT. value: SensorHealth.monitor_flags.
+    NavMonitor = 15,
+    /// A landing-leg touchdown sensor is disqualified for the rest of the flight: closed while airborne, or open on the pad before LAUNCH (docs/fdir.md section 3.8). Warning. value: the disqualified legs as bits (leg k is bit k).
+    LegSensorFault = 16,
+    /// The touchdown evidence disagrees: the estimate says the vehicle is down and the leg sensors say it is not, or the reverse, beyond the allowed time (docs/fdir.md section 3.8). Warning; the response belongs to fsw's touchdown judgement. value: estimated base height [m].
+    TouchdownDisagree = 17,
+    /// Triplex only: the voter isolated a flight-software channel. Raised by every live replica at the tick the voter stamped (docs/fdir.md section 5.5). Warning; never command-blocking, so a channel loss changes no command or flight. value: the isolated channels as bits (A = bit 0).
+    ChannelIsolated = 18,
 }
 
 impl FaultCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 11] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow, Self::NavInvalid, Self::PlannerOverrun];
+    pub const ALL: [Self; 19] = [Self::None, Self::ImuInvalid, Self::GnssLost, Self::AltimeterInvalid, Self::EnginePressure, Self::AttitudeLimit, Self::LoopOverrun, Self::LockstepLost, Self::PropellantLow, Self::NavInvalid, Self::PlannerOverrun, Self::ImuDisagree, Self::GnssDisagree, Self::AltimeterDisagree, Self::SensorRedundancyLow, Self::NavMonitor, Self::LegSensorFault, Self::TouchdownDisagree, Self::ChannelIsolated];
 
     /// Wire value.
     pub const fn to_repr(self) -> u16 {
@@ -534,6 +554,14 @@ impl FaultCode {
             8 => Some(Self::PropellantLow),
             9 => Some(Self::NavInvalid),
             10 => Some(Self::PlannerOverrun),
+            11 => Some(Self::ImuDisagree),
+            12 => Some(Self::GnssDisagree),
+            13 => Some(Self::AltimeterDisagree),
+            14 => Some(Self::SensorRedundancyLow),
+            15 => Some(Self::NavMonitor),
+            16 => Some(Self::LegSensorFault),
+            17 => Some(Self::TouchdownDisagree),
+            18 => Some(Self::ChannelIsolated),
             _ => None,
         }
     }
@@ -552,6 +580,14 @@ impl FaultCode {
             Self::PropellantLow => "PROPELLANT_LOW",
             Self::NavInvalid => "NAV_INVALID",
             Self::PlannerOverrun => "PLANNER_OVERRUN",
+            Self::ImuDisagree => "IMU_DISAGREE",
+            Self::GnssDisagree => "GNSS_DISAGREE",
+            Self::AltimeterDisagree => "ALTIMETER_DISAGREE",
+            Self::SensorRedundancyLow => "SENSOR_REDUNDANCY_LOW",
+            Self::NavMonitor => "NAV_MONITOR",
+            Self::LegSensorFault => "LEG_SENSOR_FAULT",
+            Self::TouchdownDisagree => "TOUCHDOWN_DISAGREE",
+            Self::ChannelIsolated => "CHANNEL_ISOLATED",
         }
     }
 }
@@ -603,7 +639,7 @@ pub enum InfoCode {
     HardImpact = 8,
     /// IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
     ImuDegraded = 9,
-    /// DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
+    /// DIVERT -> DESCENT because the first plan was infeasible, failed or not ready at its handoff cycle, the gate was not reached, nav_status became DEGRADED, or (stage 3) the IMU or GNSS was down to one usable unit (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
     DivertAbandoned = 10,
     /// The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
     NavReset = 11,
@@ -615,11 +651,21 @@ pub enum InfoCode {
     ImpactTilt = 14,
     /// Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes.
     ImpactTipOver = 15,
+    /// Measurement management isolated a sensor unit for the rest of the flight (docs/nav.md section 12). value: reason x 100 + kind x 10 + unit, with kind 1 IMU, 2 GNSS, 3 altimeter, 4 leg, unit 0..2 (A = 0) or the leg index 0..7 and reason an IsolationReason.
+    SensorIsolated = 16,
+    /// The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5). value: largest calibration offset component [m].
+    GnssCalibrated = 17,
+    /// SensorHealth.monitor_flags changed (docs/nav.md section 12.8). value: the new flags.
+    NavMonitorChange = 18,
+    /// First debounced leg contact of a descent inside the touchdown zone (docs/fdir.md section 3.8). value: legs closed.
+    LegContact = 19,
+    /// Triplex only: a restarted channel caught up by replay and rejoined the vote (docs/fdir.md section 5.8). value: channel (A = 0).
+    ChannelRejoined = 20,
 }
 
 impl InfoCode {
     /// Every variant, in schema order.
-    pub const ALL: [Self; 16] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned, Self::NavReset, Self::ImpactSinkRate, Self::ImpactHorizontalSpeed, Self::ImpactTilt, Self::ImpactTipOver];
+    pub const ALL: [Self; 21] = [Self::None, Self::BootComplete, Self::LockstepGap, Self::Touchdown, Self::EngineCutoff, Self::StaleSensorFrame, Self::HoverStart, Self::PropellantDescent, Self::HardImpact, Self::ImuDegraded, Self::DivertAbandoned, Self::NavReset, Self::ImpactSinkRate, Self::ImpactHorizontalSpeed, Self::ImpactTilt, Self::ImpactTipOver, Self::SensorIsolated, Self::GnssCalibrated, Self::NavMonitorChange, Self::LegContact, Self::ChannelRejoined];
 
     /// Wire value.
     pub const fn to_repr(self) -> u32 {
@@ -645,6 +691,11 @@ impl InfoCode {
             13 => Some(Self::ImpactHorizontalSpeed),
             14 => Some(Self::ImpactTilt),
             15 => Some(Self::ImpactTipOver),
+            16 => Some(Self::SensorIsolated),
+            17 => Some(Self::GnssCalibrated),
+            18 => Some(Self::NavMonitorChange),
+            19 => Some(Self::LegContact),
+            20 => Some(Self::ChannelRejoined),
             _ => None,
         }
     }
@@ -668,6 +719,11 @@ impl InfoCode {
             Self::ImpactHorizontalSpeed => "IMPACT_HORIZONTAL_SPEED",
             Self::ImpactTilt => "IMPACT_TILT",
             Self::ImpactTipOver => "IMPACT_TIP_OVER",
+            Self::SensorIsolated => "SENSOR_ISOLATED",
+            Self::GnssCalibrated => "GNSS_CALIBRATED",
+            Self::NavMonitorChange => "NAV_MONITOR_CHANGE",
+            Self::LegContact => "LEG_CONTACT",
+            Self::ChannelRejoined => "CHANNEL_REJOINED",
         }
     }
 }
@@ -1038,6 +1094,786 @@ impl WireEnum for ShutdownReason {
     }
 }
 
+/// State of one redundant sensor unit in measurement management (docs/nav.md section 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum UnitHealth {
+    /// Measurement management is off: unit A is used as the only unit, units B and C are not read.
+    #[default]
+    NotManaged = 0,
+    /// The unit's latest sample passed every check and was used.
+    Ok = 1,
+    /// The unit had no usable sample at its latest opportunity: invalid flag, stale count, or no fix or sample for the epoch. Not a fault by itself.
+    NoSample = 2,
+    /// The unit's latest sample was excluded as not finite, out of the sensor's range or out of sequence (docs/nav.md section 12.2).
+    Implausible = 3,
+    /// Cross-comparison names this unit as the odd one out and the persistence count is running.
+    Suspect = 4,
+    /// Isolated for the rest of the flight (latched).
+    Isolated = 5,
+}
+
+impl UnitHealth {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 6] = [Self::NotManaged, Self::Ok, Self::NoSample, Self::Implausible, Self::Suspect, Self::Isolated];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NotManaged),
+            1 => Some(Self::Ok),
+            2 => Some(Self::NoSample),
+            3 => Some(Self::Implausible),
+            4 => Some(Self::Suspect),
+            5 => Some(Self::Isolated),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotManaged => "NOT_MANAGED",
+            Self::Ok => "OK",
+            Self::NoSample => "NO_SAMPLE",
+            Self::Implausible => "IMPLAUSIBLE",
+            Self::Suspect => "SUSPECT",
+            Self::Isolated => "ISOLATED",
+        }
+    }
+}
+
+impl core::fmt::Display for UnitHealth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for UnitHealth {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Why measurement management isolated a unit (docs/nav.md section 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum IsolationReason {
+    /// Not isolated.
+    #[default]
+    None = 0,
+    /// 2-of-3 cross-comparison: the unit disagreed with both others while they agreed, for the persistence count.
+    CrossCompare = 1,
+    /// Consecutive implausible samples (not finite, out of range, out of sequence).
+    Implausible = 2,
+    /// Two units left and disagreeing: the filter's innovation gate accepted the other unit and rejected this one.
+    TieBreak = 3,
+    /// GNSS only: the unit's calibration offset on the pad was beyond its limit.
+    Calibration = 4,
+    /// Leg sensor: closed while the vehicle was airborne.
+    StuckClosed = 5,
+    /// Leg sensor: open on the pad before LAUNCH.
+    OpenOnPad = 6,
+}
+
+impl IsolationReason {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 7] = [Self::None, Self::CrossCompare, Self::Implausible, Self::TieBreak, Self::Calibration, Self::StuckClosed, Self::OpenOnPad];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::CrossCompare),
+            2 => Some(Self::Implausible),
+            3 => Some(Self::TieBreak),
+            4 => Some(Self::Calibration),
+            5 => Some(Self::StuckClosed),
+            6 => Some(Self::OpenOnPad),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::CrossCompare => "CROSS_COMPARE",
+            Self::Implausible => "IMPLAUSIBLE",
+            Self::TieBreak => "TIE_BREAK",
+            Self::Calibration => "CALIBRATION",
+            Self::StuckClosed => "STUCK_CLOSED",
+            Self::OpenOnPad => "OPEN_ON_PAD",
+        }
+    }
+}
+
+impl core::fmt::Display for IsolationReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for IsolationReason {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Redundancy state of one sensor kind (docs/nav.md section 12.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum SensorSetStatus {
+    /// Measurement management is off: unit A only, as in stage 2.
+    #[default]
+    NotManaged = 0,
+    /// Three units not isolated: a single fault is isolated by 2-of-3 comparison.
+    Triplex = 1,
+    /// Two units not isolated, agreeing: a fault is detected, isolated only by the tie-break.
+    Duplex = 2,
+    /// Two units not isolated and disagreeing beyond the persistence count; see the kind's DISAGREE fault.
+    DuplexDisagree = 3,
+    /// One unit not isolated: no cross-comparison, only the validity checks and the filter's gates.
+    Simplex = 4,
+    /// Every unit isolated.
+    None = 5,
+}
+
+impl SensorSetStatus {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 6] = [Self::NotManaged, Self::Triplex, Self::Duplex, Self::DuplexDisagree, Self::Simplex, Self::None];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NotManaged),
+            1 => Some(Self::Triplex),
+            2 => Some(Self::Duplex),
+            3 => Some(Self::DuplexDisagree),
+            4 => Some(Self::Simplex),
+            5 => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotManaged => "NOT_MANAGED",
+            Self::Triplex => "TRIPLEX",
+            Self::Duplex => "DUPLEX",
+            Self::DuplexDisagree => "DUPLEX_DISAGREE",
+            Self::Simplex => "SIMPLEX",
+            Self::None => "NONE",
+        }
+    }
+}
+
+impl core::fmt::Display for SensorSetStatus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for SensorSetStatus {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Flight-software channel of the triplex configuration (docs/fdir.md section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ChannelId {
+    /// Channel A.
+    #[default]
+    A = 0,
+    /// Channel B.
+    B = 1,
+    /// Channel C.
+    C = 2,
+}
+
+impl ChannelId {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 3] = [Self::A, Self::B, Self::C];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::A),
+            1 => Some(Self::B),
+            2 => Some(Self::C),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+        }
+    }
+}
+
+impl core::fmt::Display for ChannelId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for ChannelId {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// The voter's view of one channel (docs/fdir.md section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ChannelState {
+    /// No handshake yet, or the process is gone.
+    #[default]
+    Offline = 0,
+    /// In the vote.
+    Live = 1,
+    /// Out of the vote; its outputs are ignored until it rejoins.
+    Isolated = 2,
+    /// Restarted and replaying the recorded inputs; not in the vote yet.
+    CatchingUp = 3,
+}
+
+impl ChannelState {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 4] = [Self::Offline, Self::Live, Self::Isolated, Self::CatchingUp];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Offline),
+            1 => Some(Self::Live),
+            2 => Some(Self::Isolated),
+            3 => Some(Self::CatchingUp),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Offline => "OFFLINE",
+            Self::Live => "LIVE",
+            Self::Isolated => "ISOLATED",
+            Self::CatchingUp => "CATCHING_UP",
+        }
+    }
+}
+
+impl core::fmt::Display for ChannelState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for ChannelState {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Why the voter isolated a channel (docs/fdir.md section 5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ChannelFault {
+    /// Not isolated.
+    #[default]
+    None = 0,
+    /// Its ActuatorCommand differed bitwise from the majority.
+    Miscompare = 1,
+    /// Its ReplicaStatus.state_digest or plan_due_tick differed from the majority.
+    DigestMiscompare = 2,
+    /// No answer within the deadline: real time, more than the lag limit behind the leading live replica; as fast as possible, a hang injected by the test port (an uninjected afap omission is a host stall and ends the run, docs/fdir.md section 5.4). A crash is detected from the process exit.
+    Omission = 3,
+    /// While catching up, an answer differed from the recorded vote.
+    RejoinFailed = 4,
+    /// Refused the handshake or answered it with a different protocol or schema.
+    Handshake = 5,
+    /// Its process exited (the voter's waitpid): a crash, or a replica that halted itself on a non-finite state or command (docs/fdir.md section 5.5).
+    Exited = 6,
+}
+
+impl ChannelFault {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 7] = [Self::None, Self::Miscompare, Self::DigestMiscompare, Self::Omission, Self::RejoinFailed, Self::Handshake, Self::Exited];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Miscompare),
+            2 => Some(Self::DigestMiscompare),
+            3 => Some(Self::Omission),
+            4 => Some(Self::RejoinFailed),
+            5 => Some(Self::Handshake),
+            6 => Some(Self::Exited),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Miscompare => "MISCOMPARE",
+            Self::DigestMiscompare => "DIGEST_MISCOMPARE",
+            Self::Omission => "OMISSION",
+            Self::RejoinFailed => "REJOIN_FAILED",
+            Self::Handshake => "HANDSHAKE",
+            Self::Exited => "EXITED",
+        }
+    }
+}
+
+impl core::fmt::Display for ChannelFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for ChannelFault {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// How a replica treats the frames it receives (docs/fdir.md section 5.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ReplicaRole {
+    /// Live frames. In real-time pacing the replica takes or drops a plan at its handoff cycle as the voter's PLAN_TAKE or PLAN_LATE stamp says, never on its own clock (docs/fdir.md section 5.3).
+    #[default]
+    Live = 0,
+    /// Replayed frames: as-fast-as-possible rules apply to every tick before ReplicaControl.live_from_tick, and the recorded stamps replay every decision the live replicas took.
+    CatchingUp = 1,
+}
+
+impl ReplicaRole {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 2] = [Self::Live, Self::CatchingUp];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Live),
+            1 => Some(Self::CatchingUp),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Live => "LIVE",
+            Self::CatchingUp => "CATCHING_UP",
+        }
+    }
+}
+
+impl core::fmt::Display for ReplicaRole {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for ReplicaRole {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// What a CommandStamp carries (docs/fdir.md sections 5.3 and 5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum StampKind {
+    /// A ground Command, in command_bytes.
+    #[default]
+    Command = 0,
+    /// Real-time triplex: at plan_due_tick every replica waits for its own plan and takes it (the majority reported it ready).
+    PlanTake = 1,
+    /// Real-time triplex: at plan_due_tick every replica treats the plan as late (the majority did not report it ready) and applies the planner-overrun response.
+    PlanLate = 2,
+}
+
+impl StampKind {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 3] = [Self::Command, Self::PlanTake, Self::PlanLate];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Command),
+            1 => Some(Self::PlanTake),
+            2 => Some(Self::PlanLate),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Command => "COMMAND",
+            Self::PlanTake => "PLAN_TAKE",
+            Self::PlanLate => "PLAN_LATE",
+        }
+    }
+}
+
+impl core::fmt::Display for StampKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for StampKind {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Outcome of the voter's latest vote (docs/fdir.md section 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum VoteResult {
+    /// Every live channel answered the same.
+    #[default]
+    Unanimous = 0,
+    /// Two of three agreed; the third differed or did not answer.
+    Majority = 1,
+    /// Two live channels, agreeing.
+    DuplexAgree = 2,
+    /// One answer used: one live channel, or the other did not answer.
+    Single = 3,
+    /// Answers differ with no majority; the voter forwarded the lowest live channel's command (docs/fdir.md section 5.4).
+    NoMajority = 4,
+}
+
+impl VoteResult {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 5] = [Self::Unanimous, Self::Majority, Self::DuplexAgree, Self::Single, Self::NoMajority];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unanimous),
+            1 => Some(Self::Majority),
+            2 => Some(Self::DuplexAgree),
+            3 => Some(Self::Single),
+            4 => Some(Self::NoMajority),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unanimous => "UNANIMOUS",
+            Self::Majority => "MAJORITY",
+            Self::DuplexAgree => "DUPLEX_AGREE",
+            Self::Single => "SINGLE",
+            Self::NoMajority => "NO_MAJORITY",
+        }
+    }
+}
+
+impl core::fmt::Display for VoteResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for VoteResult {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// Test-only channel fault injected through a replica's test port (docs/fdir.md section 6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum InjectKind {
+    /// Nothing.
+    #[default]
+    None = 0,
+    /// The process terminates at the start of apply_tick, before answering it.
+    Crash = 1,
+    /// The process stops answering at the start of apply_tick and never resumes.
+    Hang = 2,
+    /// Flip one bit of the replica's state at the start of apply_tick: bit `bit` of 64-bit word `word_index` of region `region`.
+    BitFlip = 3,
+}
+
+impl InjectKind {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 4] = [Self::None, Self::Crash, Self::Hang, Self::BitFlip];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Crash),
+            2 => Some(Self::Hang),
+            3 => Some(Self::BitFlip),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Crash => "CRASH",
+            Self::Hang => "HANG",
+            Self::BitFlip => "BIT_FLIP",
+        }
+    }
+}
+
+impl core::fmt::Display for InjectKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for InjectKind {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
+/// State region of a BIT_FLIP injection; fsw maps each to a fixed object (docs/fdir.md section 6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum InjectRegion {
+    /// The navigation filter's fused nominal state (20 doubles, docs/nav.md section 2).
+    #[default]
+    NavState = 0,
+    /// The navigation filter's fused covariance (361 doubles, row-major).
+    NavCovariance = 1,
+    /// The backup estimator's state.
+    BackupEstimator = 2,
+    /// The controllers' integrators and the gimbal trim.
+    Controller = 3,
+    /// The divert guidance and the active plan.
+    Guidance = 4,
+}
+
+impl InjectRegion {
+    /// Every variant, in schema order.
+    pub const ALL: [Self; 5] = [Self::NavState, Self::NavCovariance, Self::BackupEstimator, Self::Controller, Self::Guidance];
+
+    /// Wire value.
+    pub const fn to_repr(self) -> u8 {
+        self as u8
+    }
+
+    /// Variant for a wire value, or `None` if undefined.
+    pub const fn from_repr(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::NavState),
+            1 => Some(Self::NavCovariance),
+            2 => Some(Self::BackupEstimator),
+            3 => Some(Self::Controller),
+            4 => Some(Self::Guidance),
+            _ => None,
+        }
+    }
+
+    /// Name as written in messages.toml.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NavState => "NAV_STATE",
+            Self::NavCovariance => "NAV_COVARIANCE",
+            Self::BackupEstimator => "BACKUP_ESTIMATOR",
+            Self::Controller => "CONTROLLER",
+            Self::Guidance => "GUIDANCE",
+        }
+    }
+}
+
+impl core::fmt::Display for InjectRegion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl WireEnum for InjectRegion {
+    type Repr = u8;
+
+    fn to_repr(self) -> u8 {
+        Self::to_repr(self)
+    }
+
+    fn from_repr(value: u8) -> Option<Self> {
+        Self::from_repr(value)
+    }
+
+    fn name(self) -> &'static str {
+        Self::name(self)
+    }
+}
+
 /// First packet of a run. Repeated every 100 ms until FswHelloAck arrives.
 ///
 /// Link: sim -> fsw (lockstep). APID 0x010, 59 bytes. Enum decode: strict.
@@ -1226,35 +2062,39 @@ impl FswShutdownAck {
     }
 }
 
-/// Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n.
+/// Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n. Every redundant sensor has three units A, B, C (docs/fdir.md section 3); a per-unit array holds unit A first, and a 3-vector per unit is unit-major: unit u, axis i at index 3u + i.
 ///
-/// Link: sim -> fsw (lockstep). APID 0x020, 179 bytes. Enum decode: strict.
+/// Link: sim -> fsw (lockstep). APID 0x020, 461 bytes. Enum decode: strict.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SensorFrame {
-    /// Accelerometer specific force, averaged over the last fsw period. [unit: `m/s^2`, frame: body]
-    pub imu_specific_force_mps2: [f64; 3],
-    /// Gyro angular rate of body w.r.t. world, averaged over the last fsw period. [unit: `rad/s`, frame: body]
-    pub imu_angular_rate_radps: [f64; 3],
-    /// IMU self-test OK.
-    pub imu_valid: bool,
-    /// GNSS antenna position (latest fix). [unit: `m`, frame: world]
-    pub gnss_position_m: [f64; 3],
-    /// GNSS velocity (latest fix). [unit: `m/s`, frame: world]
-    pub gnss_velocity_mps: [f64; 3],
-    /// A valid fix is available.
-    pub gnss_valid: bool,
-    /// Increments on every new fix; equal values mean stale data.
-    pub gnss_fix_count: u32,
-    /// MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. [unit: `us`]
-    pub gnss_time_met_us: u64,
-    /// Laser slant range along body -z from the sensor mount to the ground plane (latest sample). [unit: `m`, frame: body]
-    pub altimeter_range_m: f64,
-    /// The latest sample has a return within the sensor's range and incidence limits (no dropout).
-    pub altimeter_valid: bool,
-    /// Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame.
-    pub altimeter_count: u32,
-    /// MET at which the latest altimeter sample was taken. 0 before the first sample. [unit: `us`]
-    pub altimeter_time_met_us: u64,
+    /// Per IMU unit: accelerometer specific force in the unit's own axes at its mount (vehicle.toml sensors.imu.mount_body_m, misalignment_rad), averaged over the last fsw period. [unit: `m/s^2`, frame: unit]
+    pub imu_specific_force_mps2: [f64; 9],
+    /// Per IMU unit: gyro angular rate of body w.r.t. world in the unit's own axes, averaged over the last fsw period. [unit: `rad/s`, frame: unit]
+    pub imu_angular_rate_radps: [f64; 9],
+    /// Per IMU unit: the unit's self-test is OK and it delivered this sample.
+    pub imu_valid: [bool; 3],
+    /// Per IMU unit: increments on every sample the unit delivers; an unchanged value means a repeated (stale) sample.
+    pub imu_count: [u32; 3],
+    /// Per receiver: position of its antenna (latest fix). [unit: `m`, frame: world]
+    pub gnss_position_m: [f64; 9],
+    /// Per receiver: velocity of its antenna (latest fix). [unit: `m/s`, frame: world]
+    pub gnss_velocity_mps: [f64; 9],
+    /// Per receiver: a valid fix is available.
+    pub gnss_valid: [bool; 3],
+    /// Per receiver: increments on every new fix; equal values mean stale data.
+    pub gnss_fix_count: [u32; 3],
+    /// Per receiver: MET at which its latest fix was measured (valid at this time, before the receiver latency). 0 while that receiver's gnss_valid is false. [unit: `us`]
+    pub gnss_time_met_us: [u64; 3],
+    /// Per altimeter: laser slant range along body -z from its mount to the ground plane (latest sample). [unit: `m`, frame: unit]
+    pub altimeter_range_m: [f64; 3],
+    /// Per altimeter: the latest sample has a return within the sensor's range and incidence limits (no dropout).
+    pub altimeter_valid: [bool; 3],
+    /// Per altimeter: increments on every new sample, valid or not; equal values mean the same sample as the previous frame.
+    pub altimeter_count: [u32; 3],
+    /// Per altimeter: MET at which its latest sample was taken. 0 before the first sample. [unit: `us`]
+    pub altimeter_time_met_us: [u64; 3],
+    /// Per landing leg, in the order of the leg layout of vehicle.toml [geometry] (leg_count, at most 8): the leg's touchdown switch is closed (the leg is compressed beyond sensors.legs.closure_compression_m). Entries past the vehicle's leg_count are false.
+    pub leg_contact: [bool; 8],
     /// Measured chamber pressure (thrust ~ proportional). [unit: `Pa`]
     pub engine_chamber_pressure_pa: f64,
     /// Measured gimbal angles about body x and y (resolver). [unit: `rad`, frame: body]
@@ -1265,32 +2105,83 @@ impl Message for SensorFrame {
     const NAME: &'static str = "SensorFrame";
     const APID: u16 = 0x020;
     const PACKET_TYPE: PacketType = PacketType::Telemetry;
-    const PAYLOAD_SIZE: usize = 155;
+    const PAYLOAD_SIZE: usize = 437;
 
     fn encode_payload(&self, p: &mut [u8]) {
         put(p, 0, self.imu_specific_force_mps2[0].to_be_bytes());
         put(p, 8, self.imu_specific_force_mps2[1].to_be_bytes());
         put(p, 16, self.imu_specific_force_mps2[2].to_be_bytes());
-        put(p, 24, self.imu_angular_rate_radps[0].to_be_bytes());
-        put(p, 32, self.imu_angular_rate_radps[1].to_be_bytes());
-        put(p, 40, self.imu_angular_rate_radps[2].to_be_bytes());
-        put(p, 48, [u8::from(self.imu_valid)]);
-        put(p, 49, self.gnss_position_m[0].to_be_bytes());
-        put(p, 57, self.gnss_position_m[1].to_be_bytes());
-        put(p, 65, self.gnss_position_m[2].to_be_bytes());
-        put(p, 73, self.gnss_velocity_mps[0].to_be_bytes());
-        put(p, 81, self.gnss_velocity_mps[1].to_be_bytes());
-        put(p, 89, self.gnss_velocity_mps[2].to_be_bytes());
-        put(p, 97, [u8::from(self.gnss_valid)]);
-        put(p, 98, self.gnss_fix_count.to_be_bytes());
-        put(p, 102, self.gnss_time_met_us.to_be_bytes());
-        put(p, 110, self.altimeter_range_m.to_be_bytes());
-        put(p, 118, [u8::from(self.altimeter_valid)]);
-        put(p, 119, self.altimeter_count.to_be_bytes());
-        put(p, 123, self.altimeter_time_met_us.to_be_bytes());
-        put(p, 131, self.engine_chamber_pressure_pa.to_be_bytes());
-        put(p, 139, self.gimbal_angle_meas_rad[0].to_be_bytes());
-        put(p, 147, self.gimbal_angle_meas_rad[1].to_be_bytes());
+        put(p, 24, self.imu_specific_force_mps2[3].to_be_bytes());
+        put(p, 32, self.imu_specific_force_mps2[4].to_be_bytes());
+        put(p, 40, self.imu_specific_force_mps2[5].to_be_bytes());
+        put(p, 48, self.imu_specific_force_mps2[6].to_be_bytes());
+        put(p, 56, self.imu_specific_force_mps2[7].to_be_bytes());
+        put(p, 64, self.imu_specific_force_mps2[8].to_be_bytes());
+        put(p, 72, self.imu_angular_rate_radps[0].to_be_bytes());
+        put(p, 80, self.imu_angular_rate_radps[1].to_be_bytes());
+        put(p, 88, self.imu_angular_rate_radps[2].to_be_bytes());
+        put(p, 96, self.imu_angular_rate_radps[3].to_be_bytes());
+        put(p, 104, self.imu_angular_rate_radps[4].to_be_bytes());
+        put(p, 112, self.imu_angular_rate_radps[5].to_be_bytes());
+        put(p, 120, self.imu_angular_rate_radps[6].to_be_bytes());
+        put(p, 128, self.imu_angular_rate_radps[7].to_be_bytes());
+        put(p, 136, self.imu_angular_rate_radps[8].to_be_bytes());
+        put(p, 144, [u8::from(self.imu_valid[0])]);
+        put(p, 145, [u8::from(self.imu_valid[1])]);
+        put(p, 146, [u8::from(self.imu_valid[2])]);
+        put(p, 147, self.imu_count[0].to_be_bytes());
+        put(p, 151, self.imu_count[1].to_be_bytes());
+        put(p, 155, self.imu_count[2].to_be_bytes());
+        put(p, 159, self.gnss_position_m[0].to_be_bytes());
+        put(p, 167, self.gnss_position_m[1].to_be_bytes());
+        put(p, 175, self.gnss_position_m[2].to_be_bytes());
+        put(p, 183, self.gnss_position_m[3].to_be_bytes());
+        put(p, 191, self.gnss_position_m[4].to_be_bytes());
+        put(p, 199, self.gnss_position_m[5].to_be_bytes());
+        put(p, 207, self.gnss_position_m[6].to_be_bytes());
+        put(p, 215, self.gnss_position_m[7].to_be_bytes());
+        put(p, 223, self.gnss_position_m[8].to_be_bytes());
+        put(p, 231, self.gnss_velocity_mps[0].to_be_bytes());
+        put(p, 239, self.gnss_velocity_mps[1].to_be_bytes());
+        put(p, 247, self.gnss_velocity_mps[2].to_be_bytes());
+        put(p, 255, self.gnss_velocity_mps[3].to_be_bytes());
+        put(p, 263, self.gnss_velocity_mps[4].to_be_bytes());
+        put(p, 271, self.gnss_velocity_mps[5].to_be_bytes());
+        put(p, 279, self.gnss_velocity_mps[6].to_be_bytes());
+        put(p, 287, self.gnss_velocity_mps[7].to_be_bytes());
+        put(p, 295, self.gnss_velocity_mps[8].to_be_bytes());
+        put(p, 303, [u8::from(self.gnss_valid[0])]);
+        put(p, 304, [u8::from(self.gnss_valid[1])]);
+        put(p, 305, [u8::from(self.gnss_valid[2])]);
+        put(p, 306, self.gnss_fix_count[0].to_be_bytes());
+        put(p, 310, self.gnss_fix_count[1].to_be_bytes());
+        put(p, 314, self.gnss_fix_count[2].to_be_bytes());
+        put(p, 318, self.gnss_time_met_us[0].to_be_bytes());
+        put(p, 326, self.gnss_time_met_us[1].to_be_bytes());
+        put(p, 334, self.gnss_time_met_us[2].to_be_bytes());
+        put(p, 342, self.altimeter_range_m[0].to_be_bytes());
+        put(p, 350, self.altimeter_range_m[1].to_be_bytes());
+        put(p, 358, self.altimeter_range_m[2].to_be_bytes());
+        put(p, 366, [u8::from(self.altimeter_valid[0])]);
+        put(p, 367, [u8::from(self.altimeter_valid[1])]);
+        put(p, 368, [u8::from(self.altimeter_valid[2])]);
+        put(p, 369, self.altimeter_count[0].to_be_bytes());
+        put(p, 373, self.altimeter_count[1].to_be_bytes());
+        put(p, 377, self.altimeter_count[2].to_be_bytes());
+        put(p, 381, self.altimeter_time_met_us[0].to_be_bytes());
+        put(p, 389, self.altimeter_time_met_us[1].to_be_bytes());
+        put(p, 397, self.altimeter_time_met_us[2].to_be_bytes());
+        put(p, 405, [u8::from(self.leg_contact[0])]);
+        put(p, 406, [u8::from(self.leg_contact[1])]);
+        put(p, 407, [u8::from(self.leg_contact[2])]);
+        put(p, 408, [u8::from(self.leg_contact[3])]);
+        put(p, 409, [u8::from(self.leg_contact[4])]);
+        put(p, 410, [u8::from(self.leg_contact[5])]);
+        put(p, 411, [u8::from(self.leg_contact[6])]);
+        put(p, 412, [u8::from(self.leg_contact[7])]);
+        put(p, 413, self.engine_chamber_pressure_pa.to_be_bytes());
+        put(p, 421, self.gimbal_angle_meas_rad[0].to_be_bytes());
+        put(p, 429, self.gimbal_angle_meas_rad[1].to_be_bytes());
     }
 
     fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
@@ -1299,34 +2190,105 @@ impl Message for SensorFrame {
                 f64::from_be_bytes(take(p, 0)),
                 f64::from_be_bytes(take(p, 8)),
                 f64::from_be_bytes(take(p, 16)),
-            ],
-            imu_angular_rate_radps: [
                 f64::from_be_bytes(take(p, 24)),
                 f64::from_be_bytes(take(p, 32)),
                 f64::from_be_bytes(take(p, 40)),
+                f64::from_be_bytes(take(p, 48)),
+                f64::from_be_bytes(take(p, 56)),
+                f64::from_be_bytes(take(p, 64)),
             ],
-            imu_valid: get_bool(p, 48)?,
+            imu_angular_rate_radps: [
+                f64::from_be_bytes(take(p, 72)),
+                f64::from_be_bytes(take(p, 80)),
+                f64::from_be_bytes(take(p, 88)),
+                f64::from_be_bytes(take(p, 96)),
+                f64::from_be_bytes(take(p, 104)),
+                f64::from_be_bytes(take(p, 112)),
+                f64::from_be_bytes(take(p, 120)),
+                f64::from_be_bytes(take(p, 128)),
+                f64::from_be_bytes(take(p, 136)),
+            ],
+            imu_valid: [
+                get_bool(p, 144)?,
+                get_bool(p, 145)?,
+                get_bool(p, 146)?,
+            ],
+            imu_count: [
+                u32::from_be_bytes(take(p, 147)),
+                u32::from_be_bytes(take(p, 151)),
+                u32::from_be_bytes(take(p, 155)),
+            ],
             gnss_position_m: [
-                f64::from_be_bytes(take(p, 49)),
-                f64::from_be_bytes(take(p, 57)),
-                f64::from_be_bytes(take(p, 65)),
+                f64::from_be_bytes(take(p, 159)),
+                f64::from_be_bytes(take(p, 167)),
+                f64::from_be_bytes(take(p, 175)),
+                f64::from_be_bytes(take(p, 183)),
+                f64::from_be_bytes(take(p, 191)),
+                f64::from_be_bytes(take(p, 199)),
+                f64::from_be_bytes(take(p, 207)),
+                f64::from_be_bytes(take(p, 215)),
+                f64::from_be_bytes(take(p, 223)),
             ],
             gnss_velocity_mps: [
-                f64::from_be_bytes(take(p, 73)),
-                f64::from_be_bytes(take(p, 81)),
-                f64::from_be_bytes(take(p, 89)),
+                f64::from_be_bytes(take(p, 231)),
+                f64::from_be_bytes(take(p, 239)),
+                f64::from_be_bytes(take(p, 247)),
+                f64::from_be_bytes(take(p, 255)),
+                f64::from_be_bytes(take(p, 263)),
+                f64::from_be_bytes(take(p, 271)),
+                f64::from_be_bytes(take(p, 279)),
+                f64::from_be_bytes(take(p, 287)),
+                f64::from_be_bytes(take(p, 295)),
             ],
-            gnss_valid: get_bool(p, 97)?,
-            gnss_fix_count: u32::from_be_bytes(take(p, 98)),
-            gnss_time_met_us: u64::from_be_bytes(take(p, 102)),
-            altimeter_range_m: f64::from_be_bytes(take(p, 110)),
-            altimeter_valid: get_bool(p, 118)?,
-            altimeter_count: u32::from_be_bytes(take(p, 119)),
-            altimeter_time_met_us: u64::from_be_bytes(take(p, 123)),
-            engine_chamber_pressure_pa: f64::from_be_bytes(take(p, 131)),
+            gnss_valid: [
+                get_bool(p, 303)?,
+                get_bool(p, 304)?,
+                get_bool(p, 305)?,
+            ],
+            gnss_fix_count: [
+                u32::from_be_bytes(take(p, 306)),
+                u32::from_be_bytes(take(p, 310)),
+                u32::from_be_bytes(take(p, 314)),
+            ],
+            gnss_time_met_us: [
+                u64::from_be_bytes(take(p, 318)),
+                u64::from_be_bytes(take(p, 326)),
+                u64::from_be_bytes(take(p, 334)),
+            ],
+            altimeter_range_m: [
+                f64::from_be_bytes(take(p, 342)),
+                f64::from_be_bytes(take(p, 350)),
+                f64::from_be_bytes(take(p, 358)),
+            ],
+            altimeter_valid: [
+                get_bool(p, 366)?,
+                get_bool(p, 367)?,
+                get_bool(p, 368)?,
+            ],
+            altimeter_count: [
+                u32::from_be_bytes(take(p, 369)),
+                u32::from_be_bytes(take(p, 373)),
+                u32::from_be_bytes(take(p, 377)),
+            ],
+            altimeter_time_met_us: [
+                u64::from_be_bytes(take(p, 381)),
+                u64::from_be_bytes(take(p, 389)),
+                u64::from_be_bytes(take(p, 397)),
+            ],
+            leg_contact: [
+                get_bool(p, 405)?,
+                get_bool(p, 406)?,
+                get_bool(p, 407)?,
+                get_bool(p, 408)?,
+                get_bool(p, 409)?,
+                get_bool(p, 410)?,
+                get_bool(p, 411)?,
+                get_bool(p, 412)?,
+            ],
+            engine_chamber_pressure_pa: f64::from_be_bytes(take(p, 413)),
             gimbal_angle_meas_rad: [
-                f64::from_be_bytes(take(p, 139)),
-                f64::from_be_bytes(take(p, 147)),
+                f64::from_be_bytes(take(p, 421)),
+                f64::from_be_bytes(take(p, 429)),
             ],
         })
     }
@@ -1334,8 +2296,8 @@ impl Message for SensorFrame {
 
 impl SensorFrame {
     /// Encodes into a fixed-size packet buffer.
-    pub fn encode(&self, meta: &PacketMeta) -> [u8; 179] {
-        let mut buf = [0u8; 179];
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 461] {
+        let mut buf = [0u8; 461];
         // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
         let _ = self.encode_into(meta, &mut buf);
         buf
@@ -2132,6 +3094,963 @@ impl Command {
     }
 }
 
+/// Sensor redundancy, measurement management, filter monitors and the estimated sensor biases at 10 Hz (fsw cycles with (tick / 10) % 10 == 3). Per-kind arrays are IMU, GNSS, altimeter; per-unit arrays are unit A, B, C.
+///
+/// Link: fsw -> ground (downlink). APID 0x103, 216 bytes. Enum decode: open.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SensorHealth {
+    /// nav.toml management.enabled: false runs the stage-2 path on unit A only, and every health field below reads NOT_MANAGED or 0.
+    pub management_enabled: bool,
+    /// Redundancy state of the IMUs, the receivers and the altimeters.
+    pub set_status: [Open<SensorSetStatus>; 3],
+    /// Per IMU unit.
+    pub imu_health: [Open<UnitHealth>; 3],
+    /// Per receiver.
+    pub gnss_health: [Open<UnitHealth>; 3],
+    /// Per altimeter.
+    pub altimeter_health: [Open<UnitHealth>; 3],
+    /// Per IMU unit: why it was isolated; NONE while it is not.
+    pub imu_isolation: [Open<IsolationReason>; 3],
+    /// Per receiver.
+    pub gnss_isolation: [Open<IsolationReason>; 3],
+    /// Per altimeter.
+    pub altimeter_isolation: [Open<IsolationReason>; 3],
+    /// Per IMU unit: the largest cross-comparison statistic of a pair it belongs to, as a fraction of its threshold (1 = at the threshold; docs/nav.md section 12.3); 0 when not compared.
+    pub imu_test_statistic: [f32; 3],
+    /// Per receiver, as imu_test_statistic.
+    pub gnss_test_statistic: [f32; 3],
+    /// Per altimeter, as imu_test_statistic.
+    pub altimeter_test_statistic: [f32; 3],
+    /// Per IMU unit: samples not used since boot (no sample or implausible).
+    pub imu_excluded: [u32; 3],
+    /// Per receiver: new fixes not used since boot.
+    pub gnss_excluded: [u32; 3],
+    /// Per altimeter: new samples not used since boot.
+    pub altimeter_excluded: [u32; 3],
+    /// The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5).
+    pub gnss_calibrated: bool,
+    /// Per receiver: its calibration offset, E N U, unit-major; 0 until calibrated. [unit: `m`, frame: world]
+    pub gnss_calibration_m: [f32; 9],
+    /// Per leg of the [geometry] layout: the raw switch state of the latest SensorFrame; entries past leg_count are false.
+    pub leg_contact: [bool; 8],
+    /// Per leg of the [geometry] layout: the sensor is disqualified for the rest of the flight (LEG_SENSOR_FAULT); entries past leg_count are false.
+    pub leg_disqualified: [bool; 8],
+    /// Debounced closed legs among those not disqualified (docs/fdir.md section 3.8).
+    pub legs_closed: u8,
+    /// Navigation-filter monitor flags, bits of docs/nav.md section 12.8 (bit 0 GNSS bias implausible, 1 altimeter bias implausible, 2 GNSS innovations too large, 3 altimeter innovations too large).
+    pub monitor_flags: u32,
+    /// The filter's GNSS position bias estimate b_p, E N U (docs/nav.md section 2); 0 until aligned. [unit: `m`, frame: world]
+    pub gnss_bias_est_m: [f32; 3],
+    /// 1-sigma of b_p. [unit: `m`, frame: world]
+    pub gnss_bias_sigma_m: [f32; 3],
+    /// The filter's altimeter range bias estimate b_h. [unit: `m`]
+    pub altimeter_bias_est_m: f32,
+    /// 1-sigma of b_h. [unit: `m`]
+    pub altimeter_bias_sigma_m: f32,
+    /// The attitude loop's learned gimbal trim about body x and y (docs/fsw/README.md, gimbal trim). [unit: `rad`, frame: body]
+    pub gimbal_trim_rad: [f32; 2],
+}
+
+impl Message for SensorHealth {
+    const NAME: &'static str = "SensorHealth";
+    const APID: u16 = 0x103;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 192;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, [u8::from(self.management_enabled)]);
+        put(p, 1, self.set_status[0].to_repr().to_be_bytes());
+        put(p, 2, self.set_status[1].to_repr().to_be_bytes());
+        put(p, 3, self.set_status[2].to_repr().to_be_bytes());
+        put(p, 4, self.imu_health[0].to_repr().to_be_bytes());
+        put(p, 5, self.imu_health[1].to_repr().to_be_bytes());
+        put(p, 6, self.imu_health[2].to_repr().to_be_bytes());
+        put(p, 7, self.gnss_health[0].to_repr().to_be_bytes());
+        put(p, 8, self.gnss_health[1].to_repr().to_be_bytes());
+        put(p, 9, self.gnss_health[2].to_repr().to_be_bytes());
+        put(p, 10, self.altimeter_health[0].to_repr().to_be_bytes());
+        put(p, 11, self.altimeter_health[1].to_repr().to_be_bytes());
+        put(p, 12, self.altimeter_health[2].to_repr().to_be_bytes());
+        put(p, 13, self.imu_isolation[0].to_repr().to_be_bytes());
+        put(p, 14, self.imu_isolation[1].to_repr().to_be_bytes());
+        put(p, 15, self.imu_isolation[2].to_repr().to_be_bytes());
+        put(p, 16, self.gnss_isolation[0].to_repr().to_be_bytes());
+        put(p, 17, self.gnss_isolation[1].to_repr().to_be_bytes());
+        put(p, 18, self.gnss_isolation[2].to_repr().to_be_bytes());
+        put(p, 19, self.altimeter_isolation[0].to_repr().to_be_bytes());
+        put(p, 20, self.altimeter_isolation[1].to_repr().to_be_bytes());
+        put(p, 21, self.altimeter_isolation[2].to_repr().to_be_bytes());
+        put(p, 22, self.imu_test_statistic[0].to_be_bytes());
+        put(p, 26, self.imu_test_statistic[1].to_be_bytes());
+        put(p, 30, self.imu_test_statistic[2].to_be_bytes());
+        put(p, 34, self.gnss_test_statistic[0].to_be_bytes());
+        put(p, 38, self.gnss_test_statistic[1].to_be_bytes());
+        put(p, 42, self.gnss_test_statistic[2].to_be_bytes());
+        put(p, 46, self.altimeter_test_statistic[0].to_be_bytes());
+        put(p, 50, self.altimeter_test_statistic[1].to_be_bytes());
+        put(p, 54, self.altimeter_test_statistic[2].to_be_bytes());
+        put(p, 58, self.imu_excluded[0].to_be_bytes());
+        put(p, 62, self.imu_excluded[1].to_be_bytes());
+        put(p, 66, self.imu_excluded[2].to_be_bytes());
+        put(p, 70, self.gnss_excluded[0].to_be_bytes());
+        put(p, 74, self.gnss_excluded[1].to_be_bytes());
+        put(p, 78, self.gnss_excluded[2].to_be_bytes());
+        put(p, 82, self.altimeter_excluded[0].to_be_bytes());
+        put(p, 86, self.altimeter_excluded[1].to_be_bytes());
+        put(p, 90, self.altimeter_excluded[2].to_be_bytes());
+        put(p, 94, [u8::from(self.gnss_calibrated)]);
+        put(p, 95, self.gnss_calibration_m[0].to_be_bytes());
+        put(p, 99, self.gnss_calibration_m[1].to_be_bytes());
+        put(p, 103, self.gnss_calibration_m[2].to_be_bytes());
+        put(p, 107, self.gnss_calibration_m[3].to_be_bytes());
+        put(p, 111, self.gnss_calibration_m[4].to_be_bytes());
+        put(p, 115, self.gnss_calibration_m[5].to_be_bytes());
+        put(p, 119, self.gnss_calibration_m[6].to_be_bytes());
+        put(p, 123, self.gnss_calibration_m[7].to_be_bytes());
+        put(p, 127, self.gnss_calibration_m[8].to_be_bytes());
+        put(p, 131, [u8::from(self.leg_contact[0])]);
+        put(p, 132, [u8::from(self.leg_contact[1])]);
+        put(p, 133, [u8::from(self.leg_contact[2])]);
+        put(p, 134, [u8::from(self.leg_contact[3])]);
+        put(p, 135, [u8::from(self.leg_contact[4])]);
+        put(p, 136, [u8::from(self.leg_contact[5])]);
+        put(p, 137, [u8::from(self.leg_contact[6])]);
+        put(p, 138, [u8::from(self.leg_contact[7])]);
+        put(p, 139, [u8::from(self.leg_disqualified[0])]);
+        put(p, 140, [u8::from(self.leg_disqualified[1])]);
+        put(p, 141, [u8::from(self.leg_disqualified[2])]);
+        put(p, 142, [u8::from(self.leg_disqualified[3])]);
+        put(p, 143, [u8::from(self.leg_disqualified[4])]);
+        put(p, 144, [u8::from(self.leg_disqualified[5])]);
+        put(p, 145, [u8::from(self.leg_disqualified[6])]);
+        put(p, 146, [u8::from(self.leg_disqualified[7])]);
+        put(p, 147, self.legs_closed.to_be_bytes());
+        put(p, 148, self.monitor_flags.to_be_bytes());
+        put(p, 152, self.gnss_bias_est_m[0].to_be_bytes());
+        put(p, 156, self.gnss_bias_est_m[1].to_be_bytes());
+        put(p, 160, self.gnss_bias_est_m[2].to_be_bytes());
+        put(p, 164, self.gnss_bias_sigma_m[0].to_be_bytes());
+        put(p, 168, self.gnss_bias_sigma_m[1].to_be_bytes());
+        put(p, 172, self.gnss_bias_sigma_m[2].to_be_bytes());
+        put(p, 176, self.altimeter_bias_est_m.to_be_bytes());
+        put(p, 180, self.altimeter_bias_sigma_m.to_be_bytes());
+        put(p, 184, self.gimbal_trim_rad[0].to_be_bytes());
+        put(p, 188, self.gimbal_trim_rad[1].to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            management_enabled: get_bool(p, 0)?,
+            set_status: [
+                Open::from_repr(u8::from_be_bytes(take(p, 1))),
+                Open::from_repr(u8::from_be_bytes(take(p, 2))),
+                Open::from_repr(u8::from_be_bytes(take(p, 3))),
+            ],
+            imu_health: [
+                Open::from_repr(u8::from_be_bytes(take(p, 4))),
+                Open::from_repr(u8::from_be_bytes(take(p, 5))),
+                Open::from_repr(u8::from_be_bytes(take(p, 6))),
+            ],
+            gnss_health: [
+                Open::from_repr(u8::from_be_bytes(take(p, 7))),
+                Open::from_repr(u8::from_be_bytes(take(p, 8))),
+                Open::from_repr(u8::from_be_bytes(take(p, 9))),
+            ],
+            altimeter_health: [
+                Open::from_repr(u8::from_be_bytes(take(p, 10))),
+                Open::from_repr(u8::from_be_bytes(take(p, 11))),
+                Open::from_repr(u8::from_be_bytes(take(p, 12))),
+            ],
+            imu_isolation: [
+                Open::from_repr(u8::from_be_bytes(take(p, 13))),
+                Open::from_repr(u8::from_be_bytes(take(p, 14))),
+                Open::from_repr(u8::from_be_bytes(take(p, 15))),
+            ],
+            gnss_isolation: [
+                Open::from_repr(u8::from_be_bytes(take(p, 16))),
+                Open::from_repr(u8::from_be_bytes(take(p, 17))),
+                Open::from_repr(u8::from_be_bytes(take(p, 18))),
+            ],
+            altimeter_isolation: [
+                Open::from_repr(u8::from_be_bytes(take(p, 19))),
+                Open::from_repr(u8::from_be_bytes(take(p, 20))),
+                Open::from_repr(u8::from_be_bytes(take(p, 21))),
+            ],
+            imu_test_statistic: [
+                f32::from_be_bytes(take(p, 22)),
+                f32::from_be_bytes(take(p, 26)),
+                f32::from_be_bytes(take(p, 30)),
+            ],
+            gnss_test_statistic: [
+                f32::from_be_bytes(take(p, 34)),
+                f32::from_be_bytes(take(p, 38)),
+                f32::from_be_bytes(take(p, 42)),
+            ],
+            altimeter_test_statistic: [
+                f32::from_be_bytes(take(p, 46)),
+                f32::from_be_bytes(take(p, 50)),
+                f32::from_be_bytes(take(p, 54)),
+            ],
+            imu_excluded: [
+                u32::from_be_bytes(take(p, 58)),
+                u32::from_be_bytes(take(p, 62)),
+                u32::from_be_bytes(take(p, 66)),
+            ],
+            gnss_excluded: [
+                u32::from_be_bytes(take(p, 70)),
+                u32::from_be_bytes(take(p, 74)),
+                u32::from_be_bytes(take(p, 78)),
+            ],
+            altimeter_excluded: [
+                u32::from_be_bytes(take(p, 82)),
+                u32::from_be_bytes(take(p, 86)),
+                u32::from_be_bytes(take(p, 90)),
+            ],
+            gnss_calibrated: get_bool(p, 94)?,
+            gnss_calibration_m: [
+                f32::from_be_bytes(take(p, 95)),
+                f32::from_be_bytes(take(p, 99)),
+                f32::from_be_bytes(take(p, 103)),
+                f32::from_be_bytes(take(p, 107)),
+                f32::from_be_bytes(take(p, 111)),
+                f32::from_be_bytes(take(p, 115)),
+                f32::from_be_bytes(take(p, 119)),
+                f32::from_be_bytes(take(p, 123)),
+                f32::from_be_bytes(take(p, 127)),
+            ],
+            leg_contact: [
+                get_bool(p, 131)?,
+                get_bool(p, 132)?,
+                get_bool(p, 133)?,
+                get_bool(p, 134)?,
+                get_bool(p, 135)?,
+                get_bool(p, 136)?,
+                get_bool(p, 137)?,
+                get_bool(p, 138)?,
+            ],
+            leg_disqualified: [
+                get_bool(p, 139)?,
+                get_bool(p, 140)?,
+                get_bool(p, 141)?,
+                get_bool(p, 142)?,
+                get_bool(p, 143)?,
+                get_bool(p, 144)?,
+                get_bool(p, 145)?,
+                get_bool(p, 146)?,
+            ],
+            legs_closed: u8::from_be_bytes(take(p, 147)),
+            monitor_flags: u32::from_be_bytes(take(p, 148)),
+            gnss_bias_est_m: [
+                f32::from_be_bytes(take(p, 152)),
+                f32::from_be_bytes(take(p, 156)),
+                f32::from_be_bytes(take(p, 160)),
+            ],
+            gnss_bias_sigma_m: [
+                f32::from_be_bytes(take(p, 164)),
+                f32::from_be_bytes(take(p, 168)),
+                f32::from_be_bytes(take(p, 172)),
+            ],
+            altimeter_bias_est_m: f32::from_be_bytes(take(p, 176)),
+            altimeter_bias_sigma_m: f32::from_be_bytes(take(p, 180)),
+            gimbal_trim_rad: [
+                f32::from_be_bytes(take(p, 184)),
+                f32::from_be_bytes(take(p, 188)),
+            ],
+        })
+    }
+
+    fn unknown_enum_values(&self) -> usize {
+        let mut n = 0;
+        n += usize::from(!self.set_status[0].is_known());
+        n += usize::from(!self.set_status[1].is_known());
+        n += usize::from(!self.set_status[2].is_known());
+        n += usize::from(!self.imu_health[0].is_known());
+        n += usize::from(!self.imu_health[1].is_known());
+        n += usize::from(!self.imu_health[2].is_known());
+        n += usize::from(!self.gnss_health[0].is_known());
+        n += usize::from(!self.gnss_health[1].is_known());
+        n += usize::from(!self.gnss_health[2].is_known());
+        n += usize::from(!self.altimeter_health[0].is_known());
+        n += usize::from(!self.altimeter_health[1].is_known());
+        n += usize::from(!self.altimeter_health[2].is_known());
+        n += usize::from(!self.imu_isolation[0].is_known());
+        n += usize::from(!self.imu_isolation[1].is_known());
+        n += usize::from(!self.imu_isolation[2].is_known());
+        n += usize::from(!self.gnss_isolation[0].is_known());
+        n += usize::from(!self.gnss_isolation[1].is_known());
+        n += usize::from(!self.gnss_isolation[2].is_known());
+        n += usize::from(!self.altimeter_isolation[0].is_known());
+        n += usize::from(!self.altimeter_isolation[1].is_known());
+        n += usize::from(!self.altimeter_isolation[2].is_known());
+        n
+    }
+}
+
+impl SensorHealth {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 216] {
+        let mut buf = [0u8; 216];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// The voter's state at 10 Hz of simulated time (frames with (tick / 10) % 10 == 7) and on every channel state change. Per-channel arrays are A, B, C. Sent only in triplex.
+///
+/// Link: voter -> ground (downlink, triplex). APID 0x140, 178 bytes. Enum decode: open.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VoterStatus {
+    /// Per channel.
+    pub channel_state: [Open<ChannelState>; 3],
+    /// Per channel: why it was last isolated; NONE if never.
+    pub channel_fault: [Open<ChannelFault>; 3],
+    /// Per channel: tick of the vote that isolated it last; 0 if never. [unit: `tick`]
+    pub isolated_tick: [u64; 3],
+    /// Per channel: votes in which its command or digest differed from the majority.
+    pub miscompares: [u32; 3],
+    /// Per channel: frames it did not answer within the deadline.
+    pub omissions: [u32; 3],
+    /// Per channel: frames the voter sent again because no answer came within 20 ms (a corrupted link datagram is recovered this way).
+    pub retransmissions: [u32; 3],
+    /// Per channel: successful re-integrations.
+    pub rejoins: [u32; 3],
+    /// Per channel: frames between the live tick and the last frame it answered (catch-up progress; 0 when in step).
+    pub lag_frames: [u32; 3],
+    /// Per channel: longest wall time from fan-out to its answer since boot (host measurement). [unit: `us`]
+    pub answer_time_max_us: [u32; 3],
+    /// The channel whose downlink the voter relays to the ground.
+    pub telemetry_channel: Open<ChannelId>,
+    /// Outcome of the latest vote.
+    pub last_vote: Open<VoteResult>,
+    /// Frames voted since the start.
+    pub votes: u32,
+    /// Votes that ended NO_MAJORITY.
+    pub no_majority_votes: u32,
+    /// Pacing of the run (sets the deadline rule, docs/fdir.md section 5.4).
+    pub pacing: Open<PacingMode>,
+    /// Per channel: highest CommandStamp.stamp_seq it acknowledged.
+    pub last_stamp_acked: [u32; 3],
+    /// Channels whose latest cycle overran its budget (LOOP_OVERRUN, judged by the voter from ReplicaStatus.exec_time_us; A = bit 0). Replicas raise no LOOP_OVERRUN in triplex.
+    pub loop_overrun_mask: u8,
+    /// Per channel: cycles over budget since boot (ReplicaStatus.overruns).
+    pub loop_overruns: [u32; 3],
+    /// Real time: votes in which every live channel answered after the deadline (a host overrun: counted, never an isolation).
+    pub host_overruns: u32,
+    /// Per channel: longest ReplicaStatus.planner_wait_us since boot. [unit: `us`]
+    pub planner_wait_max_us: [u32; 3],
+}
+
+impl Message for VoterStatus {
+    const NAME: &'static str = "VoterStatus";
+    const APID: u16 = 0x140;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 154;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.channel_state[0].to_repr().to_be_bytes());
+        put(p, 1, self.channel_state[1].to_repr().to_be_bytes());
+        put(p, 2, self.channel_state[2].to_repr().to_be_bytes());
+        put(p, 3, self.channel_fault[0].to_repr().to_be_bytes());
+        put(p, 4, self.channel_fault[1].to_repr().to_be_bytes());
+        put(p, 5, self.channel_fault[2].to_repr().to_be_bytes());
+        put(p, 6, self.isolated_tick[0].to_be_bytes());
+        put(p, 14, self.isolated_tick[1].to_be_bytes());
+        put(p, 22, self.isolated_tick[2].to_be_bytes());
+        put(p, 30, self.miscompares[0].to_be_bytes());
+        put(p, 34, self.miscompares[1].to_be_bytes());
+        put(p, 38, self.miscompares[2].to_be_bytes());
+        put(p, 42, self.omissions[0].to_be_bytes());
+        put(p, 46, self.omissions[1].to_be_bytes());
+        put(p, 50, self.omissions[2].to_be_bytes());
+        put(p, 54, self.retransmissions[0].to_be_bytes());
+        put(p, 58, self.retransmissions[1].to_be_bytes());
+        put(p, 62, self.retransmissions[2].to_be_bytes());
+        put(p, 66, self.rejoins[0].to_be_bytes());
+        put(p, 70, self.rejoins[1].to_be_bytes());
+        put(p, 74, self.rejoins[2].to_be_bytes());
+        put(p, 78, self.lag_frames[0].to_be_bytes());
+        put(p, 82, self.lag_frames[1].to_be_bytes());
+        put(p, 86, self.lag_frames[2].to_be_bytes());
+        put(p, 90, self.answer_time_max_us[0].to_be_bytes());
+        put(p, 94, self.answer_time_max_us[1].to_be_bytes());
+        put(p, 98, self.answer_time_max_us[2].to_be_bytes());
+        put(p, 102, self.telemetry_channel.to_repr().to_be_bytes());
+        put(p, 103, self.last_vote.to_repr().to_be_bytes());
+        put(p, 104, self.votes.to_be_bytes());
+        put(p, 108, self.no_majority_votes.to_be_bytes());
+        put(p, 112, self.pacing.to_repr().to_be_bytes());
+        put(p, 113, self.last_stamp_acked[0].to_be_bytes());
+        put(p, 117, self.last_stamp_acked[1].to_be_bytes());
+        put(p, 121, self.last_stamp_acked[2].to_be_bytes());
+        put(p, 125, self.loop_overrun_mask.to_be_bytes());
+        put(p, 126, self.loop_overruns[0].to_be_bytes());
+        put(p, 130, self.loop_overruns[1].to_be_bytes());
+        put(p, 134, self.loop_overruns[2].to_be_bytes());
+        put(p, 138, self.host_overruns.to_be_bytes());
+        put(p, 142, self.planner_wait_max_us[0].to_be_bytes());
+        put(p, 146, self.planner_wait_max_us[1].to_be_bytes());
+        put(p, 150, self.planner_wait_max_us[2].to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            channel_state: [
+                Open::from_repr(u8::from_be_bytes(take(p, 0))),
+                Open::from_repr(u8::from_be_bytes(take(p, 1))),
+                Open::from_repr(u8::from_be_bytes(take(p, 2))),
+            ],
+            channel_fault: [
+                Open::from_repr(u8::from_be_bytes(take(p, 3))),
+                Open::from_repr(u8::from_be_bytes(take(p, 4))),
+                Open::from_repr(u8::from_be_bytes(take(p, 5))),
+            ],
+            isolated_tick: [
+                u64::from_be_bytes(take(p, 6)),
+                u64::from_be_bytes(take(p, 14)),
+                u64::from_be_bytes(take(p, 22)),
+            ],
+            miscompares: [
+                u32::from_be_bytes(take(p, 30)),
+                u32::from_be_bytes(take(p, 34)),
+                u32::from_be_bytes(take(p, 38)),
+            ],
+            omissions: [
+                u32::from_be_bytes(take(p, 42)),
+                u32::from_be_bytes(take(p, 46)),
+                u32::from_be_bytes(take(p, 50)),
+            ],
+            retransmissions: [
+                u32::from_be_bytes(take(p, 54)),
+                u32::from_be_bytes(take(p, 58)),
+                u32::from_be_bytes(take(p, 62)),
+            ],
+            rejoins: [
+                u32::from_be_bytes(take(p, 66)),
+                u32::from_be_bytes(take(p, 70)),
+                u32::from_be_bytes(take(p, 74)),
+            ],
+            lag_frames: [
+                u32::from_be_bytes(take(p, 78)),
+                u32::from_be_bytes(take(p, 82)),
+                u32::from_be_bytes(take(p, 86)),
+            ],
+            answer_time_max_us: [
+                u32::from_be_bytes(take(p, 90)),
+                u32::from_be_bytes(take(p, 94)),
+                u32::from_be_bytes(take(p, 98)),
+            ],
+            telemetry_channel: Open::from_repr(u8::from_be_bytes(take(p, 102))),
+            last_vote: Open::from_repr(u8::from_be_bytes(take(p, 103))),
+            votes: u32::from_be_bytes(take(p, 104)),
+            no_majority_votes: u32::from_be_bytes(take(p, 108)),
+            pacing: Open::from_repr(u8::from_be_bytes(take(p, 112))),
+            last_stamp_acked: [
+                u32::from_be_bytes(take(p, 113)),
+                u32::from_be_bytes(take(p, 117)),
+                u32::from_be_bytes(take(p, 121)),
+            ],
+            loop_overrun_mask: u8::from_be_bytes(take(p, 125)),
+            loop_overruns: [
+                u32::from_be_bytes(take(p, 126)),
+                u32::from_be_bytes(take(p, 130)),
+                u32::from_be_bytes(take(p, 134)),
+            ],
+            host_overruns: u32::from_be_bytes(take(p, 138)),
+            planner_wait_max_us: [
+                u32::from_be_bytes(take(p, 142)),
+                u32::from_be_bytes(take(p, 146)),
+                u32::from_be_bytes(take(p, 150)),
+            ],
+        })
+    }
+
+    fn unknown_enum_values(&self) -> usize {
+        let mut n = 0;
+        n += usize::from(!self.channel_state[0].is_known());
+        n += usize::from(!self.channel_state[1].is_known());
+        n += usize::from(!self.channel_state[2].is_known());
+        n += usize::from(!self.channel_fault[0].is_known());
+        n += usize::from(!self.channel_fault[1].is_known());
+        n += usize::from(!self.channel_fault[2].is_known());
+        n += usize::from(!self.telemetry_channel.is_known());
+        n += usize::from(!self.last_vote.is_known());
+        n += usize::from(!self.pacing.is_known());
+        n
+    }
+}
+
+impl VoterStatus {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 178] {
+        let mut buf = [0u8; 178];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// An input the voter decides for every replica, with the tick at which all of them apply it: a ground Command, or the real-time plan decision. Sent to each live replica and repeated every 20 ms of wall time until acknowledged; the voter sends no SensorFrame with a tick >= apply_tick to a replica before that replica acknowledged the stamp (CommandStampAck). The voter records every stamp for re-integration (docs/fdir.md section 5.8).
+///
+/// Link: voter -> replica (triplex). APID 0x040, 111 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommandStamp {
+    /// Voter's stamp counter, from 1, +1 per new stamp; a retransmission repeats it.
+    pub stamp_seq: u32,
+    /// What the stamp carries.
+    pub kind: StampKind,
+    /// PLAN_TAKE, PLAN_LATE: the handoff cycle N + K the decision is for (ReplicaStatus.plan_due_tick); equal to apply_tick. 0 for COMMAND. [unit: `tick`]
+    pub plan_due_tick: u64,
+    /// The replicas push the command into their command handler at the start of the cycle of the SensorFrame with this tick, as if it had arrived over the uplink just before that frame. [unit: `tick`]
+    pub apply_tick: u64,
+    /// COMMAND: number of valid bytes in command_bytes, the length of the uplinked datagram (the voter drops and counts an uplink datagram longer than 64 bytes instead of truncating it). 0 for the plan kinds. [unit: `byte`]
+    pub command_length: u16,
+    /// COMMAND: the uplinked Command datagram exactly as the voter received it, zero-padded; each replica decodes it with its own uplink path (a bad CRC is dropped, an unknown opcode is nacked UNKNOWN_OPCODE). All zero for the plan kinds.
+    pub command_bytes: [u8; 64],
+}
+
+impl Default for CommandStamp {
+    fn default() -> Self {
+        Self {
+            stamp_seq: Default::default(),
+            kind: Default::default(),
+            plan_due_tick: Default::default(),
+            apply_tick: Default::default(),
+            command_length: Default::default(),
+            command_bytes: [Default::default(); 64],
+        }
+    }
+}
+
+impl Message for CommandStamp {
+    const NAME: &'static str = "CommandStamp";
+    const APID: u16 = 0x040;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 87;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.stamp_seq.to_be_bytes());
+        put(p, 4, self.kind.to_repr().to_be_bytes());
+        put(p, 5, self.plan_due_tick.to_be_bytes());
+        put(p, 13, self.apply_tick.to_be_bytes());
+        put(p, 21, self.command_length.to_be_bytes());
+        put(p, 23, self.command_bytes[0].to_be_bytes());
+        put(p, 24, self.command_bytes[1].to_be_bytes());
+        put(p, 25, self.command_bytes[2].to_be_bytes());
+        put(p, 26, self.command_bytes[3].to_be_bytes());
+        put(p, 27, self.command_bytes[4].to_be_bytes());
+        put(p, 28, self.command_bytes[5].to_be_bytes());
+        put(p, 29, self.command_bytes[6].to_be_bytes());
+        put(p, 30, self.command_bytes[7].to_be_bytes());
+        put(p, 31, self.command_bytes[8].to_be_bytes());
+        put(p, 32, self.command_bytes[9].to_be_bytes());
+        put(p, 33, self.command_bytes[10].to_be_bytes());
+        put(p, 34, self.command_bytes[11].to_be_bytes());
+        put(p, 35, self.command_bytes[12].to_be_bytes());
+        put(p, 36, self.command_bytes[13].to_be_bytes());
+        put(p, 37, self.command_bytes[14].to_be_bytes());
+        put(p, 38, self.command_bytes[15].to_be_bytes());
+        put(p, 39, self.command_bytes[16].to_be_bytes());
+        put(p, 40, self.command_bytes[17].to_be_bytes());
+        put(p, 41, self.command_bytes[18].to_be_bytes());
+        put(p, 42, self.command_bytes[19].to_be_bytes());
+        put(p, 43, self.command_bytes[20].to_be_bytes());
+        put(p, 44, self.command_bytes[21].to_be_bytes());
+        put(p, 45, self.command_bytes[22].to_be_bytes());
+        put(p, 46, self.command_bytes[23].to_be_bytes());
+        put(p, 47, self.command_bytes[24].to_be_bytes());
+        put(p, 48, self.command_bytes[25].to_be_bytes());
+        put(p, 49, self.command_bytes[26].to_be_bytes());
+        put(p, 50, self.command_bytes[27].to_be_bytes());
+        put(p, 51, self.command_bytes[28].to_be_bytes());
+        put(p, 52, self.command_bytes[29].to_be_bytes());
+        put(p, 53, self.command_bytes[30].to_be_bytes());
+        put(p, 54, self.command_bytes[31].to_be_bytes());
+        put(p, 55, self.command_bytes[32].to_be_bytes());
+        put(p, 56, self.command_bytes[33].to_be_bytes());
+        put(p, 57, self.command_bytes[34].to_be_bytes());
+        put(p, 58, self.command_bytes[35].to_be_bytes());
+        put(p, 59, self.command_bytes[36].to_be_bytes());
+        put(p, 60, self.command_bytes[37].to_be_bytes());
+        put(p, 61, self.command_bytes[38].to_be_bytes());
+        put(p, 62, self.command_bytes[39].to_be_bytes());
+        put(p, 63, self.command_bytes[40].to_be_bytes());
+        put(p, 64, self.command_bytes[41].to_be_bytes());
+        put(p, 65, self.command_bytes[42].to_be_bytes());
+        put(p, 66, self.command_bytes[43].to_be_bytes());
+        put(p, 67, self.command_bytes[44].to_be_bytes());
+        put(p, 68, self.command_bytes[45].to_be_bytes());
+        put(p, 69, self.command_bytes[46].to_be_bytes());
+        put(p, 70, self.command_bytes[47].to_be_bytes());
+        put(p, 71, self.command_bytes[48].to_be_bytes());
+        put(p, 72, self.command_bytes[49].to_be_bytes());
+        put(p, 73, self.command_bytes[50].to_be_bytes());
+        put(p, 74, self.command_bytes[51].to_be_bytes());
+        put(p, 75, self.command_bytes[52].to_be_bytes());
+        put(p, 76, self.command_bytes[53].to_be_bytes());
+        put(p, 77, self.command_bytes[54].to_be_bytes());
+        put(p, 78, self.command_bytes[55].to_be_bytes());
+        put(p, 79, self.command_bytes[56].to_be_bytes());
+        put(p, 80, self.command_bytes[57].to_be_bytes());
+        put(p, 81, self.command_bytes[58].to_be_bytes());
+        put(p, 82, self.command_bytes[59].to_be_bytes());
+        put(p, 83, self.command_bytes[60].to_be_bytes());
+        put(p, 84, self.command_bytes[61].to_be_bytes());
+        put(p, 85, self.command_bytes[62].to_be_bytes());
+        put(p, 86, self.command_bytes[63].to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            stamp_seq: u32::from_be_bytes(take(p, 0)),
+            kind: StampKind::from_repr(u8::from_be_bytes(take(p, 4))).ok_or(DecodeError::BadEnum)?,
+            plan_due_tick: u64::from_be_bytes(take(p, 5)),
+            apply_tick: u64::from_be_bytes(take(p, 13)),
+            command_length: u16::from_be_bytes(take(p, 21)),
+            command_bytes: [
+                u8::from_be_bytes(take(p, 23)),
+                u8::from_be_bytes(take(p, 24)),
+                u8::from_be_bytes(take(p, 25)),
+                u8::from_be_bytes(take(p, 26)),
+                u8::from_be_bytes(take(p, 27)),
+                u8::from_be_bytes(take(p, 28)),
+                u8::from_be_bytes(take(p, 29)),
+                u8::from_be_bytes(take(p, 30)),
+                u8::from_be_bytes(take(p, 31)),
+                u8::from_be_bytes(take(p, 32)),
+                u8::from_be_bytes(take(p, 33)),
+                u8::from_be_bytes(take(p, 34)),
+                u8::from_be_bytes(take(p, 35)),
+                u8::from_be_bytes(take(p, 36)),
+                u8::from_be_bytes(take(p, 37)),
+                u8::from_be_bytes(take(p, 38)),
+                u8::from_be_bytes(take(p, 39)),
+                u8::from_be_bytes(take(p, 40)),
+                u8::from_be_bytes(take(p, 41)),
+                u8::from_be_bytes(take(p, 42)),
+                u8::from_be_bytes(take(p, 43)),
+                u8::from_be_bytes(take(p, 44)),
+                u8::from_be_bytes(take(p, 45)),
+                u8::from_be_bytes(take(p, 46)),
+                u8::from_be_bytes(take(p, 47)),
+                u8::from_be_bytes(take(p, 48)),
+                u8::from_be_bytes(take(p, 49)),
+                u8::from_be_bytes(take(p, 50)),
+                u8::from_be_bytes(take(p, 51)),
+                u8::from_be_bytes(take(p, 52)),
+                u8::from_be_bytes(take(p, 53)),
+                u8::from_be_bytes(take(p, 54)),
+                u8::from_be_bytes(take(p, 55)),
+                u8::from_be_bytes(take(p, 56)),
+                u8::from_be_bytes(take(p, 57)),
+                u8::from_be_bytes(take(p, 58)),
+                u8::from_be_bytes(take(p, 59)),
+                u8::from_be_bytes(take(p, 60)),
+                u8::from_be_bytes(take(p, 61)),
+                u8::from_be_bytes(take(p, 62)),
+                u8::from_be_bytes(take(p, 63)),
+                u8::from_be_bytes(take(p, 64)),
+                u8::from_be_bytes(take(p, 65)),
+                u8::from_be_bytes(take(p, 66)),
+                u8::from_be_bytes(take(p, 67)),
+                u8::from_be_bytes(take(p, 68)),
+                u8::from_be_bytes(take(p, 69)),
+                u8::from_be_bytes(take(p, 70)),
+                u8::from_be_bytes(take(p, 71)),
+                u8::from_be_bytes(take(p, 72)),
+                u8::from_be_bytes(take(p, 73)),
+                u8::from_be_bytes(take(p, 74)),
+                u8::from_be_bytes(take(p, 75)),
+                u8::from_be_bytes(take(p, 76)),
+                u8::from_be_bytes(take(p, 77)),
+                u8::from_be_bytes(take(p, 78)),
+                u8::from_be_bytes(take(p, 79)),
+                u8::from_be_bytes(take(p, 80)),
+                u8::from_be_bytes(take(p, 81)),
+                u8::from_be_bytes(take(p, 82)),
+                u8::from_be_bytes(take(p, 83)),
+                u8::from_be_bytes(take(p, 84)),
+                u8::from_be_bytes(take(p, 85)),
+                u8::from_be_bytes(take(p, 86)),
+            ],
+        })
+    }
+}
+
+impl CommandStamp {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 111] {
+        let mut buf = [0u8; 111];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// A replica has queued a CommandStamp. Sent for every CommandStamp received, retransmissions included.
+///
+/// Link: replica -> voter (triplex). APID 0x041, 29 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CommandStampAck {
+    /// The replica's channel.
+    pub channel: ChannelId,
+    /// CommandStamp.stamp_seq received.
+    pub stamp_seq: u32,
+}
+
+impl Message for CommandStampAck {
+    const NAME: &'static str = "CommandStampAck";
+    const APID: u16 = 0x041;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 5;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.channel.to_repr().to_be_bytes());
+        put(p, 1, self.stamp_seq.to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            channel: ChannelId::from_repr(u8::from_be_bytes(take(p, 0))).ok_or(DecodeError::BadEnum)?,
+            stamp_seq: u32::from_be_bytes(take(p, 1)),
+        })
+    }
+}
+
+impl CommandStampAck {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 29] {
+        let mut buf = [0u8; 29];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// Sent by a replica right after each ActuatorCommand, with the same header tick. The voter votes state_digest and plan_due_tick with the command; the fields marked host measure the host and are not voted.
+///
+/// Link: replica -> voter (triplex). APID 0x042, 63 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplicaStatus {
+    /// The replica's channel.
+    pub channel: ChannelId,
+    /// FNV-1a 64 over the replica's deterministic state after this cycle (docs/fdir.md section 5.3): equal on every healthy replica. Never covers a wall-clock measurement.
+    pub state_digest: u64,
+    /// Highest CommandStamp.stamp_seq applied so far.
+    pub last_stamp_seq: u32,
+    /// Highest ReplicaControl.control_seq applied so far.
+    pub last_control_seq: u32,
+    /// The role the replica applied to this frame.
+    pub role: ReplicaRole,
+    /// Handoff cycle N + K of the pending plan request (docs/fsw/guidance.md, planner thread and handoff); 0 with no request pending. Deterministic, voted. [unit: `tick`]
+    pub plan_due_tick: u64,
+    /// Host: this replica's planner had finished the pending request when the cycle ended. Real-time triplex: the voter's PLAN_TAKE or PLAN_LATE decision is the majority of these (docs/fdir.md section 5.3). Not voted.
+    pub plan_ready: bool,
+    /// Host: wall time this cycle waited for the plan at its handoff cycle (as fast as possible, or on a PLAN_TAKE); 0 otherwise. Not voted. [unit: `us`]
+    pub planner_wait_us: u32,
+    /// Host: this cycle's execution time, without planner_wait_us. Not voted; the voter judges LOOP_OVERRUN from it (docs/fdir.md section 5.3). [unit: `us`]
+    pub exec_time_us: u32,
+    /// Host: cycles over budget since boot. Not voted.
+    pub overruns: u32,
+}
+
+impl Message for ReplicaStatus {
+    const NAME: &'static str = "ReplicaStatus";
+    const APID: u16 = 0x042;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 39;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.channel.to_repr().to_be_bytes());
+        put(p, 1, self.state_digest.to_be_bytes());
+        put(p, 9, self.last_stamp_seq.to_be_bytes());
+        put(p, 13, self.last_control_seq.to_be_bytes());
+        put(p, 17, self.role.to_repr().to_be_bytes());
+        put(p, 18, self.plan_due_tick.to_be_bytes());
+        put(p, 26, [u8::from(self.plan_ready)]);
+        put(p, 27, self.planner_wait_us.to_be_bytes());
+        put(p, 31, self.exec_time_us.to_be_bytes());
+        put(p, 35, self.overruns.to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            channel: ChannelId::from_repr(u8::from_be_bytes(take(p, 0))).ok_or(DecodeError::BadEnum)?,
+            state_digest: u64::from_be_bytes(take(p, 1)),
+            last_stamp_seq: u32::from_be_bytes(take(p, 9)),
+            last_control_seq: u32::from_be_bytes(take(p, 13)),
+            role: ReplicaRole::from_repr(u8::from_be_bytes(take(p, 17))).ok_or(DecodeError::BadEnum)?,
+            plan_due_tick: u64::from_be_bytes(take(p, 18)),
+            plan_ready: get_bool(p, 26)?,
+            planner_wait_us: u32::from_be_bytes(take(p, 27)),
+            exec_time_us: u32::from_be_bytes(take(p, 31)),
+            overruns: u32::from_be_bytes(take(p, 35)),
+        })
+    }
+}
+
+impl ReplicaStatus {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 63] {
+        let mut buf = [0u8; 63];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// The voter's instructions to one replica: its role while catching up, and the channels isolated so far with the tick from which every live replica reports them. Repeated every 20 ms of wall time until the replica's ReplicaControlAck; the voter sends no SensorFrame with a tick >= isolated_apply_tick or >= live_from_tick to that replica before the ack (docs/fdir.md section 5.5).
+///
+/// Link: voter -> replica (triplex). APID 0x043, 47 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplicaControl {
+    /// Voter's control counter per replica, from 1, +1 per new instruction.
+    pub control_seq: u32,
+    /// The channel the replica is (a replica refuses a ReplicaControl for another channel).
+    pub channel: ChannelId,
+    /// CATCHING_UP while the replica replays recorded frames, LIVE otherwise.
+    pub role: ReplicaRole,
+    /// First tick that is live for this replica; frames before it are replayed and get as-fast-as-possible rules. 0 for a replica live from the start; u64 max while not yet known. [unit: `tick`]
+    pub live_from_tick: u64,
+    /// Channels isolated by the voter (A = bit 0).
+    pub isolated_mask: u8,
+    /// Tick at which every live replica raises CHANNEL_ISOLATED with isolated_mask (docs/fdir.md section 5.5); 0 with an empty mask. [unit: `tick`]
+    pub isolated_apply_tick: u64,
+}
+
+impl Message for ReplicaControl {
+    const NAME: &'static str = "ReplicaControl";
+    const APID: u16 = 0x043;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 23;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.control_seq.to_be_bytes());
+        put(p, 4, self.channel.to_repr().to_be_bytes());
+        put(p, 5, self.role.to_repr().to_be_bytes());
+        put(p, 6, self.live_from_tick.to_be_bytes());
+        put(p, 14, self.isolated_mask.to_be_bytes());
+        put(p, 15, self.isolated_apply_tick.to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            control_seq: u32::from_be_bytes(take(p, 0)),
+            channel: ChannelId::from_repr(u8::from_be_bytes(take(p, 4))).ok_or(DecodeError::BadEnum)?,
+            role: ReplicaRole::from_repr(u8::from_be_bytes(take(p, 5))).ok_or(DecodeError::BadEnum)?,
+            live_from_tick: u64::from_be_bytes(take(p, 6)),
+            isolated_mask: u8::from_be_bytes(take(p, 14)),
+            isolated_apply_tick: u64::from_be_bytes(take(p, 15)),
+        })
+    }
+}
+
+impl ReplicaControl {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 47] {
+        let mut buf = [0u8; 47];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// A replica has applied a ReplicaControl. Sent for every ReplicaControl received, retransmissions included.
+///
+/// Link: replica -> voter (triplex). APID 0x044, 29 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplicaControlAck {
+    /// The replica's channel.
+    pub channel: ChannelId,
+    /// ReplicaControl.control_seq received.
+    pub control_seq: u32,
+}
+
+impl Message for ReplicaControlAck {
+    const NAME: &'static str = "ReplicaControlAck";
+    const APID: u16 = 0x044;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 5;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.channel.to_repr().to_be_bytes());
+        put(p, 1, self.control_seq.to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            channel: ChannelId::from_repr(u8::from_be_bytes(take(p, 0))).ok_or(DecodeError::BadEnum)?,
+            control_seq: u32::from_be_bytes(take(p, 1)),
+        })
+    }
+}
+
+impl ReplicaControlAck {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 29] {
+        let mut buf = [0u8; 29];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
+/// Inject a channel fault into one replica at an exact tick (docs/fdir.md section 6.3). Test builds and SIL only: a replica without --test-port never binds the port.
+///
+/// Link: SIL runner -> replica (test port, triplex). APID 0x050, 43 bytes. Enum decode: strict.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplicaInjectFault {
+    /// Injection counter; a repeat of an already armed inject_seq changes nothing.
+    pub inject_seq: u32,
+    /// What to inject.
+    pub kind: InjectKind,
+    /// The injection happens at the start of the cycle of the SensorFrame with this tick. [unit: `tick`]
+    pub apply_tick: u64,
+    /// BIT_FLIP: the state region.
+    pub region: InjectRegion,
+    /// BIT_FLIP: index of the 64-bit word in the region (taken modulo the region's size).
+    pub word_index: u32,
+    /// BIT_FLIP: bit 0..63 of that word.
+    pub bit: u8,
+}
+
+impl Message for ReplicaInjectFault {
+    const NAME: &'static str = "ReplicaInjectFault";
+    const APID: u16 = 0x050;
+    const PACKET_TYPE: PacketType = PacketType::Telemetry;
+    const PAYLOAD_SIZE: usize = 19;
+
+    fn encode_payload(&self, p: &mut [u8]) {
+        put(p, 0, self.inject_seq.to_be_bytes());
+        put(p, 4, self.kind.to_repr().to_be_bytes());
+        put(p, 5, self.apply_tick.to_be_bytes());
+        put(p, 13, self.region.to_repr().to_be_bytes());
+        put(p, 14, self.word_index.to_be_bytes());
+        put(p, 18, self.bit.to_be_bytes());
+    }
+
+    fn decode_payload(p: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            inject_seq: u32::from_be_bytes(take(p, 0)),
+            kind: InjectKind::from_repr(u8::from_be_bytes(take(p, 4))).ok_or(DecodeError::BadEnum)?,
+            apply_tick: u64::from_be_bytes(take(p, 5)),
+            region: InjectRegion::from_repr(u8::from_be_bytes(take(p, 13))).ok_or(DecodeError::BadEnum)?,
+            word_index: u32::from_be_bytes(take(p, 14)),
+            bit: u8::from_be_bytes(take(p, 18)),
+        })
+    }
+}
+
+impl ReplicaInjectFault {
+    /// Encodes into a fixed-size packet buffer.
+    pub fn encode(&self, meta: &PacketMeta) -> [u8; 43] {
+        let mut buf = [0u8; 43];
+        // Cannot fail: the buffer has exactly PACKET_SIZE bytes.
+        let _ = self.encode_into(meta, &mut buf);
+        buf
+    }
+}
+
 /// Any hoverslam packet, for receivers that dispatch on APID.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2158,6 +4077,22 @@ pub enum AnyPacket {
     GuidancePlan(GuidancePlan),
     /// APID 0x180.
     Command(Command),
+    /// APID 0x103.
+    SensorHealth(SensorHealth),
+    /// APID 0x140.
+    VoterStatus(VoterStatus),
+    /// APID 0x040.
+    CommandStamp(CommandStamp),
+    /// APID 0x041.
+    CommandStampAck(CommandStampAck),
+    /// APID 0x042.
+    ReplicaStatus(ReplicaStatus),
+    /// APID 0x043.
+    ReplicaControl(ReplicaControl),
+    /// APID 0x044.
+    ReplicaControlAck(ReplicaControlAck),
+    /// APID 0x050.
+    ReplicaInjectFault(ReplicaInjectFault),
 }
 
 impl AnyPacket {
@@ -2175,6 +4110,14 @@ impl AnyPacket {
             Self::TelemetryEvent(_) => <TelemetryEvent as Message>::NAME,
             Self::GuidancePlan(_) => <GuidancePlan as Message>::NAME,
             Self::Command(_) => <Command as Message>::NAME,
+            Self::SensorHealth(_) => <SensorHealth as Message>::NAME,
+            Self::VoterStatus(_) => <VoterStatus as Message>::NAME,
+            Self::CommandStamp(_) => <CommandStamp as Message>::NAME,
+            Self::CommandStampAck(_) => <CommandStampAck as Message>::NAME,
+            Self::ReplicaStatus(_) => <ReplicaStatus as Message>::NAME,
+            Self::ReplicaControl(_) => <ReplicaControl as Message>::NAME,
+            Self::ReplicaControlAck(_) => <ReplicaControlAck as Message>::NAME,
+            Self::ReplicaInjectFault(_) => <ReplicaInjectFault as Message>::NAME,
         }
     }
 
@@ -2192,6 +4135,14 @@ impl AnyPacket {
             Self::TelemetryEvent(m) => m.unknown_enum_values(),
             Self::GuidancePlan(m) => m.unknown_enum_values(),
             Self::Command(m) => m.unknown_enum_values(),
+            Self::SensorHealth(m) => m.unknown_enum_values(),
+            Self::VoterStatus(m) => m.unknown_enum_values(),
+            Self::CommandStamp(m) => m.unknown_enum_values(),
+            Self::CommandStampAck(m) => m.unknown_enum_values(),
+            Self::ReplicaStatus(m) => m.unknown_enum_values(),
+            Self::ReplicaControl(m) => m.unknown_enum_values(),
+            Self::ReplicaControlAck(m) => m.unknown_enum_values(),
+            Self::ReplicaInjectFault(m) => m.unknown_enum_values(),
         }
     }
 }
@@ -2210,6 +4161,14 @@ pub fn decode_any(bytes: &[u8]) -> Result<(AnyPacket, PacketMeta), DecodeError> 
         0x101 => TelemetryEvent::decode(bytes).map(|(m, h)| (AnyPacket::TelemetryEvent(m), h)),
         0x102 => GuidancePlan::decode(bytes).map(|(m, h)| (AnyPacket::GuidancePlan(m), h)),
         0x180 => Command::decode(bytes).map(|(m, h)| (AnyPacket::Command(m), h)),
+        0x103 => SensorHealth::decode(bytes).map(|(m, h)| (AnyPacket::SensorHealth(m), h)),
+        0x140 => VoterStatus::decode(bytes).map(|(m, h)| (AnyPacket::VoterStatus(m), h)),
+        0x040 => CommandStamp::decode(bytes).map(|(m, h)| (AnyPacket::CommandStamp(m), h)),
+        0x041 => CommandStampAck::decode(bytes).map(|(m, h)| (AnyPacket::CommandStampAck(m), h)),
+        0x042 => ReplicaStatus::decode(bytes).map(|(m, h)| (AnyPacket::ReplicaStatus(m), h)),
+        0x043 => ReplicaControl::decode(bytes).map(|(m, h)| (AnyPacket::ReplicaControl(m), h)),
+        0x044 => ReplicaControlAck::decode(bytes).map(|(m, h)| (AnyPacket::ReplicaControlAck(m), h)),
+        0x050 => ReplicaInjectFault::decode(bytes).map(|(m, h)| (AnyPacket::ReplicaInjectFault(m), h)),
         _ => Err(DecodeError::WrongApid),
     }
 }

@@ -16,6 +16,7 @@
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/matrix.hpp"
+#include "hoverslam/sensor_units.hpp"
 
 // Section numbers refer to docs/nav.md. Each function mirrors the function of the same name in
 // tools/nav/hs_nav_ref.py; every expression keeps the grouping written there.
@@ -623,7 +624,9 @@ std::optional<std::string> make_params(const VehicleConfig& vehicle, const SiteC
   return std::nullopt;
 }
 
-Frame make_frame(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta) noexcept {
+Frame make_frame(const msgs::SensorFrame& packet, const msgs::PacketMeta& meta) noexcept {
+  // Unit A of each kind: measurement management (section 12) is off.
+  const SensorSample frame = unit_view(packet);
   Frame f;
   f.tick = meta.tick;
   f.met_us = meta.met_us;

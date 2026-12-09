@@ -2,9 +2,10 @@
 
 | | |
 |---|---|
-| Status | Stage 2 baseline. Specification, Python reference, the Rust implementation ([`crates/hs-nav`](../crates/hs-nav)) and the C++ implementation in fsw ([`fsw/src/nav`](../fsw/src/nav), the flight estimator), both cross-checked against the reference in CI (section 10.3). |
+| Status | Stage 2 baseline, with the stage-3 measurement-management specification (section 12). Specification, Python reference, the Rust implementation ([`crates/hs-nav`](../crates/hs-nav)) and the C++ implementation in fsw ([`fsw/src/nav`](../fsw/src/nav), the flight estimator), both cross-checked against the reference in CI (section 10.3). |
 | Implementations | C++ in fsw (flight), Rust (replay and cross-check), Python reference [`tools/nav/hs_nav_ref.py`](../tools/nav/hs_nav_ref.py) (normative where this text is ambiguous; report the ambiguity) |
-| Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1) |
+| Reference vector | [`interface/nav/reference_vector.json`](../interface/nav/reference_vector.json) (section 11.1); measurement management: [`interface/nav/reference_vector_mm.json`](../interface/nav/reference_vector_mm.json) (section 12.9) |
+| Stage 3 | Measurement management of the redundant sensors (section 12), specified and implemented in the Python reference ([`tools/nav/mm_ref.py`](../tools/nav/mm_ref.py)); off in the repository's nav.toml, so the flight filter is the stage-2 one on unit A. Design: [fdir.md](fdir.md). |
 | Flight check | [`tools/nav/check_flight.py`](../tools/nav/check_flight.py), run in CI on recorded hs-sim flights (section 11.2) |
 | Configuration | [`config/nav.toml`](../config/nav.toml) (tuning), [`config/vehicle.toml`](../config/vehicle.toml) (sensor specifications), [`config/site.toml`](../config/site.toml) (launch pad) |
 | Interface | [icd.md](icd.md): frames (section 1), `SensorFrame` timing (section 6.2), `TelemetryState` navigation fields (section 7), fsw's response to `nav_status` (section 9.1) |
@@ -931,11 +932,11 @@ Every value comes from a configuration file. Implementations MUST read the
 files strictly (unknown, missing or mistyped keys are errors) and MUST NOT
 hard-code any value below.
 
-**config/nav.toml** (schema 2): the filter tuning.
+**config/nav.toml** (schema 3): the filter tuning.
 
 | Key | Used in | Default |
 |---|---|---|
-| `nav.schema_version` | | 2 |
+| `nav.schema_version` | | 3 |
 | `alignment.frames` | 7.1 | 100 |
 | `alignment.initial_yaw_rad` | 7.1, 7.5 | 0.0 |
 | `alignment.position_sigma_m` | 7.2 | [0.1, 0.1, 0.05] |
@@ -968,6 +969,38 @@ hard-code any value below.
 | `recovery.confirm_fixes` | 7.4 | 3 |
 | `recovery.max_imu_hold_frames` | 7.4 | 10 |
 | `recovery.reset_attitude_sigma_rad` | 7.4 | 0.05 |
+| `management.enabled` | 12 | false |
+| `imu_management.window_frames` | 12.3 | 10 |
+| `imu_management.accel_threshold_mps2` | 12.3 | 0.08 |
+| `imu_management.gyro_threshold_radps` | 12.3 | 0.005 |
+| `imu_management.isolate_frames` | 12.4 | 5 |
+| `imu_management.implausible_isolate_frames` | 12.2 | 3 |
+| `imu_management.set_change_misalignment_rad` | 12.7 | 0.002 |
+| `gnss_management.window_fixes` | 12.5 | 5 |
+| `gnss_management.position_threshold_m` | 12.5 | [3.0, 3.0, 6.0] |
+| `gnss_management.velocity_threshold_mps` | 12.5 | 0.3 |
+| `gnss_management.isolate_fixes` | 12.4 | 3 |
+| `gnss_management.implausible_isolate_fixes` | 12.2 | 3 |
+| `gnss_management.calibration_fixes` | 12.5 | 20 |
+| `gnss_management.calibration_limit_m` | 12.5 | [2.0, 2.0, 3.5] |
+| `gnss_management.set_change_sigma_m` | 12.7 | [0.1, 0.1, 0.2] |
+| `gnss_management.tie_break_separation` | 12.11 | 0.25 |
+| `altimeter_management.window_samples` | 12.6 | 10 |
+| `altimeter_management.threshold_m` | 12.6 | 0.25 |
+| `altimeter_management.isolate_samples` | 12.4 | 5 |
+| `altimeter_management.implausible_isolate_samples` | 12.2 | 3 |
+| `altimeter_management.set_change_sigma_m` | 12.7 | 0.02 |
+| `altimeter_management.tie_break_separation` | 12.11 | 0.25 |
+| `monitor.gnss_bias_limit_sigmas` | 12.8 | 5.0 |
+| `monitor.altimeter_bias_limit_sigmas` | 12.8 | 5.0 |
+| `monitor.nis_window` | 12.8 | 20 |
+| `monitor.gnss_nis_limit` | 12.8 | 8.0 |
+| `monitor.altimeter_nis_limit` | 12.8 | 4.0 |
+
+Schema 3 added the management and monitor sections; fdir.md section 3.4
+derives the thresholds from the sensor specifications. The review of stage 3
+added `set_change_misalignment_rad` and the two `tie_break_separation` keys
+before any reader implemented management, within schema 3.
 
 `alignment.tilt_sigma_rad` is the levelling accuracy with margin: averaging
 100 samples with the accelerometer noise of vehicle.toml levels to about
@@ -980,10 +1013,19 @@ same values `sim/scenarios/hover_dispersed.toml` and `precision_landing.toml`
 draw from. Schema 2 added them and the two bias random walks (section 3.4);
 schema 1 had neither.
 
-**config/vehicle.toml**: `environment.g0_mps2`,
+**config/vehicle.toml** (schema 4, three units of each sensor kind; the
+per-unit keys are lists with unit A first): `environment.g0_mps2`,
 `geometry.com_height_above_base_m`, `sensors.imu.*` (noise densities and bias
 instabilities), `sensors.gnss.position_sigma_m`, `velocity_sigma_mps`,
-`antenna_body_m`, `sensors.altimeter.max_range_m`, `sigma_m`, `mount_body_m`.
+`antenna_body_m[A]`, `sensors.altimeter.max_range_m`, `sigma_m`,
+`mount_body_m[A]`. Measurement management (section 12) also reads
+`sensors.imu.mount_body_m`, `misalignment_rad`, `gyro_range_radps`,
+`accel_range_mps2`, every unit's `sensors.gnss.antenna_body_m`,
+`position_range_m`, `velocity_range_mps` and every unit's
+`sensors.altimeter.mount_body_m`, and for its plausible ranges (section 12.2)
+the IMU noise densities and bias instabilities, `sensors.gnss.position_sigma_m`,
+`position_bias_sigma_m`, `velocity_sigma_mps`, `sensors.altimeter.sigma_m`
+and `bias_sigma_m`.
 
 **config/site.toml**: the launch pad's `position_m`.
 
@@ -999,7 +1041,7 @@ tools, and `hs_nav_ref.validate_nav`) applies all of these at startup and
 refuses to run (exit code 2) if one fails:
 
 1. Every key of section 9.1 is present with the right type (integer keys are
-   TOML integers), and there are no others. `schema_version` is 2.
+   TOML integers), and there are no others. `schema_version` is 3.
 2. `alignment.frames` is in [1, 10000]; `|alignment.initial_yaw_rad| ≤ π`.
 3. Every sigma (each component of the vector ones), the two IMU bias random
    walks, every gate, `gnss_outage_degraded_s` and the ZUPT thresholds are
@@ -1016,6 +1058,15 @@ refuses to run (exit code 2) if one fails:
 6. `zupt.window_frames`, `recovery.gnss_reject_limit`,
    `recovery.altimeter_reject_limit`, `recovery.confirm_fixes` and
    `recovery.max_imu_hold_frames` are ≥ 1.
+7. `management.enabled` is a boolean. Every window, persistence count,
+   `calibration_fixes` and `monitor.nis_window` is in [1, 1000]; every
+   threshold, calibration limit, sigma multiple and NIS limit (each
+   component) is finite and > 0; the set-change sigmas and
+   `set_change_misalignment_rad` are finite and ≥ 0; each
+   `tie_break_separation` is in (0, 1].
+   A reader that does not implement section 12 refuses
+   `management.enabled = true` (hs-navcfg and fsw: "not implemented in this
+   build").
 
 hs-sim additionally checks the scenario against nav.toml (section 4.1: the
 GNSS latency; section 7.5: the initial yaw) and refuses a scenario that does
@@ -1037,7 +1088,7 @@ repeated). A 64-byte header, then records.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `HSSNS\0\r\n` |
-| 8 | 2 | format version, 1 |
+| 8 | 2 | format version, 2 (1: the single-unit `SensorFrame` of protocol 3) |
 | 10 | 2 | `protocol_version` of the packets |
 | 12 | 4 | reserved, 0 |
 | 16 | 8 | `SCHEMA_HASH` of the packets |
@@ -1447,7 +1498,451 @@ zero in the flights and in the vector alike. The reports (`nav_check.json`
 with the pooled value, and `nav_drift.json`) are uploaded with the SIL
 artifacts.
 
-## 12. Out of scope
+## 12. Measurement management
+
+Since protocol 4 the `SensorFrame` carries three units, A, B and C, of the
+IMU, the GNSS receiver and the laser altimeter (icd.md section 4, the
+redundancy design in [fdir.md](fdir.md) section 3). Measurement management
+checks each unit's samples, compares the units, isolates a failed one and
+fuses the rest into the single-unit frame that sections 3 to 7 consume,
+referred to **unit A's** mount, antenna and altimeter. The filter itself is
+unchanged: management is a front end, and the filter's `b_a`, `b_g`, `b_p`
+and `b_h` are the biases of the fused measurement.
+
+`nav.toml` `management.enabled` selects it:
+
+* **false** (the repository's setting): the filter reads unit A only, the
+  units' fields at index 0 (section 11.1 names them), and nothing below
+  applies. This is the stage-2 filter bit for bit; fsw, hs-nav and the Python
+  reference all run it, and the cross-check of section 10.3 compares them.
+  Two regression guards keep it so: the cross-check of
+  `reference_vector.json` (section 11.1) and `test_mm_ref.py`'s
+  management-off identity, which feeds the same frames through the managed
+  filter and requires the stage-2 records bit for bit. The ports of this
+  section (fdir.md section 9) run the management-off vector too.
+* **true**: everything below. Only the Python reference implements it so far
+  ([`tools/nav/mm_ref.py`](../tools/nav/mm_ref.py), normative where this text
+  is ambiguous); hs-nav, hs-nav-replay and fsw refuse such a file (exit
+  code 2) until their ports land (fdir.md section 9), so that no tool flies
+  the stage-2 path on a file that asks for management.
+
+Vectors in the frame are unit-major: unit `u` (A = 0), axis `i` at index
+`3u + i`. Units are always visited in the order A, B, C, and the pairs in the
+order (A, B), (A, C), (B, C). Every sum below starts from 0.0 and adds its
+terms in the order written (oldest window entry first); a square is `e·e`,
+never a power function. Section 12.12 lists every carried value with its
+initial value.
+
+### 12.1 Per-frame order
+
+For each frame that section 4.2 does not ignore:
+
+1. IMUs (12.3), then receivers (12.5), then altimeters (12.6). Each kind
+   records its set of live (not isolated) units before step 1.
+2. For each kind whose live set changed in step 1, and for GNSS also when the
+   relative calibration completed in this frame, the bias inflation of 12.7,
+   once, on the fused-epoch covariance.
+3. The filter step (section 4.2) on the fused frame.
+4. The monitors (12.8).
+
+The **estimate** used by step 1 (lever arms, the tilt skip) is the record
+of the previous frame (section 4.5): its `p`, `q`. Before the filter is
+initialized there is none: the lever-arm rotation is then `R(q_yaw)` with
+`q_yaw = [cos(ψ0/2), 0, 0, sin(ψ0/2)]`, ψ0 = `alignment.initial_yaw_rad` (the
+vehicle stands upright on the pad). The tie-break (12.11) uses the filter's
+state at the epoch's measurement time instead.
+
+A frame that section 4.2 ignores leaves all management state unchanged; its
+management record repeats the previous one with no events.
+
+A live unit is **usable** while it took part in at least one of its kind's
+last `W` epochs (`W` the kind's window; its `absent_run < W`, 12.4). The
+**set status** of a kind (`SensorHealth.set_status`) is TRIPLEX, DUPLEX,
+SIMPLEX or NONE by the number of usable units, so that a unit that is live
+but never takes part (a receiver whose fixes always arrive late, 12.10)
+does not count as redundancy; DUPLEX_DISAGREE while two live units
+miscompared at the latest epoch and neither was isolated.
+
+### 12.2 Validity of one sample
+
+A unit's sample is **new** if its `*_valid` is true and its count differs
+from the count in the previous processed frame (any difference: counts
+wrap). A frame without a new sample of a unit is not a sample of it; whether
+the unit takes part in its kind's epoch is decided by the epoch (12.4,
+12.10), never here. An isolated unit is never classified again: isolation
+lasts for the flight.
+
+A new sample of a live unit is **implausible** if a component is not finite,
+or is beyond its plausible range, or (receivers and altimeters) it is out
+of sequence:
+
+* **Range.** One rule for every range check: a finite component is
+  implausible only beyond the part's range by more than
+  `K = 6` × (its noise sigma + its bias sigma), from vehicle.toml:
+
+  | Check | Limit |
+  |---|---|
+  | IMU, `|f_i|` | `accel_range_mps2 + K (accel_noise_density_mps2_rthz · √100 + accel_bias_instability_mps2)` |
+  | IMU, `|ω_i|` | `gyro_range_radps + K (gyro_noise_density_radps_rthz · √100 + gyro_bias_instability_radps)` |
+  | GNSS, `|p_i|` | `position_range_m + K (position_sigma_m[i] + position_bias_sigma_m[i])` |
+  | GNSS, `|v_i|` | `velocity_range_mps + K velocity_sigma_mps` |
+  | Altimeter, `r` | `−m ≤ r ≤ max_range_m + m`, `m = K (sigma_m + bias_sigma_m)` |
+
+  (√100: the per-sample noise at the 100 Hz frame rate.) The reason: a
+  healthy unit at the edge of its range, its noise and bias added, must
+  never count towards isolation (a 6-sigma excursion of one sample is
+  about 2e−9, and isolation needs `implausible_isolate_*` in a row), while
+  a gross value (a stuck word, 1e300) still does. With the repository's
+  values the altimeter accepts −0.24 m to 100.24 m.
+* **Sequence** (receivers, altimeters): the sample's measurement time `t`
+  is after the frame's `met_us`, or not after the unit's last plausible
+  sample's time. A unit's first plausible sample has no predecessor: any
+  `t ≤ met_us` is in sequence, `t = 0` included.
+
+An implausible sample increments the unit's `implausible_run` and sets its
+health IMPLAUSIBLE (until its next plausible sample); at
+`implausible_isolate_*` consecutive implausible samples the unit is
+**isolated** with reason IMPLAUSIBLE. A plausible sample resets
+`implausible_run` to 0 and sets health OK; receivers and altimeters then
+offer it to their epoch (12.10), the IMUs use it in this frame's epoch.
+
+Isolating a unit sets its health ISOLATED, its statistic and `odd_run` to 0,
+clears the windows of the pairs it belongs to and the tie-break state of its
+kind (12.11), and raises `SENSOR_ISOLATED` with value `reason × 100 + kind ×
+10 + unit` (kind 1 IMU, 2 GNSS, 3 altimeter).
+
+Neither the filter nor fsw's backup estimator ever sees an implausible or
+isolated unit's sample: only the fused frame reaches them.
+
+### 12.3 IMUs
+
+Each processed frame is an IMU epoch. Let `ω̂ₙ₋₁` and `ω̂ₙ₋₂` be the carried
+fused angular rates (12.12) and `T` = 0.01 s the frame period (section 1).
+For each unit with a new plausible sample, with `M_u =
+R(Exp(misalignment_rad[u]))` and `d_u = mount_body_m[A] − mount_body_m[u]`:
+
+```
+f_b = M_u f_u              ω_b = M_u ω_u
+α̂   = (ω̂ₙ₋₁ − ω̂ₙ₋₂) / T     (per component)
+x_u = [ f_b + α̂ × d_u + ω̂ₙ₋₁ × (ω̂ₙ₋₁ × d_u) ,  ω_b ]      (6 components)
+```
+
+`x_u` is unit `u`'s sample as unit A would have measured it; the gyro needs
+no lever-arm term. Then 12.4 with these units as `S`, the thresholds
+`accel_threshold_mps2` (×3) and `gyro_threshold_radps` (×3), window
+`window_frames`, persistence `isolate_frames` and no tie-break: the IMUs
+have no independent reference, so two disagreeing units are averaged and
+`IMU_DISAGREE` is fsw's (fdir.md section 3.4). The fused `x` gives the
+frame's `imu_specific_force_mps2` and `imu_angular_rate_radps`, `imu_valid`
+= true; with no unit taking part `imu_valid` = false (section 3.1 holds the
+last sample).
+
+**The ω̂ shift** runs at every processed frame, after the fusion, whether or
+not a sample was fused: `ω̂ₙ₋₂ ← ω̂ₙ₋₁`; then `ω̂ₙ₋₁ ←` the fused rate if
+there is one, else `ω̂ₙ₋₁` keeps its value. After a frame without a fused
+sample `α̂` is therefore 0 for one frame.
+
+### 12.4 Comparison, isolation and fusion
+
+One epoch of a kind, with the live units `L`, the participating units `S ⊆
+L` (those whose plausible sample is at the epoch's time) and their vectors
+`x_u` of `m` components with thresholds `θ_k` and window `W`:
+
+1. **Participation.** For each `u` in `L`: in `S`, `absent_run_u ← 0`;
+   otherwise its health becomes NO_SAMPLE (unless it is IMPLAUSIBLE),
+   `excluded_u` increments and `absent_run_u ← min(absent_run_u + 1, W)`.
+2. For each pair `(a, b)` with both in `S`: append `x_a − x_b` to the pair's
+   window; drop the oldest beyond `W` entries. A pair not both in `S` keeps
+   its window unchanged.
+3. For each pair with both in `S` and a full window (`W` entries): the mean
+   `μ_k = (Σ entries, oldest first) / W` per component; the pair
+   **miscompares** if any `|μ_k| > θ_k` (strictly: `|μ_k| = θ_k` does not);
+   its statistic is `max_k |μ_k| / θ_k`. Other pairs: no miscompare,
+   statistic 0. Each live unit's statistic is the largest of its two pairs'.
+4. **Three live.** If `|S|` = 3: unit `u` is the **odd one out** if both
+   pairs containing it miscompare and the third does not; its `odd_run`
+   increments (health SUSPECT), each other unit's resets to 0; then each
+   unit, in order, with `odd_run ≥ isolate_*` is isolated with reason
+   CROSS_COMPARE. If all three pairs miscompare nobody is singled out: there
+   is no majority, and the median (step 6) bounds the error. If `|S|` < 3
+   with three live, every `odd_run` **holds**: a unit missing from one epoch
+   neither clears nor advances a pending isolation. With fewer than three
+   live, every `odd_run` is 0.
+5. **Two live.** With exactly two live units, both in `S`, receivers and
+   altimeters run the tie-break (12.11) at every epoch: it names the unit to
+   isolate (reason TIE_BREAK) or declines. If their pair miscompares and
+   nobody was isolated the kind is DUPLEX_DISAGREE. IMUs have no tie-break:
+   a miscompare makes them DUPLEX_DISAGREE. With other than two live units
+   the tie-break state is cleared.
+6. **Fusion** of the participants still live, per component: three, the
+   median `max(min(a, b), min(max(a, b), c))`; two, `(a + b) / 2`; one,
+   itself; none, no fused sample. Receivers and altimeters fuse nothing
+   this epoch when DUPLEX_DISAGREE (neither is trusted) or when two of three
+   live units take part and their pair miscompares (no majority this
+   epoch); the IMUs fuse the mean of two disagreeing units.
+
+Two units can isolate one of themselves only through the tie-break; one unit
+is trusted alone (fdir.md section 3.6 argues why).
+
+### 12.5 Receivers
+
+Receivers deliver at their own rate and latency: their epochs are assembled
+by measurement time (12.10) with the timeout `fusion.max_gnss_latency_s`.
+For an epoch at `τ` with its fixes, the estimate's `R` (12.1), the fused rate
+`ω̂` of this frame (the carried `ω̂ₙ₋₁` if none), `d_u = antenna_body_m[A] −
+antenna_body_m[u]` and the calibration `c_u`:
+
+```
+x_u = [ p_u + R d_u − c_u ,  v_u + R (ω̂ × d_u) ]     (6 components)
+```
+
+**Calibration.** The receivers' biases differ by up to about 1 m; the
+comparison removes their relative part. Until it completes, `c_u = 0`. In
+each epoch with all three receivers in `S`, the filter initialized and its
+stationary test holding (section 5.4: `still_run ≥ window_frames`; both
+read as the previous frame's filter step left them), add `x_u[0..3] −
+median(x[0..3])` to a per-unit sum. After `calibration_fixes` such epochs
+`c_u` = sum / count and the calibration is complete (`GNSS_CALIBRATED`,
+value the largest `|c_u,i|`): any receiver with `|c_u,i| >
+calibration_limit_m[i]` is isolated with reason CALIBRATION and dropped from
+this epoch's participants, and the others' `x_u` are recomputed with `c_u`.
+Calibration happens once per flight; it is part of the epoch, before step 1
+of 12.4.
+
+Then 12.4 with thresholds `position_threshold_m` and
+`velocity_threshold_mps` (×3), window `window_fixes`, persistence
+`isolate_fixes`, and the tie-break of 12.11 on the position with
+`h_gnss_position` (section 5.1), `R = diag(gnss.position_sigma_m²)` and the
+gate `gating.gnss_position_chi2`.
+
+The fused vector is the frame's fix: `gnss_position_m`, `gnss_velocity_mps`,
+`gnss_time_met_us = τ`, `gnss_valid` = true, and `gnss_fix_count` = a
+management counter incremented per fused epoch, modulo 2³² (so section 4.3
+attaches it once). A frame without a fused epoch repeats the previous fused
+fix with an unchanged count.
+
+### 12.6 Altimeters
+
+As 12.5, with the timeout 0: the altimeters are sampled with the frame
+(their measurement time is the frame's), so an epoch runs in the frame its
+samples arrive and a sample older than the last epoch is late. When an
+epoch is due, with the estimate's `R`, `c = R₃₃` (the element in row 3,
+column 3, counting from 1) and `z_u = (row 3 of R) · mount_body_m[u]`: if
+**not** `c ≥ cos(altimeter.max_tilt_rad)` the epoch is consumed and skipped
+(no comparison, no participation change, no fused sample: the filter
+ignores the altimeter at that tilt, section 5.3, which uses the same `≥`);
+otherwise
+
+```
+x_u = r_u + (z_A − z_u) / c       (1 component: the range unit A would read)
+```
+
+Then 12.4 with `threshold_m`, `window_samples` and `isolate_samples`, and
+the tie-break of 12.11 with `h_altimeter` (section 5.3), `R =
+altimeter.sigma_m²` and the gate `gating.altimeter_chi2`. The fused range is
+the frame's `altimeter_range_m`, with its time `τ`, `altimeter_valid` = true
+and a management count as 12.5.
+
+### 12.7 Bias states when the set changes
+
+The fused measurement's bias changes when its set of units does: the median
+of three and the mean of the two survivors carry different unit biases. The
+filter's bias states are kept, and their variance widened, on the
+fused-epoch covariance `P` (section 4.4) before the frame's filter step:
+
+| Kind | Added to the diagonal |
+|---|---|
+| IMU | `accel_bias_instability_mps2² + (set_change_misalignment_rad · g0)²` on each `b_a`, `gyro_bias_instability_radps²` on each `b_g` |
+| GNSS | `gnss_management.set_change_sigma_m[i]²` on `b_p,i` |
+| Altimeter | `altimeter_management.set_change_sigma_m²` on `b_h` |
+
+The IMU's second term is the residual misalignment between two units after
+the mount correction (`imu_management.set_change_misalignment_rad`, 2 mrad):
+it tilts the fused specific force by up to that angle, `g0` times it in the
+hover (0.02 m/s²), which the accelerometer bias absorbs. The sim PR's
+sil-fdir acceptance adds a NEES check over the 2 s after an IMU isolation
+(fdir.md section 7.1) to confirm the widening covers the step.
+
+Nothing is reset: a set change is a step in the measured bias of at most a
+few sigma of the parts' bias spread, which the widened variance absorbs in a
+few updates. The epochs already in the buffer are fused with the widened `P`.
+Before initialization there is nothing to widen.
+
+### 12.8 Monitors
+
+After the filter step, as `SensorHealth.monitor_flags` (warnings: they
+change no estimate):
+
+| Bit | Set while |
+|---|---|
+| 0 | some `|b_p,i| > gnss_bias_limit_sigmas × alignment.gnss_bias_sigma_m[i]` |
+| 1 | `|b_h| > altimeter_bias_limit_sigmas × alignment.altimeter_bias_sigma_m` |
+| 2 | the mean `d²` of the latest `nis_window` gated GNSS position updates (accepted or not) exceeds `gnss_nis_limit` |
+| 3 | the same for the altimeter updates and `altimeter_nis_limit` |
+
+The means are a loop over the window from 0.0, oldest first, then divided by
+`nis_window` (no library sum). `NAV_MONITOR_CHANGE` reports each change of
+the flags. fdir.md section 3.7 explains why the `b_p` monitor stays a
+warning, and what it does and does not catch.
+
+### 12.9 Reference vector and replay
+
+[`interface/nav/reference_vector_mm.json`](../interface/nav/reference_vector_mm.json),
+generated by
+[`tools/nav/make_reference_vector_mm.py`](../tools/nav/make_reference_vector_mm.py),
+is the conformance test of this section: four synthetic cases with three
+units of each kind, run through `mm_ref.ManagedNavFilter` with the
+repository's configuration and `management.enabled = true` (one case lowers
+the receivers' position thresholds, and stores its parameters). Together
+they take every branch: an ignored frame; an IMU unit without a sample; a
+frame with no IMU sample (the ω̂ shift); out-of-sequence and implausible
+fixes, a first fix in the future; IMPLAUSIBLE isolations of an IMU and an
+altimeter; units missing from an epoch (`S ⊂ L`); a receiver whose fixes
+arrive 10 ms late (the epoch waits) and then 100 ms late (late: live but not
+usable, the set SIMPLEX); a CALIBRATION isolation; IMU steps at 0.9 θ (no
+miscompare) and 1.5 θ (isolated) and 1.1 θ in the gyro (two disagreeing
+IMUs, their mean); an altimeter pair whose window mean equals the threshold
+exactly (no miscompare); cross-comparison isolations of each kind;
+tie-break isolations of a receiver and an altimeter; declined tie-breaks
+(the far unit within the gate, then the near unit not near enough); the
+tilt skip; SIMPLEX and NONE; and `NAV_MONITOR_CHANGE`.
+
+It stores each case's frames (every wire field), its parameters, the
+**management record of every frame** (`SensorHealth`'s fields, the events
+and the fused frame given to the filter), and the filter's record every 25th
+frame and at every event. A port agrees if every management record is
+identical and the filter records agree as section 8.3 says. Every threshold
+decision of the vector is at least 1e−6 (relative) from its limit, which the
+generator checks, except the altimeter pair at exactly `threshold_m`, whose
+operands and arithmetic are exact (the values are 3.0 and 3.25, the
+attitude the pad's) so that every port reaches the same side.
+
+[`tools/nav/test_mm_ref.py`](../tools/nav/test_mm_ref.py) checks the vector is
+current and replays it, unit-tests the epochs, the tie-break and the ranges,
+and checks that with management off the managed filter is the stage-2 filter
+bit for bit on `reference_vector.json`. The twelve mutants of the part-1
+review (a newest-first window sum, `>` as `≥` in the miscompare, either
+threshold ×1.2, the ω̂ shift only when fused, the tie-break without its near
+condition, a first fix accepted unchecked, no `excluded` count for a missing
+sample, no tilt skip, the NIS limit ×2, the statistic kept on isolation, one
+of two disagreeing IMUs fused) each fail the vector replay.
+
+`replay_ref.py` applies management when the nav.toml asks for it and lists
+the management events in its `--stats`; the nav output stays format 2 (the
+filter's records). The alternative, a **recorded selection** (fsw logs which
+units it fused and the replay tools replay that choice), would keep the
+replay tools simple but leave the selection logic itself without a
+cross-check; this specification takes the full route so that the Python,
+Rust and C++ management agree bit for bit like the filter does.
+
+### 12.10 Epochs by measurement time
+
+Receivers and altimeters sample on their own clocks and deliver with
+latencies that differ between units; an epoch compares samples **measured
+at the same time** `τ`, whatever frame they arrived in. Per kind, with the
+timeout `D` (receivers `us(fusion.max_gnss_latency_s)`, altimeters 0), each
+live unit holds at most one **pending** sample, and the kind remembers the
+time `τ_last` of its last epoch (none at first):
+
+1. **Offer.** A new plausible sample of unit `u` measured at `t` (12.2):
+   its `t` becomes the unit's last plausible time. If `τ_last` exists and
+   `t ≤ τ_last`, the sample is **late**: its epoch ran without it; the
+   unit's health is NO_SAMPLE and nothing else changes (its absence was
+   counted by that epoch). Otherwise it becomes the unit's pending sample,
+   replacing an older one if any (the older one never takes part; its
+   absence is counted by its epoch).
+2. **Due.** Pending samples of units no longer live are dropped. With
+   `τ` the oldest pending time among live units: the epoch at `τ` is due if
+   every usable unit (12.1) has a pending sample, or if `met_us − τ ≥ D`.
+   Otherwise nothing happens this frame.
+3. **Take.** The participants `S` are the live units whose pending sample
+   is at `τ`; those samples are consumed, later ones stay pending, and
+   `τ_last ← τ`. The epoch runs (12.5 or 12.6, then 12.4).
+
+At most one epoch per kind per frame. A unit that is live but whose samples
+arrive later than `D` after their measurement time is late at every epoch:
+it never takes part, its `absent_run` reaches `W` and it stops being usable,
+so the set status no longer counts it, and nobody waits for it. With the
+repository's values a receiver 10 ms later than the others still takes part
+(the epoch waits up to 60 ms); one 100 ms later does not.
+
+### 12.11 Tie-break
+
+Two live units that miscompare cannot outvote each other; the filter, which
+fuses neither of them alone, is the third opinion. At every epoch of a
+receiver or altimeter kind with exactly two live units, both participating:
+
+1. **The filter at `τ`.** `(x, P)` is the fused epoch's state and covariance
+   (section 4.4) propagated (section 3) through the buffered frames at or
+   before `τ`, then on to `τ` with this frame's fused IMU sample (the held
+   one, section 3.1, if none) if `τ` is after the newest buffered frame.
+   If the filter is not initialized, or `τ` is before the fused epoch, the
+   tie-break **declines** and its state is cleared.
+2. **Residuals.** With `h(x)` and `H` of the kind's measurement model (12.5,
+   12.6), `S = H P Hᵀ + R` and its Cholesky factor `L` (section 8.2; a
+   failed factorization declines as in step 1), each unit's residual
+   `r_u = x_u − h(x)` (position components for receivers) is appended to
+   its residual window, the oldest dropped beyond `W` entries.
+3. **Verdict.** If the pair does not miscompare at this epoch, or the
+   residual windows are not yet full, there is none (the persistence run
+   resets). Otherwise, per unit, the window mean `r̄_u` (per component, sum
+   from 0.0 oldest first, divided by `W`) and `d̄²_u = |L⁻¹ r̄_u|²` (forward
+   substitution, then `e·e` summed). With `near` the unit with the smaller
+   `d̄²` (unit order on a tie) and `far` the other: the verdict is `far` if
+   `d̄²_far > gate` **and** `d̄²_near ≤ tie_break_separation × gate`;
+   otherwise there is none.
+4. **Persistence.** The run counts consecutive epochs with the same verdict
+   (a different verdict restarts it at 1, none resets it to 0). At
+   `isolate_*` the far unit is isolated with reason TIE_BREAK.
+
+Without a verdict a miscomparing pair is DUPLEX_DISAGREE and fuses nothing
+(12.4): the safe side, which ends in the stage-2 outage response if it
+lasts. The full `S` makes a unit's distance honest when the filter itself is
+uncertain; the window mean keeps one noisy fix from deciding; the
+separation demands that one unit agree clearly with the filter, so that a
+filter that has followed the mean of the two (a slow drift it absorbed)
+declines instead of picking a side.
+
+**Study** ([`tools/nav/study_tie_break.py`](../tools/nav/study_tie_break.py)):
+the part-1 review's slow second fault — receiver C isolated by a 15 m jump
+at 7 s, then receiver B ramping east at 0.1 m/s from 9 s, the specification's
+fix noise N(0, [0.5, 0.5, 1.0]) m, a 60 s hover flight — isolated receiver
+A, the healthy one, in 4 of 20 seeds with the earlier single-fix,
+noise-only rule. With this rule it is **0 of 20**: receiver B is isolated by the
+tie-break in all 20, 33 to 50 s after its ramp began (42 to 60 s into the
+flight), after 3 to 19 s of DUPLEX_DISAGREE while the filter could not yet
+tell the two apart.
+
+### 12.12 Carried state and initial values
+
+Everything management carries from frame to frame, per kind where it says
+so, with its value before the first frame. Nothing else is carried; every
+other quantity is computed afresh in its frame.
+
+| State | Initial value | Changed by |
+|---|---|---|
+| `isolated[u]`, `reason[u]` | false, NONE | 12.2, 12.4, 12.5, 12.11; never cleared |
+| `health[u]` | OK | 12.2, 12.4, 12.10 |
+| `statistic[u]` | 0.0 | 12.4 (live units), 12.2 (0 on isolation) |
+| `excluded[u]` | 0 | 12.4 step 1 (u32, wraps) |
+| `implausible_run[u]` | 0 | 12.2 |
+| `odd_run[u]` | 0 | 12.4 step 4, 12.2 |
+| `absent_run[u]` | 0 (every unit usable) | 12.4 step 1, at most `W` |
+| pair windows (3 per kind) | empty | 12.4 step 2, 12.2 |
+| `disagree` | false | 12.4 step 5, each epoch |
+| tie-break residual windows, verdict, run | empty, none, 0 | 12.11, cleared per 12.2 and 12.4 step 5 |
+| previous count per unit and kind | none (any first count is new) | 12.2, every processed frame |
+| last plausible time per unit (GNSS, altimeter) | none | 12.2, 12.10 |
+| pending sample per unit (GNSS, altimeter) | none | 12.10 |
+| `τ_last` (GNSS, altimeter) | none | 12.10 |
+| `ω̂ₙ₋₁`, `ω̂ₙ₋₂` | [0, 0, 0], [0, 0, 0] | 12.3, every processed frame |
+| fused GNSS fix: valid, count, time, p, v | false, 0, 0, zeros | 12.5; count u32, wraps |
+| fused altimeter sample: valid, count, time, range | false, 0, 0, 0.0 | 12.6; count u32, wraps |
+| calibration: complete, sums, epoch count, `c_u` | false, zeros, 0, zeros | 12.5 |
+| GNSS and altimeter NIS windows | empty | 12.8, the latest `nis_window` `d²` |
+| `monitor_flags` | 0 | 12.8 |
+
+## 13. Out of scope
 
 * fsw's response to `nav_status` (refusing `LAUNCH` and `LAND_AT`, the
   `NAV_INVALID` fault and its descent) is part of the interface, icd.md
@@ -1455,8 +1950,8 @@ artifacts.
 * The stage-1 cascaded estimator stays in fsw as the filter's backup, for the
   fallback descent of icd.md section 9.1; the navigation fields of
   `TelemetryState` are always the filter's (icd.md section 7).
-* `b_p`, `b_h` and their sigmas are not in `TelemetryState` and not shown by
-  the ground station; adding them is a protocol change. The nav output file
-  (section 10.2) has them.
+* `b_p`, `b_h` and their sigmas are not in `TelemetryState`; since protocol 4
+  fsw sends them in `SensorHealth` (icd.md section 7), and the nav output file
+  (section 10.2) has them too.
 * No magnetometer, no terrain model (the ground is the plane z = 0), no Earth
   rotation or curvature.

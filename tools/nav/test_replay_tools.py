@@ -41,6 +41,8 @@ import vector_log  # noqa: E402
 
 ROOT = HERE.parent.parent
 VARIANT = HERE / "testdata" / "variant"
+# Bytes of one sensor-log record: the length prefix and a SensorFrame packet.
+RECORD = 2 + navfiles.message_layout("SensorFrame").packet_size
 FAKE_IMPL = HERE / "testdata" / "fake_impl.py"
 
 
@@ -109,14 +111,19 @@ class FormatTest(unittest.TestCase):
     def test_packets_round_trip(self):
         layout = navfiles.message_layout("SensorFrame")
         frame = load_vector()["frames"][300]
-        got = navfiles.decode_packet(layout, navfiles.encode_packet(layout, frame, seq_count=0x4005))
-        self.assertEqual(got.pop("engine_chamber_pressure_pa"), 0.0)
-        self.assertEqual(got.pop("gimbal_angle_meas_rad"), [0.0, 0.0])
-        self.assertEqual(got, frame)
+        wire = navfiles.decode_packet(layout, navfiles.encode_packet(layout, navfiles.to_wire(frame),
+                                                                     seq_count=0x4005))
+        self.assertEqual(wire["engine_chamber_pressure_pa"], 0.0)
+        self.assertEqual(wire["gimbal_angle_meas_rad"], [0.0, 0.0])
+        self.assertEqual(wire["leg_contact"], [False] * 8)
+        self.assertEqual(wire["imu_count"], [0] * 3)
+        for unit in range(navfiles.UNITS):
+            self.assertEqual(navfiles.unit_view(wire, unit), frame, unit)
 
     def test_decoding_is_as_strict_as_the_generated_codec(self):
         layout = navfiles.message_layout("SensorFrame")
-        good = bytearray(navfiles.encode_packet(layout, load_vector()["frames"][10], seq_count=7))
+        good = bytearray(navfiles.encode_packet(layout, navfiles.to_wire(load_vector()["frames"][10]),
+                                                seq_count=7))
         navfiles.decode_packet(layout, bytes(good))
 
         def bad(edit, recompute_crc=True):
@@ -138,8 +145,10 @@ class FormatTest(unittest.TestCase):
         bad(set_u16(0, word0 ^ 0x0001))  # another APID
         bad(set_u16(2, word1 & 0x7FFF))  # sequence flags
         bad(set_u16(4, data_len + 1))  # data length
-        for offset in (48, 97, 118):  # the three bools
-            bad(lambda p, o=offset: p.__setitem__(navfiles.PRIMARY_HEADER + navfiles.SECONDARY_HEADER + o, 2))
+        for name in ("imu_valid", "gnss_valid", "altimeter_valid", "leg_contact"):  # the bools
+            for unit in (0, 2):
+                at = conformance_logs._bool_offset(layout, name) + unit
+                bad(lambda p, o=at: p.__setitem__(o, 2))
         with self.assertRaises(navfiles.DecodeError):
             navfiles.decode_packet(layout, bytes(good) + b"\0")
 
@@ -234,7 +243,7 @@ class ReplayTest(unittest.TestCase):
                              f"frame {n}")
 
     def test_replay_warns_about_a_log_of_another_configuration(self):
-        data = bytearray(self.log[: navfiles.FILE_HEADER_SIZE + 20 * 181])
+        data = bytearray(self.log[: navfiles.FILE_HEADER_SIZE + 20 * RECORD])
         data[31] ^= 1  # vehicle.toml hash
         stats = replay_ref.replay(bytes(data), self.config, io.BytesIO())
         self.assertEqual(len(stats.warnings), 1)
@@ -244,7 +253,7 @@ class ReplayTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
             d = Path(tmp)
             log = d / "sensors.hssens"
-            log.write_bytes(self.log[: navfiles.FILE_HEADER_SIZE + 50 * 181])
+            log.write_bytes(self.log[: navfiles.FILE_HEADER_SIZE + 50 * RECORD])
             out = d / "python.hsnav"
             self.assertEqual(replay_ref.main([str(log), str(out), "-q", "--stats", str(d / "s.json")]), 0)
             header, records = navfiles.read_nav_output(out.read_bytes())
@@ -252,7 +261,7 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(json.loads((d / "s.json").read_text(encoding="utf-8"))["frames"], 50)
             # An invalid packet: exit 1 and no output.
             bad = bytearray(log.read_bytes())
-            bad[navfiles.FILE_HEADER_SIZE + 3 * 181 + 50] ^= 1
+            bad[navfiles.FILE_HEADER_SIZE + 3 * RECORD + 50] ^= 1
             log.write_bytes(bytes(bad))
             out.unlink()
             self.assertEqual(replay_ref.main([str(log), str(out), "-q"]), 1)
@@ -265,7 +274,7 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(replay_ref.main([str(log), str(out), "--nav", str(nav)]), 2)
             # Stats that cannot be written fail the replay before the output appears.
             good = d / "good.hssens"
-            good.write_bytes(self.log[: navfiles.FILE_HEADER_SIZE + 50 * 181])
+            good.write_bytes(self.log[: navfiles.FILE_HEADER_SIZE + 50 * RECORD])
             self.assertEqual(replay_ref.main([str(good), str(out), "-q", "--stats", str(d / "no" / "s.json")]), 1)
             self.assertFalse(out.exists())
             self.assertFalse((d / "python.hsnav.partial").exists())
@@ -342,7 +351,7 @@ class ConformanceLogTest(unittest.TestCase):
                              f"{name}: regenerate with python3 tools/nav/conformance_logs.py --write")
 
     def test_the_python_reader_refuses_or_reads_them(self):
-        broken_at = navfiles.FILE_HEADER_SIZE + conformance_logs.BROKEN * (2 + 179)
+        broken_at = navfiles.FILE_HEADER_SIZE + conformance_logs.BROKEN * RECORD
         for name, (expect, path) in conformance_logs.committed().items():
             data = path.read_bytes()
             if expect == "refuse":
@@ -454,7 +463,7 @@ class CrosscheckEndToEndTest(unittest.TestCase):
         cls.dir = Path(cls.tmp.name)
         cls.log = cls.dir / "vector-head.hssens"
         cls.log.write_bytes(vector_log.vector_sensor_log(load_vector())[: navfiles.FILE_HEADER_SIZE
-                                                                           + cls.FRAMES * (2 + 179)])
+                                                                           + cls.FRAMES * RECORD])
 
     @classmethod
     def tearDownClass(cls):

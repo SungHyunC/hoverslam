@@ -26,7 +26,7 @@ constexpr double kRecoveryWindowS = 3.0;
 constexpr double kModelObserverT = 3.0;
 constexpr double kModelProcessNoiseScale = 10.0;
 
-[[nodiscard]] bool imu_usable(const msgs::SensorFrame& f) noexcept {
+[[nodiscard]] bool imu_usable(const SensorSample& f) noexcept {
   return f.imu_valid && is_finite(Vec3::from(f.imu_specific_force_mps2)) &&
          is_finite(Vec3::from(f.imu_angular_rate_radps));
 }
@@ -119,7 +119,7 @@ void CascadedEstimator::reset() noexcept {
   gates_ = GateStats{};
 }
 
-void CascadedEstimator::initialize(const msgs::SensorFrame& frame) noexcept {
+void CascadedEstimator::initialize(const SensorSample& frame) noexcept {
   const double g = vehicle_.g0_mps2;
   Quat q{};
   if (imu_usable(frame)) {
@@ -155,7 +155,7 @@ void CascadedEstimator::initialize(const msgs::SensorFrame& frame) noexcept {
   state_.initialized = true;
 }
 
-void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noexcept {
+void CascadedEstimator::update(const SensorSample& frame, double dt_s) noexcept {
   corrected_ = false;
   if (!state_.initialized) {
     initialize(frame);
@@ -201,7 +201,7 @@ void CascadedEstimator::update(const msgs::SensorFrame& frame, double dt_s) noex
   };
 }
 
-void CascadedEstimator::propagate_attitude(const msgs::SensorFrame& frame, double dt_s) noexcept {
+void CascadedEstimator::propagate_attitude(const SensorSample& frame, double dt_s) noexcept {
   if (!imu_usable(frame)) {
     propagate_model(frame, dt_s);
     return;
@@ -222,7 +222,7 @@ void CascadedEstimator::propagate_attitude(const msgs::SensorFrame& frame, doubl
       normalized(from_rotation_vector(error * (dt_s / (tau + dt_s))) * state_.attitude);
 }
 
-void CascadedEstimator::propagate_model(const msgs::SensorFrame& frame, double dt_s) noexcept {
+void CascadedEstimator::propagate_model(const SensorSample& frame, double dt_s) noexcept {
   // IMU-free dead reckoning: the engine is the only large torque, and both its thrust
   // (chamber pressure) and direction (gimbal resolver) are measured. Euler's equations with
   // that torque predict the body rate; the GNSS-derived acceleration then corrects attitude,
@@ -287,7 +287,7 @@ Vec3 CascadedEstimator::tilt_error(const Vec3& force_body) noexcept {
   return Vec3{};
 }
 
-void CascadedEstimator::update_reference_accel(const msgs::SensorFrame& frame,
+void CascadedEstimator::update_reference_accel(const SensorSample& frame,
                                                double dt_s) noexcept {
   since_last_fix_s_ += dt_s;
   const Vec3 gnss_velocity = Vec3::from(frame.gnss_velocity_mps);
@@ -306,7 +306,7 @@ void CascadedEstimator::update_reference_accel(const msgs::SensorFrame& frame,
   since_last_fix_s_ = 0.0;
 }
 
-void CascadedEstimator::apply_gnss(const msgs::SensorFrame& frame, bool gate) noexcept {
+void CascadedEstimator::apply_gnss(const SensorSample& frame, bool gate) noexcept {
   const Vec3 pos = Vec3::from(frame.gnss_position_m);
   const Vec3 vel = Vec3::from(frame.gnss_velocity_mps);
   if (!is_finite(pos) || !is_finite(vel)) {
@@ -343,7 +343,7 @@ void CascadedEstimator::apply_gnss(const msgs::SensorFrame& frame, bool gate) no
   axis_z_.update_velocity(com_vel.z, vv);
 }
 
-void CascadedEstimator::apply_altimeter(const msgs::SensorFrame& frame, bool gate) noexcept {
+void CascadedEstimator::apply_altimeter(const SensorSample& frame, bool gate) noexcept {
   const double range = frame.altimeter_range_m;
   const double cos_tilt = body_z_in_world(state_.attitude).z;
   if (!frame.altimeter_valid || !std::isfinite(range) || range < 0.0 ||

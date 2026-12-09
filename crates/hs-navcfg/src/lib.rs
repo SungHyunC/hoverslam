@@ -19,8 +19,15 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
 /// Nav file schema version this reader understands (2: the GNSS and
-/// altimeter bias keys).
-pub const SCHEMA_VERSION: u32 = 2;
+/// altimeter bias keys; 3: measurement management and monitors).
+pub const SCHEMA_VERSION: u32 = 3;
+/// Whether this build implements measurement management (docs/nav.md
+/// section 12). Until hs-nav and fsw do, `management.enabled = true` is
+/// refused, so no Rust or C++ tool silently flies the stage-2 filter on a
+/// file that asks for management.
+pub const MANAGEMENT_IMPLEMENTED: bool = false;
+/// Largest comparison window and persistence count the readers accept.
+pub const MAX_MANAGEMENT_COUNT: u32 = 1000;
 /// SensorFrame period of the stage-2 configuration [us]: `fsw_rate_divider /
 /// physics_rate_hz` = 10 / 1000 Hz (docs/icd.md section 3).
 pub const FRAME_PERIOD_US: u64 = 10_000;
@@ -51,6 +58,16 @@ pub struct NavConfig {
     pub zupt: Zupt,
     /// `[recovery]`
     pub recovery: Recovery,
+    /// `[management]`
+    pub management: Management,
+    /// `[imu_management]`
+    pub imu_management: ImuManagement,
+    /// `[gnss_management]`
+    pub gnss_management: GnssManagement,
+    /// `[altimeter_management]`
+    pub altimeter_management: AltimeterManagement,
+    /// `[monitor]`
+    pub monitor: Monitor,
 }
 
 /// `[nav]`
@@ -142,6 +159,76 @@ pub struct Recovery {
     pub reset_attitude_sigma_rad: f64,
 }
 
+/// `[management]`
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct Management {
+    pub enabled: bool,
+}
+
+/// `[imu_management]`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct ImuManagement {
+    pub window_frames: u32,
+    pub accel_threshold_mps2: f64,
+    pub gyro_threshold_radps: f64,
+    pub isolate_frames: u32,
+    pub implausible_isolate_frames: u32,
+    pub set_change_misalignment_rad: f64,
+}
+
+/// `[gnss_management]`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct GnssManagement {
+    pub window_fixes: u32,
+    pub position_threshold_m: [f64; 3],
+    pub velocity_threshold_mps: f64,
+    pub isolate_fixes: u32,
+    pub implausible_isolate_fixes: u32,
+    pub calibration_fixes: u32,
+    pub calibration_limit_m: [f64; 3],
+    pub set_change_sigma_m: [f64; 3],
+    pub tie_break_separation: f64,
+}
+
+/// `[altimeter_management]`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct AltimeterManagement {
+    pub window_samples: u32,
+    pub threshold_m: f64,
+    pub isolate_samples: u32,
+    pub implausible_isolate_samples: u32,
+    pub set_change_sigma_m: f64,
+    pub tie_break_separation: f64,
+}
+
+/// `[monitor]`
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_docs)]
+pub struct Monitor {
+    pub gnss_bias_limit_sigmas: f64,
+    pub altimeter_bias_limit_sigmas: f64,
+    pub nis_window: u32,
+    pub gnss_nis_limit: f64,
+    pub altimeter_nis_limit: f64,
+}
+
+fn count(name: &str, v: u32) -> Result<()> {
+    ensure!(
+        (1..=MAX_MANAGEMENT_COUNT).contains(&v),
+        "{name} must be in [1, {MAX_MANAGEMENT_COUNT}] (is {v})"
+    );
+    Ok(())
+}
+
 /// `round(seconds * 1e6)` as an integer number of microseconds (half away
 /// from zero, as docs/nav.md section 1 specifies). The conversion saturates
 /// (negative and NaN: 0); [`NavConfig::validate`] bounds the configured
@@ -154,6 +241,14 @@ fn positive(name: &str, v: f64) -> Result<()> {
     ensure!(
         v.is_finite() && v > 0.0,
         "{name} must be finite and > 0 (is {v})"
+    );
+    Ok(())
+}
+
+fn fraction(name: &str, v: f64) -> Result<()> {
+    ensure!(
+        v.is_finite() && v > 0.0 && v <= 1.0,
+        "{name} must be in (0, 1] (is {v})"
     );
     Ok(())
 }
@@ -311,6 +406,90 @@ impl NavConfig {
             "recovery.reset_attitude_sigma_rad",
             r.reset_attitude_sigma_rad,
         )?;
+        self.validate_management()
+    }
+
+    /// The management and monitor checks of docs/nav.md section 9.2.
+    fn validate_management(&self) -> Result<()> {
+        ensure!(
+            !self.management.enabled || MANAGEMENT_IMPLEMENTED,
+            "management.enabled = true: measurement management (docs/nav.md section 12) \
+             is not implemented in this build"
+        );
+        let i = &self.imu_management;
+        count("imu_management.window_frames", i.window_frames)?;
+        positive(
+            "imu_management.accel_threshold_mps2",
+            i.accel_threshold_mps2,
+        )?;
+        positive(
+            "imu_management.gyro_threshold_radps",
+            i.gyro_threshold_radps,
+        )?;
+        count("imu_management.isolate_frames", i.isolate_frames)?;
+        count(
+            "imu_management.implausible_isolate_frames",
+            i.implausible_isolate_frames,
+        )?;
+        non_negative(
+            "imu_management.set_change_misalignment_rad",
+            i.set_change_misalignment_rad,
+        )?;
+        let g = &self.gnss_management;
+        count("gnss_management.window_fixes", g.window_fixes)?;
+        for k in 0..3 {
+            positive(
+                &format!("gnss_management.position_threshold_m[{k}]"),
+                g.position_threshold_m[k],
+            )?;
+            positive(
+                &format!("gnss_management.calibration_limit_m[{k}]"),
+                g.calibration_limit_m[k],
+            )?;
+            non_negative(
+                &format!("gnss_management.set_change_sigma_m[{k}]"),
+                g.set_change_sigma_m[k],
+            )?;
+        }
+        positive(
+            "gnss_management.velocity_threshold_mps",
+            g.velocity_threshold_mps,
+        )?;
+        count("gnss_management.isolate_fixes", g.isolate_fixes)?;
+        count(
+            "gnss_management.implausible_isolate_fixes",
+            g.implausible_isolate_fixes,
+        )?;
+        count("gnss_management.calibration_fixes", g.calibration_fixes)?;
+        fraction(
+            "gnss_management.tie_break_separation",
+            g.tie_break_separation,
+        )?;
+        let a = &self.altimeter_management;
+        count("altimeter_management.window_samples", a.window_samples)?;
+        positive("altimeter_management.threshold_m", a.threshold_m)?;
+        count("altimeter_management.isolate_samples", a.isolate_samples)?;
+        count(
+            "altimeter_management.implausible_isolate_samples",
+            a.implausible_isolate_samples,
+        )?;
+        non_negative(
+            "altimeter_management.set_change_sigma_m",
+            a.set_change_sigma_m,
+        )?;
+        fraction(
+            "altimeter_management.tie_break_separation",
+            a.tie_break_separation,
+        )?;
+        let m = &self.monitor;
+        positive("monitor.gnss_bias_limit_sigmas", m.gnss_bias_limit_sigmas)?;
+        positive(
+            "monitor.altimeter_bias_limit_sigmas",
+            m.altimeter_bias_limit_sigmas,
+        )?;
+        count("monitor.nis_window", m.nis_window)?;
+        positive("monitor.gnss_nis_limit", m.gnss_nis_limit)?;
+        positive("monitor.altimeter_nis_limit", m.altimeter_nis_limit)?;
         Ok(())
     }
 }
@@ -345,10 +524,34 @@ mod tests {
         assert!(NavConfig::parse(&BASE.replace("confirm_fixes = 3 ", "")).is_err());
         assert!(NavConfig::parse(&BASE.replace("lag_frames = 7 ", "lag_frames = 7.0 ")).is_err());
         assert!(
-            err(&BASE.replace("schema_version = 2 ", "schema_version = 1 ")).contains("schema")
+            err(&BASE.replace("schema_version = 3 ", "schema_version = 2 ")).contains("schema")
         );
         // Schema 1 had no bias keys: a schema-1 file is refused either way.
         assert!(NavConfig::parse(&BASE.replace("altimeter_bias_sigma_m = 0.02 ", "")).is_err());
+    }
+
+    #[test]
+    fn management_keys_are_checked_and_enabled_is_refused() {
+        let n = NavConfig::baseline();
+        assert!(!n.management.enabled);
+        assert_eq!(n.gnss_management.position_threshold_m, [3.0, 3.0, 6.0]);
+        assert_eq!(n.monitor.nis_window, 20);
+        let e = err(&BASE.replace("enabled = false", "enabled = true"));
+        assert!(e.contains("not implemented"), "{e}");
+        for (from, to) in [
+            (
+                "window_frames = 10                  # [-] frames averaged",
+                "window_frames = 0 # ",
+            ),
+            ("threshold_m = 0.25 ", "threshold_m = -0.25 "),
+            ("isolate_fixes = 3 ", "isolate_fixes = 1001 "),
+            ("set_change_sigma_m = 0.02 ", "set_change_sigma_m = -0.02 "),
+            ("gnss_nis_limit = 8.0 ", "gnss_nis_limit = nan "),
+        ] {
+            assert!(BASE.contains(from), "{from}");
+            assert!(NavConfig::parse(&BASE.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(NavConfig::parse(&BASE.replace("[monitor]", "[monitor]\nextra = 1")).is_err());
     }
 
     #[test]

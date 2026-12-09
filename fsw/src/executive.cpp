@@ -261,7 +261,18 @@ void Executive::on_sensor_frame(std::span<const std::uint8_t> datagram) noexcept
   if (divider_ != 0 && (meta.tick / divider_) % kPlanPeriodCycles == kPlanPhaseCycles) {
     send_plan();  // 2 Hz while a plan exists (docs/icd.md, section 7).
   }
+  if (divider_ != 0 && (meta.tick / divider_) % kHealthPeriodCycles == kHealthPhaseCycles) {
+    send_sensor_health();  // 10 Hz (docs/icd.md, section 7).
+  }
   send_events(EventQueue::kMaxPerCycle);
+}
+
+void Executive::send_sensor_health() noexcept {
+  const msgs::SensorHealth health = fc_->sensor_health();
+  msgs::SensorHealth::Buffer buf{};
+  msgs::encode_into(health, out_meta(seq_health_), buf);
+  transport_->send_to_ground(buf);
+  ++counters_.health_sent;
 }
 
 void Executive::send_plan() noexcept {

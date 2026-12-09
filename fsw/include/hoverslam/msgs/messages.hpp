@@ -15,9 +15,9 @@
 namespace hoverslam::msgs {
 
 /// meta.protocol_version of interface/messages.toml.
-inline constexpr std::uint16_t kProtocolVersion = 3;
+inline constexpr std::uint16_t kProtocolVersion = 4;
 /// FNV-1a 64 hash of the canonical wire layout; compared in the lockstep handshake.
-inline constexpr std::uint64_t kSchemaHash = 0xB3B40E936094675CULL;
+inline constexpr std::uint64_t kSchemaHash = 0x4D218508461F8EC5ULL;
 
 /// Flight-software mode (state machine state).
 enum class FlightMode : std::uint8_t {
@@ -118,6 +118,7 @@ enum class NackReason : std::uint8_t {
   kTargetUnreachable = 8,  ///< LAND_AT: the pad fails guidance's acceptance checks (glide slope, time of flight, thrust floor, propellant; docs/icd.md section 8.1); value: the PdgReason bits.
   kNavNotReady = 9,  ///< LAUNCH or LAND_AT: nav_status is not NOMINAL (not aligned, DEGRADED or INVALID), or for LAUNCH the position estimate is not on a pad (value: distance to the nearest pad center [m]).
   kFaultActive = 10,  ///< LAUNCH or LAND_AT: a fault is active; the event value carries TelemetryState.active_faults.
+  kSensorsNotReady = 11,  ///< LAUNCH: the sensor set is not ready to fly (docs/fdir.md section 3.7): a sensor kind is not TRIPLEX, the GNSS calibration is not complete, or a leg sensor does not read closed on the pad. value: the first failed check (docs/icd.md section 7.1). Not sent while measurement management is off.
 };
 
 /// True if `value` is a defined NackReason enumerator.
@@ -134,6 +135,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kTargetUnreachable:
     case NackReason::kNavNotReady:
     case NackReason::kFaultActive:
+    case NackReason::kSensorsNotReady:
       return true;
   }
   return false;
@@ -153,6 +155,7 @@ enum class NackReason : std::uint8_t {
     case NackReason::kTargetUnreachable: return "TARGET_UNREACHABLE";
     case NackReason::kNavNotReady: return "NAV_NOT_READY";
     case NackReason::kFaultActive: return "FAULT_ACTIVE";
+    case NackReason::kSensorsNotReady: return "SENSORS_NOT_READY";
   }
   return "UNKNOWN";
 }
@@ -261,11 +264,19 @@ enum class FaultCode : std::uint16_t {
   kAltimeterInvalid = 3,  ///< Altimeter invalid while below its max range.
   kEnginePressure = 4,  ///< Chamber pressure inconsistent with the commanded throttle.
   kAttitudeLimit = 5,  ///< Tilt from vertical beyond the safety limit.
-  kLoopOverrun = 6,  ///< GNC cycle exceeded its time budget.
+  kLoopOverrun = 6,  ///< GNC cycle exceeded its time budget. Simplex only: a triplex replica never raises it (a host measurement must not enter the voted state); the voter judges it per channel (VoterStatus.loop_overrun_mask, docs/fdir.md section 5.3).
   kLockstepLost = 7,  ///< No SensorFrame from the simulator within the timeout.
   kPropellantLow = 8,  ///< Estimated propellant below the landing reserve.
   kNavInvalid = 9,  ///< nav_status is INVALID (docs/nav.md section 7.4). Active while it is; airborne it aborts into the fallback descent on the backup estimator (docs/icd.md section 9.1). value: consecutive cycles INVALID.
   kPlannerOverrun = 10,  ///< In real-time pacing, a divert plan was not ready at its fixed handoff cycle (docs/fsw/guidance.md, Planner thread and handoff). The request is abandoned: a first plan's overrun ends DIVERT (DIVERT_ABANDONED, reason 5), a re-plan's keeps the active plan. value: 1 first plan, 2 re-plan.
+  kImuDisagree = 11,  ///< Two IMUs are left and disagree beyond the cross-comparison threshold; neither can be isolated (docs/nav.md section 12.4). Abort-class. value: the pair's test statistic.
+  kGnssDisagree = 12,  ///< Two GNSS receivers are left, disagree, and the filter cannot tell which is wrong; GNSS is not fused while it lasts (docs/nav.md section 12.5). Abort-class. value: the pair's test statistic.
+  kAltimeterDisagree = 13,  ///< Two altimeters are left, disagree, and the filter cannot tell which is wrong; the altimeter is not fused while it lasts (docs/nav.md section 12.6). Warning. value: the pair's test statistic.
+  kSensorRedundancyLow = 14,  ///< A sensor kind is down to one usable unit or none (docs/fdir.md section 3.6). Warning in flight; blocks LAUNCH and LAND_AT, and abandons a running DIVERT when the kind is IMU or GNSS (DIVERT_ABANDONED, reason 6). value: SensorHealth.set_status of the worst kind.
+  kNavMonitor = 15,  ///< A navigation-filter monitor flag is set (docs/nav.md section 12.8), for example an implausible GNSS bias estimate. Warning; blocks LAND_AT. value: SensorHealth.monitor_flags.
+  kLegSensorFault = 16,  ///< A landing-leg touchdown sensor is disqualified for the rest of the flight: closed while airborne, or open on the pad before LAUNCH (docs/fdir.md section 3.8). Warning. value: the disqualified legs as bits (leg k is bit k).
+  kTouchdownDisagree = 17,  ///< The touchdown evidence disagrees: the estimate says the vehicle is down and the leg sensors say it is not, or the reverse, beyond the allowed time (docs/fdir.md section 3.8). Warning; the response belongs to fsw's touchdown judgement. value: estimated base height [m].
+  kChannelIsolated = 18,  ///< Triplex only: the voter isolated a flight-software channel. Raised by every live replica at the tick the voter stamped (docs/fdir.md section 5.5). Warning; never command-blocking, so a channel loss changes no command or flight. value: the isolated channels as bits (A = bit 0).
 };
 
 /// True if `value` is a defined FaultCode enumerator.
@@ -282,6 +293,14 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kPropellantLow:
     case FaultCode::kNavInvalid:
     case FaultCode::kPlannerOverrun:
+    case FaultCode::kImuDisagree:
+    case FaultCode::kGnssDisagree:
+    case FaultCode::kAltimeterDisagree:
+    case FaultCode::kSensorRedundancyLow:
+    case FaultCode::kNavMonitor:
+    case FaultCode::kLegSensorFault:
+    case FaultCode::kTouchdownDisagree:
+    case FaultCode::kChannelIsolated:
       return true;
   }
   return false;
@@ -301,6 +320,14 @@ enum class FaultCode : std::uint16_t {
     case FaultCode::kPropellantLow: return "PROPELLANT_LOW";
     case FaultCode::kNavInvalid: return "NAV_INVALID";
     case FaultCode::kPlannerOverrun: return "PLANNER_OVERRUN";
+    case FaultCode::kImuDisagree: return "IMU_DISAGREE";
+    case FaultCode::kGnssDisagree: return "GNSS_DISAGREE";
+    case FaultCode::kAltimeterDisagree: return "ALTIMETER_DISAGREE";
+    case FaultCode::kSensorRedundancyLow: return "SENSOR_REDUNDANCY_LOW";
+    case FaultCode::kNavMonitor: return "NAV_MONITOR";
+    case FaultCode::kLegSensorFault: return "LEG_SENSOR_FAULT";
+    case FaultCode::kTouchdownDisagree: return "TOUCHDOWN_DISAGREE";
+    case FaultCode::kChannelIsolated: return "CHANNEL_ISOLATED";
   }
   return "UNKNOWN";
 }
@@ -317,12 +344,17 @@ enum class InfoCode : std::uint32_t {
   kPropellantDescent = 7,  ///< Descent started early on low propellant. value: propellant remaining [kg].
   kHardImpact = 8,  ///< Touchdown outside the limits: engine off, mode stays ABORT, not LANDED. Followed by one IMPACT_* event per criterion out of limits. value: peak sink rate in the touchdown zone [m/s].
   kImuDegraded = 9,  ///< IMU lost in flight (IMU_INVALID while airborne): fsw aborts and flies the fallback descent without the IMU (docs/icd.md section 9.1). value: base height when IMU_INVALID was raised [m].
-  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because the first plan was infeasible or failed, the gate was not reached, or nav_status became DEGRADED (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
+  kDivertAbandoned = 10,  ///< DIVERT -> DESCENT because the first plan was infeasible, failed or not ready at its handoff cycle, the gate was not reached, nav_status became DEGRADED, or (stage 3) the IMU or GNSS was down to one usable unit (docs/icd.md section 9); vertical landing where the vehicle is. value: reason code (docs/icd.md section 7.1).
   kNavReset = 11,  ///< The navigation filter reset its position and velocity from a GNSS fix (docs/nav.md section 7.4). Sent for the first reset of an INVALID episode, then at most once per second (docs/icd.md section 7.1); nav_resets counts every reset. value: magnitude of the position change [m].
   kImpactSinkRate = 12,  ///< Sent after HARD_IMPACT: the peak sink rate in the touchdown zone was over vehicle.toml max_touchdown_speed_mps (docs/icd.md section 7.1). value: peak sink rate [m/s].
   kImpactHorizontalSpeed = 13,  ///< Sent after HARD_IMPACT: the horizontal speed at contact was over max_touchdown_lateral_mps (docs/icd.md section 7.1). value: horizontal speed at contact [m/s].
   kImpactTilt = 14,  ///< Sent after HARD_IMPACT: the tilt at touchdown confirmation was over max_touchdown_tilt_rad. value: tilt [rad].
   kImpactTipOver = 15,  ///< Sent after HARD_IMPACT: the GNSS antenna stayed far below its upright height (tip-over, docs/icd.md section 7.1). value: consecutive GNSS fixes.
+  kSensorIsolated = 16,  ///< Measurement management isolated a sensor unit for the rest of the flight (docs/nav.md section 12). value: reason x 100 + kind x 10 + unit, with kind 1 IMU, 2 GNSS, 3 altimeter, 4 leg, unit 0..2 (A = 0) or the leg index 0..7 and reason an IsolationReason.
+  kGnssCalibrated = 17,  ///< The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5). value: largest calibration offset component [m].
+  kNavMonitorChange = 18,  ///< SensorHealth.monitor_flags changed (docs/nav.md section 12.8). value: the new flags.
+  kLegContact = 19,  ///< First debounced leg contact of a descent inside the touchdown zone (docs/fdir.md section 3.8). value: legs closed.
+  kChannelRejoined = 20,  ///< Triplex only: a restarted channel caught up by replay and rejoined the vote (docs/fdir.md section 5.8). value: channel (A = 0).
 };
 
 /// True if `value` is a defined InfoCode enumerator.
@@ -344,6 +376,11 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kImpactHorizontalSpeed:
     case InfoCode::kImpactTilt:
     case InfoCode::kImpactTipOver:
+    case InfoCode::kSensorIsolated:
+    case InfoCode::kGnssCalibrated:
+    case InfoCode::kNavMonitorChange:
+    case InfoCode::kLegContact:
+    case InfoCode::kChannelRejoined:
       return true;
   }
   return false;
@@ -368,6 +405,11 @@ enum class InfoCode : std::uint32_t {
     case InfoCode::kImpactHorizontalSpeed: return "IMPACT_HORIZONTAL_SPEED";
     case InfoCode::kImpactTilt: return "IMPACT_TILT";
     case InfoCode::kImpactTipOver: return "IMPACT_TIP_OVER";
+    case InfoCode::kSensorIsolated: return "SENSOR_ISOLATED";
+    case InfoCode::kGnssCalibrated: return "GNSS_CALIBRATED";
+    case InfoCode::kNavMonitorChange: return "NAV_MONITOR_CHANGE";
+    case InfoCode::kLegContact: return "LEG_CONTACT";
+    case InfoCode::kChannelRejoined: return "CHANNEL_REJOINED";
   }
   return "UNKNOWN";
 }
@@ -526,6 +568,371 @@ enum class ShutdownReason : std::uint8_t {
     case ShutdownReason::kFswTimeout: return "FSW_TIMEOUT";
     case ShutdownReason::kVehicleLost: return "VEHICLE_LOST";
     case ShutdownReason::kSimError: return "SIM_ERROR";
+  }
+  return "UNKNOWN";
+}
+
+/// State of one redundant sensor unit in measurement management (docs/nav.md section 12).
+enum class UnitHealth : std::uint8_t {
+  kNotManaged = 0,  ///< Measurement management is off: unit A is used as the only unit, units B and C are not read.
+  kOk = 1,  ///< The unit's latest sample passed every check and was used.
+  kNoSample = 2,  ///< The unit had no usable sample at its latest opportunity: invalid flag, stale count, or no fix or sample for the epoch. Not a fault by itself.
+  kImplausible = 3,  ///< The unit's latest sample was excluded as not finite, out of the sensor's range or out of sequence (docs/nav.md section 12.2).
+  kSuspect = 4,  ///< Cross-comparison names this unit as the odd one out and the persistence count is running.
+  kIsolated = 5,  ///< Isolated for the rest of the flight (latched).
+};
+
+/// True if `value` is a defined UnitHealth enumerator.
+[[nodiscard]] constexpr bool is_valid(UnitHealth value) noexcept {
+  switch (value) {
+    case UnitHealth::kNotManaged:
+    case UnitHealth::kOk:
+    case UnitHealth::kNoSample:
+    case UnitHealth::kImplausible:
+    case UnitHealth::kSuspect:
+    case UnitHealth::kIsolated:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(UnitHealth value) noexcept {
+  switch (value) {
+    case UnitHealth::kNotManaged: return "NOT_MANAGED";
+    case UnitHealth::kOk: return "OK";
+    case UnitHealth::kNoSample: return "NO_SAMPLE";
+    case UnitHealth::kImplausible: return "IMPLAUSIBLE";
+    case UnitHealth::kSuspect: return "SUSPECT";
+    case UnitHealth::kIsolated: return "ISOLATED";
+  }
+  return "UNKNOWN";
+}
+
+/// Why measurement management isolated a unit (docs/nav.md section 12).
+enum class IsolationReason : std::uint8_t {
+  kNone = 0,  ///< Not isolated.
+  kCrossCompare = 1,  ///< 2-of-3 cross-comparison: the unit disagreed with both others while they agreed, for the persistence count.
+  kImplausible = 2,  ///< Consecutive implausible samples (not finite, out of range, out of sequence).
+  kTieBreak = 3,  ///< Two units left and disagreeing: the filter's innovation gate accepted the other unit and rejected this one.
+  kCalibration = 4,  ///< GNSS only: the unit's calibration offset on the pad was beyond its limit.
+  kStuckClosed = 5,  ///< Leg sensor: closed while the vehicle was airborne.
+  kOpenOnPad = 6,  ///< Leg sensor: open on the pad before LAUNCH.
+};
+
+/// True if `value` is a defined IsolationReason enumerator.
+[[nodiscard]] constexpr bool is_valid(IsolationReason value) noexcept {
+  switch (value) {
+    case IsolationReason::kNone:
+    case IsolationReason::kCrossCompare:
+    case IsolationReason::kImplausible:
+    case IsolationReason::kTieBreak:
+    case IsolationReason::kCalibration:
+    case IsolationReason::kStuckClosed:
+    case IsolationReason::kOpenOnPad:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(IsolationReason value) noexcept {
+  switch (value) {
+    case IsolationReason::kNone: return "NONE";
+    case IsolationReason::kCrossCompare: return "CROSS_COMPARE";
+    case IsolationReason::kImplausible: return "IMPLAUSIBLE";
+    case IsolationReason::kTieBreak: return "TIE_BREAK";
+    case IsolationReason::kCalibration: return "CALIBRATION";
+    case IsolationReason::kStuckClosed: return "STUCK_CLOSED";
+    case IsolationReason::kOpenOnPad: return "OPEN_ON_PAD";
+  }
+  return "UNKNOWN";
+}
+
+/// Redundancy state of one sensor kind (docs/nav.md section 12.1).
+enum class SensorSetStatus : std::uint8_t {
+  kNotManaged = 0,  ///< Measurement management is off: unit A only, as in stage 2.
+  kTriplex = 1,  ///< Three units not isolated: a single fault is isolated by 2-of-3 comparison.
+  kDuplex = 2,  ///< Two units not isolated, agreeing: a fault is detected, isolated only by the tie-break.
+  kDuplexDisagree = 3,  ///< Two units not isolated and disagreeing beyond the persistence count; see the kind's DISAGREE fault.
+  kSimplex = 4,  ///< One unit not isolated: no cross-comparison, only the validity checks and the filter's gates.
+  kNone = 5,  ///< Every unit isolated.
+};
+
+/// True if `value` is a defined SensorSetStatus enumerator.
+[[nodiscard]] constexpr bool is_valid(SensorSetStatus value) noexcept {
+  switch (value) {
+    case SensorSetStatus::kNotManaged:
+    case SensorSetStatus::kTriplex:
+    case SensorSetStatus::kDuplex:
+    case SensorSetStatus::kDuplexDisagree:
+    case SensorSetStatus::kSimplex:
+    case SensorSetStatus::kNone:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(SensorSetStatus value) noexcept {
+  switch (value) {
+    case SensorSetStatus::kNotManaged: return "NOT_MANAGED";
+    case SensorSetStatus::kTriplex: return "TRIPLEX";
+    case SensorSetStatus::kDuplex: return "DUPLEX";
+    case SensorSetStatus::kDuplexDisagree: return "DUPLEX_DISAGREE";
+    case SensorSetStatus::kSimplex: return "SIMPLEX";
+    case SensorSetStatus::kNone: return "NONE";
+  }
+  return "UNKNOWN";
+}
+
+/// Flight-software channel of the triplex configuration (docs/fdir.md section 5).
+enum class ChannelId : std::uint8_t {
+  kA = 0,  ///< Channel A.
+  kB = 1,  ///< Channel B.
+  kC = 2,  ///< Channel C.
+};
+
+/// True if `value` is a defined ChannelId enumerator.
+[[nodiscard]] constexpr bool is_valid(ChannelId value) noexcept {
+  switch (value) {
+    case ChannelId::kA:
+    case ChannelId::kB:
+    case ChannelId::kC:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(ChannelId value) noexcept {
+  switch (value) {
+    case ChannelId::kA: return "A";
+    case ChannelId::kB: return "B";
+    case ChannelId::kC: return "C";
+  }
+  return "UNKNOWN";
+}
+
+/// The voter's view of one channel (docs/fdir.md section 5).
+enum class ChannelState : std::uint8_t {
+  kOffline = 0,  ///< No handshake yet, or the process is gone.
+  kLive = 1,  ///< In the vote.
+  kIsolated = 2,  ///< Out of the vote; its outputs are ignored until it rejoins.
+  kCatchingUp = 3,  ///< Restarted and replaying the recorded inputs; not in the vote yet.
+};
+
+/// True if `value` is a defined ChannelState enumerator.
+[[nodiscard]] constexpr bool is_valid(ChannelState value) noexcept {
+  switch (value) {
+    case ChannelState::kOffline:
+    case ChannelState::kLive:
+    case ChannelState::kIsolated:
+    case ChannelState::kCatchingUp:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(ChannelState value) noexcept {
+  switch (value) {
+    case ChannelState::kOffline: return "OFFLINE";
+    case ChannelState::kLive: return "LIVE";
+    case ChannelState::kIsolated: return "ISOLATED";
+    case ChannelState::kCatchingUp: return "CATCHING_UP";
+  }
+  return "UNKNOWN";
+}
+
+/// Why the voter isolated a channel (docs/fdir.md section 5.5).
+enum class ChannelFault : std::uint8_t {
+  kNone = 0,  ///< Not isolated.
+  kMiscompare = 1,  ///< Its ActuatorCommand differed bitwise from the majority.
+  kDigestMiscompare = 2,  ///< Its ReplicaStatus.state_digest or plan_due_tick differed from the majority.
+  kOmission = 3,  ///< No answer within the deadline: real time, more than the lag limit behind the leading live replica; as fast as possible, a hang injected by the test port (an uninjected afap omission is a host stall and ends the run, docs/fdir.md section 5.4). A crash is detected from the process exit.
+  kRejoinFailed = 4,  ///< While catching up, an answer differed from the recorded vote.
+  kHandshake = 5,  ///< Refused the handshake or answered it with a different protocol or schema.
+  kExited = 6,  ///< Its process exited (the voter's waitpid): a crash, or a replica that halted itself on a non-finite state or command (docs/fdir.md section 5.5).
+};
+
+/// True if `value` is a defined ChannelFault enumerator.
+[[nodiscard]] constexpr bool is_valid(ChannelFault value) noexcept {
+  switch (value) {
+    case ChannelFault::kNone:
+    case ChannelFault::kMiscompare:
+    case ChannelFault::kDigestMiscompare:
+    case ChannelFault::kOmission:
+    case ChannelFault::kRejoinFailed:
+    case ChannelFault::kHandshake:
+    case ChannelFault::kExited:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(ChannelFault value) noexcept {
+  switch (value) {
+    case ChannelFault::kNone: return "NONE";
+    case ChannelFault::kMiscompare: return "MISCOMPARE";
+    case ChannelFault::kDigestMiscompare: return "DIGEST_MISCOMPARE";
+    case ChannelFault::kOmission: return "OMISSION";
+    case ChannelFault::kRejoinFailed: return "REJOIN_FAILED";
+    case ChannelFault::kHandshake: return "HANDSHAKE";
+    case ChannelFault::kExited: return "EXITED";
+  }
+  return "UNKNOWN";
+}
+
+/// How a replica treats the frames it receives (docs/fdir.md section 5.8).
+enum class ReplicaRole : std::uint8_t {
+  kLive = 0,  ///< Live frames. In real-time pacing the replica takes or drops a plan at its handoff cycle as the voter's PLAN_TAKE or PLAN_LATE stamp says, never on its own clock (docs/fdir.md section 5.3).
+  kCatchingUp = 1,  ///< Replayed frames: as-fast-as-possible rules apply to every tick before ReplicaControl.live_from_tick, and the recorded stamps replay every decision the live replicas took.
+};
+
+/// True if `value` is a defined ReplicaRole enumerator.
+[[nodiscard]] constexpr bool is_valid(ReplicaRole value) noexcept {
+  switch (value) {
+    case ReplicaRole::kLive:
+    case ReplicaRole::kCatchingUp:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(ReplicaRole value) noexcept {
+  switch (value) {
+    case ReplicaRole::kLive: return "LIVE";
+    case ReplicaRole::kCatchingUp: return "CATCHING_UP";
+  }
+  return "UNKNOWN";
+}
+
+/// What a CommandStamp carries (docs/fdir.md sections 5.3 and 5.6).
+enum class StampKind : std::uint8_t {
+  kCommand = 0,  ///< A ground Command, in command_bytes.
+  kPlanTake = 1,  ///< Real-time triplex: at plan_due_tick every replica waits for its own plan and takes it (the majority reported it ready).
+  kPlanLate = 2,  ///< Real-time triplex: at plan_due_tick every replica treats the plan as late (the majority did not report it ready) and applies the planner-overrun response.
+};
+
+/// True if `value` is a defined StampKind enumerator.
+[[nodiscard]] constexpr bool is_valid(StampKind value) noexcept {
+  switch (value) {
+    case StampKind::kCommand:
+    case StampKind::kPlanTake:
+    case StampKind::kPlanLate:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(StampKind value) noexcept {
+  switch (value) {
+    case StampKind::kCommand: return "COMMAND";
+    case StampKind::kPlanTake: return "PLAN_TAKE";
+    case StampKind::kPlanLate: return "PLAN_LATE";
+  }
+  return "UNKNOWN";
+}
+
+/// Outcome of the voter's latest vote (docs/fdir.md section 5.4).
+enum class VoteResult : std::uint8_t {
+  kUnanimous = 0,  ///< Every live channel answered the same.
+  kMajority = 1,  ///< Two of three agreed; the third differed or did not answer.
+  kDuplexAgree = 2,  ///< Two live channels, agreeing.
+  kSingle = 3,  ///< One answer used: one live channel, or the other did not answer.
+  kNoMajority = 4,  ///< Answers differ with no majority; the voter forwarded the lowest live channel's command (docs/fdir.md section 5.4).
+};
+
+/// True if `value` is a defined VoteResult enumerator.
+[[nodiscard]] constexpr bool is_valid(VoteResult value) noexcept {
+  switch (value) {
+    case VoteResult::kUnanimous:
+    case VoteResult::kMajority:
+    case VoteResult::kDuplexAgree:
+    case VoteResult::kSingle:
+    case VoteResult::kNoMajority:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(VoteResult value) noexcept {
+  switch (value) {
+    case VoteResult::kUnanimous: return "UNANIMOUS";
+    case VoteResult::kMajority: return "MAJORITY";
+    case VoteResult::kDuplexAgree: return "DUPLEX_AGREE";
+    case VoteResult::kSingle: return "SINGLE";
+    case VoteResult::kNoMajority: return "NO_MAJORITY";
+  }
+  return "UNKNOWN";
+}
+
+/// Test-only channel fault injected through a replica's test port (docs/fdir.md section 6.3).
+enum class InjectKind : std::uint8_t {
+  kNone = 0,  ///< Nothing.
+  kCrash = 1,  ///< The process terminates at the start of apply_tick, before answering it.
+  kHang = 2,  ///< The process stops answering at the start of apply_tick and never resumes.
+  kBitFlip = 3,  ///< Flip one bit of the replica's state at the start of apply_tick: bit `bit` of 64-bit word `word_index` of region `region`.
+};
+
+/// True if `value` is a defined InjectKind enumerator.
+[[nodiscard]] constexpr bool is_valid(InjectKind value) noexcept {
+  switch (value) {
+    case InjectKind::kNone:
+    case InjectKind::kCrash:
+    case InjectKind::kHang:
+    case InjectKind::kBitFlip:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(InjectKind value) noexcept {
+  switch (value) {
+    case InjectKind::kNone: return "NONE";
+    case InjectKind::kCrash: return "CRASH";
+    case InjectKind::kHang: return "HANG";
+    case InjectKind::kBitFlip: return "BIT_FLIP";
+  }
+  return "UNKNOWN";
+}
+
+/// State region of a BIT_FLIP injection; fsw maps each to a fixed object (docs/fdir.md section 6.3).
+enum class InjectRegion : std::uint8_t {
+  kNavState = 0,  ///< The navigation filter's fused nominal state (20 doubles, docs/nav.md section 2).
+  kNavCovariance = 1,  ///< The navigation filter's fused covariance (361 doubles, row-major).
+  kBackupEstimator = 2,  ///< The backup estimator's state.
+  kController = 3,  ///< The controllers' integrators and the gimbal trim.
+  kGuidance = 4,  ///< The divert guidance and the active plan.
+};
+
+/// True if `value` is a defined InjectRegion enumerator.
+[[nodiscard]] constexpr bool is_valid(InjectRegion value) noexcept {
+  switch (value) {
+    case InjectRegion::kNavState:
+    case InjectRegion::kNavCovariance:
+    case InjectRegion::kBackupEstimator:
+    case InjectRegion::kController:
+    case InjectRegion::kGuidance:
+      return true;
+  }
+  return false;
+}
+
+/// Name as written in messages.toml.
+[[nodiscard]] constexpr std::string_view to_string(InjectRegion value) noexcept {
+  switch (value) {
+    case InjectRegion::kNavState: return "NAV_STATE";
+    case InjectRegion::kNavCovariance: return "NAV_COVARIANCE";
+    case InjectRegion::kBackupEstimator: return "BACKUP_ESTIMATOR";
+    case InjectRegion::kController: return "CONTROLLER";
+    case InjectRegion::kGuidance: return "GUIDANCE";
   }
   return "UNKNOWN";
 }
@@ -758,39 +1165,43 @@ constexpr void encode_into(const FswShutdownAck& msg, const PacketMeta& meta, st
   return DecodeError::kOk;
 }
 
-/// Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n. Link: sim -> fsw (lockstep).
+/// Sensor measurements for tick n (sent when n % fsw_rate_divider == 0). The secondary header tick is n. Every redundant sensor has three units A, B, C (docs/fdir.md section 3); a per-unit array holds unit A first, and a 3-vector per unit is unit-major: unit u, axis i at index 3u + i. Link: sim -> fsw (lockstep).
 struct SensorFrame {
   static constexpr std::string_view kName = "SensorFrame";
   static constexpr std::uint16_t kApid = 0x020;
   static constexpr PacketType kPacketType = PacketType::kTelemetry;
-  static constexpr std::size_t kPayloadSize = 155;
+  static constexpr std::size_t kPayloadSize = 437;
   static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
   using Buffer = std::array<std::uint8_t, kPacketSize>;
 
-  /// Accelerometer specific force, averaged over the last fsw period. [unit: m/s^2, frame: body]
-  std::array<double, 3> imu_specific_force_mps2{};
-  /// Gyro angular rate of body w.r.t. world, averaged over the last fsw period. [unit: rad/s, frame: body]
-  std::array<double, 3> imu_angular_rate_radps{};
-  /// IMU self-test OK.
-  bool imu_valid{};
-  /// GNSS antenna position (latest fix). [unit: m, frame: world]
-  std::array<double, 3> gnss_position_m{};
-  /// GNSS velocity (latest fix). [unit: m/s, frame: world]
-  std::array<double, 3> gnss_velocity_mps{};
-  /// A valid fix is available.
-  bool gnss_valid{};
-  /// Increments on every new fix; equal values mean stale data.
-  std::uint32_t gnss_fix_count{};
-  /// MET at which the latest fix was measured (gnss_position_m and gnss_velocity_mps are valid at this time, before the receiver latency). 0 while gnss_valid is false. [unit: us]
-  std::uint64_t gnss_time_met_us{};
-  /// Laser slant range along body -z from the sensor mount to the ground plane (latest sample). [unit: m, frame: body]
-  double altimeter_range_m{};
-  /// The latest sample has a return within the sensor's range and incidence limits (no dropout).
-  bool altimeter_valid{};
-  /// Increments on every new altimeter sample, valid or not; equal values mean the same sample as the previous frame.
-  std::uint32_t altimeter_count{};
-  /// MET at which the latest altimeter sample was taken. 0 before the first sample. [unit: us]
-  std::uint64_t altimeter_time_met_us{};
+  /// Per IMU unit: accelerometer specific force in the unit's own axes at its mount (vehicle.toml sensors.imu.mount_body_m, misalignment_rad), averaged over the last fsw period. [unit: m/s^2, frame: unit]
+  std::array<double, 9> imu_specific_force_mps2{};
+  /// Per IMU unit: gyro angular rate of body w.r.t. world in the unit's own axes, averaged over the last fsw period. [unit: rad/s, frame: unit]
+  std::array<double, 9> imu_angular_rate_radps{};
+  /// Per IMU unit: the unit's self-test is OK and it delivered this sample.
+  std::array<bool, 3> imu_valid{};
+  /// Per IMU unit: increments on every sample the unit delivers; an unchanged value means a repeated (stale) sample.
+  std::array<std::uint32_t, 3> imu_count{};
+  /// Per receiver: position of its antenna (latest fix). [unit: m, frame: world]
+  std::array<double, 9> gnss_position_m{};
+  /// Per receiver: velocity of its antenna (latest fix). [unit: m/s, frame: world]
+  std::array<double, 9> gnss_velocity_mps{};
+  /// Per receiver: a valid fix is available.
+  std::array<bool, 3> gnss_valid{};
+  /// Per receiver: increments on every new fix; equal values mean stale data.
+  std::array<std::uint32_t, 3> gnss_fix_count{};
+  /// Per receiver: MET at which its latest fix was measured (valid at this time, before the receiver latency). 0 while that receiver's gnss_valid is false. [unit: us]
+  std::array<std::uint64_t, 3> gnss_time_met_us{};
+  /// Per altimeter: laser slant range along body -z from its mount to the ground plane (latest sample). [unit: m, frame: unit]
+  std::array<double, 3> altimeter_range_m{};
+  /// Per altimeter: the latest sample has a return within the sensor's range and incidence limits (no dropout).
+  std::array<bool, 3> altimeter_valid{};
+  /// Per altimeter: increments on every new sample, valid or not; equal values mean the same sample as the previous frame.
+  std::array<std::uint32_t, 3> altimeter_count{};
+  /// Per altimeter: MET at which its latest sample was taken. 0 before the first sample. [unit: us]
+  std::array<std::uint64_t, 3> altimeter_time_met_us{};
+  /// Per landing leg, in the order of the leg layout of vehicle.toml [geometry] (leg_count, at most 8): the leg's touchdown switch is closed (the leg is compressed beyond sensors.legs.closure_compression_m). Entries past the vehicle's leg_count are false.
+  std::array<bool, 8> leg_contact{};
   /// Measured chamber pressure (thrust ~ proportional). [unit: Pa]
   double engine_chamber_pressure_pa{};
   /// Measured gimbal angles about body x and y (resolver). [unit: rad, frame: body]
@@ -798,7 +1209,7 @@ struct SensorFrame {
 
   friend constexpr bool operator==(const SensorFrame&, const SensorFrame&) = default;
 };
-static_assert(SensorFrame::kPacketSize == 179);
+static_assert(SensorFrame::kPacketSize == 461);
 
 /// Encodes `msg` with header metadata `meta` into exactly SensorFrame::kPacketSize bytes.
 constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::span<std::uint8_t, SensorFrame::kPacketSize> out) noexcept {
@@ -806,26 +1217,77 @@ constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::
   wire::put(out, kHeaderSize + 0, msg.imu_specific_force_mps2[0]);
   wire::put(out, kHeaderSize + 8, msg.imu_specific_force_mps2[1]);
   wire::put(out, kHeaderSize + 16, msg.imu_specific_force_mps2[2]);
-  wire::put(out, kHeaderSize + 24, msg.imu_angular_rate_radps[0]);
-  wire::put(out, kHeaderSize + 32, msg.imu_angular_rate_radps[1]);
-  wire::put(out, kHeaderSize + 40, msg.imu_angular_rate_radps[2]);
-  wire::put_bool(out, kHeaderSize + 48, msg.imu_valid);
-  wire::put(out, kHeaderSize + 49, msg.gnss_position_m[0]);
-  wire::put(out, kHeaderSize + 57, msg.gnss_position_m[1]);
-  wire::put(out, kHeaderSize + 65, msg.gnss_position_m[2]);
-  wire::put(out, kHeaderSize + 73, msg.gnss_velocity_mps[0]);
-  wire::put(out, kHeaderSize + 81, msg.gnss_velocity_mps[1]);
-  wire::put(out, kHeaderSize + 89, msg.gnss_velocity_mps[2]);
-  wire::put_bool(out, kHeaderSize + 97, msg.gnss_valid);
-  wire::put(out, kHeaderSize + 98, msg.gnss_fix_count);
-  wire::put(out, kHeaderSize + 102, msg.gnss_time_met_us);
-  wire::put(out, kHeaderSize + 110, msg.altimeter_range_m);
-  wire::put_bool(out, kHeaderSize + 118, msg.altimeter_valid);
-  wire::put(out, kHeaderSize + 119, msg.altimeter_count);
-  wire::put(out, kHeaderSize + 123, msg.altimeter_time_met_us);
-  wire::put(out, kHeaderSize + 131, msg.engine_chamber_pressure_pa);
-  wire::put(out, kHeaderSize + 139, msg.gimbal_angle_meas_rad[0]);
-  wire::put(out, kHeaderSize + 147, msg.gimbal_angle_meas_rad[1]);
+  wire::put(out, kHeaderSize + 24, msg.imu_specific_force_mps2[3]);
+  wire::put(out, kHeaderSize + 32, msg.imu_specific_force_mps2[4]);
+  wire::put(out, kHeaderSize + 40, msg.imu_specific_force_mps2[5]);
+  wire::put(out, kHeaderSize + 48, msg.imu_specific_force_mps2[6]);
+  wire::put(out, kHeaderSize + 56, msg.imu_specific_force_mps2[7]);
+  wire::put(out, kHeaderSize + 64, msg.imu_specific_force_mps2[8]);
+  wire::put(out, kHeaderSize + 72, msg.imu_angular_rate_radps[0]);
+  wire::put(out, kHeaderSize + 80, msg.imu_angular_rate_radps[1]);
+  wire::put(out, kHeaderSize + 88, msg.imu_angular_rate_radps[2]);
+  wire::put(out, kHeaderSize + 96, msg.imu_angular_rate_radps[3]);
+  wire::put(out, kHeaderSize + 104, msg.imu_angular_rate_radps[4]);
+  wire::put(out, kHeaderSize + 112, msg.imu_angular_rate_radps[5]);
+  wire::put(out, kHeaderSize + 120, msg.imu_angular_rate_radps[6]);
+  wire::put(out, kHeaderSize + 128, msg.imu_angular_rate_radps[7]);
+  wire::put(out, kHeaderSize + 136, msg.imu_angular_rate_radps[8]);
+  wire::put_bool(out, kHeaderSize + 144, msg.imu_valid[0]);
+  wire::put_bool(out, kHeaderSize + 145, msg.imu_valid[1]);
+  wire::put_bool(out, kHeaderSize + 146, msg.imu_valid[2]);
+  wire::put(out, kHeaderSize + 147, msg.imu_count[0]);
+  wire::put(out, kHeaderSize + 151, msg.imu_count[1]);
+  wire::put(out, kHeaderSize + 155, msg.imu_count[2]);
+  wire::put(out, kHeaderSize + 159, msg.gnss_position_m[0]);
+  wire::put(out, kHeaderSize + 167, msg.gnss_position_m[1]);
+  wire::put(out, kHeaderSize + 175, msg.gnss_position_m[2]);
+  wire::put(out, kHeaderSize + 183, msg.gnss_position_m[3]);
+  wire::put(out, kHeaderSize + 191, msg.gnss_position_m[4]);
+  wire::put(out, kHeaderSize + 199, msg.gnss_position_m[5]);
+  wire::put(out, kHeaderSize + 207, msg.gnss_position_m[6]);
+  wire::put(out, kHeaderSize + 215, msg.gnss_position_m[7]);
+  wire::put(out, kHeaderSize + 223, msg.gnss_position_m[8]);
+  wire::put(out, kHeaderSize + 231, msg.gnss_velocity_mps[0]);
+  wire::put(out, kHeaderSize + 239, msg.gnss_velocity_mps[1]);
+  wire::put(out, kHeaderSize + 247, msg.gnss_velocity_mps[2]);
+  wire::put(out, kHeaderSize + 255, msg.gnss_velocity_mps[3]);
+  wire::put(out, kHeaderSize + 263, msg.gnss_velocity_mps[4]);
+  wire::put(out, kHeaderSize + 271, msg.gnss_velocity_mps[5]);
+  wire::put(out, kHeaderSize + 279, msg.gnss_velocity_mps[6]);
+  wire::put(out, kHeaderSize + 287, msg.gnss_velocity_mps[7]);
+  wire::put(out, kHeaderSize + 295, msg.gnss_velocity_mps[8]);
+  wire::put_bool(out, kHeaderSize + 303, msg.gnss_valid[0]);
+  wire::put_bool(out, kHeaderSize + 304, msg.gnss_valid[1]);
+  wire::put_bool(out, kHeaderSize + 305, msg.gnss_valid[2]);
+  wire::put(out, kHeaderSize + 306, msg.gnss_fix_count[0]);
+  wire::put(out, kHeaderSize + 310, msg.gnss_fix_count[1]);
+  wire::put(out, kHeaderSize + 314, msg.gnss_fix_count[2]);
+  wire::put(out, kHeaderSize + 318, msg.gnss_time_met_us[0]);
+  wire::put(out, kHeaderSize + 326, msg.gnss_time_met_us[1]);
+  wire::put(out, kHeaderSize + 334, msg.gnss_time_met_us[2]);
+  wire::put(out, kHeaderSize + 342, msg.altimeter_range_m[0]);
+  wire::put(out, kHeaderSize + 350, msg.altimeter_range_m[1]);
+  wire::put(out, kHeaderSize + 358, msg.altimeter_range_m[2]);
+  wire::put_bool(out, kHeaderSize + 366, msg.altimeter_valid[0]);
+  wire::put_bool(out, kHeaderSize + 367, msg.altimeter_valid[1]);
+  wire::put_bool(out, kHeaderSize + 368, msg.altimeter_valid[2]);
+  wire::put(out, kHeaderSize + 369, msg.altimeter_count[0]);
+  wire::put(out, kHeaderSize + 373, msg.altimeter_count[1]);
+  wire::put(out, kHeaderSize + 377, msg.altimeter_count[2]);
+  wire::put(out, kHeaderSize + 381, msg.altimeter_time_met_us[0]);
+  wire::put(out, kHeaderSize + 389, msg.altimeter_time_met_us[1]);
+  wire::put(out, kHeaderSize + 397, msg.altimeter_time_met_us[2]);
+  wire::put_bool(out, kHeaderSize + 405, msg.leg_contact[0]);
+  wire::put_bool(out, kHeaderSize + 406, msg.leg_contact[1]);
+  wire::put_bool(out, kHeaderSize + 407, msg.leg_contact[2]);
+  wire::put_bool(out, kHeaderSize + 408, msg.leg_contact[3]);
+  wire::put_bool(out, kHeaderSize + 409, msg.leg_contact[4]);
+  wire::put_bool(out, kHeaderSize + 410, msg.leg_contact[5]);
+  wire::put_bool(out, kHeaderSize + 411, msg.leg_contact[6]);
+  wire::put_bool(out, kHeaderSize + 412, msg.leg_contact[7]);
+  wire::put(out, kHeaderSize + 413, msg.engine_chamber_pressure_pa);
+  wire::put(out, kHeaderSize + 421, msg.gimbal_angle_meas_rad[0]);
+  wire::put(out, kHeaderSize + 429, msg.gimbal_angle_meas_rad[1]);
   wire::write_crc(out);
 }
 
@@ -846,32 +1308,111 @@ constexpr void encode_into(const SensorFrame& msg, const PacketMeta& meta, std::
   tmp.imu_specific_force_mps2[0] = wire::get<double>(in, kHeaderSize + 0);
   tmp.imu_specific_force_mps2[1] = wire::get<double>(in, kHeaderSize + 8);
   tmp.imu_specific_force_mps2[2] = wire::get<double>(in, kHeaderSize + 16);
-  tmp.imu_angular_rate_radps[0] = wire::get<double>(in, kHeaderSize + 24);
-  tmp.imu_angular_rate_radps[1] = wire::get<double>(in, kHeaderSize + 32);
-  tmp.imu_angular_rate_radps[2] = wire::get<double>(in, kHeaderSize + 40);
-  if (!wire::get_bool(in, kHeaderSize + 48, tmp.imu_valid)) {
+  tmp.imu_specific_force_mps2[3] = wire::get<double>(in, kHeaderSize + 24);
+  tmp.imu_specific_force_mps2[4] = wire::get<double>(in, kHeaderSize + 32);
+  tmp.imu_specific_force_mps2[5] = wire::get<double>(in, kHeaderSize + 40);
+  tmp.imu_specific_force_mps2[6] = wire::get<double>(in, kHeaderSize + 48);
+  tmp.imu_specific_force_mps2[7] = wire::get<double>(in, kHeaderSize + 56);
+  tmp.imu_specific_force_mps2[8] = wire::get<double>(in, kHeaderSize + 64);
+  tmp.imu_angular_rate_radps[0] = wire::get<double>(in, kHeaderSize + 72);
+  tmp.imu_angular_rate_radps[1] = wire::get<double>(in, kHeaderSize + 80);
+  tmp.imu_angular_rate_radps[2] = wire::get<double>(in, kHeaderSize + 88);
+  tmp.imu_angular_rate_radps[3] = wire::get<double>(in, kHeaderSize + 96);
+  tmp.imu_angular_rate_radps[4] = wire::get<double>(in, kHeaderSize + 104);
+  tmp.imu_angular_rate_radps[5] = wire::get<double>(in, kHeaderSize + 112);
+  tmp.imu_angular_rate_radps[6] = wire::get<double>(in, kHeaderSize + 120);
+  tmp.imu_angular_rate_radps[7] = wire::get<double>(in, kHeaderSize + 128);
+  tmp.imu_angular_rate_radps[8] = wire::get<double>(in, kHeaderSize + 136);
+  if (!wire::get_bool(in, kHeaderSize + 144, tmp.imu_valid[0])) {
     return DecodeError::kBadBool;
   }
-  tmp.gnss_position_m[0] = wire::get<double>(in, kHeaderSize + 49);
-  tmp.gnss_position_m[1] = wire::get<double>(in, kHeaderSize + 57);
-  tmp.gnss_position_m[2] = wire::get<double>(in, kHeaderSize + 65);
-  tmp.gnss_velocity_mps[0] = wire::get<double>(in, kHeaderSize + 73);
-  tmp.gnss_velocity_mps[1] = wire::get<double>(in, kHeaderSize + 81);
-  tmp.gnss_velocity_mps[2] = wire::get<double>(in, kHeaderSize + 89);
-  if (!wire::get_bool(in, kHeaderSize + 97, tmp.gnss_valid)) {
+  if (!wire::get_bool(in, kHeaderSize + 145, tmp.imu_valid[1])) {
     return DecodeError::kBadBool;
   }
-  tmp.gnss_fix_count = wire::get<std::uint32_t>(in, kHeaderSize + 98);
-  tmp.gnss_time_met_us = wire::get<std::uint64_t>(in, kHeaderSize + 102);
-  tmp.altimeter_range_m = wire::get<double>(in, kHeaderSize + 110);
-  if (!wire::get_bool(in, kHeaderSize + 118, tmp.altimeter_valid)) {
+  if (!wire::get_bool(in, kHeaderSize + 146, tmp.imu_valid[2])) {
     return DecodeError::kBadBool;
   }
-  tmp.altimeter_count = wire::get<std::uint32_t>(in, kHeaderSize + 119);
-  tmp.altimeter_time_met_us = wire::get<std::uint64_t>(in, kHeaderSize + 123);
-  tmp.engine_chamber_pressure_pa = wire::get<double>(in, kHeaderSize + 131);
-  tmp.gimbal_angle_meas_rad[0] = wire::get<double>(in, kHeaderSize + 139);
-  tmp.gimbal_angle_meas_rad[1] = wire::get<double>(in, kHeaderSize + 147);
+  tmp.imu_count[0] = wire::get<std::uint32_t>(in, kHeaderSize + 147);
+  tmp.imu_count[1] = wire::get<std::uint32_t>(in, kHeaderSize + 151);
+  tmp.imu_count[2] = wire::get<std::uint32_t>(in, kHeaderSize + 155);
+  tmp.gnss_position_m[0] = wire::get<double>(in, kHeaderSize + 159);
+  tmp.gnss_position_m[1] = wire::get<double>(in, kHeaderSize + 167);
+  tmp.gnss_position_m[2] = wire::get<double>(in, kHeaderSize + 175);
+  tmp.gnss_position_m[3] = wire::get<double>(in, kHeaderSize + 183);
+  tmp.gnss_position_m[4] = wire::get<double>(in, kHeaderSize + 191);
+  tmp.gnss_position_m[5] = wire::get<double>(in, kHeaderSize + 199);
+  tmp.gnss_position_m[6] = wire::get<double>(in, kHeaderSize + 207);
+  tmp.gnss_position_m[7] = wire::get<double>(in, kHeaderSize + 215);
+  tmp.gnss_position_m[8] = wire::get<double>(in, kHeaderSize + 223);
+  tmp.gnss_velocity_mps[0] = wire::get<double>(in, kHeaderSize + 231);
+  tmp.gnss_velocity_mps[1] = wire::get<double>(in, kHeaderSize + 239);
+  tmp.gnss_velocity_mps[2] = wire::get<double>(in, kHeaderSize + 247);
+  tmp.gnss_velocity_mps[3] = wire::get<double>(in, kHeaderSize + 255);
+  tmp.gnss_velocity_mps[4] = wire::get<double>(in, kHeaderSize + 263);
+  tmp.gnss_velocity_mps[5] = wire::get<double>(in, kHeaderSize + 271);
+  tmp.gnss_velocity_mps[6] = wire::get<double>(in, kHeaderSize + 279);
+  tmp.gnss_velocity_mps[7] = wire::get<double>(in, kHeaderSize + 287);
+  tmp.gnss_velocity_mps[8] = wire::get<double>(in, kHeaderSize + 295);
+  if (!wire::get_bool(in, kHeaderSize + 303, tmp.gnss_valid[0])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 304, tmp.gnss_valid[1])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 305, tmp.gnss_valid[2])) {
+    return DecodeError::kBadBool;
+  }
+  tmp.gnss_fix_count[0] = wire::get<std::uint32_t>(in, kHeaderSize + 306);
+  tmp.gnss_fix_count[1] = wire::get<std::uint32_t>(in, kHeaderSize + 310);
+  tmp.gnss_fix_count[2] = wire::get<std::uint32_t>(in, kHeaderSize + 314);
+  tmp.gnss_time_met_us[0] = wire::get<std::uint64_t>(in, kHeaderSize + 318);
+  tmp.gnss_time_met_us[1] = wire::get<std::uint64_t>(in, kHeaderSize + 326);
+  tmp.gnss_time_met_us[2] = wire::get<std::uint64_t>(in, kHeaderSize + 334);
+  tmp.altimeter_range_m[0] = wire::get<double>(in, kHeaderSize + 342);
+  tmp.altimeter_range_m[1] = wire::get<double>(in, kHeaderSize + 350);
+  tmp.altimeter_range_m[2] = wire::get<double>(in, kHeaderSize + 358);
+  if (!wire::get_bool(in, kHeaderSize + 366, tmp.altimeter_valid[0])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 367, tmp.altimeter_valid[1])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 368, tmp.altimeter_valid[2])) {
+    return DecodeError::kBadBool;
+  }
+  tmp.altimeter_count[0] = wire::get<std::uint32_t>(in, kHeaderSize + 369);
+  tmp.altimeter_count[1] = wire::get<std::uint32_t>(in, kHeaderSize + 373);
+  tmp.altimeter_count[2] = wire::get<std::uint32_t>(in, kHeaderSize + 377);
+  tmp.altimeter_time_met_us[0] = wire::get<std::uint64_t>(in, kHeaderSize + 381);
+  tmp.altimeter_time_met_us[1] = wire::get<std::uint64_t>(in, kHeaderSize + 389);
+  tmp.altimeter_time_met_us[2] = wire::get<std::uint64_t>(in, kHeaderSize + 397);
+  if (!wire::get_bool(in, kHeaderSize + 405, tmp.leg_contact[0])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 406, tmp.leg_contact[1])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 407, tmp.leg_contact[2])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 408, tmp.leg_contact[3])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 409, tmp.leg_contact[4])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 410, tmp.leg_contact[5])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 411, tmp.leg_contact[6])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 412, tmp.leg_contact[7])) {
+    return DecodeError::kBadBool;
+  }
+  tmp.engine_chamber_pressure_pa = wire::get<double>(in, kHeaderSize + 413);
+  tmp.gimbal_angle_meas_rad[0] = wire::get<double>(in, kHeaderSize + 421);
+  tmp.gimbal_angle_meas_rad[1] = wire::get<double>(in, kHeaderSize + 429);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;
@@ -1656,6 +2197,977 @@ constexpr void encode_into(const Command& msg, const PacketMeta& meta, std::span
   tmp.target_altitude_m = wire::get<float>(in, kHeaderSize + 5);
   tmp.hover_duration_s = wire::get<float>(in, kHeaderSize + 9);
   tmp.pad_id = wire::get<std::uint8_t>(in, kHeaderSize + 13);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// Sensor redundancy, measurement management, filter monitors and the estimated sensor biases at 10 Hz (fsw cycles with (tick / 10) % 10 == 3). Per-kind arrays are IMU, GNSS, altimeter; per-unit arrays are unit A, B, C. Link: fsw -> ground (downlink).
+/// Enum decode: open. decode() keeps an undefined enum value (check it with
+/// is_valid()) instead of returning kBadEnum.
+struct SensorHealth {
+  static constexpr std::string_view kName = "SensorHealth";
+  static constexpr std::uint16_t kApid = 0x103;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 192;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// nav.toml management.enabled: false runs the stage-2 path on unit A only, and every health field below reads NOT_MANAGED or 0.
+  bool management_enabled{};
+  /// Redundancy state of the IMUs, the receivers and the altimeters.
+  std::array<SensorSetStatus, 3> set_status{};
+  /// Per IMU unit.
+  std::array<UnitHealth, 3> imu_health{};
+  /// Per receiver.
+  std::array<UnitHealth, 3> gnss_health{};
+  /// Per altimeter.
+  std::array<UnitHealth, 3> altimeter_health{};
+  /// Per IMU unit: why it was isolated; NONE while it is not.
+  std::array<IsolationReason, 3> imu_isolation{};
+  /// Per receiver.
+  std::array<IsolationReason, 3> gnss_isolation{};
+  /// Per altimeter.
+  std::array<IsolationReason, 3> altimeter_isolation{};
+  /// Per IMU unit: the largest cross-comparison statistic of a pair it belongs to, as a fraction of its threshold (1 = at the threshold; docs/nav.md section 12.3); 0 when not compared.
+  std::array<float, 3> imu_test_statistic{};
+  /// Per receiver, as imu_test_statistic.
+  std::array<float, 3> gnss_test_statistic{};
+  /// Per altimeter, as imu_test_statistic.
+  std::array<float, 3> altimeter_test_statistic{};
+  /// Per IMU unit: samples not used since boot (no sample or implausible).
+  std::array<std::uint32_t, 3> imu_excluded{};
+  /// Per receiver: new fixes not used since boot.
+  std::array<std::uint32_t, 3> gnss_excluded{};
+  /// Per altimeter: new samples not used since boot.
+  std::array<std::uint32_t, 3> altimeter_excluded{};
+  /// The receivers' relative calibration on the pad is complete (docs/nav.md section 12.5).
+  bool gnss_calibrated{};
+  /// Per receiver: its calibration offset, E N U, unit-major; 0 until calibrated. [unit: m, frame: world]
+  std::array<float, 9> gnss_calibration_m{};
+  /// Per leg of the [geometry] layout: the raw switch state of the latest SensorFrame; entries past leg_count are false.
+  std::array<bool, 8> leg_contact{};
+  /// Per leg of the [geometry] layout: the sensor is disqualified for the rest of the flight (LEG_SENSOR_FAULT); entries past leg_count are false.
+  std::array<bool, 8> leg_disqualified{};
+  /// Debounced closed legs among those not disqualified (docs/fdir.md section 3.8).
+  std::uint8_t legs_closed{};
+  /// Navigation-filter monitor flags, bits of docs/nav.md section 12.8 (bit 0 GNSS bias implausible, 1 altimeter bias implausible, 2 GNSS innovations too large, 3 altimeter innovations too large).
+  std::uint32_t monitor_flags{};
+  /// The filter's GNSS position bias estimate b_p, E N U (docs/nav.md section 2); 0 until aligned. [unit: m, frame: world]
+  std::array<float, 3> gnss_bias_est_m{};
+  /// 1-sigma of b_p. [unit: m, frame: world]
+  std::array<float, 3> gnss_bias_sigma_m{};
+  /// The filter's altimeter range bias estimate b_h. [unit: m]
+  float altimeter_bias_est_m{};
+  /// 1-sigma of b_h. [unit: m]
+  float altimeter_bias_sigma_m{};
+  /// The attitude loop's learned gimbal trim about body x and y (docs/fsw/README.md, gimbal trim). [unit: rad, frame: body]
+  std::array<float, 2> gimbal_trim_rad{};
+
+  friend constexpr bool operator==(const SensorHealth&, const SensorHealth&) = default;
+};
+static_assert(SensorHealth::kPacketSize == 216);
+
+/// Encodes `msg` with header metadata `meta` into exactly SensorHealth::kPacketSize bytes.
+constexpr void encode_into(const SensorHealth& msg, const PacketMeta& meta, std::span<std::uint8_t, SensorHealth::kPacketSize> out) noexcept {
+  wire::write_header(out, SensorHealth::kPacketType, SensorHealth::kApid, meta, SensorHealth::kPacketSize);
+  wire::put_bool(out, kHeaderSize + 0, msg.management_enabled);
+  wire::put(out, kHeaderSize + 1, static_cast<std::uint8_t>(msg.set_status[0]));
+  wire::put(out, kHeaderSize + 2, static_cast<std::uint8_t>(msg.set_status[1]));
+  wire::put(out, kHeaderSize + 3, static_cast<std::uint8_t>(msg.set_status[2]));
+  wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.imu_health[0]));
+  wire::put(out, kHeaderSize + 5, static_cast<std::uint8_t>(msg.imu_health[1]));
+  wire::put(out, kHeaderSize + 6, static_cast<std::uint8_t>(msg.imu_health[2]));
+  wire::put(out, kHeaderSize + 7, static_cast<std::uint8_t>(msg.gnss_health[0]));
+  wire::put(out, kHeaderSize + 8, static_cast<std::uint8_t>(msg.gnss_health[1]));
+  wire::put(out, kHeaderSize + 9, static_cast<std::uint8_t>(msg.gnss_health[2]));
+  wire::put(out, kHeaderSize + 10, static_cast<std::uint8_t>(msg.altimeter_health[0]));
+  wire::put(out, kHeaderSize + 11, static_cast<std::uint8_t>(msg.altimeter_health[1]));
+  wire::put(out, kHeaderSize + 12, static_cast<std::uint8_t>(msg.altimeter_health[2]));
+  wire::put(out, kHeaderSize + 13, static_cast<std::uint8_t>(msg.imu_isolation[0]));
+  wire::put(out, kHeaderSize + 14, static_cast<std::uint8_t>(msg.imu_isolation[1]));
+  wire::put(out, kHeaderSize + 15, static_cast<std::uint8_t>(msg.imu_isolation[2]));
+  wire::put(out, kHeaderSize + 16, static_cast<std::uint8_t>(msg.gnss_isolation[0]));
+  wire::put(out, kHeaderSize + 17, static_cast<std::uint8_t>(msg.gnss_isolation[1]));
+  wire::put(out, kHeaderSize + 18, static_cast<std::uint8_t>(msg.gnss_isolation[2]));
+  wire::put(out, kHeaderSize + 19, static_cast<std::uint8_t>(msg.altimeter_isolation[0]));
+  wire::put(out, kHeaderSize + 20, static_cast<std::uint8_t>(msg.altimeter_isolation[1]));
+  wire::put(out, kHeaderSize + 21, static_cast<std::uint8_t>(msg.altimeter_isolation[2]));
+  wire::put(out, kHeaderSize + 22, msg.imu_test_statistic[0]);
+  wire::put(out, kHeaderSize + 26, msg.imu_test_statistic[1]);
+  wire::put(out, kHeaderSize + 30, msg.imu_test_statistic[2]);
+  wire::put(out, kHeaderSize + 34, msg.gnss_test_statistic[0]);
+  wire::put(out, kHeaderSize + 38, msg.gnss_test_statistic[1]);
+  wire::put(out, kHeaderSize + 42, msg.gnss_test_statistic[2]);
+  wire::put(out, kHeaderSize + 46, msg.altimeter_test_statistic[0]);
+  wire::put(out, kHeaderSize + 50, msg.altimeter_test_statistic[1]);
+  wire::put(out, kHeaderSize + 54, msg.altimeter_test_statistic[2]);
+  wire::put(out, kHeaderSize + 58, msg.imu_excluded[0]);
+  wire::put(out, kHeaderSize + 62, msg.imu_excluded[1]);
+  wire::put(out, kHeaderSize + 66, msg.imu_excluded[2]);
+  wire::put(out, kHeaderSize + 70, msg.gnss_excluded[0]);
+  wire::put(out, kHeaderSize + 74, msg.gnss_excluded[1]);
+  wire::put(out, kHeaderSize + 78, msg.gnss_excluded[2]);
+  wire::put(out, kHeaderSize + 82, msg.altimeter_excluded[0]);
+  wire::put(out, kHeaderSize + 86, msg.altimeter_excluded[1]);
+  wire::put(out, kHeaderSize + 90, msg.altimeter_excluded[2]);
+  wire::put_bool(out, kHeaderSize + 94, msg.gnss_calibrated);
+  wire::put(out, kHeaderSize + 95, msg.gnss_calibration_m[0]);
+  wire::put(out, kHeaderSize + 99, msg.gnss_calibration_m[1]);
+  wire::put(out, kHeaderSize + 103, msg.gnss_calibration_m[2]);
+  wire::put(out, kHeaderSize + 107, msg.gnss_calibration_m[3]);
+  wire::put(out, kHeaderSize + 111, msg.gnss_calibration_m[4]);
+  wire::put(out, kHeaderSize + 115, msg.gnss_calibration_m[5]);
+  wire::put(out, kHeaderSize + 119, msg.gnss_calibration_m[6]);
+  wire::put(out, kHeaderSize + 123, msg.gnss_calibration_m[7]);
+  wire::put(out, kHeaderSize + 127, msg.gnss_calibration_m[8]);
+  wire::put_bool(out, kHeaderSize + 131, msg.leg_contact[0]);
+  wire::put_bool(out, kHeaderSize + 132, msg.leg_contact[1]);
+  wire::put_bool(out, kHeaderSize + 133, msg.leg_contact[2]);
+  wire::put_bool(out, kHeaderSize + 134, msg.leg_contact[3]);
+  wire::put_bool(out, kHeaderSize + 135, msg.leg_contact[4]);
+  wire::put_bool(out, kHeaderSize + 136, msg.leg_contact[5]);
+  wire::put_bool(out, kHeaderSize + 137, msg.leg_contact[6]);
+  wire::put_bool(out, kHeaderSize + 138, msg.leg_contact[7]);
+  wire::put_bool(out, kHeaderSize + 139, msg.leg_disqualified[0]);
+  wire::put_bool(out, kHeaderSize + 140, msg.leg_disqualified[1]);
+  wire::put_bool(out, kHeaderSize + 141, msg.leg_disqualified[2]);
+  wire::put_bool(out, kHeaderSize + 142, msg.leg_disqualified[3]);
+  wire::put_bool(out, kHeaderSize + 143, msg.leg_disqualified[4]);
+  wire::put_bool(out, kHeaderSize + 144, msg.leg_disqualified[5]);
+  wire::put_bool(out, kHeaderSize + 145, msg.leg_disqualified[6]);
+  wire::put_bool(out, kHeaderSize + 146, msg.leg_disqualified[7]);
+  wire::put(out, kHeaderSize + 147, msg.legs_closed);
+  wire::put(out, kHeaderSize + 148, msg.monitor_flags);
+  wire::put(out, kHeaderSize + 152, msg.gnss_bias_est_m[0]);
+  wire::put(out, kHeaderSize + 156, msg.gnss_bias_est_m[1]);
+  wire::put(out, kHeaderSize + 160, msg.gnss_bias_est_m[2]);
+  wire::put(out, kHeaderSize + 164, msg.gnss_bias_sigma_m[0]);
+  wire::put(out, kHeaderSize + 168, msg.gnss_bias_sigma_m[1]);
+  wire::put(out, kHeaderSize + 172, msg.gnss_bias_sigma_m[2]);
+  wire::put(out, kHeaderSize + 176, msg.altimeter_bias_est_m);
+  wire::put(out, kHeaderSize + 180, msg.altimeter_bias_sigma_m);
+  wire::put(out, kHeaderSize + 184, msg.gimbal_trim_rad[0]);
+  wire::put(out, kHeaderSize + 188, msg.gimbal_trim_rad[1]);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr SensorHealth::Buffer encode(const SensorHealth& msg, const PacketMeta& meta) noexcept {
+  SensorHealth::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a SensorHealth packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, SensorHealth& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, SensorHealth::kPacketType, SensorHealth::kApid, SensorHealth::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  SensorHealth tmp{};
+  if (!wire::get_bool(in, kHeaderSize + 0, tmp.management_enabled)) {
+    return DecodeError::kBadBool;
+  }
+  tmp.set_status[0] = static_cast<SensorSetStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 1));
+  tmp.set_status[1] = static_cast<SensorSetStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 2));
+  tmp.set_status[2] = static_cast<SensorSetStatus>(wire::get<std::uint8_t>(in, kHeaderSize + 3));
+  tmp.imu_health[0] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
+  tmp.imu_health[1] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 5));
+  tmp.imu_health[2] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 6));
+  tmp.gnss_health[0] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 7));
+  tmp.gnss_health[1] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 8));
+  tmp.gnss_health[2] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 9));
+  tmp.altimeter_health[0] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 10));
+  tmp.altimeter_health[1] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 11));
+  tmp.altimeter_health[2] = static_cast<UnitHealth>(wire::get<std::uint8_t>(in, kHeaderSize + 12));
+  tmp.imu_isolation[0] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 13));
+  tmp.imu_isolation[1] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 14));
+  tmp.imu_isolation[2] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 15));
+  tmp.gnss_isolation[0] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 16));
+  tmp.gnss_isolation[1] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 17));
+  tmp.gnss_isolation[2] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 18));
+  tmp.altimeter_isolation[0] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 19));
+  tmp.altimeter_isolation[1] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 20));
+  tmp.altimeter_isolation[2] = static_cast<IsolationReason>(wire::get<std::uint8_t>(in, kHeaderSize + 21));
+  tmp.imu_test_statistic[0] = wire::get<float>(in, kHeaderSize + 22);
+  tmp.imu_test_statistic[1] = wire::get<float>(in, kHeaderSize + 26);
+  tmp.imu_test_statistic[2] = wire::get<float>(in, kHeaderSize + 30);
+  tmp.gnss_test_statistic[0] = wire::get<float>(in, kHeaderSize + 34);
+  tmp.gnss_test_statistic[1] = wire::get<float>(in, kHeaderSize + 38);
+  tmp.gnss_test_statistic[2] = wire::get<float>(in, kHeaderSize + 42);
+  tmp.altimeter_test_statistic[0] = wire::get<float>(in, kHeaderSize + 46);
+  tmp.altimeter_test_statistic[1] = wire::get<float>(in, kHeaderSize + 50);
+  tmp.altimeter_test_statistic[2] = wire::get<float>(in, kHeaderSize + 54);
+  tmp.imu_excluded[0] = wire::get<std::uint32_t>(in, kHeaderSize + 58);
+  tmp.imu_excluded[1] = wire::get<std::uint32_t>(in, kHeaderSize + 62);
+  tmp.imu_excluded[2] = wire::get<std::uint32_t>(in, kHeaderSize + 66);
+  tmp.gnss_excluded[0] = wire::get<std::uint32_t>(in, kHeaderSize + 70);
+  tmp.gnss_excluded[1] = wire::get<std::uint32_t>(in, kHeaderSize + 74);
+  tmp.gnss_excluded[2] = wire::get<std::uint32_t>(in, kHeaderSize + 78);
+  tmp.altimeter_excluded[0] = wire::get<std::uint32_t>(in, kHeaderSize + 82);
+  tmp.altimeter_excluded[1] = wire::get<std::uint32_t>(in, kHeaderSize + 86);
+  tmp.altimeter_excluded[2] = wire::get<std::uint32_t>(in, kHeaderSize + 90);
+  if (!wire::get_bool(in, kHeaderSize + 94, tmp.gnss_calibrated)) {
+    return DecodeError::kBadBool;
+  }
+  tmp.gnss_calibration_m[0] = wire::get<float>(in, kHeaderSize + 95);
+  tmp.gnss_calibration_m[1] = wire::get<float>(in, kHeaderSize + 99);
+  tmp.gnss_calibration_m[2] = wire::get<float>(in, kHeaderSize + 103);
+  tmp.gnss_calibration_m[3] = wire::get<float>(in, kHeaderSize + 107);
+  tmp.gnss_calibration_m[4] = wire::get<float>(in, kHeaderSize + 111);
+  tmp.gnss_calibration_m[5] = wire::get<float>(in, kHeaderSize + 115);
+  tmp.gnss_calibration_m[6] = wire::get<float>(in, kHeaderSize + 119);
+  tmp.gnss_calibration_m[7] = wire::get<float>(in, kHeaderSize + 123);
+  tmp.gnss_calibration_m[8] = wire::get<float>(in, kHeaderSize + 127);
+  if (!wire::get_bool(in, kHeaderSize + 131, tmp.leg_contact[0])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 132, tmp.leg_contact[1])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 133, tmp.leg_contact[2])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 134, tmp.leg_contact[3])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 135, tmp.leg_contact[4])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 136, tmp.leg_contact[5])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 137, tmp.leg_contact[6])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 138, tmp.leg_contact[7])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 139, tmp.leg_disqualified[0])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 140, tmp.leg_disqualified[1])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 141, tmp.leg_disqualified[2])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 142, tmp.leg_disqualified[3])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 143, tmp.leg_disqualified[4])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 144, tmp.leg_disqualified[5])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 145, tmp.leg_disqualified[6])) {
+    return DecodeError::kBadBool;
+  }
+  if (!wire::get_bool(in, kHeaderSize + 146, tmp.leg_disqualified[7])) {
+    return DecodeError::kBadBool;
+  }
+  tmp.legs_closed = wire::get<std::uint8_t>(in, kHeaderSize + 147);
+  tmp.monitor_flags = wire::get<std::uint32_t>(in, kHeaderSize + 148);
+  tmp.gnss_bias_est_m[0] = wire::get<float>(in, kHeaderSize + 152);
+  tmp.gnss_bias_est_m[1] = wire::get<float>(in, kHeaderSize + 156);
+  tmp.gnss_bias_est_m[2] = wire::get<float>(in, kHeaderSize + 160);
+  tmp.gnss_bias_sigma_m[0] = wire::get<float>(in, kHeaderSize + 164);
+  tmp.gnss_bias_sigma_m[1] = wire::get<float>(in, kHeaderSize + 168);
+  tmp.gnss_bias_sigma_m[2] = wire::get<float>(in, kHeaderSize + 172);
+  tmp.altimeter_bias_est_m = wire::get<float>(in, kHeaderSize + 176);
+  tmp.altimeter_bias_sigma_m = wire::get<float>(in, kHeaderSize + 180);
+  tmp.gimbal_trim_rad[0] = wire::get<float>(in, kHeaderSize + 184);
+  tmp.gimbal_trim_rad[1] = wire::get<float>(in, kHeaderSize + 188);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// The voter's state at 10 Hz of simulated time (frames with (tick / 10) % 10 == 7) and on every channel state change. Per-channel arrays are A, B, C. Sent only in triplex. Link: voter -> ground (downlink, triplex).
+/// Enum decode: open. decode() keeps an undefined enum value (check it with
+/// is_valid()) instead of returning kBadEnum.
+struct VoterStatus {
+  static constexpr std::string_view kName = "VoterStatus";
+  static constexpr std::uint16_t kApid = 0x140;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 154;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// Per channel.
+  std::array<ChannelState, 3> channel_state{};
+  /// Per channel: why it was last isolated; NONE if never.
+  std::array<ChannelFault, 3> channel_fault{};
+  /// Per channel: tick of the vote that isolated it last; 0 if never. [unit: tick]
+  std::array<std::uint64_t, 3> isolated_tick{};
+  /// Per channel: votes in which its command or digest differed from the majority.
+  std::array<std::uint32_t, 3> miscompares{};
+  /// Per channel: frames it did not answer within the deadline.
+  std::array<std::uint32_t, 3> omissions{};
+  /// Per channel: frames the voter sent again because no answer came within 20 ms (a corrupted link datagram is recovered this way).
+  std::array<std::uint32_t, 3> retransmissions{};
+  /// Per channel: successful re-integrations.
+  std::array<std::uint32_t, 3> rejoins{};
+  /// Per channel: frames between the live tick and the last frame it answered (catch-up progress; 0 when in step).
+  std::array<std::uint32_t, 3> lag_frames{};
+  /// Per channel: longest wall time from fan-out to its answer since boot (host measurement). [unit: us]
+  std::array<std::uint32_t, 3> answer_time_max_us{};
+  /// The channel whose downlink the voter relays to the ground.
+  ChannelId telemetry_channel{};
+  /// Outcome of the latest vote.
+  VoteResult last_vote{};
+  /// Frames voted since the start.
+  std::uint32_t votes{};
+  /// Votes that ended NO_MAJORITY.
+  std::uint32_t no_majority_votes{};
+  /// Pacing of the run (sets the deadline rule, docs/fdir.md section 5.4).
+  PacingMode pacing{};
+  /// Per channel: highest CommandStamp.stamp_seq it acknowledged.
+  std::array<std::uint32_t, 3> last_stamp_acked{};
+  /// Channels whose latest cycle overran its budget (LOOP_OVERRUN, judged by the voter from ReplicaStatus.exec_time_us; A = bit 0). Replicas raise no LOOP_OVERRUN in triplex.
+  std::uint8_t loop_overrun_mask{};
+  /// Per channel: cycles over budget since boot (ReplicaStatus.overruns).
+  std::array<std::uint32_t, 3> loop_overruns{};
+  /// Real time: votes in which every live channel answered after the deadline (a host overrun: counted, never an isolation).
+  std::uint32_t host_overruns{};
+  /// Per channel: longest ReplicaStatus.planner_wait_us since boot. [unit: us]
+  std::array<std::uint32_t, 3> planner_wait_max_us{};
+
+  friend constexpr bool operator==(const VoterStatus&, const VoterStatus&) = default;
+};
+static_assert(VoterStatus::kPacketSize == 178);
+
+/// Encodes `msg` with header metadata `meta` into exactly VoterStatus::kPacketSize bytes.
+constexpr void encode_into(const VoterStatus& msg, const PacketMeta& meta, std::span<std::uint8_t, VoterStatus::kPacketSize> out) noexcept {
+  wire::write_header(out, VoterStatus::kPacketType, VoterStatus::kApid, meta, VoterStatus::kPacketSize);
+  wire::put(out, kHeaderSize + 0, static_cast<std::uint8_t>(msg.channel_state[0]));
+  wire::put(out, kHeaderSize + 1, static_cast<std::uint8_t>(msg.channel_state[1]));
+  wire::put(out, kHeaderSize + 2, static_cast<std::uint8_t>(msg.channel_state[2]));
+  wire::put(out, kHeaderSize + 3, static_cast<std::uint8_t>(msg.channel_fault[0]));
+  wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.channel_fault[1]));
+  wire::put(out, kHeaderSize + 5, static_cast<std::uint8_t>(msg.channel_fault[2]));
+  wire::put(out, kHeaderSize + 6, msg.isolated_tick[0]);
+  wire::put(out, kHeaderSize + 14, msg.isolated_tick[1]);
+  wire::put(out, kHeaderSize + 22, msg.isolated_tick[2]);
+  wire::put(out, kHeaderSize + 30, msg.miscompares[0]);
+  wire::put(out, kHeaderSize + 34, msg.miscompares[1]);
+  wire::put(out, kHeaderSize + 38, msg.miscompares[2]);
+  wire::put(out, kHeaderSize + 42, msg.omissions[0]);
+  wire::put(out, kHeaderSize + 46, msg.omissions[1]);
+  wire::put(out, kHeaderSize + 50, msg.omissions[2]);
+  wire::put(out, kHeaderSize + 54, msg.retransmissions[0]);
+  wire::put(out, kHeaderSize + 58, msg.retransmissions[1]);
+  wire::put(out, kHeaderSize + 62, msg.retransmissions[2]);
+  wire::put(out, kHeaderSize + 66, msg.rejoins[0]);
+  wire::put(out, kHeaderSize + 70, msg.rejoins[1]);
+  wire::put(out, kHeaderSize + 74, msg.rejoins[2]);
+  wire::put(out, kHeaderSize + 78, msg.lag_frames[0]);
+  wire::put(out, kHeaderSize + 82, msg.lag_frames[1]);
+  wire::put(out, kHeaderSize + 86, msg.lag_frames[2]);
+  wire::put(out, kHeaderSize + 90, msg.answer_time_max_us[0]);
+  wire::put(out, kHeaderSize + 94, msg.answer_time_max_us[1]);
+  wire::put(out, kHeaderSize + 98, msg.answer_time_max_us[2]);
+  wire::put(out, kHeaderSize + 102, static_cast<std::uint8_t>(msg.telemetry_channel));
+  wire::put(out, kHeaderSize + 103, static_cast<std::uint8_t>(msg.last_vote));
+  wire::put(out, kHeaderSize + 104, msg.votes);
+  wire::put(out, kHeaderSize + 108, msg.no_majority_votes);
+  wire::put(out, kHeaderSize + 112, static_cast<std::uint8_t>(msg.pacing));
+  wire::put(out, kHeaderSize + 113, msg.last_stamp_acked[0]);
+  wire::put(out, kHeaderSize + 117, msg.last_stamp_acked[1]);
+  wire::put(out, kHeaderSize + 121, msg.last_stamp_acked[2]);
+  wire::put(out, kHeaderSize + 125, msg.loop_overrun_mask);
+  wire::put(out, kHeaderSize + 126, msg.loop_overruns[0]);
+  wire::put(out, kHeaderSize + 130, msg.loop_overruns[1]);
+  wire::put(out, kHeaderSize + 134, msg.loop_overruns[2]);
+  wire::put(out, kHeaderSize + 138, msg.host_overruns);
+  wire::put(out, kHeaderSize + 142, msg.planner_wait_max_us[0]);
+  wire::put(out, kHeaderSize + 146, msg.planner_wait_max_us[1]);
+  wire::put(out, kHeaderSize + 150, msg.planner_wait_max_us[2]);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr VoterStatus::Buffer encode(const VoterStatus& msg, const PacketMeta& meta) noexcept {
+  VoterStatus::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a VoterStatus packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, VoterStatus& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, VoterStatus::kPacketType, VoterStatus::kApid, VoterStatus::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  VoterStatus tmp{};
+  tmp.channel_state[0] = static_cast<ChannelState>(wire::get<std::uint8_t>(in, kHeaderSize + 0));
+  tmp.channel_state[1] = static_cast<ChannelState>(wire::get<std::uint8_t>(in, kHeaderSize + 1));
+  tmp.channel_state[2] = static_cast<ChannelState>(wire::get<std::uint8_t>(in, kHeaderSize + 2));
+  tmp.channel_fault[0] = static_cast<ChannelFault>(wire::get<std::uint8_t>(in, kHeaderSize + 3));
+  tmp.channel_fault[1] = static_cast<ChannelFault>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
+  tmp.channel_fault[2] = static_cast<ChannelFault>(wire::get<std::uint8_t>(in, kHeaderSize + 5));
+  tmp.isolated_tick[0] = wire::get<std::uint64_t>(in, kHeaderSize + 6);
+  tmp.isolated_tick[1] = wire::get<std::uint64_t>(in, kHeaderSize + 14);
+  tmp.isolated_tick[2] = wire::get<std::uint64_t>(in, kHeaderSize + 22);
+  tmp.miscompares[0] = wire::get<std::uint32_t>(in, kHeaderSize + 30);
+  tmp.miscompares[1] = wire::get<std::uint32_t>(in, kHeaderSize + 34);
+  tmp.miscompares[2] = wire::get<std::uint32_t>(in, kHeaderSize + 38);
+  tmp.omissions[0] = wire::get<std::uint32_t>(in, kHeaderSize + 42);
+  tmp.omissions[1] = wire::get<std::uint32_t>(in, kHeaderSize + 46);
+  tmp.omissions[2] = wire::get<std::uint32_t>(in, kHeaderSize + 50);
+  tmp.retransmissions[0] = wire::get<std::uint32_t>(in, kHeaderSize + 54);
+  tmp.retransmissions[1] = wire::get<std::uint32_t>(in, kHeaderSize + 58);
+  tmp.retransmissions[2] = wire::get<std::uint32_t>(in, kHeaderSize + 62);
+  tmp.rejoins[0] = wire::get<std::uint32_t>(in, kHeaderSize + 66);
+  tmp.rejoins[1] = wire::get<std::uint32_t>(in, kHeaderSize + 70);
+  tmp.rejoins[2] = wire::get<std::uint32_t>(in, kHeaderSize + 74);
+  tmp.lag_frames[0] = wire::get<std::uint32_t>(in, kHeaderSize + 78);
+  tmp.lag_frames[1] = wire::get<std::uint32_t>(in, kHeaderSize + 82);
+  tmp.lag_frames[2] = wire::get<std::uint32_t>(in, kHeaderSize + 86);
+  tmp.answer_time_max_us[0] = wire::get<std::uint32_t>(in, kHeaderSize + 90);
+  tmp.answer_time_max_us[1] = wire::get<std::uint32_t>(in, kHeaderSize + 94);
+  tmp.answer_time_max_us[2] = wire::get<std::uint32_t>(in, kHeaderSize + 98);
+  tmp.telemetry_channel = static_cast<ChannelId>(wire::get<std::uint8_t>(in, kHeaderSize + 102));
+  tmp.last_vote = static_cast<VoteResult>(wire::get<std::uint8_t>(in, kHeaderSize + 103));
+  tmp.votes = wire::get<std::uint32_t>(in, kHeaderSize + 104);
+  tmp.no_majority_votes = wire::get<std::uint32_t>(in, kHeaderSize + 108);
+  tmp.pacing = static_cast<PacingMode>(wire::get<std::uint8_t>(in, kHeaderSize + 112));
+  tmp.last_stamp_acked[0] = wire::get<std::uint32_t>(in, kHeaderSize + 113);
+  tmp.last_stamp_acked[1] = wire::get<std::uint32_t>(in, kHeaderSize + 117);
+  tmp.last_stamp_acked[2] = wire::get<std::uint32_t>(in, kHeaderSize + 121);
+  tmp.loop_overrun_mask = wire::get<std::uint8_t>(in, kHeaderSize + 125);
+  tmp.loop_overruns[0] = wire::get<std::uint32_t>(in, kHeaderSize + 126);
+  tmp.loop_overruns[1] = wire::get<std::uint32_t>(in, kHeaderSize + 130);
+  tmp.loop_overruns[2] = wire::get<std::uint32_t>(in, kHeaderSize + 134);
+  tmp.host_overruns = wire::get<std::uint32_t>(in, kHeaderSize + 138);
+  tmp.planner_wait_max_us[0] = wire::get<std::uint32_t>(in, kHeaderSize + 142);
+  tmp.planner_wait_max_us[1] = wire::get<std::uint32_t>(in, kHeaderSize + 146);
+  tmp.planner_wait_max_us[2] = wire::get<std::uint32_t>(in, kHeaderSize + 150);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// An input the voter decides for every replica, with the tick at which all of them apply it: a ground Command, or the real-time plan decision. Sent to each live replica and repeated every 20 ms of wall time until acknowledged; the voter sends no SensorFrame with a tick >= apply_tick to a replica before that replica acknowledged the stamp (CommandStampAck). The voter records every stamp for re-integration (docs/fdir.md section 5.8). Link: voter -> replica (triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct CommandStamp {
+  static constexpr std::string_view kName = "CommandStamp";
+  static constexpr std::uint16_t kApid = 0x040;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 87;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// Voter's stamp counter, from 1, +1 per new stamp; a retransmission repeats it.
+  std::uint32_t stamp_seq{};
+  /// What the stamp carries.
+  StampKind kind{};
+  /// PLAN_TAKE, PLAN_LATE: the handoff cycle N + K the decision is for (ReplicaStatus.plan_due_tick); equal to apply_tick. 0 for COMMAND. [unit: tick]
+  std::uint64_t plan_due_tick{};
+  /// The replicas push the command into their command handler at the start of the cycle of the SensorFrame with this tick, as if it had arrived over the uplink just before that frame. [unit: tick]
+  std::uint64_t apply_tick{};
+  /// COMMAND: number of valid bytes in command_bytes, the length of the uplinked datagram (the voter drops and counts an uplink datagram longer than 64 bytes instead of truncating it). 0 for the plan kinds. [unit: byte]
+  std::uint16_t command_length{};
+  /// COMMAND: the uplinked Command datagram exactly as the voter received it, zero-padded; each replica decodes it with its own uplink path (a bad CRC is dropped, an unknown opcode is nacked UNKNOWN_OPCODE). All zero for the plan kinds.
+  std::array<std::uint8_t, 64> command_bytes{};
+
+  friend constexpr bool operator==(const CommandStamp&, const CommandStamp&) = default;
+};
+static_assert(CommandStamp::kPacketSize == 111);
+
+/// Encodes `msg` with header metadata `meta` into exactly CommandStamp::kPacketSize bytes.
+constexpr void encode_into(const CommandStamp& msg, const PacketMeta& meta, std::span<std::uint8_t, CommandStamp::kPacketSize> out) noexcept {
+  wire::write_header(out, CommandStamp::kPacketType, CommandStamp::kApid, meta, CommandStamp::kPacketSize);
+  wire::put(out, kHeaderSize + 0, msg.stamp_seq);
+  wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.kind));
+  wire::put(out, kHeaderSize + 5, msg.plan_due_tick);
+  wire::put(out, kHeaderSize + 13, msg.apply_tick);
+  wire::put(out, kHeaderSize + 21, msg.command_length);
+  wire::put(out, kHeaderSize + 23, msg.command_bytes[0]);
+  wire::put(out, kHeaderSize + 24, msg.command_bytes[1]);
+  wire::put(out, kHeaderSize + 25, msg.command_bytes[2]);
+  wire::put(out, kHeaderSize + 26, msg.command_bytes[3]);
+  wire::put(out, kHeaderSize + 27, msg.command_bytes[4]);
+  wire::put(out, kHeaderSize + 28, msg.command_bytes[5]);
+  wire::put(out, kHeaderSize + 29, msg.command_bytes[6]);
+  wire::put(out, kHeaderSize + 30, msg.command_bytes[7]);
+  wire::put(out, kHeaderSize + 31, msg.command_bytes[8]);
+  wire::put(out, kHeaderSize + 32, msg.command_bytes[9]);
+  wire::put(out, kHeaderSize + 33, msg.command_bytes[10]);
+  wire::put(out, kHeaderSize + 34, msg.command_bytes[11]);
+  wire::put(out, kHeaderSize + 35, msg.command_bytes[12]);
+  wire::put(out, kHeaderSize + 36, msg.command_bytes[13]);
+  wire::put(out, kHeaderSize + 37, msg.command_bytes[14]);
+  wire::put(out, kHeaderSize + 38, msg.command_bytes[15]);
+  wire::put(out, kHeaderSize + 39, msg.command_bytes[16]);
+  wire::put(out, kHeaderSize + 40, msg.command_bytes[17]);
+  wire::put(out, kHeaderSize + 41, msg.command_bytes[18]);
+  wire::put(out, kHeaderSize + 42, msg.command_bytes[19]);
+  wire::put(out, kHeaderSize + 43, msg.command_bytes[20]);
+  wire::put(out, kHeaderSize + 44, msg.command_bytes[21]);
+  wire::put(out, kHeaderSize + 45, msg.command_bytes[22]);
+  wire::put(out, kHeaderSize + 46, msg.command_bytes[23]);
+  wire::put(out, kHeaderSize + 47, msg.command_bytes[24]);
+  wire::put(out, kHeaderSize + 48, msg.command_bytes[25]);
+  wire::put(out, kHeaderSize + 49, msg.command_bytes[26]);
+  wire::put(out, kHeaderSize + 50, msg.command_bytes[27]);
+  wire::put(out, kHeaderSize + 51, msg.command_bytes[28]);
+  wire::put(out, kHeaderSize + 52, msg.command_bytes[29]);
+  wire::put(out, kHeaderSize + 53, msg.command_bytes[30]);
+  wire::put(out, kHeaderSize + 54, msg.command_bytes[31]);
+  wire::put(out, kHeaderSize + 55, msg.command_bytes[32]);
+  wire::put(out, kHeaderSize + 56, msg.command_bytes[33]);
+  wire::put(out, kHeaderSize + 57, msg.command_bytes[34]);
+  wire::put(out, kHeaderSize + 58, msg.command_bytes[35]);
+  wire::put(out, kHeaderSize + 59, msg.command_bytes[36]);
+  wire::put(out, kHeaderSize + 60, msg.command_bytes[37]);
+  wire::put(out, kHeaderSize + 61, msg.command_bytes[38]);
+  wire::put(out, kHeaderSize + 62, msg.command_bytes[39]);
+  wire::put(out, kHeaderSize + 63, msg.command_bytes[40]);
+  wire::put(out, kHeaderSize + 64, msg.command_bytes[41]);
+  wire::put(out, kHeaderSize + 65, msg.command_bytes[42]);
+  wire::put(out, kHeaderSize + 66, msg.command_bytes[43]);
+  wire::put(out, kHeaderSize + 67, msg.command_bytes[44]);
+  wire::put(out, kHeaderSize + 68, msg.command_bytes[45]);
+  wire::put(out, kHeaderSize + 69, msg.command_bytes[46]);
+  wire::put(out, kHeaderSize + 70, msg.command_bytes[47]);
+  wire::put(out, kHeaderSize + 71, msg.command_bytes[48]);
+  wire::put(out, kHeaderSize + 72, msg.command_bytes[49]);
+  wire::put(out, kHeaderSize + 73, msg.command_bytes[50]);
+  wire::put(out, kHeaderSize + 74, msg.command_bytes[51]);
+  wire::put(out, kHeaderSize + 75, msg.command_bytes[52]);
+  wire::put(out, kHeaderSize + 76, msg.command_bytes[53]);
+  wire::put(out, kHeaderSize + 77, msg.command_bytes[54]);
+  wire::put(out, kHeaderSize + 78, msg.command_bytes[55]);
+  wire::put(out, kHeaderSize + 79, msg.command_bytes[56]);
+  wire::put(out, kHeaderSize + 80, msg.command_bytes[57]);
+  wire::put(out, kHeaderSize + 81, msg.command_bytes[58]);
+  wire::put(out, kHeaderSize + 82, msg.command_bytes[59]);
+  wire::put(out, kHeaderSize + 83, msg.command_bytes[60]);
+  wire::put(out, kHeaderSize + 84, msg.command_bytes[61]);
+  wire::put(out, kHeaderSize + 85, msg.command_bytes[62]);
+  wire::put(out, kHeaderSize + 86, msg.command_bytes[63]);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr CommandStamp::Buffer encode(const CommandStamp& msg, const PacketMeta& meta) noexcept {
+  CommandStamp::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a CommandStamp packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, CommandStamp& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, CommandStamp::kPacketType, CommandStamp::kApid, CommandStamp::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  CommandStamp tmp{};
+  tmp.stamp_seq = wire::get<std::uint32_t>(in, kHeaderSize + 0);
+  tmp.kind = static_cast<StampKind>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
+  if (!is_valid(tmp.kind)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.plan_due_tick = wire::get<std::uint64_t>(in, kHeaderSize + 5);
+  tmp.apply_tick = wire::get<std::uint64_t>(in, kHeaderSize + 13);
+  tmp.command_length = wire::get<std::uint16_t>(in, kHeaderSize + 21);
+  tmp.command_bytes[0] = wire::get<std::uint8_t>(in, kHeaderSize + 23);
+  tmp.command_bytes[1] = wire::get<std::uint8_t>(in, kHeaderSize + 24);
+  tmp.command_bytes[2] = wire::get<std::uint8_t>(in, kHeaderSize + 25);
+  tmp.command_bytes[3] = wire::get<std::uint8_t>(in, kHeaderSize + 26);
+  tmp.command_bytes[4] = wire::get<std::uint8_t>(in, kHeaderSize + 27);
+  tmp.command_bytes[5] = wire::get<std::uint8_t>(in, kHeaderSize + 28);
+  tmp.command_bytes[6] = wire::get<std::uint8_t>(in, kHeaderSize + 29);
+  tmp.command_bytes[7] = wire::get<std::uint8_t>(in, kHeaderSize + 30);
+  tmp.command_bytes[8] = wire::get<std::uint8_t>(in, kHeaderSize + 31);
+  tmp.command_bytes[9] = wire::get<std::uint8_t>(in, kHeaderSize + 32);
+  tmp.command_bytes[10] = wire::get<std::uint8_t>(in, kHeaderSize + 33);
+  tmp.command_bytes[11] = wire::get<std::uint8_t>(in, kHeaderSize + 34);
+  tmp.command_bytes[12] = wire::get<std::uint8_t>(in, kHeaderSize + 35);
+  tmp.command_bytes[13] = wire::get<std::uint8_t>(in, kHeaderSize + 36);
+  tmp.command_bytes[14] = wire::get<std::uint8_t>(in, kHeaderSize + 37);
+  tmp.command_bytes[15] = wire::get<std::uint8_t>(in, kHeaderSize + 38);
+  tmp.command_bytes[16] = wire::get<std::uint8_t>(in, kHeaderSize + 39);
+  tmp.command_bytes[17] = wire::get<std::uint8_t>(in, kHeaderSize + 40);
+  tmp.command_bytes[18] = wire::get<std::uint8_t>(in, kHeaderSize + 41);
+  tmp.command_bytes[19] = wire::get<std::uint8_t>(in, kHeaderSize + 42);
+  tmp.command_bytes[20] = wire::get<std::uint8_t>(in, kHeaderSize + 43);
+  tmp.command_bytes[21] = wire::get<std::uint8_t>(in, kHeaderSize + 44);
+  tmp.command_bytes[22] = wire::get<std::uint8_t>(in, kHeaderSize + 45);
+  tmp.command_bytes[23] = wire::get<std::uint8_t>(in, kHeaderSize + 46);
+  tmp.command_bytes[24] = wire::get<std::uint8_t>(in, kHeaderSize + 47);
+  tmp.command_bytes[25] = wire::get<std::uint8_t>(in, kHeaderSize + 48);
+  tmp.command_bytes[26] = wire::get<std::uint8_t>(in, kHeaderSize + 49);
+  tmp.command_bytes[27] = wire::get<std::uint8_t>(in, kHeaderSize + 50);
+  tmp.command_bytes[28] = wire::get<std::uint8_t>(in, kHeaderSize + 51);
+  tmp.command_bytes[29] = wire::get<std::uint8_t>(in, kHeaderSize + 52);
+  tmp.command_bytes[30] = wire::get<std::uint8_t>(in, kHeaderSize + 53);
+  tmp.command_bytes[31] = wire::get<std::uint8_t>(in, kHeaderSize + 54);
+  tmp.command_bytes[32] = wire::get<std::uint8_t>(in, kHeaderSize + 55);
+  tmp.command_bytes[33] = wire::get<std::uint8_t>(in, kHeaderSize + 56);
+  tmp.command_bytes[34] = wire::get<std::uint8_t>(in, kHeaderSize + 57);
+  tmp.command_bytes[35] = wire::get<std::uint8_t>(in, kHeaderSize + 58);
+  tmp.command_bytes[36] = wire::get<std::uint8_t>(in, kHeaderSize + 59);
+  tmp.command_bytes[37] = wire::get<std::uint8_t>(in, kHeaderSize + 60);
+  tmp.command_bytes[38] = wire::get<std::uint8_t>(in, kHeaderSize + 61);
+  tmp.command_bytes[39] = wire::get<std::uint8_t>(in, kHeaderSize + 62);
+  tmp.command_bytes[40] = wire::get<std::uint8_t>(in, kHeaderSize + 63);
+  tmp.command_bytes[41] = wire::get<std::uint8_t>(in, kHeaderSize + 64);
+  tmp.command_bytes[42] = wire::get<std::uint8_t>(in, kHeaderSize + 65);
+  tmp.command_bytes[43] = wire::get<std::uint8_t>(in, kHeaderSize + 66);
+  tmp.command_bytes[44] = wire::get<std::uint8_t>(in, kHeaderSize + 67);
+  tmp.command_bytes[45] = wire::get<std::uint8_t>(in, kHeaderSize + 68);
+  tmp.command_bytes[46] = wire::get<std::uint8_t>(in, kHeaderSize + 69);
+  tmp.command_bytes[47] = wire::get<std::uint8_t>(in, kHeaderSize + 70);
+  tmp.command_bytes[48] = wire::get<std::uint8_t>(in, kHeaderSize + 71);
+  tmp.command_bytes[49] = wire::get<std::uint8_t>(in, kHeaderSize + 72);
+  tmp.command_bytes[50] = wire::get<std::uint8_t>(in, kHeaderSize + 73);
+  tmp.command_bytes[51] = wire::get<std::uint8_t>(in, kHeaderSize + 74);
+  tmp.command_bytes[52] = wire::get<std::uint8_t>(in, kHeaderSize + 75);
+  tmp.command_bytes[53] = wire::get<std::uint8_t>(in, kHeaderSize + 76);
+  tmp.command_bytes[54] = wire::get<std::uint8_t>(in, kHeaderSize + 77);
+  tmp.command_bytes[55] = wire::get<std::uint8_t>(in, kHeaderSize + 78);
+  tmp.command_bytes[56] = wire::get<std::uint8_t>(in, kHeaderSize + 79);
+  tmp.command_bytes[57] = wire::get<std::uint8_t>(in, kHeaderSize + 80);
+  tmp.command_bytes[58] = wire::get<std::uint8_t>(in, kHeaderSize + 81);
+  tmp.command_bytes[59] = wire::get<std::uint8_t>(in, kHeaderSize + 82);
+  tmp.command_bytes[60] = wire::get<std::uint8_t>(in, kHeaderSize + 83);
+  tmp.command_bytes[61] = wire::get<std::uint8_t>(in, kHeaderSize + 84);
+  tmp.command_bytes[62] = wire::get<std::uint8_t>(in, kHeaderSize + 85);
+  tmp.command_bytes[63] = wire::get<std::uint8_t>(in, kHeaderSize + 86);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// A replica has queued a CommandStamp. Sent for every CommandStamp received, retransmissions included. Link: replica -> voter (triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct CommandStampAck {
+  static constexpr std::string_view kName = "CommandStampAck";
+  static constexpr std::uint16_t kApid = 0x041;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 5;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// The replica's channel.
+  ChannelId channel{};
+  /// CommandStamp.stamp_seq received.
+  std::uint32_t stamp_seq{};
+
+  friend constexpr bool operator==(const CommandStampAck&, const CommandStampAck&) = default;
+};
+static_assert(CommandStampAck::kPacketSize == 29);
+
+/// Encodes `msg` with header metadata `meta` into exactly CommandStampAck::kPacketSize bytes.
+constexpr void encode_into(const CommandStampAck& msg, const PacketMeta& meta, std::span<std::uint8_t, CommandStampAck::kPacketSize> out) noexcept {
+  wire::write_header(out, CommandStampAck::kPacketType, CommandStampAck::kApid, meta, CommandStampAck::kPacketSize);
+  wire::put(out, kHeaderSize + 0, static_cast<std::uint8_t>(msg.channel));
+  wire::put(out, kHeaderSize + 1, msg.stamp_seq);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr CommandStampAck::Buffer encode(const CommandStampAck& msg, const PacketMeta& meta) noexcept {
+  CommandStampAck::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a CommandStampAck packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, CommandStampAck& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, CommandStampAck::kPacketType, CommandStampAck::kApid, CommandStampAck::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  CommandStampAck tmp{};
+  tmp.channel = static_cast<ChannelId>(wire::get<std::uint8_t>(in, kHeaderSize + 0));
+  if (!is_valid(tmp.channel)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.stamp_seq = wire::get<std::uint32_t>(in, kHeaderSize + 1);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// Sent by a replica right after each ActuatorCommand, with the same header tick. The voter votes state_digest and plan_due_tick with the command; the fields marked host measure the host and are not voted. Link: replica -> voter (triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct ReplicaStatus {
+  static constexpr std::string_view kName = "ReplicaStatus";
+  static constexpr std::uint16_t kApid = 0x042;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 39;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// The replica's channel.
+  ChannelId channel{};
+  /// FNV-1a 64 over the replica's deterministic state after this cycle (docs/fdir.md section 5.3): equal on every healthy replica. Never covers a wall-clock measurement.
+  std::uint64_t state_digest{};
+  /// Highest CommandStamp.stamp_seq applied so far.
+  std::uint32_t last_stamp_seq{};
+  /// Highest ReplicaControl.control_seq applied so far.
+  std::uint32_t last_control_seq{};
+  /// The role the replica applied to this frame.
+  ReplicaRole role{};
+  /// Handoff cycle N + K of the pending plan request (docs/fsw/guidance.md, planner thread and handoff); 0 with no request pending. Deterministic, voted. [unit: tick]
+  std::uint64_t plan_due_tick{};
+  /// Host: this replica's planner had finished the pending request when the cycle ended. Real-time triplex: the voter's PLAN_TAKE or PLAN_LATE decision is the majority of these (docs/fdir.md section 5.3). Not voted.
+  bool plan_ready{};
+  /// Host: wall time this cycle waited for the plan at its handoff cycle (as fast as possible, or on a PLAN_TAKE); 0 otherwise. Not voted. [unit: us]
+  std::uint32_t planner_wait_us{};
+  /// Host: this cycle's execution time, without planner_wait_us. Not voted; the voter judges LOOP_OVERRUN from it (docs/fdir.md section 5.3). [unit: us]
+  std::uint32_t exec_time_us{};
+  /// Host: cycles over budget since boot. Not voted.
+  std::uint32_t overruns{};
+
+  friend constexpr bool operator==(const ReplicaStatus&, const ReplicaStatus&) = default;
+};
+static_assert(ReplicaStatus::kPacketSize == 63);
+
+/// Encodes `msg` with header metadata `meta` into exactly ReplicaStatus::kPacketSize bytes.
+constexpr void encode_into(const ReplicaStatus& msg, const PacketMeta& meta, std::span<std::uint8_t, ReplicaStatus::kPacketSize> out) noexcept {
+  wire::write_header(out, ReplicaStatus::kPacketType, ReplicaStatus::kApid, meta, ReplicaStatus::kPacketSize);
+  wire::put(out, kHeaderSize + 0, static_cast<std::uint8_t>(msg.channel));
+  wire::put(out, kHeaderSize + 1, msg.state_digest);
+  wire::put(out, kHeaderSize + 9, msg.last_stamp_seq);
+  wire::put(out, kHeaderSize + 13, msg.last_control_seq);
+  wire::put(out, kHeaderSize + 17, static_cast<std::uint8_t>(msg.role));
+  wire::put(out, kHeaderSize + 18, msg.plan_due_tick);
+  wire::put_bool(out, kHeaderSize + 26, msg.plan_ready);
+  wire::put(out, kHeaderSize + 27, msg.planner_wait_us);
+  wire::put(out, kHeaderSize + 31, msg.exec_time_us);
+  wire::put(out, kHeaderSize + 35, msg.overruns);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr ReplicaStatus::Buffer encode(const ReplicaStatus& msg, const PacketMeta& meta) noexcept {
+  ReplicaStatus::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a ReplicaStatus packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, ReplicaStatus& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, ReplicaStatus::kPacketType, ReplicaStatus::kApid, ReplicaStatus::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  ReplicaStatus tmp{};
+  tmp.channel = static_cast<ChannelId>(wire::get<std::uint8_t>(in, kHeaderSize + 0));
+  if (!is_valid(tmp.channel)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.state_digest = wire::get<std::uint64_t>(in, kHeaderSize + 1);
+  tmp.last_stamp_seq = wire::get<std::uint32_t>(in, kHeaderSize + 9);
+  tmp.last_control_seq = wire::get<std::uint32_t>(in, kHeaderSize + 13);
+  tmp.role = static_cast<ReplicaRole>(wire::get<std::uint8_t>(in, kHeaderSize + 17));
+  if (!is_valid(tmp.role)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.plan_due_tick = wire::get<std::uint64_t>(in, kHeaderSize + 18);
+  if (!wire::get_bool(in, kHeaderSize + 26, tmp.plan_ready)) {
+    return DecodeError::kBadBool;
+  }
+  tmp.planner_wait_us = wire::get<std::uint32_t>(in, kHeaderSize + 27);
+  tmp.exec_time_us = wire::get<std::uint32_t>(in, kHeaderSize + 31);
+  tmp.overruns = wire::get<std::uint32_t>(in, kHeaderSize + 35);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// The voter's instructions to one replica: its role while catching up, and the channels isolated so far with the tick from which every live replica reports them. Repeated every 20 ms of wall time until the replica's ReplicaControlAck; the voter sends no SensorFrame with a tick >= isolated_apply_tick or >= live_from_tick to that replica before the ack (docs/fdir.md section 5.5). Link: voter -> replica (triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct ReplicaControl {
+  static constexpr std::string_view kName = "ReplicaControl";
+  static constexpr std::uint16_t kApid = 0x043;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 23;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// Voter's control counter per replica, from 1, +1 per new instruction.
+  std::uint32_t control_seq{};
+  /// The channel the replica is (a replica refuses a ReplicaControl for another channel).
+  ChannelId channel{};
+  /// CATCHING_UP while the replica replays recorded frames, LIVE otherwise.
+  ReplicaRole role{};
+  /// First tick that is live for this replica; frames before it are replayed and get as-fast-as-possible rules. 0 for a replica live from the start; u64 max while not yet known. [unit: tick]
+  std::uint64_t live_from_tick{};
+  /// Channels isolated by the voter (A = bit 0).
+  std::uint8_t isolated_mask{};
+  /// Tick at which every live replica raises CHANNEL_ISOLATED with isolated_mask (docs/fdir.md section 5.5); 0 with an empty mask. [unit: tick]
+  std::uint64_t isolated_apply_tick{};
+
+  friend constexpr bool operator==(const ReplicaControl&, const ReplicaControl&) = default;
+};
+static_assert(ReplicaControl::kPacketSize == 47);
+
+/// Encodes `msg` with header metadata `meta` into exactly ReplicaControl::kPacketSize bytes.
+constexpr void encode_into(const ReplicaControl& msg, const PacketMeta& meta, std::span<std::uint8_t, ReplicaControl::kPacketSize> out) noexcept {
+  wire::write_header(out, ReplicaControl::kPacketType, ReplicaControl::kApid, meta, ReplicaControl::kPacketSize);
+  wire::put(out, kHeaderSize + 0, msg.control_seq);
+  wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.channel));
+  wire::put(out, kHeaderSize + 5, static_cast<std::uint8_t>(msg.role));
+  wire::put(out, kHeaderSize + 6, msg.live_from_tick);
+  wire::put(out, kHeaderSize + 14, msg.isolated_mask);
+  wire::put(out, kHeaderSize + 15, msg.isolated_apply_tick);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr ReplicaControl::Buffer encode(const ReplicaControl& msg, const PacketMeta& meta) noexcept {
+  ReplicaControl::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a ReplicaControl packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, ReplicaControl& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, ReplicaControl::kPacketType, ReplicaControl::kApid, ReplicaControl::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  ReplicaControl tmp{};
+  tmp.control_seq = wire::get<std::uint32_t>(in, kHeaderSize + 0);
+  tmp.channel = static_cast<ChannelId>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
+  if (!is_valid(tmp.channel)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.role = static_cast<ReplicaRole>(wire::get<std::uint8_t>(in, kHeaderSize + 5));
+  if (!is_valid(tmp.role)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.live_from_tick = wire::get<std::uint64_t>(in, kHeaderSize + 6);
+  tmp.isolated_mask = wire::get<std::uint8_t>(in, kHeaderSize + 14);
+  tmp.isolated_apply_tick = wire::get<std::uint64_t>(in, kHeaderSize + 15);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// A replica has applied a ReplicaControl. Sent for every ReplicaControl received, retransmissions included. Link: replica -> voter (triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct ReplicaControlAck {
+  static constexpr std::string_view kName = "ReplicaControlAck";
+  static constexpr std::uint16_t kApid = 0x044;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 5;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// The replica's channel.
+  ChannelId channel{};
+  /// ReplicaControl.control_seq received.
+  std::uint32_t control_seq{};
+
+  friend constexpr bool operator==(const ReplicaControlAck&, const ReplicaControlAck&) = default;
+};
+static_assert(ReplicaControlAck::kPacketSize == 29);
+
+/// Encodes `msg` with header metadata `meta` into exactly ReplicaControlAck::kPacketSize bytes.
+constexpr void encode_into(const ReplicaControlAck& msg, const PacketMeta& meta, std::span<std::uint8_t, ReplicaControlAck::kPacketSize> out) noexcept {
+  wire::write_header(out, ReplicaControlAck::kPacketType, ReplicaControlAck::kApid, meta, ReplicaControlAck::kPacketSize);
+  wire::put(out, kHeaderSize + 0, static_cast<std::uint8_t>(msg.channel));
+  wire::put(out, kHeaderSize + 1, msg.control_seq);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr ReplicaControlAck::Buffer encode(const ReplicaControlAck& msg, const PacketMeta& meta) noexcept {
+  ReplicaControlAck::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a ReplicaControlAck packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, ReplicaControlAck& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, ReplicaControlAck::kPacketType, ReplicaControlAck::kApid, ReplicaControlAck::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  ReplicaControlAck tmp{};
+  tmp.channel = static_cast<ChannelId>(wire::get<std::uint8_t>(in, kHeaderSize + 0));
+  if (!is_valid(tmp.channel)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.control_seq = wire::get<std::uint32_t>(in, kHeaderSize + 1);
+  msg = tmp;
+  meta = tmp_meta;
+  return DecodeError::kOk;
+}
+
+/// Inject a channel fault into one replica at an exact tick (docs/fdir.md section 6.3). Test builds and SIL only: a replica without --test-port never binds the port. Link: SIL runner -> replica (test port, triplex).
+/// Enum decode: strict. decode() returns kBadEnum for an undefined enum value.
+struct ReplicaInjectFault {
+  static constexpr std::string_view kName = "ReplicaInjectFault";
+  static constexpr std::uint16_t kApid = 0x050;
+  static constexpr PacketType kPacketType = PacketType::kTelemetry;
+  static constexpr std::size_t kPayloadSize = 19;
+  static constexpr std::size_t kPacketSize = kPacketOverhead + kPayloadSize;
+  using Buffer = std::array<std::uint8_t, kPacketSize>;
+
+  /// Injection counter; a repeat of an already armed inject_seq changes nothing.
+  std::uint32_t inject_seq{};
+  /// What to inject.
+  InjectKind kind{};
+  /// The injection happens at the start of the cycle of the SensorFrame with this tick. [unit: tick]
+  std::uint64_t apply_tick{};
+  /// BIT_FLIP: the state region.
+  InjectRegion region{};
+  /// BIT_FLIP: index of the 64-bit word in the region (taken modulo the region's size).
+  std::uint32_t word_index{};
+  /// BIT_FLIP: bit 0..63 of that word.
+  std::uint8_t bit{};
+
+  friend constexpr bool operator==(const ReplicaInjectFault&, const ReplicaInjectFault&) = default;
+};
+static_assert(ReplicaInjectFault::kPacketSize == 43);
+
+/// Encodes `msg` with header metadata `meta` into exactly ReplicaInjectFault::kPacketSize bytes.
+constexpr void encode_into(const ReplicaInjectFault& msg, const PacketMeta& meta, std::span<std::uint8_t, ReplicaInjectFault::kPacketSize> out) noexcept {
+  wire::write_header(out, ReplicaInjectFault::kPacketType, ReplicaInjectFault::kApid, meta, ReplicaInjectFault::kPacketSize);
+  wire::put(out, kHeaderSize + 0, msg.inject_seq);
+  wire::put(out, kHeaderSize + 4, static_cast<std::uint8_t>(msg.kind));
+  wire::put(out, kHeaderSize + 5, msg.apply_tick);
+  wire::put(out, kHeaderSize + 13, static_cast<std::uint8_t>(msg.region));
+  wire::put(out, kHeaderSize + 14, msg.word_index);
+  wire::put(out, kHeaderSize + 18, msg.bit);
+  wire::write_crc(out);
+}
+
+/// Encodes `msg` into a new fixed-size buffer.
+[[nodiscard]] constexpr ReplicaInjectFault::Buffer encode(const ReplicaInjectFault& msg, const PacketMeta& meta) noexcept {
+  ReplicaInjectFault::Buffer buf{};
+  encode_into(msg, meta, buf);
+  return buf;
+}
+
+/// Decodes and validates a ReplicaInjectFault packet. On error `msg` and `meta` are left unchanged.
+[[nodiscard]] constexpr DecodeError decode(std::span<const std::uint8_t> in, ReplicaInjectFault& msg, PacketMeta& meta) noexcept {
+  PacketMeta tmp_meta{};
+  if (const DecodeError err = wire::check_packet(in, ReplicaInjectFault::kPacketType, ReplicaInjectFault::kApid, ReplicaInjectFault::kPacketSize, tmp_meta); err != DecodeError::kOk) {
+    return err;
+  }
+  ReplicaInjectFault tmp{};
+  tmp.inject_seq = wire::get<std::uint32_t>(in, kHeaderSize + 0);
+  tmp.kind = static_cast<InjectKind>(wire::get<std::uint8_t>(in, kHeaderSize + 4));
+  if (!is_valid(tmp.kind)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.apply_tick = wire::get<std::uint64_t>(in, kHeaderSize + 5);
+  tmp.region = static_cast<InjectRegion>(wire::get<std::uint8_t>(in, kHeaderSize + 13));
+  if (!is_valid(tmp.region)) {
+    return DecodeError::kBadEnum;
+  }
+  tmp.word_index = wire::get<std::uint32_t>(in, kHeaderSize + 14);
+  tmp.bit = wire::get<std::uint8_t>(in, kHeaderSize + 18);
   msg = tmp;
   meta = tmp_meta;
   return DecodeError::kOk;

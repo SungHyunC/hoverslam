@@ -145,12 +145,14 @@ fn sensor_biases_appear_in_the_frame() {
     }
     let d = *a.dispersion().unwrap();
     let (fa, fn_) = (a.sensor_frame(), n.sensor_frame());
-    assert!(fn_.gnss_valid && fa.gnss_valid);
+    assert!(fn_.gnss_valid[0] && fa.gnss_valid[0]);
     for i in 0..3 {
         let got = fa.gnss_position_m[i] - fn_.gnss_position_m[i];
         assert!((got - d.gnss_position_bias_m[i]).abs() < 1e-12, "axis {i}");
     }
-    assert!((fa.altimeter_range_m - fn_.altimeter_range_m - d.altimeter_bias_m).abs() < 1e-12);
+    assert!(
+        (fa.altimeter_range_m[0] - fn_.altimeter_range_m[0] - d.altimeter_bias_m).abs() < 1e-12
+    );
     assert_eq!(fa.engine_chamber_pressure_pa, d.chamber_pressure_bias_pa);
     assert_eq!(fa.gimbal_angle_meas_rad, d.gimbal_resolver_bias_rad);
     // The vehicle itself is untouched by sensor biases.
@@ -298,7 +300,8 @@ fn imu_at_its_structural_mount_reads_the_lever_arm_terms() {
             a = b;
         }
         let want = (sf_com + lever) / 10.0;
-        let got = Vec3::from_array(sim.sensor_frame().imu_specific_force_mps2);
+        let f = sim.sensor_frame().imu_specific_force_mps2;
+        let got = Vec3::new(f[0], f[1], f[2]);
         max_err = max_err.max((got - want).norm());
         max_lever = max_lever.max((lever / 10.0).norm());
     }

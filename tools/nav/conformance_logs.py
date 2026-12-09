@@ -84,7 +84,7 @@ def conformance_logs() -> dict[str, tuple[str, bytes]]:
         physics_rate_hz=PHYSICS_RATE_HZ,
         fsw_rate_divider=FSW_RATE_DIVIDER,
     )
-    packets = [navfiles.encode_packet(layout, f, seq) for seq, f in enumerate(_frames())]
+    packets = [navfiles.encode_packet(layout, navfiles.to_wire(f), seq) for seq, f in enumerate(_frames())]
 
     def log(records: list[bytes]) -> bytes:
         return header.encode() + b"".join(records)

@@ -10,6 +10,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/sensor_units.hpp"
 
 namespace hoverslam {
 
@@ -42,7 +43,7 @@ class StateEstimator {
   /// Forgets all state; the next update re-initializes from the sensors.
   virtual void reset() noexcept = 0;
   /// Propagates by `dt_s` with the IMU and applies the aiding measurements in `frame`.
-  virtual void update(const msgs::SensorFrame& frame, double dt_s) noexcept = 0;
+  virtual void update(const SensorSample& frame, double dt_s) noexcept = 0;
   [[nodiscard]] virtual const NavState& state() const noexcept = 0;
   /// Engine thrust (from the chamber pressure) and vehicle mass for this cycle, for an
   /// IMU-free prediction while the IMU is out. Call before update(); 0 thrust = engine off.
@@ -111,7 +112,7 @@ class CascadedEstimator final : public StateEstimator {
   CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept;
 
   void reset() noexcept override;
-  void update(const msgs::SensorFrame& frame, double dt_s) noexcept override;
+  void update(const SensorSample& frame, double dt_s) noexcept override;
   [[nodiscard]] const NavState& state() const noexcept override { return state_; }
   void set_thrust_estimate(double thrust_n, double mass_kg) noexcept override {
     thrust_n_ = thrust_n;
@@ -134,14 +135,14 @@ class CascadedEstimator final : public StateEstimator {
   [[nodiscard]] const GateStats& gate_stats() const noexcept { return gates_; }
 
  private:
-  void initialize(const msgs::SensorFrame& frame) noexcept;
-  void propagate_attitude(const msgs::SensorFrame& frame, double dt_s) noexcept;
-  void propagate_model(const msgs::SensorFrame& frame, double dt_s) noexcept;
+  void initialize(const SensorSample& frame) noexcept;
+  void propagate_attitude(const SensorSample& frame, double dt_s) noexcept;
+  void propagate_model(const SensorSample& frame, double dt_s) noexcept;
   [[nodiscard]] Vec3 tilt_error(const Vec3& force_body) noexcept;
-  void update_reference_accel(const msgs::SensorFrame& frame, double dt_s) noexcept;
+  void update_reference_accel(const SensorSample& frame, double dt_s) noexcept;
   /// `gate`: test the position fix against the innovation gate first.
-  void apply_gnss(const msgs::SensorFrame& frame, bool gate) noexcept;
-  void apply_altimeter(const msgs::SensorFrame& frame, bool gate) noexcept;
+  void apply_gnss(const SensorSample& frame, bool gate) noexcept;
+  void apply_altimeter(const SensorSample& frame, bool gate) noexcept;
 
   VehicleConfig vehicle_;
   EstimatorConfig config_;

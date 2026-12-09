@@ -605,7 +605,12 @@ mod tests {
                 "IMPACT_SINK_RATE",
                 "IMPACT_HORIZONTAL_SPEED",
                 "IMPACT_TILT",
-                "IMPACT_TIP_OVER"
+                "IMPACT_TIP_OVER",
+                "SENSOR_ISOLATED",
+                "GNSS_CALIBRATED",
+                "NAV_MONITOR_CHANGE",
+                "LEG_CONTACT",
+                "CHANNEL_REJOINED"
             ]
         );
     }
@@ -634,7 +639,7 @@ mod tests {
     #[test]
     fn unknown_info_code_is_kept_and_shown() {
         use hs_msgs::{decode_any, AnyPacket, Message, PacketMeta};
-        for raw in [16u8, 255] {
+        for raw in [21u8, 255] {
             let bytes = event_with_raw_code(raw);
             let (AnyPacket::TelemetryEvent(e), _) = decode_any(&bytes).unwrap() else {
                 panic!("not an event");

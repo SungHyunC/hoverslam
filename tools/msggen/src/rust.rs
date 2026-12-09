@@ -228,13 +228,34 @@ fn emit_message(schema: &Schema, m: &Message, o: &mut String) {
         m.packet_size(),
         m.enum_decode.name()
     );
-    let _ = writeln!(o, "#[derive(Debug, Clone, Copy, PartialEq, Default)]");
+    // Rust derives Default only for arrays of up to 32 elements.
+    let derive_default = m.fields.iter().all(|f| f.array.unwrap_or(0) <= 32);
+    let derives = if derive_default {
+        "Debug, Clone, Copy, PartialEq, Default"
+    } else {
+        "Debug, Clone, Copy, PartialEq"
+    };
+    let _ = writeln!(o, "#[derive({derives})]");
     let _ = writeln!(o, "pub struct {n} {{");
     for f in &m.fields {
         let _ = writeln!(o, "    /// {}", doc_line(f));
         let _ = writeln!(o, "    pub {}: {},", f.name, field_type(schema, m, f));
     }
     o.push_str("}\n\n");
+    if !derive_default {
+        let _ = writeln!(
+            o,
+            "impl Default for {n} {{\n    fn default() -> Self {{\n        Self {{"
+        );
+        for f in &m.fields {
+            let value = match f.array {
+                Some(count) => format!("[Default::default(); {count}]"),
+                None => "Default::default()".to_string(),
+            };
+            let _ = writeln!(o, "            {}: {value},", f.name);
+        }
+        o.push_str("        }\n    }\n}\n\n");
+    }
 
     let _ = writeln!(o, "impl Message for {n} {{");
     let _ = writeln!(o, "    const NAME: &'static str = \"{n}\";");

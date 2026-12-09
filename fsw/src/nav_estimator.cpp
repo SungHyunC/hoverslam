@@ -62,7 +62,7 @@ NavEstimator::NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& 
 void NavEstimator::update(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta,
                           double dt_s) noexcept {
   using Clock = std::chrono::steady_clock;
-  backup_.update(frame, dt_s);
+  backup_.update(unit_view(frame), dt_s);
   const nav::Counts before = filter_.record().counts;
   const Clock::time_point t0 = Clock::now();
   const nav::Record& r = filter_.step(nav::make_frame(frame, meta));

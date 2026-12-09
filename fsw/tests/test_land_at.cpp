@@ -1143,7 +1143,7 @@ TEST(LandAt, ImuLossInDivertOrTerminalDescentAborts) {
     bool lost = false;
     const double until = rig.t() + 60.0;
     while (rig.t() < until && rig.fc->mode() != FlightMode::kLanded && !lost) {
-      rig.frame.imu_valid = false;
+      rig.frame.imu_valid = {};
       rig.cycle();
       lost = rig.fc->mode() == FlightMode::kAbort;
     }
@@ -1172,7 +1172,7 @@ TEST(LandAt, DISABLED_ImuLossCoMOffsetStudy) {
           terminal_s = g.t();
         }
         if (terminal_s >= 0.0 && g.t() - terminal_s >= 3.0) {
-          g.frame.imu_valid = false;
+          g.frame.imu_valid = {};
         }
       });
       const double miss_m =
@@ -1239,7 +1239,7 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
     const bool outcome_known = run_until(
         rig,
         [&] {
-          rig.frame.imu_valid = false;
+          rig.frame.imu_valid = {};
           return rig.fc->mode() == FlightMode::kLanded || rig.fc->mode() == FlightMode::kIdle ||
                  !rig.infos(msgs::InfoCode::kHardImpact).empty();
         },

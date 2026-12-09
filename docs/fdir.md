@@ -1285,7 +1285,7 @@ Stage-2 flights, gates and the cross-check are bit-identical (FDIR-1).
 | PR | Builds | Depends on |
 |---|---|---|
 | **#29** (planner thread) | the planner thread and handoff, `PLANNER_OVERRUN` = 10, `DIVERT_ABANDONED` reason 5, hs-sim's afap retransmissions (99) | merged (5bae1ba) |
-| **#26** (Monte Carlo runner) | the runner, the outcome classes and `[gate]` keys of section 7, the host-stall classification | main |
+| **#26** (Monte Carlo runner) | the runner, the outcome classes and `[gate]` keys of section 7, the host-stall classification | merged (9986d12) |
 | **safe abort (#30)** | F1-F3 (section 4): the tip-over plausibility, the arrest, the stalled-descent touchdown; the per-push abort cases in `sil-faults`; if it merges after #26, #26's relay gate raised to 0.98 and its relay baseline regenerated (4.2) | the investigation of section 4 |
 | **sim** | `sim/src/sensors.rs`, `sim/src/faults.rs` (new), the scenario fault tables, `docs/sim/models.md` | this PR |
 | **Rust nav** | `crates/hs-nav` (management module), `crates/hs-navcfg` (accepts `enabled = true`), `tools/nav-replay` | this PR |

@@ -201,7 +201,7 @@ std::optional<std::string> prefixed(const std::string& path, std::optional<std::
 void read_vehicle(Section& root, VehicleConfig& v) {
   Section vehicle = root.sub("vehicle");
   vehicle.string("name", v.name);
-  vehicle.integer("schema_version", v.schema_version, 2, 2);
+  vehicle.integer("schema_version", v.schema_version, 3, 3);
   vehicle.finish();
 
   Section mass = root.sub("mass");
@@ -215,6 +215,8 @@ void read_vehicle(Section& root, VehicleConfig& v) {
   geometry.number("length_m", v.length_m, 0.0);
   geometry.number("com_height_above_base_m", v.com_height_above_base_m, 0.0);
   geometry.number("leg_footprint_radius_m", v.leg_footprint_radius_m, 0.0);
+  geometry.integer("leg_count", v.leg_count, 3, VehicleConfig::kMaxLegs);
+  geometry.number("first_leg_azimuth_rad", v.first_leg_azimuth_rad);
   geometry.finish();
 
   Section inertia = root.sub("inertia");

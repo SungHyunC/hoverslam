@@ -192,8 +192,9 @@ misalignment, ±20 % throttle lag, 0.3 / 0.5 m GNSS bias, ...).
 
 ## Ground contact (landing legs)
 
-`leg_count` legs (default 4, at 45° azimuth offsets so none lies on a gimbal
-axis) sit on a circle of radius `leg_footprint_radius_m` = 1.5 m at the base,
+`leg_count` legs (`vehicle.toml` `[geometry]`: 4, the first at
+`first_leg_azimuth_rad` = 45° so none lies on a gimbal axis; fsw judges contact on the same
+layout) sit on a circle of radius `leg_footprint_radius_m` = 1.5 m at the base,
 `com_height_above_base_m` = 3 m below the CoM. For each leg tip below z = 0
 with penetration `d` and tip velocity `v_tip = v + R (ω × r_leg)`:
 
@@ -216,7 +217,7 @@ yaw drifts by up to 1.2e-6 rad (2.7e-10 rad nominal), which is negligible.
 | Event | Rule |
 |---|---|
 | Liftoff | 50 consecutive ticks with no leg in contact. |
-| Touchdown | Every leg contact after a flight: the first one after liftoff, and every later one after the vehicle has been off the ground for 10 ticks (bounce, hop, touch-and-go). Each is assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, base-center horizontal position and its distance from the target pad center (the launch pad unless `[mission] target_pad_id` names another pad). The summary reports the latest assessment and the count. |
+| Touchdown | Every leg contact after a flight: the first one after liftoff, and every later one after the vehicle has been off the ground for 10 ticks (bounce, hop, touch-and-go). Each is assessed with the velocity and tilt of the last tick *before* contact: vertical speed, lateral speed, tilt, base-center horizontal position and its distance from the target pad center (the launch pad unless `[mission] target_pad_id` names another pad). The summary reports the latest assessment (`touchdown`, where the vehicle came to rest), the first (`first_touchdown`), the worst (`worst_touchdown`: the largest vertical speed, lateral speed and tilt over every touchdown) and the count (`touchdown_count`). |
 | Hard touchdown | Any touchdown with vertical speed > `max_touchdown_speed_mps` (2 m/s), lateral > `max_touchdown_lateral_mps` (0.5 m/s), tilt > `max_touchdown_tilt_rad` (10°). Ends the run: `VEHICLE_LOST`. |
 | Tip-over | Any leg in contact and tilt > `tip_over_tilt_rad` (25°): `VEHICLE_LOST`. |
 | Gear failure | Leg compression > `max_compression_m` (0.15 m): `VEHICLE_LOST`. |
@@ -291,8 +292,8 @@ summary prints the mode.
 
 ## Precision-landing score
 
-Every run's `summary.json` has a `landing` block that scores the latest
-touchdown against the mission's target pad (`[mission] target_pad_id`, a pad
+Every run's `summary.json` has a `landing` block that scores the touchdown
+against the mission's target pad (`[mission] target_pad_id`, a pad
 of `config/site.toml`; 0 or absent is the launch pad). The pad is resolved
 from the site file the run uses (`hs-sim --site`), so the sim, fsw and ground
 agree on where it is.
@@ -300,10 +301,10 @@ agree on where it is.
 | Field | Meaning |
 |---|---|
 | `target_pad_id`, `target_pad_name`, `target_pad_position_m`, `landing_zone_radius_m` | The target pad from the site file |
-| `touchdown_position_m` | Base-center horizontal position at the touchdown, world [m] |
+| `touchdown_position_m` | Base-center horizontal position at the latest touchdown (where the vehicle came to rest), world [m] |
 | `miss_distance_m` | Horizontal distance of the base center from the pad center [m] |
 | `in_landing_zone` | Miss distance within the pad's `landing_zone_radius_m` |
-| `vertical_speed_mps`, `lateral_speed_mps`, `tilt_rad` | Touchdown state (last tick before contact), as in the touchdown assessment |
+| `vertical_speed_mps`, `lateral_speed_mps`, `tilt_rad` | Touchdown state (last tick before contact), as in the touchdown assessment: the largest of each over every touchdown (`worst_touchdown`), so a hop cannot hide a harder first contact behind a softer last one |
 | `propellant_remaining_kg` | Propellant left at the end of the run. The engine is commanded off at touchdown but its thrust takes up to about 1 s to decay, so this is 0.4 to 0.8 kg below the value at the contact tick (immaterial against the 20 kg limit) |
 | `limits` | `[pass.landing]` with the defaults filled in: `max_miss_distance_m` 1.0 m; vertical speed, lateral speed and tilt from `vehicle.toml` `[landing]`; `min_propellant_remaining_kg` 0 |
 | `miss_ok`, `vertical_ok`, `lateral_ok`, `tilt_ok`, `propellant_ok`, `ok` | Each check, and all of them with a touchdown |

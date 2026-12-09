@@ -133,10 +133,10 @@ class FlightComputer {
   [[nodiscard]] unsigned impact_causes(double tilt_rad) const noexcept;
   /// HARD_IMPACT, then one IMPACT_* event per criterion out of limits (docs/icd.md 7.1).
   void report_hard_impact(unsigned causes, double tilt_rad) noexcept;
-  /// Feeds the ImpactMonitor from the selected estimate (`height`, `tilt_rad`: this cycle's,
-  /// after the source selection) and counts the GNSS tip-over fixes.
+  /// Feeds the ImpactMonitor from the selected estimate (`height` and the attitude: this
+  /// cycle's, after the source selection) and counts the GNSS tip-over fixes.
   void track_impact(const msgs::SensorFrame& frame, bool new_fix, bool descending, double height,
-                    double tilt_rad, bool source_changed) noexcept;
+                    bool source_changed) noexcept;
   void control(double dt) noexcept;
   void update_engine_model(double dt) noexcept;
   /// Whether guidance and control must fly the backup estimator even if the filter is usable:

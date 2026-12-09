@@ -399,18 +399,75 @@ TEST(Touchdown, NeedsConsecutiveConfirmations) {
 // --- Impact assessment (docs/icd.md 7.1) ---------------------------------------------------
 
 constexpr double kFootRadiusM = 1.5;
+const VehicleConfig kLegs;  // four legs at 45, 135, 225 and 315 deg, r = 1.5 m (vehicle.toml)
 
-/// One ImpactMonitor cycle while descending.
+/// Attitude tilted `tilt` rad so that the leg at body azimuth `leg_az` goes down the most.
+Quat tilted_toward(double tilt, double leg_az = kLegs.first_leg_azimuth_rad) {
+  // Rotating about (-sin az, cos az, 0) by +tilt takes the body direction (cos az, sin az, 0)
+  // down by sin(tilt).
+  return from_axis_angle(Vec3{-std::sin(leg_az), std::cos(leg_az), 0.0}, tilt);
+}
+
+/// One ImpactMonitor cycle while descending, tilted toward a leg (the lowest foot is then
+/// base height - r sin(tilt), as on the old footprint circle).
 void impact_cycle(ImpactMonitor& m, double height, double vz, double horizontal,
                   double tilt = 0.0) {
-  m.update(true, height, tilt, vz, horizontal);
+  m.update(true, height, tilted_toward(tilt), vz, horizontal);
+}
+
+TEST(ImpactMonitor, LowestFootIsTheLowestOfTheLegs) {
+  const TouchdownConfig c;
+  const ImpactMonitor m(c, kLegs);
+  const double tilt = 10.0 * kDeg;
+  EXPECT_NEAR(m.lowest_foot_m(0.3, Quat{}), 0.3, 1e-12);  // upright, or no attitude
+  // Toward a leg: that foot is r sin(tilt) below the base centre.
+  EXPECT_NEAR(m.lowest_foot_m(0.3, tilted_toward(tilt)), 0.3 - (kFootRadiusM * std::sin(tilt)),
+              1e-12);
+  // Between two legs (toward body +x, 45 deg from the legs): both are r sin(tilt) cos 45 deg
+  // below. The footprint circle took r sin(tilt): 7.7 cm too low at 10 deg (issue #20).
+  const double between = m.lowest_foot_m(0.3, tilted_toward(tilt, 0.0));
+  EXPECT_NEAR(between, 0.3 - (kFootRadiusM * std::sin(tilt) * std::cos(45.0 * kDeg)), 1e-12);
+  EXPECT_NEAR(between - (0.3 - (kFootRadiusM * std::sin(tilt))), 0.0763, 1e-4);
+  // Yaw does not move the feet up or down; it only changes which leg is the lowest.
+  const Quat yawed = from_axis_angle(Vec3{0.0, 0.0, 1.0}, 45.0 * kDeg);
+  EXPECT_NEAR(m.lowest_foot_m(0.3, tilted_toward(tilt, 0.0) * yawed),
+              0.3 - (kFootRadiusM * std::sin(tilt)), 1e-12);
+  // The leg layout is the vehicle's: three legs from 90 deg, tilted toward 270 deg (between
+  // two of them, 60 deg from each): both are r sin(tilt) cos 60 deg below.
+  VehicleConfig three;
+  three.leg_count = 3;
+  three.first_leg_azimuth_rad = 90.0 * kDeg;
+  const ImpactMonitor m3(c, three);
+  EXPECT_NEAR(m3.lowest_foot_m(0.3, tilted_toward(tilt, 270.0 * kDeg)),
+              0.3 - (kFootRadiusM * std::sin(tilt) * 0.5), 1e-12);
+}
+
+TEST(ImpactMonitor, TiltedBetweenTwoLegsLatchesOnTheFeetNotTheCircle) {
+  // Tilted 10 deg between two legs, arrested with the base 0.24 m up: the two low feet are
+  // 0.24 - 0.184 = 0.056 m up, under touchdown.height_m: contact. At 0.32 m they are 0.136 m
+  // up: contact too; at 0.34 m (0.156 m) not, where the circle (0.34 - 0.260 = 0.080) took it.
+  const TouchdownConfig c;
+  const double tilt = 10.0 * kDeg;
+  const Quat q = tilted_toward(tilt, 0.0);
+  {
+    ImpactMonitor m(c, kLegs);
+    m.update(true, 0.34, q, -0.1, 0.3);
+    EXPECT_FALSE(m.contact());
+    m.update(true, 0.32, q, -0.1, 0.3);
+    EXPECT_TRUE(m.contact());
+  }
+  {
+    ImpactMonitor m(c, kLegs);
+    m.update(true, 0.24, q, -0.1, 0.3);
+    EXPECT_TRUE(m.contact());
+  }
 }
 
 TEST(ImpactMonitor, ExcursionBrakedBeforeContactPasses) {
   // A gust pushes the vehicle to 0.65 m/s at 0.6 m; guidance brakes it to 0.3 m/s before the
   // feet touch. The approach maximum over the last metre (the old rule) was 0.65 m/s.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   double h = 1.2;
   while (h > 0.12) {
     const double lateral = (h < 0.7 && h > 0.5) ? 0.65 : 0.3;
@@ -434,7 +491,7 @@ TEST(ImpactMonitor, AGlitchThatRecoversReleasesTheContact) {
   // contact. Once the lowest foot is clearly airborne again the latch releases, and the real
   // contact, 0.7 m/s sideways, is judged.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   for (double h = 0.9; h > 0.5; h -= 0.005) {
     impact_cycle(m, h, -0.5, 0.2);
   }
@@ -458,11 +515,11 @@ TEST(ImpactMonitor, NoContactIsLatchedOnACycleWhoseSourceChanged) {
   // The estimate source switched (filter to backup) and the new source looks arrested and
   // low: that cycle is sampled but latches nothing; the next arrested cycle does.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   for (double h = 0.6; h > 0.2; h -= 0.005) {
     impact_cycle(m, h, -0.5, 0.2);
   }
-  m.update(true, 0.08, 0.0, -0.05, 0.3, false);
+  m.update(true, 0.08, Quat{}, -0.05, 0.3, false);
   EXPECT_FALSE(m.contact());
   EXPECT_DOUBLE_EQ(m.sink_mps(), 0.5);
   impact_cycle(m, 0.19, -0.5, 0.7);
@@ -474,7 +531,7 @@ TEST(ImpactMonitor, NoContactIsLatchedOnACycleWhoseSourceChanged) {
 
 TEST(ImpactMonitor, LeavingTheZoneReleasesTheContact) {
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   impact_cycle(m, 0.05, -0.05, 0.9);
   ASSERT_TRUE(m.contact());
   impact_cycle(m, ImpactMonitor::kZoneM, -0.5, 0.2);
@@ -487,7 +544,7 @@ TEST(ImpactMonitor, SinkRateIsNeverFrozen) {
   // A fall after contact (here: a contact that holds, then a drop) still shows in the sink
   // rate, so fast_ground_contact stays armed.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   impact_cycle(m, 0.5, -0.5, 0.2);
   impact_cycle(m, 0.1, -0.1, 0.2);
   ASSERT_TRUE(m.contact());
@@ -500,7 +557,7 @@ TEST(ImpactMonitor, OneLegPivotAfterContactPasses) {
   // centre still 0.2 m up (above touchdown.height_m); the descent is arrested there. It then
   // pivots about that foot: the CoM swings sideways at 0.7 m/s while the base settles.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   const double tilt = 7.0 * kDeg;
   ASSERT_GT(0.2, c.height_m);
   ASSERT_LT(0.2 - kFootRadiusM * std::sin(tilt), c.height_m);
@@ -524,7 +581,7 @@ TEST(ImpactMonitor, OneLegPivotJustOverTheArrestSpeedLatchesLate) {
   // pivots, contact latches only when the pivot slows below 0.25 m/s, with the CoM's swing in
   // the window, and the horizontal speed judged is the swing's.
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   const double tilt = 8.5 * kDeg;
   for (double h = 0.9; h > 0.25; h -= 0.005) {
     impact_cycle(m, h, -0.4, 0.3, tilt);
@@ -540,7 +597,7 @@ TEST(ImpactMonitor, OneLegPivotJustOverTheArrestSpeedLatchesLate) {
 
 TEST(ImpactMonitor, LateralAtContactCounts) {
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   for (double h = 0.9; h > 0.2; h -= 0.005) {
     impact_cycle(m, h, -0.4, 0.6);
   }
@@ -554,7 +611,7 @@ TEST(ImpactMonitor, LookBackReachesTheFirstFootFall) {
   // arrested 1-4 cycles after the first foot touches); earlier ones do not.
   const TouchdownConfig c;
   for (int back = 1; back <= ImpactMonitor::kLookbackCycles + 2; ++back) {
-    ImpactMonitor m(c, kFootRadiusM);
+    ImpactMonitor m(c, kLegs);
     for (int i = 0; i < 50; ++i) {
       impact_cycle(m, 0.9 - 0.01 * i, -0.4, i == 50 - back ? 0.6 : 0.2);
     }
@@ -567,13 +624,13 @@ TEST(ImpactMonitor, LookBackReachesTheFirstFootFall) {
 
 TEST(ImpactMonitor, OnlyInTheZoneWhileDescending) {
   const TouchdownConfig c;
-  ImpactMonitor m(c, kFootRadiusM);
+  ImpactMonitor m(c, kLegs);
   impact_cycle(m, 1.5, -3.0, 2.0);  // above the zone
   EXPECT_DOUBLE_EQ(m.sink_mps(), 0.0);
   EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);
   impact_cycle(m, 0.5, -0.5, 0.2);
   EXPECT_DOUBLE_EQ(m.sink_mps(), 0.5);
-  m.update(false, 0.5, 0.0, 0.0, 0.0);  // left DESCENT/ABORT: forget
+  m.update(false, 0.5, Quat{}, 0.0, 0.0);  // left DESCENT/ABORT: forget
   EXPECT_DOUBLE_EQ(m.sink_mps(), 0.0);
   EXPECT_DOUBLE_EQ(m.horizontal_mps(), 0.0);
   EXPECT_FALSE(m.contact());

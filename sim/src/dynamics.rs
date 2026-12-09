@@ -125,10 +125,10 @@ impl Plant {
     pub fn new(v: &VehicleConfig, contact: &Contact) -> Self {
         let h = v.geometry.com_height_above_base_m;
         let r = v.geometry.leg_footprint_radius_m;
-        let n = contact.leg_count;
+        let n = v.geometry.leg_count;
         let legs = (0..n)
             .map(|i| {
-                let az = contact.first_leg_azimuth_rad
+                let az = v.geometry.first_leg_azimuth_rad
                     + f64::from(i) * std::f64::consts::TAU / f64::from(n);
                 Vec3::new(r * az.cos(), r * az.sin(), -h)
             })
@@ -414,5 +414,9 @@ mod tests {
             assert!((leg.horizontal_norm() - v.geometry.leg_footprint_radius_m).abs() < 1e-12);
             assert_eq!(leg.z, -v.geometry.com_height_above_base_m);
         }
+        // The layout is the vehicle file's: leg_count legs from first_leg_azimuth_rad.
+        assert_eq!(p.legs().len(), v.geometry.leg_count as usize);
+        let first = p.legs()[0];
+        assert!((first.y.atan2(first.x) - v.geometry.first_leg_azimuth_rad).abs() < 1e-12);
     }
 }

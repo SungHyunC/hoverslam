@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
+#include <numbers>
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
@@ -13,6 +15,7 @@ namespace {
 
 /// Base height above which the vehicle is considered off the pad (integrator enable).
 constexpr double kOffPadHeightM = 0.2;
+constexpr double kInf = std::numeric_limits<double>::infinity();
 
 }  // namespace
 
@@ -133,6 +136,28 @@ bool TouchdownDetector::update(bool descending, double height, double vz) noexce
   return count_ >= config_.confirm_cycles;
 }
 
+ImpactMonitor::ImpactMonitor(const TouchdownConfig& config, const VehicleConfig& vehicle) noexcept
+    : config_(config),
+      leg_count_(std::clamp(vehicle.leg_count, 1, VehicleConfig::kMaxLegs)) {
+  const double r = vehicle.leg_footprint_radius_m;
+  const auto n = static_cast<double>(leg_count_);
+  for (int i = 0; i < leg_count_; ++i) {
+    // As the simulator places them (sim/src/dynamics.rs): first + i * 2 pi / n.
+    const double az =
+        vehicle.first_leg_azimuth_rad + (static_cast<double>(i) * 2.0 * std::numbers::pi / n);
+    *std::next(legs_.begin(), i) = Vec3{r * std::cos(az), r * std::sin(az), 0.0};
+  }
+}
+
+double ImpactMonitor::lowest_foot_m(double height_m, const Quat& attitude) const noexcept {
+  double lowest = kInf;
+  const auto* const end = std::next(legs_.begin(), leg_count_);
+  for (const auto* leg = legs_.begin(); leg != end; ++leg) {
+    lowest = std::min(lowest, rotate(attitude, *leg).z);
+  }
+  return height_m + lowest;
+}
+
 void ImpactMonitor::reset() noexcept {
   contact_ = false;
   sink_max_ = 0.0;
@@ -140,7 +165,7 @@ void ImpactMonitor::reset() noexcept {
   recent_next_ = 0;
 }
 
-void ImpactMonitor::update(bool descending, double height_m, double tilt_rad, double vz_mps,
+void ImpactMonitor::update(bool descending, double height_m, const Quat& attitude, double vz_mps,
                            double horizontal_mps, bool may_latch) noexcept {
   if (!descending) {
     reset();
@@ -154,9 +179,9 @@ void ImpactMonitor::update(bool descending, double height_m, double tilt_rad, do
     return;
   }
   sink_max_ = std::max(sink_max_, -vz_mps);  // never frozen: fast_ground_contact stays armed
-  const double lowest_foot_m = height_m - (foot_radius_m_ * std::sin(std::abs(tilt_rad)));
+  const double lowest_foot = lowest_foot_m(height_m, attitude);
   if (contact_) {
-    if (lowest_foot_m <= config_.height_m + kReleaseM) {
+    if (lowest_foot <= config_.height_m + kReleaseM) {
       return;  // still on its feet: the horizontal speed at contact stays frozen
     }
     contact_ = false;  // airborne again (a glitch that recovered, or a bounce): re-arm
@@ -165,7 +190,7 @@ void ImpactMonitor::update(bool descending, double height_m, double tilt_rad, do
   recent_next_ = (recent_next_ + 1) % static_cast<int>(recent_.size());
   recent_count_ = std::min(recent_count_ + 1, static_cast<int>(recent_.size()));
   contact_ =
-      may_latch && lowest_foot_m < config_.height_m && std::abs(vz_mps) < config_.speed_mps;
+      may_latch && lowest_foot < config_.height_m && std::abs(vz_mps) < config_.speed_mps;
 }
 
 double ImpactMonitor::horizontal_mps() const noexcept {

@@ -330,15 +330,12 @@ impl Default for ResolverParams {
     }
 }
 
-/// `[contact]`: four landing legs, each a vertical spring-damper with
-/// viscous friction capped by Coulomb friction.
+/// `[contact]`: the landing legs (their layout is the vehicle's, `[geometry]`
+/// of `config/vehicle.toml`), each a vertical spring-damper with viscous
+/// friction capped by Coulomb friction.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Contact {
-    /// Number of legs, evenly spaced on the footprint circle.
-    pub leg_count: u32,
-    /// Azimuth of the first leg from body +x toward +y [rad].
-    pub first_leg_azimuth_rad: f64,
     /// Vertical stiffness per leg [N/m].
     pub stiffness_npm: f64,
     /// Vertical damping per leg [N s/m].
@@ -356,8 +353,6 @@ pub struct Contact {
 impl Default for Contact {
     fn default() -> Self {
         Self {
-            leg_count: 4,
-            first_leg_azimuth_rad: std::f64::consts::FRAC_PI_4,
             stiffness_npm: 3.0e5,
             damping_nspm: 1.5e4,
             friction_damping_nspm: 2.0e4,
@@ -616,10 +611,6 @@ impl Scenario {
         ensure!(
             self.sensors.gnss.latency_s >= 0.0,
             "gnss latency must be >= 0"
-        );
-        ensure!(
-            self.contact.leg_count >= 3,
-            "contact.leg_count must be >= 3"
         );
         ensure!(
             self.contact.stiffness_npm > 0.0,

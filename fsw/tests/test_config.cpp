@@ -49,6 +49,8 @@ TEST(VehicleConfig, LoadsSharedFile) {
   EXPECT_DOUBLE_EQ(v.altimeter_max_incidence_rad, 0.5235987755982988);
   EXPECT_DOUBLE_EQ(v.altimeter_dropout_probability, 0.0);
   EXPECT_DOUBLE_EQ(v.max_touchdown_speed_mps, 2.0);
+  EXPECT_EQ(v.leg_count, 4);
+  EXPECT_DOUBLE_EQ(v.first_leg_azimuth_rad, 0.7853981633974483);
 }
 
 TEST(VehicleConfig, InertiaInterpolatesInMass) {
@@ -100,7 +102,7 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
 
   error = load_vehicle_config(
       write_temp("schema.toml",
-                 std::regex_replace(base, std::regex("schema_version = 2"), "schema_version = 1")),
+                 std::regex_replace(base, std::regex("schema_version = 3"), "schema_version = 2")),
       v);
   ASSERT_TRUE(error.has_value());
 
@@ -111,6 +113,23 @@ TEST(VehicleConfig, RejectsMissingKeyAndBadValues) {
       v);
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("array of 3"), std::string::npos) << *error;
+}
+
+TEST(VehicleConfig, RejectsBadLegLayout) {
+  const std::string base = read_file(testing::repo_path("config/vehicle.toml"));
+  VehicleConfig v;
+  for (const auto& [from, to] : {
+           std::pair<std::string, std::string>{"leg_count = 4 ", "leg_count = 2 "},
+           {"leg_count = 4 ", "leg_count = 9 "},
+           {"leg_count = 4 ", "leg_count = 4.0 "},
+           {"first_leg_azimuth_rad = 0.7853981633974483", "first_leg_azimuth_rad = nan"},
+       }) {
+    const std::string text = std::regex_replace(base, std::regex(from), to);
+    ASSERT_NE(text, base) << from;
+    const auto error = load_vehicle_config(write_temp("legs.toml", text), v);
+    ASSERT_TRUE(error.has_value()) << to;
+    EXPECT_NE(error->find("geometry."), std::string::npos) << *error;
+  }
 }
 
 TEST(VehicleConfig, RejectsBadAltimeterSpecs) {

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::math::Vec3;
 
 /// `[vehicle] schema_version` this reader understands.
-pub const VEHICLE_SCHEMA_VERSION: u32 = 2;
+pub const VEHICLE_SCHEMA_VERSION: u32 = 3;
 
 /// The whole vehicle file.
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +71,10 @@ pub struct GeometrySection {
     pub com_height_above_base_m: f64,
     /// Radius of the leg contact circle [m].
     pub leg_footprint_radius_m: f64,
+    /// Number of landing legs, evenly spaced on the footprint circle.
+    pub leg_count: u32,
+    /// Azimuth of the first leg from body +x toward +y [rad].
+    pub first_leg_azimuth_rad: f64,
 }
 
 /// `[inertia]`
@@ -301,6 +305,14 @@ impl VehicleConfig {
         ensure!(
             self.geometry.leg_footprint_radius_m > 0.0,
             "leg radius must be > 0"
+        );
+        ensure!(
+            (3..=8).contains(&self.geometry.leg_count),
+            "leg_count must be in 3..=8"
+        );
+        ensure!(
+            self.geometry.first_leg_azimuth_rad.is_finite(),
+            "first leg azimuth must be finite"
         );
         Ok(())
     }

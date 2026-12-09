@@ -18,10 +18,13 @@
 
 namespace hoverslam {
 
-/// Mirror of config/vehicle.toml (schema_version 2). SI units.
+/// Mirror of config/vehicle.toml (schema_version 3). SI units.
 struct VehicleConfig {
+  /// Most landing legs `[geometry] leg_count` may give (fixed storage, no heap).
+  static constexpr int kMaxLegs = 8;
+
   std::string name = "hopper-1";
-  int schema_version = 2;
+  int schema_version = 3;
 
   // [mass]
   double dry_mass_kg = 800.0;
@@ -33,6 +36,8 @@ struct VehicleConfig {
   double length_m = 6.0;
   double com_height_above_base_m = 3.0;
   double leg_footprint_radius_m = 1.5;
+  int leg_count = 4;                                   ///< 3 to kMaxLegs, evenly spaced
+  double first_leg_azimuth_rad = 0.7853981633974483;  ///< from body +x toward +y
 
   // [inertia]
   Vec3 inertia_dry_kg_m2{2472.0, 2472.0, 144.0};

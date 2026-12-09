@@ -330,7 +330,13 @@ fn vehicle_file_rejects_bad_altimeter_specs() {
             "max_incidence_rad = 0.5235987755982988",
             "max_incidence_rad = 2.0",
         ),
-        ("schema_version = 2", "schema_version = 1"),
+        ("schema_version = 3", "schema_version = 2"),
+        ("leg_count = 4", "leg_count = 2"),
+        ("leg_count = 4", "leg_count = 9"),
+        (
+            "first_leg_azimuth_rad = 0.7853981633974483",
+            "first_leg_azimuth_rad = nan",
+        ),
     ] {
         assert!(base.contains(from), "{from}");
         assert!(

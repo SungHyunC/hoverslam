@@ -73,19 +73,19 @@ class TouchdownDetector {
 ///
 /// Contact is a cycle in the touchdown zone (base height below `kZoneM` while descending) in
 /// which the descent is arrested: |vz| below `TouchdownConfig::speed_mps` with the lowest foot
-/// below `TouchdownConfig::height_m`. The lowest foot is the base height minus the leg
-/// footprint radius times sin(tilt), so a tilted vehicle that lands on one leg, with its base
-/// centre still above `height_m`, is in contact too (the caller passes tilt 0 when the tilt is
-/// not observable). The footprint is the vehicle.toml circle; the four legs on it put the real
-/// lowest foot up to r sin(tilt) (1 - cos 45 deg) higher (7.7 cm at 10 deg), so this contact
-/// comes early. For the contact that is the conservative side, but the horizontal speed is
-/// then frozen early too: in the sweep two landings tilted 7-8 deg latch about 0.2 s before
-/// the first foot touches (docs/sil.md; issue #20).
+/// below `TouchdownConfig::height_m`. The lowest foot is the lowest of the vehicle.toml legs
+/// (`leg_count` on the footprint circle from `first_leg_azimuth_rad`) rotated by the estimated
+/// attitude, so a tilted vehicle that lands on one leg, with its base centre still above
+/// `height_m`, is in contact too (the caller passes the identity attitude when the attitude is
+/// not observable: the feet are then at the base height). Until issue #20 the lowest foot was
+/// taken on the footprint circle (base height - r sin(tilt)), up to r sin(tilt) (1 - cos 45
+/// deg) below the lowest of four legs (7.7 cm at 10 deg); in the wind sweep |vz| decides the
+/// latch and the circle never moved it (docs/sil.md).
 ///
 /// * horizontal speed: the largest estimated horizontal speed over the contact cycle and the
 ///   `kLookbackCycles` before it, frozen while the vehicle stays on its feet. The descent is
-///   arrested 1-4 cycles after the first foot touches (sweep on the filter: 158 of 160
-///   landings; the other two latch early, see above); the look-back reaches back to that foot
+///   arrested 1-4 cycles after the first foot touches (sweep on the filter: all 160 landings
+///   that reach contact); the look-back reaches back to that foot
 ///   fall without reaching up into the approach, where gusts may
 ///   push the speed over the limit before guidance brakes it (docs/sil.md, wind sweep). What
 ///   the vehicle does on its legs afterwards (rocking, pivoting about a planted foot) is not
@@ -106,15 +106,19 @@ class ImpactMonitor {
   /// The contact is released when the lowest foot rises this far above `height_m` [m].
   static constexpr double kReleaseM = 0.10;
 
-  ImpactMonitor(const TouchdownConfig& config, double leg_footprint_radius_m) noexcept
-      : config_(config), foot_radius_m_(leg_footprint_radius_m) {}
+  /// The legs are those of `vehicle` (`leg_count`, at most VehicleConfig::kMaxLegs, clamped).
+  ImpactMonitor(const TouchdownConfig& config, const VehicleConfig& vehicle) noexcept;
 
   void reset() noexcept;
-  /// One cycle: estimated base height [m], tilt [rad], vertical speed (up positive) and
-  /// horizontal speed [m/s]. `may_latch` false (a cycle on which the estimate source changed,
-  /// so the height and the vertical speed step) samples the cycle but latches no contact.
-  void update(bool descending, double height_m, double tilt_rad, double vz_mps,
+  /// One cycle: estimated base height [m], attitude (body to world), vertical speed (up
+  /// positive) and horizontal speed [m/s]. `may_latch` false (a cycle on which the estimate
+  /// source changed, so the height and the vertical speed step) samples the cycle but latches
+  /// no contact.
+  void update(bool descending, double height_m, const Quat& attitude, double vz_mps,
               double horizontal_mps, bool may_latch = true) noexcept;
+  /// Height of the lowest foot [m] for a base-centre height and an attitude: the base height
+  /// plus the lowest world-z offset of the legs (body points on the base plane).
+  [[nodiscard]] double lowest_foot_m(double height_m, const Quat& attitude) const noexcept;
 
   [[nodiscard]] bool contact() const noexcept { return contact_; }
   /// Largest sink rate in the zone so far this descent [m/s] (0 before the zone).
@@ -124,7 +128,8 @@ class ImpactMonitor {
 
  private:
   TouchdownConfig config_;
-  double foot_radius_m_;
+  std::array<Vec3, VehicleConfig::kMaxLegs> legs_{};  ///< Feet from the base centre, body.
+  int leg_count_ = 0;
   bool contact_ = false;
   double sink_max_ = 0.0;
   std::array<double, kLookbackCycles + 1> recent_{};  ///< Horizontal speed, ring buffer.

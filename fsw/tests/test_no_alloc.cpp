@@ -787,7 +787,13 @@ TEST(StackUse, LandAtFlightCyclesAndFilterSteps) {
 TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
   const VehicleConfig vehicle = testing::repo_vehicle();
   const FswConfig config = testing::repo_fsw_config();
-  const std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  // The divert demo, with LAUNCH waiting for NOMINAL and the GNSS calibration (FDIR-9 refuses
+  // it before) and LAND_AT 4 s later than the file's; the faults strike during the divert.
+  // Unit C of each kind goes bad, then B's receiver jumps 4 m: two receivers disagreeing
+  // abort (GNSS_DISAGREE, FDIR-7) before the tie-break isolates B, and the abort lands.
+  std::vector<SequenceEntry> sequence = testing::sequence("divert_demo.toml");
+  sequence.at(1).wait_nav_nominal = true;
+  sequence.at(2).met_us += 4'000'000;
   nav::Params nav_params = testing::repo_nav_params(vehicle);
   nav_params.management.enabled = true;
   auto fc = std::make_unique<FlightComputer>(vehicle, config, nav_params, sequence,
@@ -802,10 +808,11 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
   transport->inject_msg(Link::kLockstep, testing::good_hello(), msgs::PacketMeta{});
   ASSERT_FALSE(exec->poll_once().has_value());
 
-  constexpr int kCycles = 5'000;
+  constexpr int kCycles = 6'000;
   constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
   int lost = 0;
-  bool saw_terminal = false;
+  bool saw_abort = false;
+  bool saw_landed = false;
   auto flight = [&] {
     // Counted on the measuring thread only: its creation is not the GNC cycle's.
     g_allocations = 0;
@@ -813,12 +820,12 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
     for (int i = 0; i < kCycles; ++i) {
       msgs::SensorFrame frame = plant->sense();
       const double t = plant->time_s();
-      if (t >= 14.0) {
+      if (t >= 22.0) {
         frame.imu_angular_rate_radps.at(6) = 1e300;
         frame.gnss_position_m.at(6) = kNan;
         frame.altimeter_range_m.at(2) = kNan;
       }
-      if (t >= 15.0) {
+      if (t >= 23.0) {
         frame.gnss_position_m.at(3) += 4.0;
         frame.altimeter_range_m.at(1) += 1.0;
       }
@@ -829,7 +836,8 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
         ++lost;
         continue;
       }
-      saw_terminal = saw_terminal || fc->mode() == msgs::FlightMode::kTerminalDescent;
+      saw_abort = saw_abort || fc->mode() == msgs::FlightMode::kAbort;
+      saw_landed = saw_landed || fc->mode() == msgs::FlightMode::kLanded;
       plant->advance(*cmd);
     }
     g_counting = false;
@@ -844,9 +852,9 @@ TEST(StackUse, ManagementOnWithIsolationsAndTheTieBreak) {
               kCycles, allocations, cycle_bytes);
   EXPECT_EQ(allocations, 0U);
   EXPECT_EQ(lost, 0);
-  EXPECT_TRUE(saw_terminal);
+  EXPECT_TRUE(saw_abort);
+  EXPECT_TRUE(saw_landed);
   EXPECT_TRUE(plant->touched_down());
-  EXPECT_LT(std::hypot(plant->position().x - 40.0, plant->position().y - 30.0), 1.0);
   EXPECT_EQ(m.isolation.at(0).at(2), msgs::IsolationReason::kImplausible);
   EXPECT_EQ(m.isolation.at(1).at(2), msgs::IsolationReason::kImplausible);
   EXPECT_EQ(m.isolation.at(2).at(2), msgs::IsolationReason::kImplausible);

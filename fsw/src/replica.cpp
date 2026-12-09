@@ -1,0 +1,671 @@
+#include "hoverslam/replica.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#include "hoverslam/command_handler.hpp"
+#include "hoverslam/command_sequence.hpp"
+#include "hoverslam/controllers.hpp"
+#include "hoverslam/estimator.hpp"
+#include "hoverslam/event_queue.hpp"
+#include "hoverslam/fault_monitor.hpp"
+#include "hoverslam/flight_computer.hpp"
+#include "hoverslam/flight_mode_machine.hpp"
+#include "hoverslam/guidance.hpp"
+#include "hoverslam/guidance/divert.hpp"
+#include "hoverslam/guidance/land_at.hpp"
+#include "hoverslam/guidance/pdg.hpp"
+#include "hoverslam/guidance/pdg_planner.hpp"
+#include "hoverslam/guidance/plan_worker.hpp"
+#include "hoverslam/guidance/tracker.hpp"
+#include "hoverslam/linalg.hpp"
+#include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/nav_estimator.hpp"
+#include "hoverslam/transport.hpp"
+
+namespace hoverslam {
+namespace {
+
+template <typename T>
+struct IsStdArray : std::false_type {};
+template <typename T, std::size_t N>
+struct IsStdArray<std::array<T, N>> : std::true_type {};
+
+template <typename T>
+struct IsOptional : std::false_type {};
+template <typename T>
+struct IsOptional<std::optional<T>> : std::true_type {};
+
+template <typename T>
+concept Message = requires { T::kApid; typename T::Buffer; };
+
+template <typename T>
+concept MatrixLike = requires(T& m) {
+  m.data;
+  m(0, 0);
+};
+
+template <typename T>
+[[nodiscard]] constexpr auto as_unsigned(T value) noexcept {
+  if constexpr (std::is_enum_v<T>) {
+    return static_cast<std::make_unsigned_t<std::underlying_type_t<T>>>(
+        static_cast<std::underlying_type_t<T>>(value));
+  } else {
+    return static_cast<std::make_unsigned_t<T>>(value);
+  }
+}
+
+/// Serialises into the digest (docs/fdir.md section 5.3): doubles by their bits, integers at
+/// their width, enums as their representation, bools as one byte, little-endian.
+class DigestVisitor {
+ public:
+  explicit DigestVisitor(StateDigest& digest) noexcept : d_(&digest) {}
+
+  template <typename T>
+  void scalar(const T& x) noexcept {
+    if constexpr (std::is_same_v<T, bool>) {
+      d_->le<std::uint8_t>(x ? 1U : 0U);
+    } else if constexpr (std::is_same_v<T, double>) {
+      d_->le(std::bit_cast<std::uint64_t>(x));
+    } else if constexpr (std::is_same_v<T, float>) {
+      d_->le(std::bit_cast<std::uint32_t>(x));
+    } else {
+      d_->le(as_unsigned(x));
+    }
+  }
+  void presence(bool present) noexcept { d_->le<std::uint8_t>(present ? 1U : 0U); }
+  /// A message struct: its canonical wire encoding (field by field, no padding).
+  template <typename M>
+  void message(const M& m) noexcept {
+    typename M::Buffer buf{};
+    msgs::encode_into(m, msgs::PacketMeta{}, buf);
+    for (const std::uint8_t b : buf) {
+      d_->byte(b);
+    }
+  }
+
+ private:
+  StateDigest* d_;
+};
+
+/// Counts scalars, or flips one bit of scalar `target`.
+class FlipVisitor {
+ public:
+  FlipVisitor(std::size_t target, unsigned bit, bool doubles_only) noexcept
+      : target_(target), bit_(bit), doubles_only_(doubles_only) {}
+
+  template <typename T>
+  void scalar(T& x) noexcept {
+    using U = std::remove_const_t<T>;
+    if (doubles_only_ && !std::is_same_v<U, double>) {
+      return;
+    }
+    if (count_++ != target_ || done_) {
+      return;
+    }
+    if constexpr (!std::is_const_v<T>) {
+      done_ = true;
+      if constexpr (std::is_same_v<U, bool>) {
+        x = !x;
+      } else if constexpr (std::is_same_v<U, double>) {
+        x = std::bit_cast<double>(std::bit_cast<std::uint64_t>(x) ^ (1ULL << (bit_ % 64U)));
+      } else if constexpr (std::is_same_v<U, float>) {
+        x = std::bit_cast<float>(std::bit_cast<std::uint32_t>(x) ^ (1U << (bit_ % 32U)));
+      } else if constexpr (std::is_enum_v<U>) {
+        using R = std::underlying_type_t<U>;
+        x = static_cast<U>(static_cast<R>(
+            as_unsigned(x) ^ static_cast<std::make_unsigned_t<R>>(1ULL << (bit_ % (8U * sizeof(R))))));
+      } else {
+        x = static_cast<U>(as_unsigned(x) ^
+                           static_cast<std::make_unsigned_t<U>>(1ULL << (bit_ % (8U * sizeof(U)))));
+      }
+    }
+  }
+  void presence(bool /*present*/) noexcept {}
+  template <typename M>
+  void message(const M& /*m*/) noexcept {}
+
+  [[nodiscard]] std::size_t count() const noexcept { return count_; }
+  [[nodiscard]] bool done() const noexcept { return done_; }
+
+ private:
+  std::size_t target_;
+  unsigned bit_;
+  bool doubles_only_;
+  std::size_t count_ = 0;
+  bool done_ = false;
+};
+
+/// Every double and float finite.
+class FiniteVisitor {
+ public:
+  template <typename T>
+  void scalar(const T& x) noexcept {
+    if constexpr (std::is_floating_point_v<T>) {
+      ok_ = ok_ && std::isfinite(x);
+    }
+  }
+  void presence(bool /*present*/) noexcept {}
+  template <typename M>
+  void message(const M& /*m*/) noexcept {}
+  [[nodiscard]] bool ok() const noexcept { return ok_; }
+
+ private:
+  bool ok_ = true;
+};
+
+}  // namespace
+
+/// Friend of every registered class: the field lists of the state objects.
+struct StateAccess {
+  template <typename V, typename T>
+  static void field(V& v, T& x) noexcept {
+    using U = std::remove_const_t<T>;
+    if constexpr (std::is_arithmetic_v<U> || std::is_enum_v<U>) {
+      v.scalar(x);
+    } else if constexpr (IsStdArray<U>::value) {
+      for (auto& e : x) {
+        field(v, e);
+      }
+    } else if constexpr (IsOptional<U>::value) {
+      v.presence(x.has_value());
+      if (x.has_value()) {
+        field(v, *x);
+      }
+    } else if constexpr (Message<U>) {
+      v.message(x);
+    } else if constexpr (MatrixLike<U>) {
+      field(v, x.data);
+    } else {
+      members(v, x);
+    }
+  }
+
+  template <typename V, typename... T>
+  static void fields(V& v, T&... x) noexcept {
+    (field(v, x), ...);
+  }
+
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity): one branch per type.
+  template <typename V, typename S>
+  static void members(V& v, S& s) noexcept {
+    using U = std::remove_const_t<S>;
+    if constexpr (std::is_same_v<U, Vec3>) {
+      fields(v, s.x, s.y, s.z);
+    } else if constexpr (std::is_same_v<U, Quat>) {
+      fields(v, s.w, s.x, s.y, s.z);
+    } else if constexpr (std::is_same_v<U, NavState>) {
+      fields(v, s.position_m, s.velocity_mps, s.attitude, s.body_rate_radps, s.accel_world_mps2,
+             s.position_sigma_m, s.velocity_sigma_mps, s.imu_outage_cycles, s.initialized);
+    } else if constexpr (std::is_same_v<U, EstimateError>) {
+      fields(v, s.position_m, s.velocity_mps, s.roll_rad);
+    } else if constexpr (std::is_same_v<U, GateStats>) {
+      fields(v, s.gnss_tested, s.gnss_rejected, s.gnss_max_d2, s.altimeter_tested,
+             s.altimeter_rejected, s.altimeter_max_d2);
+    } else if constexpr (std::is_same_v<U, nav::State>) {
+      fields(v, s.p, s.v, s.q, s.ba, s.bg, s.bp, s.bh);  // The 20 nominal states.
+    } else if constexpr (std::is_same_v<U, nav::Record>) {
+      fields(v, s.tick, s.met_us, s.status, s.fused_met_us, s.state, s.covariance, s.counts);
+    } else if constexpr (std::is_same_v<U, nav::NavFilter::Epoch>) {
+      fields(v, s.met_us, s.imu_f, s.imu_w, s.held, s.zupt, s.has_gnss, s.has_altimeter,
+             s.gnss_time_us, s.gnss_position, s.gnss_velocity, s.altimeter_range);
+    } else if constexpr (std::is_same_v<U, AxisKalman>) {
+      fields(v, s.p_, s.v_, s.ppp_, s.ppv_, s.pvv_);
+    } else if constexpr (std::is_same_v<U, CommandHandler::Pending>) {
+      fields(v, s.cmd, s.source);
+    } else if constexpr (std::is_same_v<U, CommandHandler::SourceState>) {
+      fields(v, s.any, s.last_seq, s.last_opcode, s.last_reason, s.last_value);
+    } else if constexpr (std::is_same_v<U, FaultMonitor::Filter>) {
+      fields(v, s.active, s.true_s, s.false_s);
+    } else if constexpr (std::is_same_v<U, GuidanceOutput>) {
+      fields(v, s.engine_on, s.control_active, s.integrate, s.height_ref_m, s.vz_ref_mps,
+             s.az_ref_mps2, s.hold_position_m);
+    } else if constexpr (std::is_same_v<U, guidance::LandAtCommand>) {
+      // Not plan_wait_ns: a host measurement (docs/fdir.md section 5.3).
+      fields(v, s.thrust_dir_world, s.throttle, s.max_tilt_rad, s.at_gate, s.abandon, s.units,
+             s.planner_overrun);
+    } else if constexpr (std::is_same_v<U, guidance::PdgInput>) {
+      fields(v, s.position_m, s.velocity_mps, s.mass_kg, s.target_position_m,
+             s.target_velocity_mps, s.thrust_accel_mps2, s.glide_slope_from_s);
+    } else if constexpr (std::is_same_v<U, guidance::PdgTrajectory>) {
+      fields(v, s.tf_s, s.dt_s, s.position_m, s.velocity_mps, s.mass_kg, s.thrust_accel_mps2,
+             s.propellant_kg, s.cost, s.terminal_position_slack_m, s.terminal_velocity_slack_mps,
+             s.glide_slope_slack_m, s.ceiling_slack_m, s.final_mass_slack);
+    } else if constexpr (std::is_same_v<U, guidance::PdgViolations>) {
+      fields(v, s.thrust_low_n, s.thrust_high_n, s.tilt_rad, s.glide_slope_m, s.ceiling_m,
+             s.terminal_position_m, s.terminal_velocity_mps);
+    } else if constexpr (std::is_same_v<U, guidance::PdgPlan>) {
+      fields(v, s.feasible, s.reasons, s.t0_s, s.input, s.trajectory, s.violations, s.converged,
+             s.solves, s.iterations, s.units);
+    } else if constexpr (std::is_same_v<U, guidance::PlanRequest>) {
+      fields(v, s.input, s.t0_s, s.window, s.tf_lo_s, s.tf_hi_s, s.evaluations, s.anchor_tf_s);
+    } else {
+      static_assert(!sizeof(U*), "StateAccess: no field list for this type");
+    }
+  }
+
+  // ---- The registered objects (docs/fdir.md section 5.3), in registration order. ----
+
+  /// 1. The mode, its timers and the liftoff time; the cycle count and MET.
+  template <typename V, typename F>
+  static void mode(V& v, F& fc) noexcept {
+    const auto& m = fc.modes_;
+    fields(v, m.mode_, m.entry_met_s_, m.target_altitude_m_, m.hover_duration_s_,
+           m.transitions_);
+    fields(v, fc.cycles_, fc.met_s_, fc.seen_transitions_, fc.crashed_, fc.target_pad_id_,
+           fc.imu_degraded_, fc.fallback_latched_);
+  }
+  /// 2. The command handler: queued commands, the last sequence numbers, the sequence
+  /// cursor and the stamps and controls applied.
+  template <typename V, typename F>
+  static void command_handler(V& v, F& fc, const ReplicaState* r) noexcept {
+    auto& c = fc.commands_;
+    fields(v, c.queue_, c.head_, c.count_, c.uplink_, c.sequence_, fc.sequence_.index_);
+    if (r != nullptr) {
+      fields(v, r->last_stamp_seq, r->last_control_seq, r->isolated_mask);
+    }
+  }
+  /// 3. The fault monitor: active faults, persistence timers and counters.
+  template <typename V, typename F>
+  static void fault_monitor(V& v, F& fc) noexcept {
+    auto& f = fc.faults_;
+    fields(v, f.filters_, f.mask_, f.since_fix_s_, f.imu_bad_cycles_, f.nav_invalid_cycles_);
+  }
+  /// 4. The event queue and the event and telemetry sequence counters.
+  template <typename V, typename F>
+  static void event_queue(V& v, F& fc, const ReplicaState* r) noexcept {
+    auto& e = fc.events_;
+    fields(v, e.buffer_, e.head_, e.size_, e.next_id_, e.dropped_);
+    if (r != nullptr) {
+      field(v, r->seq_counts);
+    }
+  }
+  /// 5. Measurement management (docs/nav.md section 12.12): lands with it.
+  template <typename V, typename F>
+  static void measurement_management(V& /*v*/, F& /*fc*/) noexcept {}
+  /// 6. The leg sensors: the last switches and the touchdown debounce count.
+  template <typename V, typename F>
+  static void leg_sensors(V& v, F& fc) noexcept {
+    fields(v, fc.leg_contact_, fc.touchdown_.count_);
+  }
+  /// 7. The navigation filter: nominal state, covariance, the fixed-lag buffer, the counts,
+  /// the status, divergence and recovery; the estimator's selection and output.
+  template <typename V, typename F>
+  static void nav_filter(V& v, F& fc) noexcept {
+    auto& n = fc.estimator_.filter_;
+    fields(v, n.status_, n.align_sum_, n.align_n_, n.initialized_, n.x_, n.p_, n.fused_met_us_,
+           n.init_met_us_, n.last_pos_time_us_, n.last_f_, n.last_w_, n.buffer_, n.head_,
+           n.size_, n.counts_, n.prev_gnss_count_, n.prev_alt_count_, n.have_prev_,
+           n.prev_met_us_, n.still_run_, n.imu_hold_, n.invalid_, n.confirming_, n.confirm_,
+           n.reject_run_, n.alt_reject_run_, n.record_, n.output_accel_, n.last_reset_shift_m_);
+    auto& e = fc.estimator_;
+    fields(v, e.output_, e.error_, e.shown_, e.on_backup_, e.finite_);
+    fields(v, fc.last_fix_count_, fc.nav_resets_, fc.reset_reported_, fc.reset_event_met_s_,
+           fc.tipped_fixes_);
+  }
+  /// 8. The backup estimator.
+  template <typename V, typename F>
+  static void backup_estimator(V& v, F& fc) noexcept {
+    auto& b = fc.estimator_.backup_;
+    fields(v, b.state_, b.axis_x_, b.axis_y_, b.axis_z_, b.ref_accel_world_,
+           b.last_gnss_velocity_, b.thrust_n_, b.mass_kg_, b.model_force_, b.model_alpha_bias_,
+           b.gimbal_bias_rad_, b.recovery_s_, b.since_last_fix_s_, b.last_fix_count_,
+           b.have_fix_, b.corrected_, b.gates_, b.imu_lost_);
+  }
+  /// 9. The actuator-model dead reckoning: the engine model and the last command.
+  template <typename V, typename F>
+  static void dead_reckoning(V& v, F& fc) noexcept {
+    fields(v, fc.expected_throttle_, fc.engine_on_time_s_, fc.thrust_est_n_, fc.output_);
+  }
+  /// 10. The controllers' integrators and the gimbal trim.
+  template <typename V, typename F>
+  static void controllers(V& v, F& fc) noexcept {
+    auto& a = fc.attitude_;
+    fields(v, fc.vertical_.integral_, a.previous_, a.trim_, a.bias_est_rad_, a.torque_est_nm_,
+           a.rate_est_radps_, a.observing_, a.integrate_trim_, fc.land_at_.tracker_.integral_);
+  }
+  /// 11. Guidance: references, LAND_AT and the divert (state, active plan, the plan taken,
+  /// the pending request and its handoff cycle).
+  template <typename V, typename F>
+  static void guidance_state(V& v, F& fc) noexcept {
+    auto& g = fc.guidance_;
+    fields(v, g.height_ref_, g.vz_ref_, g.az_ref_, g.hold_, fc.guidance_out_, fc.land_cmd_);
+    auto& l = fc.land_at_;
+    fields(v, l.terminal_duration_s_, l.active_, l.terminal_started_, l.pad_id_, l.pad_,
+           l.plan_id_, l.next_plan_id_, l.arrived_s_, l.time_to_go_s_, l.height_ref_, l.vz_ref_,
+           l.az_ref_);
+    auto& d = l.divert_;
+    fields(v, d.phase_, d.hold_, d.first_start_s_, d.active_, d.last_, d.due_cycle_,
+           d.outstanding_, d.has_active_, d.replanning_, d.has_completed_, d.next_replan_s_,
+           d.replans_, d.replans_rejected_, d.overruns_);
+    if constexpr (std::is_const_v<F>) {
+      // The request's inputs, a copy taken under the worker's lock.
+      guidance::PlanRequest request;
+      const bool pending = d.worker_.pending_request(request);
+      v.presence(pending);
+      if (pending) {
+        field(v, request);
+      }
+    }
+  }
+  /// 12. The touchdown detector and the ImpactMonitor.
+  template <typename V, typename F>
+  static void touchdown(V& v, F& fc) noexcept {
+    auto& i = fc.impact_;
+    fields(v, fc.touchdown_.count_, i.leg_count_, i.contact_, i.sink_max_, i.released_max_,
+           i.recent_, i.recent_count_, i.recent_next_);
+  }
+  /// 13. The propellant estimate.
+  template <typename V, typename F>
+  static void propellant(V& v, F& fc) noexcept {
+    field(v, fc.mass_kg_);
+  }
+
+  template <typename V, typename F>
+  static void object(std::size_t index, V& v, F& fc, const ReplicaState* r) noexcept {
+    switch (index) {
+      case 0: mode(v, fc); break;
+      case 1: command_handler(v, fc, r); break;
+      case 2: fault_monitor(v, fc); break;
+      case 3: event_queue(v, fc, r); break;
+      case 4: measurement_management(v, fc); break;
+      case 5: leg_sensors(v, fc); break;
+      case 6: nav_filter(v, fc); break;
+      case 7: backup_estimator(v, fc); break;
+      case 8: dead_reckoning(v, fc); break;
+      case 9: controllers(v, fc); break;
+      case 10: guidance_state(v, fc); break;
+      case 11: touchdown(v, fc); break;
+      case 12: propellant(v, fc); break;
+      default: break;
+    }
+  }
+
+  template <typename V>
+  static void region(msgs::InjectRegion r, V& v, FlightComputer& fc) noexcept {
+    switch (r) {
+      case msgs::InjectRegion::kNavState: field(v, fc.estimator_.filter_.x_); break;
+      case msgs::InjectRegion::kNavCovariance: field(v, fc.estimator_.filter_.p_); break;
+      case msgs::InjectRegion::kBackupEstimator: backup_estimator(v, fc); break;
+      case msgs::InjectRegion::kController: controllers(v, fc); break;
+      case msgs::InjectRegion::kGuidance: guidance_state(v, fc); break;
+    }
+  }
+};
+
+void digest_object(std::size_t index, const FlightComputer& fc, const ReplicaState& replica,
+                   StateDigest& digest) noexcept {
+  DigestVisitor v(digest);
+  StateAccess::object(index, v, fc, &replica);
+}
+
+std::uint64_t state_digest(const FlightComputer& fc, const ReplicaState& replica) noexcept {
+  StateDigest digest;
+  for (std::size_t i = 0; i < kStateObjects.size(); ++i) {
+    digest_object(i, fc, replica, digest);
+  }
+  return digest.value();
+}
+
+std::size_t object_words(std::size_t index, FlightComputer& fc) noexcept {
+  FlipVisitor v(SIZE_MAX, 0, false);
+  StateAccess::object(index, v, fc, nullptr);
+  return v.count();
+}
+
+bool flip_object(std::size_t index, FlightComputer& fc, std::size_t word, unsigned bit) noexcept {
+  FlipVisitor v(word, bit, false);
+  StateAccess::object(index, v, fc, nullptr);
+  return v.done();
+}
+
+bool state_finite(const FlightComputer& fc) noexcept {
+  FiniteVisitor v;
+  for (std::size_t i = 0; i < kStateObjects.size(); ++i) {
+    StateAccess::object(i, v, fc, nullptr);
+  }
+  return v.ok();
+}
+
+std::size_t region_words(FlightComputer& fc, msgs::InjectRegion region) noexcept {
+  FlipVisitor v(SIZE_MAX, 0, true);
+  StateAccess::region(region, v, fc);
+  return v.count();
+}
+
+bool flip_region(FlightComputer& fc, msgs::InjectRegion region, std::uint32_t word,
+                 std::uint8_t bit) noexcept {
+  FlipVisitor v(word, bit, true);
+  StateAccess::region(region, v, fc);
+  return v.done();
+}
+
+// ---------------------------------------------------------------- ReplicaLink
+
+msgs::PacketMeta ReplicaLink::meta(std::uint16_t& counter, std::uint64_t tick,
+                                   std::uint64_t met_us) noexcept {
+  msgs::PacketMeta m{};
+  m.seq_count = counter;
+  m.tick = tick;
+  m.met_us = met_us;
+  counter = static_cast<std::uint16_t>((counter + 1U) & msgs::kSeqCountMask);
+  return m;
+}
+
+bool ReplicaLink::handle(Link link, std::span<const std::uint8_t> datagram, Transport& transport,
+                         std::uint64_t tick, std::uint64_t met_us) noexcept {
+  const std::optional<std::uint16_t> apid = msgs::peek_apid(datagram);
+  if (!apid.has_value()) {
+    return false;
+  }
+  if (link == Link::kTest) {
+    if (*apid == msgs::ReplicaInjectFault::kApid) {
+      on_inject(datagram);
+    }
+    return true;  // Nothing else is accepted on the test port.
+  }
+  if (*apid == msgs::CommandStamp::kApid) {
+    on_stamp(datagram, transport, tick, met_us);
+    return true;
+  }
+  if (*apid == msgs::ReplicaControl::kApid) {
+    on_control(datagram, transport, tick, met_us);
+    return true;
+  }
+  return false;
+}
+
+void ReplicaLink::on_stamp(std::span<const std::uint8_t> datagram, Transport& transport,
+                           std::uint64_t tick, std::uint64_t met_us) noexcept {
+  msgs::CommandStamp s{};
+  msgs::PacketMeta m{};
+  if (msgs::decode(datagram, s, m) != msgs::DecodeError::kOk) {
+    return;  // The voter repeats it.
+  }
+  const bool known =
+      s.stamp_seq <= state_.last_stamp_seq ||
+      std::any_of(stamps_.begin(), stamps_.end(),
+                  [&](const Stamp& h) { return h.used && h.msg.stamp_seq == s.stamp_seq; });
+  if (!known) {
+    auto free = std::find_if(stamps_.begin(), stamps_.end(), [](const Stamp& h) { return !h.used; });
+    if (free == stamps_.end()) {
+      return;  // No ack: the voter holds and repeats it.
+    }
+    free->used = true;
+    free->msg = s;
+  }
+  msgs::CommandStampAck ack{};
+  ack.channel = static_cast<msgs::ChannelId>(channel_);
+  ack.stamp_seq = s.stamp_seq;
+  msgs::CommandStampAck::Buffer buf{};
+  msgs::encode_into(ack, meta(seq_stamp_ack_, tick, met_us), buf);
+  transport.send_to_sim(buf);
+}
+
+void ReplicaLink::on_control(std::span<const std::uint8_t> datagram, Transport& transport,
+                             std::uint64_t tick, std::uint64_t met_us) noexcept {
+  msgs::ReplicaControl c{};
+  msgs::PacketMeta m{};
+  if (msgs::decode(datagram, c, m) != msgs::DecodeError::kOk ||
+      static_cast<std::uint8_t>(c.channel) != channel_) {
+    return;
+  }
+  const bool known =
+      c.control_seq <= state_.last_control_seq ||
+      std::any_of(controls_.begin(), controls_.end(),
+                  [&](const Control& h) { return h.used && h.msg.control_seq == c.control_seq; });
+  if (!known) {
+    auto free =
+        std::find_if(controls_.begin(), controls_.end(), [](const Control& h) { return !h.used; });
+    if (free == controls_.end()) {
+      return;
+    }
+    free->used = true;
+    free->msg = c;
+  }
+  msgs::ReplicaControlAck ack{};
+  ack.channel = static_cast<msgs::ChannelId>(channel_);
+  ack.control_seq = c.control_seq;
+  msgs::ReplicaControlAck::Buffer buf{};
+  msgs::encode_into(ack, meta(seq_control_ack_, tick, met_us), buf);
+  transport.send_to_sim(buf);
+}
+
+void ReplicaLink::on_inject(std::span<const std::uint8_t> datagram) noexcept {
+  msgs::ReplicaInjectFault f{};
+  msgs::PacketMeta m{};
+  if (msgs::decode(datagram, f, m) != msgs::DecodeError::kOk || f.inject_seq <= last_inject_seq_) {
+    return;
+  }
+  auto free = std::find_if(injects_.begin(), injects_.end(), [](const Inject& h) { return !h.used; });
+  if (free == injects_.end()) {
+    return;
+  }
+  last_inject_seq_ = f.inject_seq;
+  free->used = true;
+  free->msg = f;
+}
+
+ReplicaLink::Action ReplicaLink::begin_cycle(std::uint64_t tick, FlightComputer& fc,
+                                             bool realtime) noexcept {
+  using Decision = guidance::DivertGuidance::HandoffDecision;
+  due_count_ = 0;
+  // Real time, a handoff with no stamp is late: the voter stamps every handoff it votes.
+  Decision decision = realtime ? Decision::kLate : Decision::kHost;
+  // Stamps in sequence order.
+  for (;;) {
+    Stamp* next = nullptr;
+    for (Stamp& s : stamps_) {
+      if (s.used && s.msg.apply_tick <= tick &&
+          (next == nullptr || s.msg.stamp_seq < next->msg.stamp_seq)) {
+        next = &s;
+      }
+    }
+    if (next == nullptr) {
+      break;
+    }
+    const msgs::CommandStamp& s = next->msg;
+    state_.last_stamp_seq = std::max(state_.last_stamp_seq, s.stamp_seq);
+    switch (s.kind) {
+      case msgs::StampKind::kCommand:
+        if (due_count_ < due_.size()) {
+          const std::size_t n = std::min<std::size_t>(s.command_length, kMaxCommandBytes);
+          std::copy_n(s.command_bytes.begin(), n, due_.at(due_count_).begin());
+          due_length_.at(due_count_) = n;
+          ++due_count_;
+        }
+        break;
+      case msgs::StampKind::kPlanTake:
+        if (s.plan_due_tick == tick) {
+          decision = Decision::kTake;
+        }
+        break;
+      case msgs::StampKind::kPlanLate:
+        if (s.plan_due_tick == tick) {
+          decision = Decision::kLate;
+        }
+        break;
+    }
+    next->used = false;
+  }
+  fc.set_wait_for_plans(!realtime);
+  fc.set_handoff_decision(decision);
+
+  for (Control& c : controls_) {
+    if (!c.used || c.msg.isolated_apply_tick > tick) {
+      continue;
+    }
+    state_.last_control_seq = std::max(state_.last_control_seq, c.msg.control_seq);
+    const auto mask = static_cast<std::uint8_t>(c.msg.isolated_mask | state_.isolated_mask);
+    if (mask != state_.isolated_mask) {
+      state_.isolated_mask = mask;
+      fc.channel_isolated(mask);
+    }
+    c.used = false;
+  }
+
+  Action action = Action::kNone;
+  for (Inject& i : injects_) {
+    if (!i.used || i.msg.apply_tick != tick) {
+      continue;
+    }
+    i.used = false;
+    switch (i.msg.kind) {
+      case msgs::InjectKind::kCrash: action = Action::kCrash; break;
+      case msgs::InjectKind::kHang: action = Action::kHang; break;
+      case msgs::InjectKind::kBitFlip:
+        static_cast<void>(flip_region(fc, i.msg.region, i.msg.word_index, i.msg.bit));
+        break;
+      case msgs::InjectKind::kNone: break;
+    }
+  }
+  return action;
+}
+
+std::span<const std::uint8_t> ReplicaLink::due_command(std::size_t i) const noexcept {
+  if (i >= due_count_) {
+    return {};
+  }
+  return std::span<const std::uint8_t>(due_.at(i)).first(due_length_.at(i));
+}
+
+bool ReplicaLink::end_cycle(const msgs::ActuatorCommand& command, const FlightComputer& fc,
+                            const msgs::PacketMeta& meta_in, std::uint32_t divider,
+                            std::uint32_t exec_time_us, std::uint32_t planner_wait_us,
+                            std::uint32_t overruns,
+                            const std::array<std::uint16_t, 7>& seq_counts) noexcept {
+  const bool command_finite =
+      std::isfinite(command.throttle) &&
+      std::all_of(command.gimbal_angle_cmd_rad.begin(), command.gimbal_angle_cmd_rad.end(),
+                  [](double a) { return std::isfinite(a); });
+  if (!command_finite || !state_finite(fc)) {
+    return false;
+  }
+  state_.seq_counts = seq_counts;
+  last_digest_ = state_digest(fc, state_);
+  msgs::ReplicaStatus st{};
+  st.channel = static_cast<msgs::ChannelId>(channel_);
+  st.state_digest = last_digest_;
+  st.last_stamp_seq = state_.last_stamp_seq;
+  st.last_control_seq = state_.last_control_seq;
+  st.role = msgs::ReplicaRole::kLive;
+  const std::int64_t due = fc.land_at().divert().plan_due_cycle();
+  st.plan_due_tick = due < 0 ? 0U : static_cast<std::uint64_t>(due) * divider;
+  st.plan_ready = fc.land_at().divert().plan_ready();
+  st.planner_wait_us = planner_wait_us;
+  st.exec_time_us = exec_time_us;
+  st.overruns = overruns;
+  msgs::encode_into(st, meta(seq_status_, meta_in.tick, meta_in.met_us), status_);
+  return true;
+}
+
+}  // namespace hoverslam

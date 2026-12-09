@@ -28,6 +28,7 @@
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav_estimator.hpp"
+#include "hoverslam/replica.hpp"
 #include "hoverslam/transport.hpp"
 #include "hoverslam/udp_transport.hpp"
 
@@ -47,6 +48,8 @@ constexpr std::string_view kUsage =
     "  --sequence <path>           deterministic command sequence file (docs/icd.md 8.3)\n"
     "  --port-base <port>          base UDP port (default: 47100)\n"
     "  --handshake-timeout <s>     wait for SimHello this long (default: from --config)\n"
+    "  --replica <k>               triplex replica k (0, 1, 2) of hs-voter (docs/fdir.md 5)\n"
+    "  --test-port                 replica only: accept ReplicaInjectFault on P_k + 3 (tests)\n"
     "  --dry-run                   load the configuration, print a summary and exit\n"
     "  --version                   print version and interface hashes\n"
     "  -h, --help                  print this help\n";
@@ -61,6 +64,8 @@ struct Options {
   std::string sequence_path;
   std::uint16_t port_base = kDefaultPortBase;
   std::optional<double> handshake_timeout_s;
+  std::optional<std::uint8_t> replica;
+  bool test_port = false;
   bool dry_run = false;
 };
 
@@ -153,6 +158,10 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
       opt.dry_run = true;
       continue;
     }
+    if (arg == "--test-port") {
+      opt.test_port = true;
+      continue;
+    }
     if (!has_value) {
       err << "hs-fsw: unknown or incomplete option '" << arg << "'\n" << kUsage;
       return ExitCode::kUsage;
@@ -173,6 +182,13 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
         err << "hs-fsw: invalid --port-base '" << value << "'\n";
         return ExitCode::kUsage;
       }
+    } else if (arg == "--replica") {
+      std::uint8_t k = 0;
+      if (!parse_number(value, k) || k > 2) {
+        err << "hs-fsw: invalid --replica '" << value << "' (0, 1 or 2)\n";
+        return ExitCode::kUsage;
+      }
+      opt.replica = k;
     } else if (arg == "--handshake-timeout") {
       double seconds = 0.0;
       if (!parse_number(value, seconds) || seconds < 0.0) {
@@ -230,6 +246,13 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
   if (opt.handshake_timeout_s.has_value()) {
     config.executive.handshake_timeout_s = *opt.handshake_timeout_s;
   }
+  if (opt.test_port && !opt.replica.has_value()) {
+    err << "hs-fsw: --test-port needs --replica\n";
+    return ExitCode::kUsage;
+  }
+  if (opt.replica.has_value()) {
+    config.executive.lockstep_timeout_s = config.replica.lockstep_timeout_s;
+  }
   std::vector<SequenceEntry> sequence;
   if (!opt.sequence_path.empty()) {
     if (auto error = load_command_sequence(opt.sequence_path, sequence); error.has_value()) {
@@ -250,7 +273,10 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
   }
 
   std::string error;
-  const std::unique_ptr<UdpTransport> transport = UdpTransport::open(opt.port_base, error);
+  const std::unique_ptr<UdpTransport> transport =
+      opt.replica.has_value()
+          ? UdpTransport::open_replica(opt.port_base, *opt.replica, opt.test_port, error)
+          : UdpTransport::open(opt.port_base, error);
   if (!transport) {
     err << "hs-fsw: " << error << '\n';
     return ExitCode::kError;
@@ -270,7 +296,14 @@ ExitCode run(std::span<const std::string_view> args, std::ostream& out, std::ost
     err << "hs-fsw: planner thread niceness not applied (errno " << e << ")\n";
   }
   const SteadyClock clock;
-  const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive);
+  std::optional<ReplicaLink> replica;
+  if (opt.replica.has_value()) {
+    replica.emplace(*opt.replica);
+    out << "replica " << static_cast<char>('A' + *opt.replica) << " (--replica "
+        << static_cast<int>(*opt.replica) << ")" << (opt.test_port ? ", test port" : "") << '\n';
+  }
+  const auto exec = std::make_unique<Executive>(*fc, *transport, clock, config.executive,
+                                                replica.has_value() ? &*replica : nullptr);
   out << "waiting for SimHello on 127.0.0.1:" << opt.port_base << '\n' << std::flush;
 
   const ExitCode code = exec->run();  // The real-time part: no allocation from here on.

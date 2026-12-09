@@ -12,6 +12,7 @@
 
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -39,6 +40,7 @@ struct VerticalOutput {
 /// conditional integration (the integrator freezes while the throttle saturates in the
 /// direction the error pushes).
 class VerticalController {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   VerticalController(const VerticalConfig& config, double g0_mps2, double max_thrust_n,
                      double throttle_min, double throttle_max) noexcept;
@@ -84,6 +86,7 @@ struct AttitudeOutput {
 /// estimate otherwise; the estimate is clamped to trim_limit_rad (so it cannot wind up) and
 /// cleared by reset_trim() (ARM, engine off).
 class AttitudeController {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   AttitudeController(const AttitudeConfig& config, const VehicleConfig& vehicle) noexcept;
 

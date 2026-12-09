@@ -26,6 +26,14 @@ constexpr std::uint16_t kLockstepRxOffset = 0;
 constexpr std::uint16_t kSimRxOffset = 1;
 constexpr std::uint16_t kGroundRxOffset = 100;
 constexpr std::uint16_t kUplinkRxOffset = 101;
+/// A replica's block (docs/fdir.md section 5.1): P_k = base + 120 + 10 k.
+constexpr std::uint16_t kReplicaOffset = 120;
+constexpr std::uint16_t kReplicaStride = 10;
+constexpr std::uint16_t kReplicaRx = 0;
+constexpr std::uint16_t kReplicaAnswers = 1;
+constexpr std::uint16_t kReplicaDownlink = 2;
+constexpr std::uint16_t kReplicaTest = 3;
+constexpr std::uint16_t kReplicaChannels = 3;
 
 sockaddr_in loopback(std::uint16_t port) noexcept {
   sockaddr_in addr{};
@@ -55,12 +63,19 @@ int open_bound(std::uint16_t port, std::string& error) {
 
 }  // namespace
 
-UdpTransport::UdpTransport(int lockstep_fd, int uplink_fd, std::uint16_t port_base) noexcept
-    : lockstep_fd_(lockstep_fd), uplink_fd_(uplink_fd), port_base_(port_base) {}
+UdpTransport::UdpTransport(int lockstep_fd, int second_fd, Link second_link,
+                           std::uint16_t sim_port, std::uint16_t ground_port) noexcept
+    : lockstep_fd_(lockstep_fd),
+      uplink_fd_(second_fd),
+      second_link_(second_link),
+      sim_port_(sim_port),
+      ground_port_(ground_port) {}
 
 UdpTransport::~UdpTransport() {
   ::close(lockstep_fd_);
-  ::close(uplink_fd_);
+  if (uplink_fd_ >= 0) {
+    ::close(uplink_fd_);
+  }
 }
 
 std::unique_ptr<UdpTransport> UdpTransport::open(std::uint16_t port_base, std::string& error) {
@@ -77,7 +92,36 @@ std::unique_ptr<UdpTransport> UdpTransport::open(std::uint16_t port_base, std::s
     ::close(lockstep);
     return nullptr;
   }
-  return std::make_unique<UdpTransport>(lockstep, uplink, port_base);
+  return std::make_unique<UdpTransport>(lockstep, uplink, Link::kUplink,
+                                        static_cast<std::uint16_t>(port_base + kSimRxOffset),
+                                        static_cast<std::uint16_t>(port_base + kGroundRxOffset));
+}
+
+std::unique_ptr<UdpTransport> UdpTransport::open_replica(std::uint16_t port_base,
+                                                         std::uint8_t channel, bool test_port,
+                                                         std::string& error) {
+  if (channel >= kReplicaChannels ||
+      port_base > 65535 - (kReplicaOffset + (kReplicaStride * kReplicaChannels))) {
+    error = "replica channel or port base out of range";
+    return nullptr;
+  }
+  const auto block =
+      static_cast<std::uint16_t>(port_base + kReplicaOffset + (kReplicaStride * channel));
+  const int rx = open_bound(static_cast<std::uint16_t>(block + kReplicaRx), error);
+  if (rx < 0) {
+    return nullptr;
+  }
+  int test = -1;
+  if (test_port) {
+    test = open_bound(static_cast<std::uint16_t>(block + kReplicaTest), error);
+    if (test < 0) {
+      ::close(rx);
+      return nullptr;
+    }
+  }
+  return std::make_unique<UdpTransport>(rx, test, Link::kTest,
+                                        static_cast<std::uint16_t>(block + kReplicaAnswers),
+                                        static_cast<std::uint16_t>(block + kReplicaDownlink));
 }
 
 std::optional<Datagram> UdpTransport::receive(std::span<std::uint8_t> buffer,
@@ -86,7 +130,8 @@ std::optional<Datagram> UdpTransport::receive(std::span<std::uint8_t> buffer,
   std::get<0>(fds) = pollfd{.fd = lockstep_fd_, .events = POLLIN, .revents = 0};
   std::get<1>(fds) = pollfd{.fd = uplink_fd_, .events = POLLIN, .revents = 0};
   const auto ms = std::chrono::ceil<std::chrono::milliseconds>(timeout).count();
-  const int ready = ::poll(fds.data(), fds.size(), static_cast<int>(ms));
+  const nfds_t nfds = uplink_fd_ >= 0 ? fds.size() : 1U;
+  const int ready = ::poll(fds.data(), nfds, static_cast<int>(ms));
   if (ready <= 0) {
     return std::nullopt;  // Timeout or EINTR: the caller re-evaluates its deadlines.
   }
@@ -100,7 +145,7 @@ std::optional<Datagram> UdpTransport::receive(std::span<std::uint8_t> buffer,
       continue;
     }
     Datagram d;
-    d.link = p.fd == lockstep_fd_ ? Link::kLockstep : Link::kUplink;
+    d.link = p.fd == lockstep_fd_ ? Link::kLockstep : second_link_;
     // MSG_TRUNC reports the real length; an oversize datagram then fails the size check.
     d.size = static_cast<std::size_t>(n);
     return d;
@@ -119,11 +164,11 @@ void UdpTransport::send(int fd, std::uint16_t port, std::span<const std::uint8_t
 }
 
 void UdpTransport::send_to_sim(std::span<const std::uint8_t> packet) noexcept {
-  send(lockstep_fd_, static_cast<std::uint16_t>(port_base_ + kSimRxOffset), packet);
+  send(lockstep_fd_, sim_port_, packet);
 }
 
 void UdpTransport::send_to_ground(std::span<const std::uint8_t> packet) noexcept {
-  send(uplink_fd_, static_cast<std::uint16_t>(port_base_ + kGroundRxOffset), packet);
+  send(uplink_fd_ >= 0 ? uplink_fd_ : lockstep_fd_, ground_port_, packet);
 }
 
 }  // namespace hoverslam

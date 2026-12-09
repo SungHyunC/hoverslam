@@ -33,6 +33,7 @@
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -51,6 +52,7 @@ struct EstimateError {
 };
 
 class NavEstimator {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   NavEstimator(const VehicleConfig& vehicle, const EstimatorConfig& backup,
                const nav::Params& params) noexcept;

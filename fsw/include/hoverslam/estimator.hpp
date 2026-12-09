@@ -11,6 +11,7 @@
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
 #include "hoverslam/sensor_units.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -56,6 +57,7 @@ class StateEstimator {
 /// Two-state (position, velocity) Kalman filter for one world axis, driven by a known
 /// acceleration input. Covariance is stored as its three unique entries.
 class AxisKalman {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   void reset(double position, double velocity, double position_var, double velocity_var) noexcept;
   void predict(double accel, double dt, double accel_var) noexcept;
@@ -108,6 +110,7 @@ struct GateStats {
 /// frames of the actuator-model prediction still judge a fix); once FDIR has declared the IMU
 /// lost (set_imu_lost) every measurement is used: there is nothing left to coast on.
 class CascadedEstimator final : public StateEstimator {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   CascadedEstimator(VehicleConfig vehicle, const EstimatorConfig& config) noexcept;
 

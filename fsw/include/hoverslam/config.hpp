@@ -273,8 +273,16 @@ struct LegsConfig {
 };
 
 /// Mirror of fsw/config/fsw.toml.
+/// Triplex replica mode (docs/fdir.md sections 5.4 and 10).
+struct ReplicaConfig {
+  /// Sim silence before LOCKSTEP_LOST in replica mode: longer than the voter's 5 s omission
+  /// timeout, during which a replica may wait for its frame while another one stalls.
+  double lockstep_timeout_s = 20.0;
+};
+
 struct FswConfig {
   ExecutiveConfig executive;
+  ReplicaConfig replica;
   EstimatorConfig estimator;
   AttitudeConfig attitude;
   VerticalConfig vertical;

@@ -9,10 +9,12 @@
 #include <optional>
 
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
 class EventQueue {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   static constexpr std::size_t kCapacity = 32;
   static constexpr std::size_t kMaxPerCycle = 8;

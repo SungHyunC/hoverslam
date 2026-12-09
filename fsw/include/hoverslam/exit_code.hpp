@@ -12,6 +12,7 @@ enum class ExitCode : std::uint8_t {
   kHandshakeTimeout = 3,
   kLockstepTimeout = 4,
   kInterfaceMismatch = 5,
+  kSelfHalt = 8,  ///< Triplex replica: a non-finite command or state (docs/fdir.md section 5.5).
 };
 
 }  // namespace hoverslam

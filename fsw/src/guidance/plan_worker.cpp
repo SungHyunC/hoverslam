@@ -275,6 +275,23 @@ bool PlanWorker::outstanding() const noexcept {
   return state_ != State::kIdle;
 }
 
+bool PlanWorker::result_ready() const noexcept {
+  const std::scoped_lock lock(mutex_);
+  if (held_ || state_ == State::kIdle) {
+    return false;
+  }
+  return !started_ || state_ == State::kDone;
+}
+
+bool PlanWorker::pending_request(PlanRequest& out) const noexcept {
+  const std::scoped_lock lock(mutex_);
+  if (state_ == State::kIdle) {
+    return false;
+  }
+  out = request_;
+  return true;
+}
+
 int PlanWorker::max_units(const PlanRequest& r) const noexcept {
   if (r.window) {
     return std::clamp(r.evaluations, 1, settings_.golden_evaluations) *

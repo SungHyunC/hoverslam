@@ -10,6 +10,9 @@
 //   shutdown   FswShutdownAck with run statistics, flush events, linger for duplicates
 //
 // Wall-clock timeouts: handshake (exit 3), lockstep lost (engine off, fault event, exit 4).
+// Triplex replica mode (a ReplicaLink; docs/fdir.md section 5): stamps, controls and test
+// injections are the replica's, each ActuatorCommand is followed by its ReplicaStatus, the
+// host timing never enters the flight computer, and a non-finite state halts (exit 8).
 // The executive owns no heap memory and does not allocate per cycle.
 
 #include <array>
@@ -23,6 +26,7 @@
 #include "hoverslam/exit_code.hpp"
 #include "hoverslam/flight_computer.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/replica.hpp"
 #include "hoverslam/transport.hpp"
 
 namespace hoverslam {
@@ -53,8 +57,9 @@ class Executive {
   static constexpr std::uint64_t kHealthPhaseCycles = 3;
   enum class Phase : std::uint8_t { kHandshake, kRunning, kLinger, kDone };
 
+  /// `replica`: triplex replica mode (nullptr: simplex).
   Executive(FlightComputer& fc, Transport& transport, const Clock& clock,
-            const ExecutiveConfig& config) noexcept;
+            const ExecutiveConfig& config, ReplicaLink* replica = nullptr) noexcept;
 
   /// Runs until the process should exit and returns its exit code.
   [[nodiscard]] ExitCode run() noexcept;
@@ -85,11 +90,15 @@ class Executive {
   void check_deadlines(Clock::time_point now) noexcept;
   void lockstep_lost(Clock::time_point now) noexcept;
   [[nodiscard]] msgs::PacketMeta out_meta(std::uint16_t& counter) noexcept;
+  /// Replica mode: the cycle around the step (stamps, injections, status). False: no answer.
+  [[nodiscard]] bool replica_step(const msgs::SensorFrame& frame, const msgs::PacketMeta& meta,
+                                  Clock::time_point t0) noexcept;
 
   FlightComputer* fc_;
   Transport* transport_;
   const Clock* clock_;
   ExecutiveConfig config_;
+  ReplicaLink* replica_;
   CycleStats stats_;
   ExecutiveCounters counters_;
 

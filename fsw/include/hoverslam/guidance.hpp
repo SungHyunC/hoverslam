@@ -20,6 +20,7 @@
 #include "hoverslam/config.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/state_access.hpp"
 
 namespace hoverslam {
 
@@ -34,6 +35,7 @@ struct GuidanceOutput {
 };
 
 class Guidance {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit Guidance(const GuidanceConfig& config, const AbortConfig& abort = {}) noexcept
       : config_(config), abort_(abort) {}
@@ -143,6 +145,7 @@ class GroundStallDetector {
 /// Touchdown: base height below `height_m` and |vz| below `speed_mps` for `confirm_cycles`
 /// consecutive cycles while descending (DESCENT or ABORT).
 class TouchdownDetector {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   explicit TouchdownDetector(const TouchdownConfig& config) noexcept : config_(config) {}
   void reset() noexcept { count_ = 0; }
@@ -187,6 +190,7 @@ class TouchdownDetector {
 /// * sink rate: the largest estimated sink rate in the zone, never frozen, so a fall after
 ///   a glitch is still caught.
 class ImpactMonitor {
+  friend struct ::hoverslam::StateAccess;  // The replica state digest (replica.cpp).
  public:
   /// Touchdown zone: the assessment tracks the approach below this base height [m].
   static constexpr double kZoneM = 1.0;

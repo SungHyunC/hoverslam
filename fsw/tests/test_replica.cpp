@@ -32,7 +32,6 @@ using testing::FakeTransport;
 using testing::Plant;
 using testing::PlantOptions;
 
-constexpr std::size_t kMeasurementManagement = 4;
 constexpr std::size_t kPropellant = 12;
 
 /// A flight computer on the hover-demo sequence and its plant.
@@ -112,10 +111,6 @@ TEST(ReplicaDigest, EverySingleObjectChangeMovesTheDigest) {
   const std::uint64_t base = state_digest(rig.fc, replica);
   for (std::size_t object = 0; object < kStateObjects.size(); ++object) {
     const std::size_t words = object_words(object, rig.fc);
-    if (object == kMeasurementManagement) {
-      EXPECT_EQ(words, 0U) << "measurement management has fields: register them";
-      continue;
-    }
     ASSERT_GT(words, 0U) << kStateObjects.at(object);
     for (std::size_t word = 0; word < words; ++word) {
       for (const unsigned bit : {0U, 63U}) {
@@ -150,7 +145,7 @@ TEST(ReplicaDigest, GoldenDigestPinsTheFieldLists) {
   r.last_control_seq = 2;
   r.isolated_mask = 4;
   r.seq_counts = {1, 2, 3, 4, 5, 6, 7};
-  EXPECT_EQ(state_digest(rig.fc, r), 0xDC251EECA2E5B28EULL)
+  EXPECT_EQ(state_digest(rig.fc, r), 0x630646BEB2D75888ULL)
       << "a digest field list changed: if on purpose, pin the new value here";
 }
 

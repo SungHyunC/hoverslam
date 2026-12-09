@@ -28,8 +28,10 @@
 #include "hoverslam/guidance/tracker.hpp"
 #include "hoverslam/linalg.hpp"
 #include "hoverslam/msgs/messages.hpp"
+#include "hoverslam/nav/management.hpp"
 #include "hoverslam/nav/nav_filter.hpp"
 #include "hoverslam/nav_estimator.hpp"
+#include "hoverslam/sensor_units.hpp"
 #include "hoverslam/transport.hpp"
 
 namespace hoverslam {
@@ -44,6 +46,21 @@ template <typename T>
 struct IsOptional : std::false_type {};
 template <typename T>
 struct IsOptional<std::optional<T>> : std::true_type {};
+
+template <typename T>
+struct IsWindow : std::false_type {};
+template <std::size_t M>
+struct IsWindow<nav::Window<M>> : std::true_type {};
+
+template <typename T>
+struct IsKindManager : std::false_type {};
+template <std::size_t M, std::size_t R>
+struct IsKindManager<nav::KindManager<M, R>> : std::true_type {};
+
+template <typename T>
+struct IsEpochAssembler : std::false_type {};
+template <typename V>
+struct IsEpochAssembler<nav::EpochAssembler<V>> : std::true_type {};
 
 template <typename T>
 concept Message = requires { T::kApid; typename T::Buffer; };
@@ -200,8 +217,6 @@ class FiniteVisitor {
   bool ok_ = true;
 };
 
-}  // namespace
-
 /// The size of T, pinned (the tripwire below). The compiler prints both sizes on a mismatch.
 template <typename T, std::size_t Pinned>
 [[nodiscard]] constexpr bool pinned() noexcept {
@@ -210,6 +225,8 @@ template <typename T, std::size_t Pinned>
                 "then pin its new size (docs/fdir.md section 5.3)");
   return true;
 }
+
+}  // namespace
 
 /// Friend of every registered class: the field lists of the state objects.
 struct StateAccess {
@@ -261,6 +278,51 @@ struct StateAccess {
       fields(v, s.p, s.v, s.q, s.ba, s.bg, s.bp, s.bh);  // The 20 nominal states.
     } else if constexpr (std::is_same_v<U, nav::Record>) {
       fields(v, s.tick, s.met_us, s.status, s.fused_met_us, s.state, s.covariance, s.counts);
+    } else if constexpr (std::is_same_v<U, nav::GatedUpdate>) {
+      fields(v, s.kind, s.d2);
+    } else if constexpr (std::is_same_v<U, nav::Frame>) {
+      fields(v, s.tick, s.met_us, s.imu_specific_force_mps2, s.imu_angular_rate_radps,
+             s.imu_valid, s.gnss_position_m, s.gnss_velocity_mps, s.gnss_valid, s.gnss_fix_count,
+             s.gnss_time_met_us, s.altimeter_range_m, s.altimeter_valid, s.altimeter_count,
+             s.altimeter_time_met_us);
+    } else if constexpr (std::is_same_v<U, SensorSample>) {
+      fields(v, s.imu_specific_force_mps2, s.imu_angular_rate_radps, s.imu_valid, s.imu_count,
+             s.gnss_position_m, s.gnss_velocity_mps, s.gnss_valid, s.gnss_fix_count,
+             s.gnss_time_met_us, s.altimeter_range_m, s.altimeter_valid, s.altimeter_count,
+             s.altimeter_time_met_us, s.leg_contact, s.engine_chamber_pressure_pa,
+             s.gimbal_angle_meas_rad);
+    } else if constexpr (std::is_same_v<U, nav::ManagementEvent>) {
+      fields(v, s.code, s.value);
+    } else if constexpr (std::is_same_v<U, nav::ManagementRecord>) {
+      fields(v, s.set_status, s.health, s.isolation, s.statistic, s.excluded, s.gnss_calibrated,
+             s.gnss_calibration_m, s.monitor_flags, s.events, s.event_count, s.fused);
+    } else if constexpr (std::is_same_v<U, nav::EventList>) {
+      fields(v, s.events_, s.size_);
+    } else if constexpr (IsWindow<U>::value) {
+      // The live entries, oldest first: a slot outside them is never read again before it is
+      // overwritten. Clamped, so a corrupted size cannot read past the ring.
+      fields(v, s.head_, s.size_);
+      const std::size_t n = std::min<std::size_t>(s.size_, nav::kMaxWindow);
+      for (std::size_t i = 0; i < n; ++i) {
+        field(v, element(s.entries_, (s.head_ + i) % nav::kMaxWindow));
+      }
+    } else if constexpr (IsKindManager<U>::value) {
+      // Not kind_, thresholds_, window_, isolate_after_, implausible_after_, gate_,
+      // separation_: configuration.
+      fields(v, s.isolated_, s.reason_, s.health_, s.statistic_, s.excluded_, s.implausible_run_,
+             s.odd_run_, s.absent_run_, s.windows_, s.disagree_, s.tie_windows_, s.tie_unit_,
+             s.tie_run_);
+    } else if constexpr (IsEpochAssembler<U>::value) {
+      // Not timeout_us_: configuration. The pending samples, each its time and value.
+      for (auto& pending : s.pending_) {
+        v.presence(pending.has_value());
+        if (pending.has_value()) {
+          fields(v, pending->t, pending->value);
+        }
+      }
+      fields(v, s.last_time_, s.last_epoch_);
+    } else if constexpr (std::is_same_v<U, nav::ManagedFilter::Fix>) {
+      fields(v, s.p, s.v);
     } else if constexpr (std::is_same_v<U, nav::NavFilter::Epoch>) {
       fields(v, s.met_us, s.imu_f, s.imu_w, s.held, s.zupt, s.has_gnss, s.has_altimeter,
              s.gnss_time_us, s.gnss_position, s.gnss_velocity, s.altimeter_range);
@@ -335,9 +397,21 @@ struct StateAccess {
       field(v, r->seq_counts);
     }
   }
-  /// 5. Measurement management (docs/nav.md section 12.12): lands with it.
+  /// 5. Measurement management (docs/nav.md section 12.12): per kind the validity runs, the
+  /// pair windows, the latched isolations and reasons, the health, the tie-break's windows,
+  /// unit and run; the pending samples and last epoch times; the sample counts; the carried
+  /// angular rates; the fused fix and altimeter sample; the calibration; the NIS windows and
+  /// monitor flags; and the frame's events and record (SensorHealth's source).
   template <typename V, typename F>
-  static void measurement_management(V& /*v*/, F& /*fc*/) noexcept {}
+  static void measurement_management(V& v, F& fc) noexcept {
+    auto& m = fc.estimator_.filter_;
+    fields(v, m.imu_, m.gnss_, m.alt_, m.gnss_epochs_, m.alt_epochs_, m.prev_imu_count_,
+           m.prev_gnss_count_, m.prev_alt_count_, m.omega_, m.omega_prev_);
+    fields(v, m.fused_gnss_valid_, m.fused_gnss_count_, m.fused_gnss_time_, m.fused_gnss_,
+           m.fused_alt_valid_, m.fused_alt_count_, m.fused_alt_time_, m.fused_alt_range_);
+    fields(v, m.calibrated_, m.calibration_changed_, m.cal_sum_, m.cal_n_, m.calibration_,
+           m.gnss_nis_, m.alt_nis_, m.flags_, m.frame_imu_, m.events_, m.record_);
+  }
   /// 6. The leg sensors: the last switches and the touchdown debounce count.
   template <typename V, typename F>
   static void leg_sensors(V& v, F& fc) noexcept {
@@ -347,12 +421,13 @@ struct StateAccess {
   /// the status, divergence and recovery; the estimator's selection and output.
   template <typename V, typename F>
   static void nav_filter(V& v, F& fc) noexcept {
-    auto& n = fc.estimator_.filter_;
+    auto& n = fc.estimator_.filter_.nav_;
     fields(v, n.status_, n.align_sum_, n.align_n_, n.initialized_, n.x_, n.p_, n.fused_met_us_,
            n.init_met_us_, n.last_pos_time_us_, n.last_f_, n.last_w_, n.buffer_, n.head_,
            n.size_, n.counts_, n.prev_gnss_count_, n.prev_alt_count_, n.have_prev_,
            n.prev_met_us_, n.still_run_, n.imu_hold_, n.invalid_, n.confirming_, n.confirm_,
-           n.reject_run_, n.alt_reject_run_, n.record_, n.output_accel_, n.last_reset_shift_m_);
+           n.reject_run_, n.alt_reject_run_, n.record_, n.output_accel_, n.last_reset_shift_m_,
+           n.gated_, n.gated_size_);
     auto& e = fc.estimator_;
     fields(v, e.output_, e.error_, e.shown_, e.on_backup_, e.finite_);
     fields(v, fc.last_fix_count_, fc.nav_resets_, fc.reset_reported_, fc.reset_event_met_s_,
@@ -366,6 +441,9 @@ struct StateAccess {
            b.last_gnss_velocity_, b.thrust_n_, b.mass_kg_, b.model_force_, b.model_alpha_bias_,
            b.gimbal_bias_rad_, b.recovery_s_, b.since_last_fix_s_, b.last_fix_count_,
            b.have_fix_, b.corrected_, b.gates_, b.imu_lost_);
+    // The backup's input (the fused frame with management on) and the fused altimeter count
+    // it last read.
+    fields(v, fc.estimator_.backup_input_, fc.estimator_.backup_altimeter_count_);
   }
   /// 9. The actuator-model dead reckoning: the engine model and the last command.
   template <typename V, typename F>
@@ -431,6 +509,9 @@ struct StateAccess {
   //     FlightModeMachine timings_; SequenceCursor entries_; FaultMonitor config_, settle_s_;
   //     NavFilter params_, lag_, alignment_frames_, zupt_window_, reject_limit_,
   //     alt_reject_limit_, confirm_fixes_, max_hold_, degraded_after_us_, cos_max_tilt_;
+  //     ManagedFilter params_, on_, limits_, rot_units_ (the units' misalignment
+  //     rotations); KindManager kind_, thresholds_, window_, isolate_after_,
+  //     implausible_after_, gate_, separation_; EpochAssembler timeout_us_;
   //     CascadedEstimator vehicle_, config_; VerticalController and PlanTracker config_, g0_,
   //     max_thrust_n_, throttle_min_, throttle_max_; AttitudeController config_,
   //     gimbal_limit_rad_, gimbal_rate_limit_radps_, lever_z_m_; HorizontalController (all
@@ -447,7 +528,7 @@ struct StateAccess {
   //     take; the rest is threading, host statistics and the stack.
   // Every other member is hashed in the object named in its field list.
 #if defined(__x86_64__) && defined(__GLIBCXX__)
-  static_assert(pinned<FlightComputer, 704688>());
+  static_assert(pinned<FlightComputer, 1157552>());
   static_assert(pinned<FlightModeMachine, 64>());
   static_assert(pinned<CommandHandler, 240>());
   static_assert(pinned<CommandHandler::Pending, 24>());
@@ -456,11 +537,25 @@ struct StateAccess {
   static_assert(pinned<FaultMonitor, 544>());
   static_assert(pinned<FaultMonitor::Filter, 24>());
   static_assert(pinned<EventQueue, 920>());
-  static_assert(pinned<NavEstimator, 50000>());
-  static_assert(pinned<nav::NavFilter, 15232>());
+  static_assert(pinned<NavEstimator, 502864>());
+  static_assert(pinned<nav::NavFilter, 15976>());
   static_assert(pinned<nav::NavFilter::Epoch, 128>());
   static_assert(pinned<nav::State, 160>());
   static_assert(pinned<nav::Record, 3128>());
+  static_assert(pinned<nav::GatedUpdate, 16>());
+  static_assert(pinned<nav::ManagedFilter, 467912>());
+  static_assert(pinned<nav::ManagedFilter::ImuKind, 168320>());
+  static_assert(pinned<nav::ManagedFilter::GnssKind, 216320>());
+  static_assert(pinned<nav::ManagedFilter::AltKind, 48280>());
+  static_assert(pinned<nav::EpochAssembler<nav::ManagedFilter::Fix>, 264>());
+  static_assert(pinned<nav::EpochAssembler<double>, 144>());
+  static_assert(pinned<nav::ManagedFilter::Fix, 48>());
+  static_assert(pinned<nav::Window<1>, 8016>());
+  static_assert(pinned<nav::EventList, 184>());
+  static_assert(pinned<nav::ManagementEvent, 16>());
+  static_assert(pinned<nav::ManagementRecord, 560>());
+  static_assert(pinned<nav::Frame, 160>());
+  static_assert(pinned<SensorSample, 176>());
   static_assert(pinned<NavState, 184>());
   static_assert(pinned<EstimateError, 56>());
   static_assert(pinned<GateStats, 32>());
@@ -512,8 +607,8 @@ struct StateAccess {
   template <typename V>
   static void region(msgs::InjectRegion r, V& v, FlightComputer& fc) noexcept {
     switch (r) {
-      case msgs::InjectRegion::kNavState: field(v, fc.estimator_.filter_.x_); break;
-      case msgs::InjectRegion::kNavCovariance: field(v, fc.estimator_.filter_.p_); break;
+      case msgs::InjectRegion::kNavState: field(v, fc.estimator_.filter_.nav_.x_); break;
+      case msgs::InjectRegion::kNavCovariance: field(v, fc.estimator_.filter_.nav_.p_); break;
       case msgs::InjectRegion::kBackupEstimator: backup_estimator(v, fc); break;
       case msgs::InjectRegion::kController: controllers(v, fc); break;
       case msgs::InjectRegion::kGuidance: guidance_state(v, fc); break;

@@ -813,14 +813,20 @@ votes it with the command and with `plan_due_tick`.
   3. the fault monitor: the active faults, persistence timers and counters,
      the latched values;
   4. the event queue and the event and telemetry sequence counters;
-  5. measurement management: everything nav.md section 12.12 lists, per
-     kind (windows, runs, latched isolations, the calibration, the pending
-     samples, the tie-break);
+  5. measurement management (`nav::ManagedFilter`): everything nav.md
+     section 12.12 lists. Per kind: the validity runs, the live entries of
+     the pair windows (oldest first), the latched isolations and reasons,
+     the health, and the tie-break's windows, unit and run. Then the
+     pending samples and last epoch times, the sample counts, the carried
+     angular rates (ω̂ of the last two frames), the fused fix and altimeter
+     sample, the calibration, the NIS windows and monitor flags, and the
+     frame's events and record (`SensorHealth`'s source);
   6. the leg sensors: debounce counters and disqualifications;
   7. the navigation filter: nominal state, covariance, the fixed-lag buffer
-     of delayed epochs (every field of every epoch), the counts, the status
-     and the divergence and recovery state;
-  8. the backup estimator;
+     of delayed epochs (every field of every epoch), the counts, the status,
+     the divergence and recovery state, and the frame's gated updates;
+  8. the backup estimator, its input sample and the fused altimeter count
+     it last read;
   9. the actuator-model dead reckoning;
   10. the controllers' integrators and the gimbal trim;
   11. guidance: the divert state, the active plan, the planner's pending
@@ -839,7 +845,11 @@ votes it with the command and with `plan_due_tick`.
   update. A test fills every registered scalar with a value made from its
   byte offset in the flight computer and checks a golden digest, so a
   member dropped from, added to or moved within a field list, which leaves
-  the size alone, fails the test. The rule is in 9.2.
+  the size alone, fails the test. The rule is in 9.2. **Its limit:** a new
+  member small enough to fit in a class's existing padding (a `uint32_t`
+  after the last `uint32_t` of an 8-byte-aligned class) leaves the size
+  alone and is not caught. Review, under the rule of 9.2, catches that
+  one.
 
 The digest catches a corrupted state in the cycle of the flip, before it
 reaches a command, unless the flipped word is overwritten before the hash

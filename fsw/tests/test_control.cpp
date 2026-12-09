@@ -423,6 +423,34 @@ TEST(AbortArrest, StartsOnlyOnARestartFromAMovingStateAndEnds) {
   EXPECT_FALSE(arrest.update(true, false, 1.0, 3.0 + a.arrest_timeout_s));  // timeout
   EXPECT_TRUE(arrest.update(true, true, 3.0, 20.0));
   EXPECT_FALSE(arrest.update(false, false, 3.0, 20.01));  // LANDED (or any other mode)
+  // A restart above the entry speed restarts a running arrest and its timeout; one below
+  // the entry speed (DESCENT -> ABORT at 0.3 m/s) keeps the running arrest and its start.
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 30.0));
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 35.0));
+  EXPECT_TRUE(arrest.update(true, false, 1.0, 35.0 + a.arrest_timeout_s - 0.01));
+  EXPECT_TRUE(arrest.update(true, true, 0.3, 36.0));
+  EXPECT_FALSE(arrest.update(true, false, 1.0, 35.0 + a.arrest_timeout_s));
+  // The shipped exit speed (0.2 m/s) is what ends it, not a neighbouring value.
+  EXPECT_TRUE(arrest.update(true, true, 3.0, 50.0));
+  EXPECT_TRUE(arrest.update(true, false, 0.21, 50.1));
+  EXPECT_FALSE(arrest.update(true, false, 0.19, 50.2));
+}
+
+TEST(AbortArrest, TheLimitedArrestLatchesUntilTheArrestEnds) {
+  const AbortConfig a;
+  AbortArrest arrest(a);
+  ASSERT_TRUE(arrest.update(true, true, 3.0, 0.0, false));
+  EXPECT_FALSE(arrest.limited());
+  ASSERT_TRUE(arrest.update(true, false, 3.0, 0.1, true));  // ENGINE_PRESSURE raised meanwhile
+  EXPECT_TRUE(arrest.limited());
+  ASSERT_TRUE(arrest.update(true, false, 3.0, 0.2, false));  // the fault clears: still limited
+  EXPECT_TRUE(arrest.limited());
+  EXPECT_FALSE(arrest.update(true, false, 0.1, 0.3, false));  // the arrest ends
+  EXPECT_FALSE(arrest.limited());
+  ASSERT_TRUE(arrest.update(true, true, 3.0, 1.0, false));  // a new arrest starts unlimited
+  EXPECT_FALSE(arrest.limited());
+  ASSERT_TRUE(arrest.update(true, true, 3.0, 2.0, true));  // or limited, from its start
+  EXPECT_TRUE(arrest.limited());
 }
 
 TEST(AbortArrest, LateralCommandIsAClampedVelocityNull) {
@@ -436,11 +464,18 @@ TEST(AbortArrest, LateralCommandIsAClampedVelocityNull) {
   EXPECT_NEAR(std::hypot(fast.x, fast.y), a.arrest_accel_limit_mps2, 1e-12);
   EXPECT_NEAR(fast.x / fast.y, 0.75, 1e-12);  // straight against the velocity
   EXPECT_LT(fast.x, 0.0);
+  // The limited arrest's own clamp, never above the arrest's.
+  const Vec3 limited = arrest.lateral_accel(Vec3{6.0, 8.0, 0.0}, 1.5);
+  EXPECT_NEAR(std::hypot(limited.x, limited.y), 1.5, 1e-12);
+  const Vec3 above = arrest.lateral_accel(Vec3{6.0, 8.0, 0.0}, 9.0);
+  EXPECT_NEAR(std::hypot(above.x, above.y), a.arrest_accel_limit_mps2, 1e-12);
 }
 
 TEST(GroundStallDetector, ConfirmsAStalledDescentAfterTheHoldTime) {
   const TouchdownConfig c;
   GroundStallDetector d(c);
+  constexpr double kWeight = 10000.0;
+  constexpr double kFloor = 8000.0;  // the engine at its floor, the ground carrying the rest
   // On the ground with the estimate 0.6 m high: the reference runs down at 0.5 m/s from the
   // estimate; it is 0.5 m below after 1 s, then the hold time starts.
   const int hold = static_cast<int>(std::lround(c.stall_time_s / kDt));
@@ -449,26 +484,43 @@ TEST(GroundStallDetector, ConfirmsAStalledDescentAfterTheHoldTime) {
   bool confirmed = false;
   while (!confirmed && cycles < 1000) {
     ref -= 0.5 * kDt;
-    confirmed = d.update(true, 0.6, 0.02, ref, kDt);
+    confirmed = d.update(true, 0.6, 0.02, ref, kFloor, kWeight, kDt);
     ++cycles;
   }
   EXPECT_TRUE(confirmed);
   const int below_at = static_cast<int>(std::ceil(c.stall_ref_below_m / (0.5 * kDt)));
   EXPECT_NEAR(cycles, below_at + hold, 2);
   // Every condition is needed, and the hold restarts.
+  const double thrust_at_margin = (1.0 - c.stall_thrust_margin) * kWeight;
   GroundStallDetector e(c);
   for (int i = 0; i < 3 * hold; ++i) {
-    EXPECT_FALSE(e.update(false, 0.6, 0.0, -1.0, kDt));                    // not descending
-    EXPECT_FALSE(e.update(true, c.stall_height_m + 0.01, 0.0, -1.0, kDt));  // too high
-    EXPECT_FALSE(e.update(true, 0.6, -0.3, -1.0, kDt));                    // still sinking
-    EXPECT_FALSE(e.update(true, 0.6, 0.0, 0.6 - c.stall_ref_below_m + 0.01, kDt));  // tracking
+    EXPECT_FALSE(e.update(false, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));  // not descending
+    EXPECT_FALSE(e.update(true, c.stall_height_m + 0.01, 0.0, -1.0, kFloor, kWeight, kDt));
+    EXPECT_FALSE(e.update(true, 0.6, -0.3, -1.0, kFloor, kWeight, kDt));  // still sinking
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, 0.6 - c.stall_ref_below_m + 0.01, kFloor, kWeight,
+                          kDt));                                               // tracking
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, thrust_at_margin, kWeight, kDt));  // engine holds
   }
   for (int i = 0; i < hold - 1; ++i) {
-    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kDt));
+    EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
   }
-  EXPECT_TRUE(e.update(true, 0.6, 0.0, -1.0, kDt));
+  EXPECT_TRUE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
   e.reset();
-  EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kDt));
+  EXPECT_FALSE(e.update(true, 0.6, 0.0, -1.0, kFloor, kWeight, kDt));
+}
+
+TEST(GroundStallDetector, AnEngineThatCannotDescendIsNoTouchdown) {
+  // The review's counterexample: a light vehicle whose minimum thrust exceeds its weight
+  // cannot descend. Below 1.5 m it hangs in the air, slower than 0.25 m/s, while the descent
+  // reference runs on below it: every geometric condition holds. The thrust condition keeps
+  // the engine on.
+  const TouchdownConfig c;
+  GroundStallDetector d(c);
+  double ref = 1.2;
+  for (int i = 0; i < 1000; ++i) {
+    ref -= 0.5 * kDt;
+    EXPECT_FALSE(d.update(true, 1.2, 0.05, ref, 8000.0, 7900.0, kDt)) << "cycle " << i;
+  }
 }
 
 TEST(Touchdown, NeedsConsecutiveConfirmations) {

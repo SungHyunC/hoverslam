@@ -40,8 +40,12 @@ class Guidance {
 
   /// While set, DESCENT and ABORT arrest (AbortArrest): the hold point follows the vehicle
   /// and the descent reference is limited to `arrest_descent_speed_mps`, rate-limited at
-  /// `arrest_descent_accel_mps2`.
-  void set_arrest(bool arresting) noexcept { arresting_ = arresting; }
+  /// `arrest_descent_accel_mps2`, or at the stage-1 `descent_accel_mps2` when `limited`
+  /// (AbortArrest::limited()).
+  void set_arrest(bool arresting, bool limited = false) noexcept {
+    arresting_ = arresting;
+    arrest_limited_ = limited;
+  }
 
   /// Call every cycle. `entered` is true in the first cycle of `mode`. `height` and
   /// `vz` are the estimated base height and vertical speed, `position` the CoM estimate.
@@ -62,6 +66,7 @@ class Guidance {
   GuidanceConfig config_;
   AbortConfig abort_;
   bool arresting_ = false;
+  bool arrest_limited_ = false;
   double height_ref_ = 0.0;
   double vz_ref_ = 0.0;
   double az_ref_ = 0.0;
@@ -77,31 +82,49 @@ class Guidance {
 /// a = -arrest_gain_per_s v_h clamped to `arrest_accel_limit_mps2`, with no position term: a
 /// position hold tuned for hover (ω ≈ 0.5 rad/s, 1.5 m/s², 8.6°) entered at divert speed
 /// overshoots the point it holds and lands on the swing back (docs/fsw/README.md, "Abort").
+///
+/// A restart above the entry speed starts a new arrest even while one runs (its timeout
+/// restarts); a mode change between DESCENT and ABORT below the entry speed keeps the running
+/// arrest, with its start time.
+///
+/// The arrest is *limited* while the IMU is lost or after ENGINE_PRESSURE or ATTITUDE_LIMIT
+/// (the caller's `limit` flag, latched until the arrest ends): it then asks no more of the
+/// vehicle than the stage-1 ABORT did, the hover hold's tilt and the stage-1 descent rate limit
+/// (FlightComputer::control, Guidance::land_here).
 class AbortArrest {
  public:
   explicit AbortArrest(const AbortConfig& config) noexcept : config_(config) {}
 
   /// One cycle. `land_here` is true in DESCENT and ABORT, `restart` on their (re)start,
-  /// `horizontal_mps` the estimated horizontal speed. Returns whether the arrest is active.
-  bool update(bool land_here, bool restart, double horizontal_mps, double met_s) noexcept;
+  /// `horizontal_mps` the estimated horizontal speed, `limit` whether the arrest must keep to
+  /// the stage-1 limits from now on. Returns whether the arrest is active.
+  bool update(bool land_here, bool restart, double horizontal_mps, double met_s,
+              bool limit = false) noexcept;
   [[nodiscard]] bool active() const noexcept { return active_; }
-  /// Lateral acceleration command for the horizontal velocity `v` (z ignored).
-  [[nodiscard]] Vec3 lateral_accel(const Vec3& v) const noexcept;
+  [[nodiscard]] bool limited() const noexcept { return active_ && limited_; }
+  /// Lateral acceleration command for the horizontal velocity `v` (z ignored), at most
+  /// `accel_limit_mps2` (the arrest's own limit when negative).
+  [[nodiscard]] Vec3 lateral_accel(const Vec3& v, double accel_limit_mps2 = -1.0) const noexcept;
 
  private:
   AbortConfig config_;
   bool active_ = false;
+  bool limited_ = false;
   double start_met_s_ = 0.0;
 };
 
 /// Stalled-descent touchdown ([touchdown] stall_* in fsw.toml): while descending, the
-/// estimated base height below `stall_height_m`, |vz| below `speed_mps` and the height
-/// reference more than `stall_ref_below_m` below the estimate, for `stall_time_s`.
+/// estimated base height below `stall_height_m`, |vz| below `speed_mps`, the height
+/// reference more than `stall_ref_below_m` below the estimate and the measured thrust below
+/// (1 - `stall_thrust_margin`) of the estimated weight, for `stall_time_s`.
 ///
 /// The descent reference keeps going down at touchdown speed until contact, so in the air it
 /// stays within the vertical loop's tracking error of the estimate (a few cm, see the tests).
 /// It only runs away from the estimate while something other than the controller stops the
-/// descent: the ground under a height estimate biased high. That is the case where the
+/// descent: the ground under a height estimate biased high, or an engine whose minimum thrust
+/// exceeds the weight (a light vehicle at the throttle floor). The thrust condition excludes
+/// the second: with the thrust that far below the weight, a vehicle in the air accelerates
+/// down by more than the |vz| window allows over the hold time (check_fsw_against_vehicle). That is the case where the
 /// height-based detector (TouchdownDetector) never confirms: a GNSS-only height reading
 /// 0.35-0.9 m high on the ground kept the engine running for a minute in the stage-3
 /// relay-fault campaign.
@@ -110,7 +133,7 @@ class GroundStallDetector {
   explicit GroundStallDetector(const TouchdownConfig& config) noexcept : config_(config) {}
   void reset() noexcept { held_s_ = 0.0; }
   [[nodiscard]] bool update(bool descending, double height, double vz, double height_ref,
-                            double dt) noexcept;
+                            double thrust_n, double weight_n, double dt) noexcept;
 
  private:
   TouchdownConfig config_;

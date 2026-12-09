@@ -176,7 +176,7 @@ if step ci; then
   for pass in default variant; do
     cfg=(); [ "$pass" = variant ] && cfg=("${variant[@]}")
     checks=(--vector); [ "$pass" = default ] && checks+=(--conformance)
-    scripts/nav-crosscheck.sh --no-build --expect-logs 72 "${checks[@]}" --jobs "$jobs" \
+    scripts/nav-crosscheck.sh --no-build --expect-logs 75 "${checks[@]}" --jobs "$jobs" \
       --out "$out/crosscheck-$pass" ${cfg[@]+"${cfg[@]}"} --impl "cpp=$replay" \
       "$ci/sil" "$ci/sil-dispersed" "$ci/sil-precision" "$ci/faults-received" tools/nav/testdata/synthetic \
       >/dev/null || fail "cross-check ($pass)"

@@ -409,7 +409,7 @@ request at cycle N.
 | 0 | `NONE` | | the event is not `INFO` | |
 | 1 | `BOOT_COMPLETE` | INFO | fsw finished initialization (with BOOT → IDLE) | command-sequence entries loaded |
 | 2 | `LOCKSTEP_GAP` | WARNING | `SensorFrame` ticks were skipped | missing ticks |
-| 3 | `TOUCHDOWN` | INFO | touchdown confirmed within the `vehicle.toml` limits. Confirmed in a descending mode (`DESCENT`, `TERMINAL_DESCENT`, `ABORT`) when either holds: the estimated base height below fsw's `touchdown.height_m` with \|vz\| below `touchdown.speed_mps` for `touchdown.confirm_cycles` cycles; or a stalled descent: the estimated base height below `touchdown.stall_height_m` (1.5 m), \|vz\| below `touchdown.speed_mps` and the guidance height reference more than `touchdown.stall_ref_below_m` (0.5 m) below the estimate, all for `touchdown.stall_time_s` (1 s). The second is the ground holding up a vehicle whose height estimate is biased high; in the air the vehicle follows its reference down, so the two never part by 0.5 m with the descent stopped | vertical speed estimate [m/s] |
+| 3 | `TOUCHDOWN` | INFO | touchdown confirmed within the `vehicle.toml` limits. Confirmed in a descending mode (`DESCENT`, `TERMINAL_DESCENT`, `ABORT`) when either holds: the estimated base height below fsw's `touchdown.height_m` with \|vz\| below `touchdown.speed_mps` for `touchdown.confirm_cycles` cycles; or a stalled descent: the estimated base height below `touchdown.stall_height_m` (1.5 m), \|vz\| below `touchdown.speed_mps` the guidance height reference more than `touchdown.stall_ref_below_m` (0.5 m) below the estimate (in `TERMINAL_DESCENT` the terminal profile's reference, which runs on below the ground), and the thrust measured from the chamber pressure below (1 − `touchdown.stall_thrust_margin`) (0.94) of the estimated weight, all for `touchdown.stall_time_s` (1 s). The second is the ground holding up a vehicle whose height estimate is biased high. It rests on one assumption: in the air the vehicle follows its reference down, and to stop a descent in the air the engine must carry the weight; with less thrust than 0.94 of the weight a vehicle in the air would gain more than 2 × `touchdown.speed_mps` of sink in the hold time (fsw refuses a configuration where it would not). An engine that cannot throttle below the weight (at the throttle floor, below about 815 kg of vehicle mass, past the propellant reserve) therefore cannot confirm in the air either. The price: below about 868 kg (68 kg of propellant) the throttle floor's 8 kN is over 0.94 of the weight, and the second condition cannot confirm on the ground either | vertical speed estimate [m/s] |
 | 4 | `ENGINE_CUTOFF` | INFO | engine commanded off after touchdown | base height [m] |
 | 5 | `STALE_SENSOR_FRAME` | | reserved, not sent: fsw drops a stale frame and counts it | |
 | 6 | `HOVER_START` | INFO | the hover timer starts (ASCENT → HOVER) | hover duration [s] |
@@ -714,16 +714,29 @@ arrested.
 * The horizontal command is -`abort.arrest_gain_per_s` x the estimated
   horizontal velocity, limited to `abort.arrest_accel_limit_mps2` (2.5
   m/s²), with the tilt command limited to `abort.arrest_max_tilt_rad` (0.28
-  rad, 16°) instead of the hover hold's. Without the IMU the tilt stays at
-  the hover hold's limit: the attitude is not measured.
+  rad, 16°) instead of the hover hold's.
 * Meanwhile the descent is limited to `abort.arrest_descent_speed_mps` (1
   m/s), reached at `abort.arrest_descent_accel_mps2` (2 m/s²), and the
   horizontal hold point follows the vehicle.
+* With the IMU lost, or `ENGINE_PRESSURE` or `ATTITUDE_LIMIT` active, the
+  arrest asks no more than the hover hold: the tilt and the lateral
+  acceleration stay within the hover hold's tilt limit (0.15 rad,
+  g0·tan 0.15 ≈ 1.5 m/s²), and the descent reference changes at the
+  mode's own rate (1 m/s²). Without the IMU the attitude is not measured;
+  an engine that cannot be trusted, or an attitude already over its limit,
+  gets no larger demand. Once limited, the arrest stays limited until it
+  ends.
+* The arrest nulls the velocity of the estimate fsw flies. After a GNSS
+  fault that is the backup's, which lags the truth by up to 0.5 m/s while
+  manoeuvring (docs/fsw/README.md, "Limits of stage 2"); that lag uses part
+  of the lateral touchdown margin.
 * The arrest ends when the horizontal speed falls below
   `abort.arrest_exit_speed_mps` (0.2 m/s) or after `abort.arrest_timeout_s`
   (10 s). The vehicle then holds the position where it ended and descends
-  as the mode does. It also ends if the mode changes (touchdown, or
-  `DESCENT → ABORT`, which starts its own arrest if still moving).
+  as the mode does. It also ends on touchdown. On `DESCENT → ABORT` the
+  arrest is decided again: above the entry speed a new arrest starts;
+  between the exit and the entry speed a running arrest goes on with its
+  start time kept, and none starts if none was running.
 * A touchdown during the arrest is judged as any other (event 8).
 
 Without it, a vehicle that aborted at divert speed (up to 7.6 m/s) held

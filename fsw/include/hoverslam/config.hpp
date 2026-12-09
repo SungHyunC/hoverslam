@@ -198,11 +198,15 @@ struct TouchdownConfig {
   /// Stalled-descent touchdown (docs/fsw/README.md, "Touchdown assessment"): in a descending
   /// mode, touchdown is also confirmed when, for `stall_time_s`, the estimated base height is
   /// below `stall_height_m`, |vz| is below `speed_mps` and the height reference has run more
-  /// than `stall_ref_below_m` below the estimate. The ground is then what stops the vehicle,
+  /// than `stall_ref_below_m` below the estimate, and the measured thrust is below
+  /// (1 - `stall_thrust_margin`) of the estimated weight. The ground is then what stops the vehicle,
   /// so the height estimate is biased high (a GNSS-only height after the altimeter's rejection).
   double stall_height_m = 1.5;
   double stall_ref_below_m = 0.5;
   double stall_time_s = 1.0;
+  /// The thrust condition (check_fsw_against_vehicle: margin x g0 x stall_time_s > 2 speed_mps,
+  /// so a vehicle in the air cannot hold the other conditions for stall_time_s).
+  double stall_thrust_margin = 0.06;
 };
 
 /// The arrest that begins every descent to land where the vehicle is ([abort]; docs/fsw/README.md,
@@ -429,7 +433,8 @@ inline constexpr std::int64_t kNavFramePeriodUs = 10000;
 /// kTrimObserverCrossoverRatio below) and the [divert] section against the rest of the file: the
 /// plan's tilt below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and each plan
 /// handoff late enough for its work bound at kPlannerUnitBoundUs per unit; and the [abort] and
-/// stall-touchdown keys against the rest (check_abort in config.cpp).
+/// stall-touchdown keys against the rest (check_abort, in config.cpp's anonymous namespace;
+/// tested by FswConfig.AbortAndStallCrossChecks).
 [[nodiscard]] std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out);
 
 /// Time per planner work unit that the [divert] handoff check assumes, µs: above the slowest

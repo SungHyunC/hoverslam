@@ -413,6 +413,7 @@ void read_fsw(Section& root, FswConfig& c) {
   td.number("stall_height_m", c.touchdown.stall_height_m, 0.0, 5.0);
   td.number("stall_ref_below_m", c.touchdown.stall_ref_below_m, 0.05, 5.0);
   td.number("stall_time_s", c.touchdown.stall_time_s, 0.1, 10.0);
+  td.number("stall_thrust_margin", c.touchdown.stall_thrust_margin, 0.0, 0.5);
   td.finish();
 
   Section ab = root.sub("abort");
@@ -553,6 +554,15 @@ std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
     return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
            "throttle range [" +
            std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) + "]";
+  }
+  // The stalled-descent rule's thrust condition must make a stall in the air impossible: with
+  // the thrust below (1 - margin) of the weight the vehicle accelerates down at margin g at
+  // least, so over stall_time_s its vertical speed changes by more than the 2 speed_mps the
+  // |vz| < speed_mps window allows.
+  const TouchdownConfig& td = fsw.touchdown;
+  if (td.stall_thrust_margin * vehicle.g0_mps2 * td.stall_time_s <= 2.0 * td.speed_mps) {
+    return "touchdown.stall_thrust_margin x g0 x stall_time_s must exceed 2 x touchdown.speed_mps "
+           "(a vehicle in the air cannot then meet the stalled-descent rule for stall_time_s)";
   }
   return std::nullopt;
 }

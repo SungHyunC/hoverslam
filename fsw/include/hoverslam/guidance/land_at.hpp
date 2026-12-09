@@ -121,6 +121,12 @@ class LandAtGuidance {
   /// MET of the time origin of the plan being flown.
   [[nodiscard]] double plan_t0_s() const noexcept;
   [[nodiscard]] double time_to_go_s() const noexcept { return time_to_go_s_; }
+  /// TERMINAL_DESCENT's height reference, the base height above the world origin (the pad's
+  /// height plus the profile's, which keeps going down at touchdown speed below the pad), or
+  /// `fallback` before TERMINAL_DESCENT has begun.
+  [[nodiscard]] double terminal_height_ref_m(double fallback) const noexcept {
+    return active_ && terminal_started_ ? pad_.z + height_ref_ : fallback;
+  }
   [[nodiscard]] bool predicted_touchdown(Vec3& base_position_m) const noexcept;
   /// Points of the plan being flown, ending with the planned touchdown. False without a plan.
   [[nodiscard]] bool plan_points(PlanPoints& out) const noexcept;

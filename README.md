@@ -318,10 +318,10 @@ every `operator new` through whole flights, 0 allocations in 10,000 cycles (hove
 ### Sensor faults
 
 `sil-faults` puts a relay between hs-sim and hs-fsw that corrupts what fsw receives
-([`fsw/tests/sil_faults.py`](fsw/tests/sil_faults.py)): ten cases, seeds 1 to 3, 30
-flights. Seven start 2 s into HOVER of the hover demo; three fly the precision landing and
+([`fsw/tests/sil_faults.py`](fsw/tests/sil_faults.py)): eleven cases, seeds 1 to 3, 33
+flights. Seven start 2 s into HOVER of the hover demo; four fly the precision landing and
 are named by the phase they hit: two in DIVERT, 9.2 s after HOVER began, at divert speed,
-and one in TERMINAL_DESCENT, 14.5 s after. Each must touch down inside the simulator's
+and two in TERMINAL_DESCENT, 14.5 s after. Each must touch down inside the simulator's
 limits without HARD_IMPACT.
 
 | Case | Landed (of 3) | What it ends in | Fault raised | Touchdown down / lateral, max | Touchdown from where the fault began |
@@ -336,6 +336,7 @@ limits without HARD_IMPACT.
 | `divert-gnss-outage-8s` | 3/3, LANDED | `GNSS_LOST` at divert speed, ABORT, the arrest, descent on the filter | GNSS_LOST | 0.52 / 0.04 m/s | 4.27-4.46 m from the abort |
 | `divert-receiver-jump-down-permanent` | 3/3, LANDED | receiver (15, 0, −8) m off at divert speed: filter `INVALID`, ABORT, the arrest, fallback descent | NAV_INVALID | 0.52 / 0.04 m/s | 5.49-5.64 m from the abort |
 | `terminal-altimeter-plus-8m` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent | NAV_INVALID | 0.53 / 0.21 m/s | 0.54-0.75 m from the abort |
+| `terminal-altimeter-plus-30cm` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent on heights that read high, the stalled-descent touchdown | NAV_INVALID | 0.51 / 0.18 m/s | 0.59-0.85 m from the abort |
 
 A jump or an altimeter offset makes the filter `INVALID`: fsw aborts and flies the fallback
 descent on the stage-1 estimator, whose innovation gates keep the bad fixes or samples out
@@ -345,7 +346,12 @@ where the filter put it, about 1 m from the launch point (docs/nav.md section 7.
 at divert speed first stops the vehicle (the arrest, docs/icd.md section 9) and lands it
 where it stopped; before it, both DIVERT cases crashed on every seed: the outage on the
 swing back to where the abort began (1.9 m/s lateral), the low receiver on a false
-tip-over that cut the engine in the air. Details: [docs/fsw/README.md](docs/fsw/README.md).
+tip-over that cut the engine in the air. A height estimate that reads high on the ground
+is ended by the stalled-descent touchdown (the descent stopped by the ground, below 1.5 m,
+with the thrust under the weight): before it, `terminal-altimeter-plus-30cm` ran the engine
+on the ground for about a minute and skidded 96-130 m on every seed. The 8 m case lands
+with or without the safe-abort fixes; it guards the fallback descent. Details:
+[docs/fsw/README.md](docs/fsw/README.md).
 
 ### Wind envelope
 
@@ -388,7 +394,12 @@ What stage 2 does not do yet, all on the stage-3 list:
   contact sensors of #18.
 * **IMU loss at divert speed still lands hard.** The arrest that stops an abort at divert
   speed flies at the hover hold's tilt without the IMU, so it brakes the vehicle nearer the
-  loss point but not below the lateral limit (docs/fsw/README.md, "Limits of stage 2").
+  loss point but not always below the lateral limit (docs/fsw/README.md, "Limits of stage
+  2").
+* **The arrest nulls the estimate's velocity.** After a GNSS fault it flies the backup,
+  whose velocity lags the truth by up to 0.5 m/s while manoeuvring, so the arrest can end
+  with the true speed near the lateral limit; its propellant comes out of the reserve, not
+  the PROPELLANT_LOW requirement (9 kg of 40 kg at 5 m/s).
 * **The planner's solver rules are tested only through flights.** The step undo, the dual
   acceptance and the failed-solve window rule have no deterministic unit tests of their own
   (#24).
@@ -478,7 +489,7 @@ and LAUNCH 20 m / 10 s in the browser. Same vehicle, same verdict (PASS, hover e
 | Navigation filter (Rust) and replay tools | 36, including the reference vector at every frame | `cargo test -p hs-nav -p hs-nav-replay` |
 | Navigation reference, measurement management, flight check, replay tools and cross-check (Python) | 77, including 8 that run the cross-check end to end with the release Rust tools (skipped without them), one of them with fsw's `hs-fsw-nav-replay` too (skipped without it) | `python3 -m unittest discover -s tools/nav` |
 | Navigation cross-check | Python reference, Rust and fsw's C++ on the 62 SIL flights (10 hover, 13 dispersed, 18 precision landings and the 21 sensor-fault flights as fsw received them), the synthetic log and the reference vector, in the repository's and a variant configuration, plus the conformance logs | `scripts/nav-crosscheck.sh --vector --conformance --impl cpp=PATH out/sil` (PATH: `hs-fsw-nav-replay`; both passes: docs/nav.md section 10.3) |
-| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to per-run and median regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 30 SIL sensor-fault flights (ten cases, seeds 1-3, three of them in DIVERT and TERMINAL_DESCENT of the precision landing) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
+| End to end | 10 SIL hover flights; 13 dispersed ones with the navigation flight check (10 of `hover_dispersed.toml` and 3 more with a 30 s pad hold); 18 SIL precision landings on TP-1 (10 seeds, and 4 each in a 6 m/s head- and crosswind) held to per-run and median regression bounds and to the mode sequence HOVER > DIVERT > TERMINAL_DESCENT > LANDED with no ABORT and no fault but LOOP_OVERRUN; 33 SIL sensor-fault flights (eleven cases, seeds 1-3, four of them in DIVERT and TERMINAL_DESCENT of the precision landing) that must touch down within the limits without HARD_IMPACT | `scripts/sil.sh --seeds 1-10 --jobs 4`; the `sil-dispersed` job of `.github/workflows/ci.yml`; the `sil-precision` job in [docs/sil.md](docs/sil.md); `scripts/sil-faults.sh --seeds 1-3` |
 
 Component details and their own measured numbers: [docs/fsw/README.md](docs/fsw/README.md),
 [sim/README.md](sim/README.md), [ground/README.md](ground/README.md).

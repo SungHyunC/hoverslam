@@ -745,13 +745,21 @@ timer, at rest, is not arrested and nominal flights are unchanged.
   attitude controller's tilt limit is `arrest_max_tilt_rad` (0.28 rad, 16°, the tracker's)
   instead of the hover hold's 8.6°: 2.5 m/s² needs 14.3° of tilt at 1 g. fsw refuses a
   configuration in which it is below the hover hold's limit or reaches the `ATTITUDE_LIMIT`
-  threshold (0.35 rad). Without the IMU the hover hold's limit is kept: the attitude is not
-  measured, only dead-reckoned (docs/fsw/README.md, "Limits of stage 2").
+  threshold (0.35 rad).
+* **Limited.** With the IMU lost (the attitude is not measured, only dead-reckoned), or
+  ENGINE_PRESSURE or ATTITUDE_LIMIT active (an engine or an attitude that cannot be trusted
+  with a larger demand), the arrest asks no more than the stage-1 ABORT: the hover hold's
+  tilt limit, the lateral acceleration within g0·tan of it (1.5 m/s²), and the descent
+  reference changed at the mode's own 1 m/s². Once limited it stays so until it ends
+  (docs/fsw/README.md, "Limits of stage 2").
 * **Vertical.** The descent is limited to `arrest_descent_speed_mps` (1 m/s), approached at
   `arrest_descent_accel_mps2` (2 m/s²), so the vehicle does not reach the ground while still
   moving sideways. The hold point follows the vehicle.
 * **End.** Below `arrest_exit_speed_mps` (0.2 m/s), or after `arrest_timeout_s` (10 s), or
-  when the mode changes. The hold point stays where the arrest ended; the mode's own
+  on touchdown. On DESCENT → ABORT, or the ABORT restart, it is decided again: over the
+  entry speed it restarts; between the exit and the entry speed a running arrest goes on
+  with its start time kept. The velocity it nulls is the flown estimate's: after a GNSS
+  fault the backup's, which lags by up to 0.5 m/s while manoeuvring. The hold point stays where the arrest ended; the mode's own
   profile (2 or 3 m/s, 0.5 m/s for the last metre) and the position hold take over.
 
 From 7.6 m/s, the largest divert speed, the velocity null alone needs at most 2 s at the
@@ -760,7 +768,9 @@ acceleration limit and then ln(2.5 / 0.2) ≈ 2.5 s of exponential decay (time c
 (`ClosedLoop.ArrestFromTheLargestDivertSpeedStaysInLimits`, the vehicle pushed to 7.6 m/s in
 a 20 m hover, then the ABORT command): stopped in 3.36 s, 3.2 m of height lost, peak tilt
 14.2°, 58 kg of propellant from the abort to touchdown with 276 kg left, touchdown 0.52 m/s
-down and 0.00 m/s lateral 14.3 m beyond the abort point. The distance covered is about
+down and 0.00 m/s lateral 14.3 m beyond the abort point. Sinking 5.1 m/s at entry it loses
+7.6 m of height (`…WhileSinkingStaysInLimits`); limited, after ENGINE_PRESSURE or
+ATTITUDE_LIMIT, it takes 4.6 to 5.1 s, 4.1 to 4.3 m of height, at an 8.6 to 8.7° peak. The distance covered is about
 (v0² − v1²)/(2 a_max) + v1/gain with v1 = min(v0, a_max/gain) (7.3 m from the 5.5 m/s of
 `LandAt.NavDegradedInDivertAbandonsTheTarget`), plus the attitude loop's lag.
 

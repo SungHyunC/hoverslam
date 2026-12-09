@@ -365,7 +365,7 @@ jobs:
   # reports HARD_IMPACT. The frames fsw received (the relay's records, which take
   # the filter through INVALID, resets and recovery) go to the nav cross-check.
   sil-faults:
-    name: sil-faults (hs-fsw + fault relay + hs-sim, 10 cases, seeds 1-3)
+    name: sil-faults (hs-fsw + fault relay + hs-sim, 11 cases, seeds 1-3)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -446,9 +446,9 @@ jobs:
             expect: 13
           - logs: precision
             expect: 18
-          # 30 fault flights (10 cases x seeds 1-3) and 1 synthetic log.
+          # 33 fault flights (11 cases x seeds 1-3) and 1 synthetic log.
           - logs: faults
-            expect: 31
+            expect: 34
             extra: tools/nav/testdata/synthetic
           - pass: default
             config: ""

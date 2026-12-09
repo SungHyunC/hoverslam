@@ -492,6 +492,18 @@ TEST(FswConfig, AbortAndStallCrossChecks) {
   EXPECT_EQ(ok.touchdown.stall_height_m, t.stall_height_m);
   EXPECT_EQ(ok.touchdown.stall_ref_below_m, t.stall_ref_below_m);
   EXPECT_EQ(ok.touchdown.stall_time_s, t.stall_time_s);
+  EXPECT_EQ(ok.touchdown.stall_thrust_margin, t.stall_thrust_margin);
+  // The stall rule's thrust margin against the vehicle (check_fsw_against_vehicle): it must
+  // rule out a stall in the air, margin x g0 x stall_time_s > 2 x speed_mps (0.059 > 0.050).
+  const VehicleConfig v = testing::repo_vehicle();
+  EXPECT_FALSE(check_fsw_against_vehicle(ok, v).has_value());
+  FswConfig thin = ok;
+  thin.touchdown.stall_thrust_margin = 0.05;
+  ASSERT_TRUE(check_fsw_against_vehicle(thin, v).has_value());
+  EXPECT_NE(check_fsw_against_vehicle(thin, v)->find("stall_thrust_margin"), std::string::npos);
+  thin = ok;
+  thin.touchdown.stall_time_s = 0.8;  // the same margin over a shorter hold
+  EXPECT_TRUE(check_fsw_against_vehicle(thin, v).has_value());
 }
 
 TEST(FswConfig, ThePlanThrustBandMustFitTheEngine) {

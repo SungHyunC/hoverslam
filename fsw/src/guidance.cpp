@@ -57,7 +57,7 @@ void Guidance::land_here(double mode_speed_mps, const Vec3& position, double dt)
   if (arresting_) {
     hold_ = position;  // the hold point follows the vehicle; it stays where the arrest ends
     descend(std::min(abort_.arrest_descent_speed_mps, mode_speed_mps),
-            abort_.arrest_descent_accel_mps2, dt);
+            arrest_limited_ ? config_.descent_accel_mps2 : abort_.arrest_descent_accel_mps2, dt);
   } else {
     descend(mode_speed_mps, config_.descent_accel_mps2, dt);
   }
@@ -138,34 +138,41 @@ GuidanceOutput Guidance::update(msgs::FlightMode mode, bool entered, double time
   return out;
 }
 
-bool AbortArrest::update(bool land_here, bool restart, double horizontal_mps,
-                         double met_s) noexcept {
-  if (!land_here) {
-    active_ = false;
-  } else if (restart && horizontal_mps > config_.arrest_enter_speed_mps) {
+bool AbortArrest::update(bool land_here, bool restart, double horizontal_mps, double met_s,
+                         bool limit) noexcept {
+  // A restart above the entry speed wins over the exit test.
+  if (land_here && restart && horizontal_mps > config_.arrest_enter_speed_mps) {
     active_ = true;
+    limited_ = limit;
     start_met_s_ = met_s;
-  } else if (active_ && (horizontal_mps < config_.arrest_exit_speed_mps ||
-                         met_s - start_met_s_ >= config_.arrest_timeout_s)) {
+  } else if (!land_here || (active_ && (horizontal_mps < config_.arrest_exit_speed_mps ||
+                                        met_s - start_met_s_ >= config_.arrest_timeout_s))) {
     active_ = false;
+    limited_ = false;
+  } else {
+    limited_ = active_ && (limited_ || limit);
   }
   return active_;
 }
 
-Vec3 AbortArrest::lateral_accel(const Vec3& v) const noexcept {
+Vec3 AbortArrest::lateral_accel(const Vec3& v, double accel_limit_mps2) const noexcept {
+  const double limit = accel_limit_mps2 < 0.0 ? config_.arrest_accel_limit_mps2
+                                              : std::min(accel_limit_mps2,
+                                                         config_.arrest_accel_limit_mps2);
   Vec3 a{-config_.arrest_gain_per_s * v.x, -config_.arrest_gain_per_s * v.y, 0.0};
   const double mag = std::sqrt((a.x * a.x) + (a.y * a.y));
-  if (mag > config_.arrest_accel_limit_mps2) {
-    a = a * (config_.arrest_accel_limit_mps2 / mag);
+  if (mag > limit) {
+    a = a * (limit / mag);
   }
   return a;
 }
 
 bool GroundStallDetector::update(bool descending, double height, double vz, double height_ref,
-                                 double dt) noexcept {
+                                 double thrust_n, double weight_n, double dt) noexcept {
   const bool stalled = descending && height < config_.stall_height_m &&
                        std::abs(vz) < config_.speed_mps &&
-                       height_ref < height - config_.stall_ref_below_m;
+                       height_ref < height - config_.stall_ref_below_m &&
+                       thrust_n < (1.0 - config_.stall_thrust_margin) * weight_n;
   held_s_ = stalled ? held_s_ + dt : 0.0;
   // Compared with half a cycle of tolerance so that N cycles of dt make N dt exactly.
   return held_s_ >= config_.stall_time_s - (0.5 * dt);

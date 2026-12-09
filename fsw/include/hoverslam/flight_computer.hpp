@@ -126,6 +126,12 @@ class FlightComputer {
   void hold_planner_for_test(bool held) noexcept { land_at_.hold_planner_for_test(held); }
   [[nodiscard]] std::uint32_t cycles() const noexcept { return cycles_; }
   [[nodiscard]] const GuidanceOutput& guidance_output() const noexcept { return guidance_out_; }
+  [[nodiscard]] const FswConfig& config() const noexcept { return config_; }
+  /// Thrust from the measured chamber pressure [N].
+  [[nodiscard]] double thrust_est_n() const noexcept { return thrust_est_n_; }
+  /// The arrest (AbortArrest): active, and limited to the stage-1 demands.
+  [[nodiscard]] bool arresting() const noexcept { return arrest_.active(); }
+  [[nodiscard]] bool arrest_limited() const noexcept { return arrest_.limited(); }
   [[nodiscard]] const FaultMonitor& faults() const noexcept { return faults_; }
   [[nodiscard]] const AttitudeController& attitude() const noexcept { return attitude_; }
   [[nodiscard]] const FlightModeMachine& modes() const noexcept { return modes_; }

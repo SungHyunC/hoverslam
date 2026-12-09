@@ -13,7 +13,7 @@ sim/scenarios/hover.toml) and inject a sensor fault 2 s into HOVER through the r
     gnss-outage-3s           no GNSS fix measured in a 3 s window reaches fsw
     gnss-outage-8s           the same for 8 s
 
-The last three fly the LAND_AT mission (config/sequences/precision_landing.toml,
+The last four fly the LAND_AT mission (config/sequences/precision_landing.toml,
 sim/scenarios/precision_landing.toml: HOVER at MET 12.98 s, LAND_AT at 14.0 s, the terminal
 gate at about 26.7 s) with the onset in the phase their name gives. They are the regression
 cases of the stage-3 relay-fault campaign's crash classes (docs/fsw/README.md, "Abort" and
@@ -30,7 +30,13 @@ cases of the stage-3 relay-fault campaign's crash classes (docs/fsw/README.md, "
     terminal-altimeter-plus-8m         R3: the altimeter 8 m long from 14.5 s after HOVER
                                        entry, 0.8 s into TERMINAL_DESCENT at about 7 m (below
                                        the gate: the abort keeps the backup's gated height and
-                                       lands)
+                                       lands; a regression guard of that path, it lands without
+                                       the stalled-descent touchdown too)
+    terminal-altimeter-plus-30cm       the altimeter 0.3 m long from the same moment: NAV_INVALID,
+                                       ABORT on GNSS heights that read high, so the descent
+                                       stalls on the ground and only the stalled-descent
+                                       touchdown stops the engine (without it the engine ran on
+                                       the ground and the vehicle skidded 130 m)
 
 The jumps, the altimeter and the 20 s ramp make the navigation filter INVALID; fsw aborts
 into the fallback descent on the gated backup estimator and stays on it until touchdown
@@ -95,6 +101,8 @@ CASES = {
         ["--gnss-offset", "15,0,-8", "--duration-s", "inf"], "precision", 9.2),
     "terminal-altimeter-plus-8m": (
         ["--altimeter-offset", "8", "--duration-s", "inf"], "precision", 14.5),
+    "terminal-altimeter-plus-30cm": (
+        ["--altimeter-offset", "0.3", "--duration-s", "inf"], "precision", 14.5),
 }
 ABORT = 7  # FlightMode.ABORT in truth.csv's mode column (interface/messages.toml)
 SENSOR_LOG_HEADER = 64  # bytes (docs/nav.md section 10.1)

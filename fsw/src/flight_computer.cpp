@@ -400,8 +400,13 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // stays in ABORT with the engine off and a HARD_IMPACT event.
   track_impact(frame, new_fix, descending, height, source_changed);
   bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
-  // A descent the ground has stopped under an estimate biased high (GroundStallDetector).
-  touchdown = stall_.update(descending && !crashed_, height, vz, guidance_out_.height_ref_m, dt) ||
+  // A descent the ground has stopped under an estimate biased high (GroundStallDetector),
+  // against the reference the descent flies: in TERMINAL_DESCENT, LAND_AT guidance's profile.
+  const double stall_ref_m = before == FlightMode::kTerminalDescent
+                                 ? land_at_.terminal_height_ref_m(guidance_out_.height_ref_m)
+                                 : guidance_out_.height_ref_m;
+  touchdown = stall_.update(descending && !crashed_, height, vz, stall_ref_m, thrust_est_n_,
+                            mass_kg_ * vehicle_.g0_mps2, dt) ||
               touchdown;
   const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
                                    impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
@@ -476,9 +481,15 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // Every descent to land where the vehicle is, entered from a moving state (an abort-class
   // fault or the ABORT command in any airborne mode, a divert abandoned, PROPELLANT_LOW),
   // arrests the horizontal velocity first (AbortArrest; control() flies it).
-  guidance_.set_arrest(arrest_.update(mode == FlightMode::kAbort || mode == FlightMode::kDescent,
-                                      restart && !crashed_,
-                                      hypot2(nav.velocity_mps.x, nav.velocity_mps.y), met_s));
+  // Limited to the stage-1 demands (the hover hold's tilt, the stage-1 descent rate limit)
+  // without the IMU and after ENGINE_PRESSURE or ATTITUDE_LIMIT (AbortArrest).
+  const bool arrest_limit = imu_degraded_ || faults_.active(msgs::FaultCode::kEnginePressure) ||
+                            faults_.active(msgs::FaultCode::kAttitudeLimit);
+  const bool arresting =
+      arrest_.update(mode == FlightMode::kAbort || mode == FlightMode::kDescent,
+                     restart && !crashed_, hypot2(nav.velocity_mps.x, nav.velocity_mps.y), met_s,
+                     arrest_limit);
+  guidance_.set_arrest(arresting, arrest_.limited());
   guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
                                    modes_.target_altitude_m(), height, vz, nav.position_m, dt);
   if (is_land_at_mode(mode)) {
@@ -628,13 +639,15 @@ void FlightComputer::control(double dt) noexcept {
   Vec3 lateral =
       horizontal_.update(guidance_out_.hold_position_m, Vec3{}, nav.position_m, nav.velocity_mps);
   double max_tilt_rad = config_.attitude.max_tilt_cmd_rad;
-  if (arrest_.active()) {
-    // The arrest: a pure velocity null with the tracker's tilt. Without the IMU the attitude
-    // is not measured, so the tilt stays at the hover hold's limit.
+  if (arrest_.limited()) {
+    // The limited arrest (no IMU, ENGINE_PRESSURE, ATTITUDE_LIMIT): the velocity null within
+    // the hover hold's tilt and the lateral acceleration that tilt gives.
+    lateral = arrest_.lateral_accel(nav.velocity_mps,
+                                    vehicle_.g0_mps2 * std::tan(config_.attitude.max_tilt_cmd_rad));
+  } else if (arrest_.active()) {
+    // The arrest: a pure velocity null with the tracker's tilt.
     lateral = arrest_.lateral_accel(nav.velocity_mps);
-    if (!imu_degraded_) {
-      max_tilt_rad = config_.abort.arrest_max_tilt_rad;
-    }
+    max_tilt_rad = config_.abort.arrest_max_tilt_rad;
   }
   const Vec3 thrust_dir{lateral.x, lateral.y, vehicle_.g0_mps2 + v.accel_cmd_mps2};
   const AttitudeOutput a =

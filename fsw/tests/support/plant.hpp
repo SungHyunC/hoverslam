@@ -134,7 +134,8 @@ class Plant {
     f.altimeter_time_met_us = tick_ * 1000U;
 
     f.engine_chamber_pressure_pa =
-        (throttle_ * v_.chamber_pressure_max_pa) + noise(v_.chamber_pressure_sigma_pa);
+        (pressure_scale_ * throttle_ * v_.chamber_pressure_max_pa) +
+        noise(v_.chamber_pressure_sigma_pa);
     f.gimbal_angle_meas_rad = gimbal_;
     return replicate_units(f);
   }
@@ -174,6 +175,13 @@ class Plant {
   /// Range error added to every valid altimeter sample from now on (e.g. a fault).
   void set_altimeter_offset(double offset_m) noexcept { altimeter_offset_ = offset_m; }
   void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
+  /// An engine that cannot throttle below `floor` (above the vehicle's throttle_min): the
+  /// chamber pressure, and so fsw's thrust estimate, shows what it delivers.
+  void set_throttle_floor(double floor) noexcept { throttle_floor_ = floor; }
+  /// An engine that delivers `scale` of the commanded throttle (chamber pressure included).
+  void set_throttle_scale(double scale) noexcept { throttle_scale_ = scale; }
+  /// A chamber-pressure sensor that reads `scale` of the true pressure.
+  void set_pressure_scale(double scale) noexcept { pressure_scale_ = scale; }
   /// A world-frame force on the CoM that fsw does not model (a push), from now on. The IMU
   /// senses it like any other force.
   void set_external_force(const Vec3& force_n) noexcept { external_force_n_ = force_n; }
@@ -207,7 +215,8 @@ class Plant {
     if (cmd.engine_on && !engine_failed_) {
       on_time_ += kDt;
       if (on_time_ > v_.ignition_delay_s) {
-        target = std::clamp(cmd.throttle, v_.throttle_min, v_.throttle_max);
+        target = std::clamp(cmd.throttle, std::max(v_.throttle_min, throttle_floor_), v_.throttle_max) *
+                 throttle_scale_;
       }
     } else {
       on_time_ = 0.0;
@@ -305,6 +314,9 @@ class Plant {
   std::optional<Vec3> next_imu_rate_;
   bool gnss_enabled_ = true;
   bool engine_failed_ = false;
+  double throttle_floor_ = 0.0;
+  double throttle_scale_ = 1.0;
+  double pressure_scale_ = 1.0;
   bool airborne_ = false;
   int touchdowns_ = 0;
   double touchdown_vz_ = 0.0;

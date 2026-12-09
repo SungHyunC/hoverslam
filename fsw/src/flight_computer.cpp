@@ -1,8 +1,8 @@
 #include "hoverslam/flight_computer.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -712,7 +712,7 @@ void FlightComputer::judge_leg_sensors(FlightMode mode, double met_s, double hei
   std::uint32_t open_on_pad = 0U;
   std::uint32_t stuck_closed = 0U;
   const bool on_pad = mode == FlightMode::kIdle || mode == FlightMode::kArmed;
-  if (on_pad && cycles_ >= static_cast<std::uint32_t>(config_.legs.debounce_cycles)) {
+  if (on_pad && std::cmp_greater_equal(cycles_, config_.legs.debounce_cycles)) {
     open_on_pad = legs & ~debounced;
   }
   if (FlightModeMachine::is_airborne(mode) &&
@@ -733,7 +733,7 @@ void FlightComputer::judge_leg_sensors(FlightMode mode, double met_s, double hei
     faults_.set(msgs::FaultCode::kLegSensorFault, true, all, events_, msgs::Severity::kWarning);
   }
   constexpr std::uint32_t kLegKind = 4;  // SENSOR_ISOLATED's kind for a leg (icd.md 7.1)
-  for (std::uint32_t leg = 0; leg < static_cast<std::uint32_t>(vehicle_.leg_count); ++leg) {
+  for (std::uint32_t leg = 0; std::cmp_less(leg, vehicle_.leg_count); ++leg) {
     const std::uint32_t bit = 1U << leg;
     if ((fresh & bit) == 0U) {
       continue;

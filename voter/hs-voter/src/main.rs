@@ -23,6 +23,7 @@ mod recording;
 
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,8 +35,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use hs_msgs::{
-    ChannelFault, ChannelState, InjectKind, InjectRegion, PacketMeta, ReplicaInjectFault,
-    VoteResult, MAX_DATAGRAM_SIZE,
+    ChannelFault, ChannelState, CommandOpcode, CommandSource, EventKind, InjectKind, InjectRegion,
+    Message, PacketMeta, ReplicaInjectFault, TelemetryEvent, VoteResult, MAX_DATAGRAM_SIZE,
 };
 use hs_voter_core::{Io, Outcome, Record, Voter, CHANNELS};
 
@@ -118,6 +119,14 @@ struct Cli {
     /// after tick, `channel:tick:control` the first control at or after tick).
     #[arg(long)]
     drop_link: Vec<String>,
+    /// Test only: a ground command (`tick:OPCODE` or `tick:LAND_AT:pad`) taken as if it
+    /// arrived on the uplink once hs-sim has sent a frame at or after tick.
+    #[arg(long)]
+    uplink: Vec<String>,
+    /// Test only: stop every replica (SIGSTOP to their process group) once hs-sim has
+    /// sent a frame at or after tick, and resume them ms later (`tick:ms`, X7).
+    #[arg(long)]
+    stop_replicas: Option<String>,
     /// Print only the summary.
     #[arg(long, short)]
     quiet: bool,
@@ -251,6 +260,10 @@ struct Shell {
     faults: LinkFaults,
     send_errors: u64,
     downlink: [DownlinkStream; CHANNELS],
+    /// CMD_ACK and CMD_NACK events for uplinked commands relayed to the ground.
+    ground_answers: u64,
+    /// The replicas' process group (the first replica's PID).
+    replica_group: Option<u32>,
 }
 
 /// One replica's downlink as received: datagrams and an FNV-1a 64 over each datagram's length
@@ -287,6 +300,12 @@ impl Io for Shell {
         }
     }
     fn to_ground(&mut self, bytes: &[u8]) {
+        if let Ok((e, _)) = TelemetryEvent::decode(bytes) {
+            let answer = matches!(e.kind.known(), Some(EventKind::CmdAck | EventKind::CmdNack));
+            if answer && e.cmd_source.known() == Some(CommandSource::Uplink) {
+                self.ground_answers += 1;
+            }
+        }
         if self.socket.send_to(bytes, self.ground).is_err() {
             self.send_errors += 1;
         }
@@ -356,7 +375,7 @@ impl Shell {
 
 fn spawn_replicas(cli: &Cli, test_port: bool) -> Result<[Option<Child>; CHANNELS]> {
     let mut children: [Option<Child>; CHANNELS] = [None, None, None];
-    for (k, slot) in children.iter_mut().enumerate() {
+    for k in 0..CHANNELS {
         let mut cmd = Command::new(&cli.fsw);
         cmd.arg("--replica")
             .arg(k.to_string())
@@ -366,12 +385,15 @@ fn spawn_replicas(cli: &Cli, test_port: bool) -> Result<[Option<Child>; CHANNELS
             cmd.arg("--test-port");
         }
         cmd.args(&cli.fsw_args).stdin(Stdio::null());
+        // One process group for the three (X7 stops and resumes them together).
+        let group = children[0].as_ref().map_or(0, Child::id);
+        cmd.process_group(i32::try_from(group).unwrap_or(0));
         if let Some(dir) = &cli.log_dir {
             let path = dir.join(format!("replica-{}.log", CHANNEL_NAMES[k]));
             let f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
             cmd.stdout(f.try_clone()?).stderr(f);
         }
-        *slot = Some(cmd.spawn().with_context(|| {
+        children[k] = Some(cmd.spawn().with_context(|| {
             format!(
                 "starting replica {} ({})",
                 CHANNEL_NAMES[k],
@@ -426,6 +448,20 @@ fn run(cli: &Cli) -> Result<u8> {
         ))?);
     }
     let faults = usage(LinkFaults::parse(&cli.corrupt_link, &cli.drop_link))?;
+    let mut uplinks: Vec<(u64, hs_msgs::Command)> =
+        usage(cli.uplink.iter().map(|s| parse_uplink(s)).collect())?;
+    uplinks.sort_by_key(|(t, _)| *t);
+    for (seq, (_, cmd)) in (1..).zip(uplinks.iter_mut()) {
+        cmd.cmd_seq = seq;
+    }
+    let mut hooks = Hooks {
+        injects,
+        uplinks,
+        next_uplink: 0,
+        stop: usage(cli.stop_replicas.as_deref().map(parse_stop).transpose())?,
+        stopped_at: None,
+        resumed: false,
+    };
     let base = cli.port_base;
     if base
         .checked_add(port::replica(CHANNELS - 1) + port::TEST)
@@ -475,20 +511,23 @@ fn run(cli: &Cli) -> Result<u8> {
             local(base, port::replica(1) + port::TO_REPLICA)?,
             local(base, port::replica(2) + port::TO_REPLICA)?,
         ],
-        children: spawn_replicas(cli, !injects.is_empty())?,
+        children: spawn_replicas(cli, !hooks.injects.is_empty())?,
         exit_status: [None, None, None],
         recording: Recording::with_capacity(cfg.recording_bytes()),
         faults,
         send_errors: 0,
         downlink: [DownlinkStream::default(); CHANNELS],
+        ground_answers: 0,
+        replica_group: None,
     };
+    shell.replica_group = shell.children[0].as_ref().map(Child::id);
     if !cli.quiet {
         eprintln!(
             "hs-voter: replicas A, B, C started; waiting for SimHello on 127.0.0.1:{base} (pacing from SimHello)"
         );
     }
     let mut voter = Box::new(Voter::new(core_cfg));
-    let code = event_loop(cli, &rx, &mut voter, &mut shell, &injects);
+    let code = event_loop(cli, &rx, &mut voter, &mut shell, &mut hooks);
     stop.store(true, Ordering::Relaxed);
     shell.kill_all();
     for t in threads {
@@ -499,12 +538,108 @@ fn run(cli: &Cli) -> Result<u8> {
     Ok(code)
 }
 
+/// The test-only hooks that act during the flight.
+#[derive(Debug)]
+struct Hooks {
+    injects: Vec<(usize, ReplicaInjectFault)>,
+    /// Ground commands and the frame tick after which each is taken.
+    uplinks: Vec<(u64, hs_msgs::Command)>,
+    next_uplink: usize,
+    /// X7: the frame tick and how long the replicas stay stopped.
+    stop: Option<(u64, Duration)>,
+    stopped_at: Option<Instant>,
+    resumed: bool,
+}
+
+impl Hooks {
+    fn run(&mut self, cli: &Cli, now: Instant, voter: &mut Voter, shell: &mut Shell, now_us: u64) {
+        let Some(tick) = voter.last_frame_tick() else {
+            return;
+        };
+        while let Some((at, cmd)) = self.uplinks.get(self.next_uplink) {
+            if *at > tick {
+                break;
+            }
+            let meta = PacketMeta {
+                seq_count: u16::try_from(self.next_uplink).unwrap_or(0),
+                tick: 0,
+                met_us: 0,
+            };
+            voter.on_ground(now_us, &cmd.encode(&meta), shell);
+            self.next_uplink += 1;
+        }
+        if let (Some((at, hold)), Some(group)) = (self.stop, shell.replica_group) {
+            match self.stopped_at {
+                None if tick >= at => {
+                    signal_group(group, "STOP");
+                    self.stopped_at = Some(now);
+                    if !cli.quiet {
+                        eprintln!("hs-voter: replicas stopped at frame {tick} for {hold:?}");
+                    }
+                }
+                Some(t) if !self.resumed && now - t >= hold => {
+                    signal_group(group, "CONT");
+                    self.resumed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Sends SIGSTOP or SIGCONT to the replicas' process group (the shell's own children only).
+fn signal_group(group: u32, signal: &str) {
+    let _ = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg("--")
+        .arg(format!("-{group}"))
+        .status();
+}
+
+fn parse_uplink(s: &str) -> Result<(u64, hs_msgs::Command)> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let bad = || anyhow::anyhow!("--uplink {s:?}: expected tick:OPCODE or tick:LAND_AT:pad");
+    let (tick, name) = match parts.as_slice() {
+        [t, o] | [t, o, _] => (t.parse::<u64>().map_err(|_| bad())?, *o),
+        _ => return Err(bad()),
+    };
+    let opcode = CommandOpcode::ALL
+        .into_iter()
+        .find(|o| o.name().eq_ignore_ascii_case(name))
+        .ok_or_else(bad)?;
+    let pad_id = match parts.get(2) {
+        Some(p) if opcode == CommandOpcode::LandAt => p.parse::<u8>().map_err(|_| bad())?,
+        Some(_) => return Err(bad()),
+        None if opcode == CommandOpcode::LandAt => return Err(bad()),
+        None => 0,
+    };
+    Ok((
+        tick,
+        hs_msgs::Command {
+            cmd_seq: 0, // Numbered in order below.
+            opcode,
+            target_altitude_m: 0.0,
+            hover_duration_s: 0.0,
+            pad_id,
+        },
+    ))
+}
+
+fn parse_stop(s: &str) -> Result<(u64, Duration)> {
+    let bad = || anyhow::anyhow!("--stop-replicas {s:?}: expected tick:ms");
+    let (t, ms) = s.split_once(':').ok_or_else(bad)?;
+    Ok((
+        t.parse().map_err(|_| bad())?,
+        Duration::from_millis(ms.parse().map_err(|_| bad())?),
+    ))
+}
+
 fn event_loop(
     cli: &Cli,
     rx: &Receiver<Datagram>,
     voter: &mut Voter,
     shell: &mut Shell,
-    injects: &[(usize, ReplicaInjectFault)],
+    hooks: &mut Hooks,
 ) -> Result<u8> {
     let t0 = Instant::now();
     let us = |t: Instant| u64::try_from(t.duration_since(t0).as_micros()).unwrap_or(u64::MAX);
@@ -563,7 +698,7 @@ fn event_loop(
         // Test-port injections, once the replicas run (after the handshake).
         if !injected && voter.last_frame_tick().is_some() {
             injected = true;
-            for (k, f) in injects {
+            for (k, f) in &hooks.injects {
                 let meta = PacketMeta {
                     seq_count: 0,
                     tick: f.apply_tick,
@@ -576,6 +711,7 @@ fn event_loop(
                 }
             }
         }
+        hooks.run(cli, now, voter, shell, us(now));
         match voter.outcome() {
             Outcome::HostStall { channel, tick } => {
                 eprintln!(
@@ -684,6 +820,8 @@ struct Summary {
     send_errors: u64,
     /// Every channel's downlink stream has the same datagram count and digest.
     downlinks_identical: bool,
+    /// CMD_ACK and CMD_NACK events for uplinked commands relayed to the ground (FDIR-19).
+    ground_command_answers: u64,
     channels: Vec<ChannelSummary>,
 }
 
@@ -723,6 +861,7 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
         recording_bytes: shell.recording.len(),
         recording_overflow: shell.recording.overflowed(),
         send_errors: shell.send_errors,
+        ground_command_answers: shell.ground_answers,
         downlinks_identical: shell.downlink.iter().all(|d| {
             d.datagrams == shell.downlink[0].datagrams && d.digest == shell.downlink[0].digest
         }),
@@ -785,13 +924,14 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
     }
     println!(
         "  stamps: {} commands, {} PLAN_TAKE, {} PLAN_LATE; telemetry relayed {}, duplicates dropped {}; \
-         VoterStatus {}; downlinks identical {}; recording {} bytes{}",
+         VoterStatus {}; ground command answers {}; downlinks identical {}; recording {} bytes{}",
         summary.stamps_command,
         summary.stamps_plan_take,
         summary.stamps_plan_late,
         summary.telemetry_forwarded,
         summary.telemetry_dropped,
         summary.status_sent,
+        summary.ground_command_answers,
         summary.downlinks_identical,
         summary.recording_bytes,
         if summary.recording_overflow {
@@ -810,6 +950,29 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uplink_and_stop_parsing() {
+        let (t, c) = parse_uplink("1500:land_at:2").unwrap();
+        assert_eq!((t, c.opcode, c.pad_id), (1500, CommandOpcode::LandAt, 2));
+        let (t, c) = parse_uplink("20:NOOP").unwrap();
+        assert_eq!((t, c.opcode, c.pad_id), (20, CommandOpcode::Noop, 0));
+        for bad in [
+            "NOOP",
+            "x:NOOP",
+            "1:FLY",
+            "1:LAND_AT",
+            "1:NOOP:2",
+            "1:LAND_AT:300",
+        ] {
+            assert!(parse_uplink(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_stop("12000:30").unwrap(),
+            (12000, Duration::from_millis(30))
+        );
+        assert!(parse_stop("12000").is_err());
+    }
 
     #[test]
     fn inject_parsing() {

@@ -409,19 +409,19 @@ request at cycle N.
 | 0 | `NONE` | | the event is not `INFO` | |
 | 1 | `BOOT_COMPLETE` | INFO | fsw finished initialization (with BOOT → IDLE) | command-sequence entries loaded |
 | 2 | `LOCKSTEP_GAP` | WARNING | `SensorFrame` ticks were skipped | missing ticks |
-| 3 | `TOUCHDOWN` | INFO | touchdown confirmed within the `vehicle.toml` limits | vertical speed estimate [m/s] |
+| 3 | `TOUCHDOWN` | INFO | touchdown confirmed within the `vehicle.toml` limits. Confirmed in a descending mode (`DESCENT`, `TERMINAL_DESCENT`, `ABORT`) when either holds: the estimated base height below fsw's `touchdown.height_m` with \|vz\| below `touchdown.speed_mps` for `touchdown.confirm_cycles` cycles; or a stalled descent: the estimated base height below `touchdown.stall_height_m` (1.5 m), \|vz\| below `touchdown.speed_mps` the guidance height reference more than `touchdown.stall_ref_below_m` (0.5 m) below the estimate (in `TERMINAL_DESCENT` the terminal profile's reference, which runs on below the ground), and the thrust measured from the chamber pressure below (1 − `touchdown.stall_thrust_margin`) (0.94) of the estimated weight, all for `touchdown.stall_time_s` (1 s). The second is the ground holding up a vehicle whose height estimate is biased high. It rests on one assumption: in the air the vehicle follows its reference down, and to stop a descent in the air the engine must carry the weight; with less thrust than 0.94 of the weight a vehicle in the air would gain more than 2 × `touchdown.speed_mps` of sink in the hold time (fsw refuses a configuration where it would not). An engine that cannot throttle below the weight (at the throttle floor, below about 815 kg of vehicle mass, past the propellant reserve) therefore cannot confirm in the air either. The price: below about 868 kg (68 kg of propellant) the throttle floor's 8 kN is over 0.94 of the weight, and the second condition cannot confirm on the ground either; the descents that end in that range are those after `PROPELLANT_LOW` and the LAND_AT test flights that start at 925-935 kg and land with about 60 kg. The thrust condition trusts the chamber pressure and the mass estimate: a pressure reading biased low weakens it in the air, and one biased high turns the second condition off on the ground; either needs a second fault besides the height bias | vertical speed estimate [m/s] |
 | 4 | `ENGINE_CUTOFF` | INFO | engine commanded off after touchdown | base height [m] |
 | 5 | `STALE_SENSOR_FRAME` | | reserved, not sent: fsw drops a stale frame and counts it | |
 | 6 | `HOVER_START` | INFO | the hover timer starts (ASCENT → HOVER) | hover duration [s] |
 | 7 | `PROPELLANT_DESCENT` | WARNING | descent starts early on low propellant | propellant remaining [kg] |
-| 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: the peak sink rate below 1 m, the horizontal speed at contact, or the tilt at touchdown confirmation over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height). Contact is a cycle with the estimated base height below 1 m in which the descent is arrested: \|vz\| below fsw's `touchdown.speed_mps` with the lowest foot (the lowest of the `vehicle.toml` legs, `leg_count` on the `leg_footprint_radius_m` circle from `first_leg_azimuth_rad`, on the base plane, rotated by the estimated attitude; the feet are taken at the base height while the IMU is invalid) below `touchdown.height_m`, so a landing on one leg counts; no contact is taken on a cycle on which the estimate source changed (filter to backup or back, section 9.1), whose height and vertical speed step. All of these use the estimate fsw flies on that cycle, after the source selection. The horizontal speed at contact is the largest estimated horizontal speed of the CoM over the contact cycle and the 5 cycles before it (50 ms: on the navigation filter the descent is arrested 1-4 cycles after the first foot touches, docs/sil.md). It stays frozen while the vehicle is on its feet, so rocking or pivoting about a planted foot afterwards is judged only by the tilt and tip-over checks; the contact is released, and the next one judged, when the lowest foot rises more than 0.10 m above `touchdown.height_m` or the base leaves the 1 m zone. A released contact's horizontal speed is kept: the judged value is the largest over every contact this descent, so a soft re-contact after a hop does not hide a harder first one (an estimate glitch's brief contact is kept too, which errs toward reporting). The sink rate is the largest estimated sink rate below 1 m this descent, never frozen. Engine off, the mode stays ABORT and never becomes LANDED. Followed by one `IMPACT_*` event (codes 12-15) per criterion that fired, in code order. At touchdown confirmation all four criteria are evaluated; ground contact faster than the limit before confirmation emits only `IMPACT_SINK_RATE` (12), and a tip-over before confirmation only `IMPACT_TIP_OVER` (15) (both, if both fire in the same cycle) | peak sink rate below 1 m [m/s] |
+| 8 | `HARD_IMPACT` | CRITICAL | out-of-limits impact while descending: the peak sink rate below 1 m, the horizontal speed at contact, or the tilt at touchdown confirmation over the `vehicle.toml` limits (tilt only while the IMU is valid); ground contact faster than `max_touchdown_speed_mps`; or tip-over (3 consecutive GNSS fixes with the antenna 2.5 m below its upright height, each counted only while the other sensors agree that the vehicle is lying over: no altimeter return, and the estimated tilt over `max_touchdown_tilt_rad` or the IMU lost; one sensor alone never cuts the engine). Contact is a cycle with the estimated base height below 1 m in which the descent is arrested: \|vz\| below fsw's `touchdown.speed_mps` with the lowest foot (the lowest of the `vehicle.toml` legs, `leg_count` on the `leg_footprint_radius_m` circle from `first_leg_azimuth_rad`, on the base plane, rotated by the estimated attitude; the feet are taken at the base height while the IMU is invalid) below `touchdown.height_m`, so a landing on one leg counts; no contact is taken on a cycle on which the estimate source changed (filter to backup or back, section 9.1), whose height and vertical speed step. All of these use the estimate fsw flies on that cycle, after the source selection. The horizontal speed at contact is the largest estimated horizontal speed of the CoM over the contact cycle and the 5 cycles before it (50 ms: on the navigation filter the descent is arrested 1-4 cycles after the first foot touches, docs/sil.md). It stays frozen while the vehicle is on its feet, so rocking or pivoting about a planted foot afterwards is judged only by the tilt and tip-over checks; the contact is released, and the next one judged, when the lowest foot rises more than 0.10 m above `touchdown.height_m` or the base leaves the 1 m zone. A released contact's horizontal speed is kept: the judged value is the largest over every contact this descent, so a soft re-contact after a hop does not hide a harder first one (an estimate glitch's brief contact is kept too, which errs toward reporting). The sink rate is the largest estimated sink rate below 1 m this descent, never frozen. Engine off, the mode stays ABORT and never becomes LANDED. Followed by one `IMPACT_*` event (codes 12-15) per criterion that fired, in code order. At touchdown confirmation all four criteria are evaluated; ground contact faster than the limit before confirmation emits only `IMPACT_SINK_RATE` (12), and a tip-over before confirmation only `IMPACT_TIP_OVER` (15) (both, if both fire in the same cycle) | peak sink rate below 1 m [m/s] |
 | 9 | `IMU_DEGRADED` | CRITICAL | IMU lost in flight (`IMU_INVALID` while airborne): fsw aborts and flies the fallback descent of section 9.1 without the IMU | base height when IMU_INVALID was raised [m] |
 | 10 | `DIVERT_ABANDONED` | WARNING | `DIVERT` gave up on the target pad, so fsw descends vertically where it is (DIVERT → DESCENT, section 9): the first full plan was infeasible, failed or not ready in time, the gate above the pad was not reached, `nav_status` became `DEGRADED`, or the IMU or GNSS was down to one usable unit | reason code: 1 first plan infeasible, 2 first plan's solver failed or its input was invalid, 3 `nav_status` `DEGRADED`, 4 gate not reached within fsw's limit after the plan ended, 5 first plan not ready at its handoff cycle (real-time pacing: `PLANNER_OVERRUN`, section 6.5), 6 the IMU or GNSS down to one usable unit or none (`SENSOR_REDUNDANCY_LOW`, fdir.md section 3.6; stage 3, not raised by the fsw of this protocol) |
 | 11 | `NAV_RESET` | WARNING | the navigation filter reset its position and velocity from a GNSS fix (nav.md section 7.4). Rate-limited: sent for the first reset of an `INVALID` episode (a reset makes the filter `INVALID`; the episode ends when `nav_status` leaves `INVALID`), then for a later reset of the same episode only if the last `NAV_RESET` is at least 1 s of MET old. `nav_resets` counts every reset | magnitude of the position change of the reset that sent it [m]; the reset takes the estimated receiver bias off the fix (nav.md section 7.4), so the change includes it |
 | 12 | `IMPACT_SINK_RATE` | CRITICAL | after `HARD_IMPACT`: the peak sink rate below 1 m was over `max_touchdown_speed_mps` (at touchdown confirmation, or ground contact faster than it) | peak sink rate [m/s] |
 | 13 | `IMPACT_HORIZONTAL_SPEED` | CRITICAL | after `HARD_IMPACT`: the horizontal speed at contact (the largest over every contact this descent) was over `max_touchdown_lateral_mps` | horizontal speed at contact [m/s] |
 | 14 | `IMPACT_TILT` | CRITICAL | after `HARD_IMPACT`: the tilt at touchdown confirmation was over `max_touchdown_tilt_rad` | tilt [rad] |
-| 15 | `IMPACT_TIP_OVER` | CRITICAL | after `HARD_IMPACT`: the vehicle tipped over (GNSS antenna check) | consecutive low GNSS fixes |
+| 15 | `IMPACT_TIP_OVER` | CRITICAL | after `HARD_IMPACT`: the vehicle tipped over (GNSS antenna check, with the altimeter and the IMU agreeing, event 8) | consecutive low GNSS fixes |
 | 16 | `SENSOR_ISOLATED` | WARNING | measurement management isolated a sensor unit for the rest of the flight (nav.md section 12.2) | `reason × 100 + kind × 10 + unit`: reason an `IsolationReason`, kind 1 IMU, 2 GNSS, 3 altimeter, 4 leg, unit 0..3 (A = 0) |
 | 17 | `GNSS_CALIBRATED` | INFO | the receivers' relative calibration on the pad is complete (nav.md section 12.5) | largest calibration offset component [m] |
 | 18 | `NAV_MONITOR_CHANGE` | WARNING if a flag is set, else INFO | `SensorHealth.monitor_flags` changed (nav.md section 12.8) | the new flags |
@@ -700,6 +700,54 @@ Events that cause **no** transition, so that every case is decided:
 * IMU loss (`IMU_INVALID`) in `DIVERT` or `TERMINAL_DESCENT` is no different
   from `HOVER`: abort, plan dropped, the fallback descent of section 9.1.
 
+**The arrest.** `DESCENT` and `ABORT` land where the vehicle is. Entered
+from a moving state, they first stop it: on every entry into either mode
+(and on the `ABORT` restart when the fallback descent begins, section 9.1)
+with the estimated horizontal speed over fsw's
+`abort.arrest_enter_speed_mps` (0.5 m/s), fsw flies a horizontal velocity
+null before it holds a position. This covers every way in: `NAV_INVALID`,
+`GNSS_LOST`, IMU loss, the `ABORT` command, `ENGINE_PRESSURE`,
+`ATTITUDE_LIMIT`, a divert abandoned (`DIVERT → DESCENT`) and
+`PROPELLANT_LOW`. A hover that ends on its timer is not moving and is not
+arrested.
+
+* The horizontal command is -`abort.arrest_gain_per_s` x the estimated
+  horizontal velocity, limited to `abort.arrest_accel_limit_mps2` (2.5
+  m/s²), with the tilt command limited to `abort.arrest_max_tilt_rad` (0.28
+  rad, 16°) instead of the hover hold's.
+* Meanwhile the descent is limited to `abort.arrest_descent_speed_mps` (1
+  m/s), reached at `abort.arrest_descent_accel_mps2` (2 m/s²), and the
+  horizontal hold point follows the vehicle.
+* With the IMU lost, or `ENGINE_PRESSURE` or `ATTITUDE_LIMIT` active, the
+  arrest asks no more than the hover hold: the tilt and the lateral
+  acceleration stay within the hover hold's tilt limit (0.15 rad,
+  g0·tan 0.15 ≈ 1.5 m/s²), and the descent reference changes at the
+  mode's own rate (1 m/s²). Without the IMU the attitude is not measured;
+  an engine that cannot be trusted, or an attitude already over its limit,
+  gets no larger demand. Once limited, the arrest stays limited until it
+  ends.
+* The arrest nulls the velocity of the estimate fsw flies. After a GNSS
+  fault that is the backup's, which lags the truth by up to 0.5 m/s while
+  manoeuvring (docs/fsw/README.md, "Limits of stage 2"); that lag uses part
+  of the lateral touchdown margin.
+* The arrest ends when the horizontal speed falls below
+  `abort.arrest_exit_speed_mps` (0.2 m/s) or after `abort.arrest_timeout_s`
+  (10 s). The vehicle then holds the position where it ended and descends
+  as the mode does. It also ends on touchdown. On `DESCENT → ABORT` the
+  arrest is decided again: above the entry speed a new arrest starts;
+  between the exit and the entry speed a running arrest goes on with its
+  start time kept, and none starts if none was running.
+* A touchdown during the arrest is judged as any other (event 8).
+
+Without it, a vehicle that aborted at divert speed (up to 7.6 m/s) held
+the position where the abort began on the hover hold's slow position loop
+and tilt: it overshot that point by up to 27 m while descending at the
+mode's speed and touched down on the swing back, at up to 2.3 m/s
+lateral. The arrest's parameters are fsw's (the
+`[abort]` table of fsw.toml); fsw refuses a configuration in which the
+arrest's tilt is below the hover hold's or reaches the `ATTITUDE_LIMIT`
+fault's threshold, or its descent is faster than the mode's.
+
 ### 9.1 Response to the navigation status
 
 | `nav_status` | On the ground (`BOOT`, `IDLE`, `ARMED`, `LANDED`) | Airborne |
@@ -729,7 +777,8 @@ estimator, the stage-1 cascaded estimator (docs/fsw/README.md), instead of
 the filter. The backup steps on every frame next to the filter and takes
 nothing from it. Attitude control and the horizontal hold stay active: the
 vehicle holds the horizontal position where the fallback began, as estimated
-by the backup. Once begun, the fallback descent lasts until touchdown.
+by the backup, after the arrest of section 9 if it is moving. Once
+begun, the fallback descent lasts until touchdown.
 
 * The backup integrates the IMU and tests each GNSS position and altimeter
   sample against its own variances with chi-square gates (fsw's

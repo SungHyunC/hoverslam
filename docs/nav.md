@@ -1238,8 +1238,8 @@ CI's `nav cross-check` job runs both passes on the logs of the SIL jobs
 (artifacts named `sensor-logs-<scenario>`) as a matrix of the two passes and
 four log groups, each checked for its expected number of logs: `hover` (10),
 `dispersed` (13: 10 of `hover_dispersed.toml` and 3 with a 30 s pad hold,
-whose receiver and altimeter carry biases), `precision` (18) and `faults` (22:
-the 21 flights of fsw's sensor-fault campaign, as fsw received them, and the
+whose receiver and altimeter carry biases), `precision` (18) and `faults` (34:
+the 33 flights of fsw's sensor-fault campaign, as fsw received them, and the
 synthetic log of `tools/nav/testdata/synthetic`). The hover
 cells also replay the reference vector, the first pass with `--vector
 --conformance` and the second with `--vector`, and the first pass's hover

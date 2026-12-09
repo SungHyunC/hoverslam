@@ -37,6 +37,14 @@ struct PlantOptions {
   /// GNSS latency: a fix measured at tick n first appears in the frame of tick n + this
   /// (physics ticks of 1 ms; the simulator's default is 50 ms). Less than the fix period.
   std::uint64_t gnss_latency_ticks = 50;
+  /// A real tip-over: at the first touchdown after liftoff the vehicle falls over, pivoting
+  /// about world +x to `tip_over_rad` in `tip_over_s` and then lying still on its side (the
+  /// body's radius on the ground). The flight software is not told: the IMU senses the
+  /// rotation, the altimeter loses its return beyond its incidence limit, and the GNSS
+  /// antenna comes down with the nose.
+  bool tip_over_at_contact = false;
+  double tip_over_rad = 1.4835298641951802;  ///< 85 deg.
+  double tip_over_s = 0.8;
 };
 
 class Plant {
@@ -126,7 +134,8 @@ class Plant {
     f.altimeter_time_met_us = tick_ * 1000U;
 
     f.engine_chamber_pressure_pa =
-        (throttle_ * v_.chamber_pressure_max_pa) + noise(v_.chamber_pressure_sigma_pa);
+        (pressure_scale_ * throttle_ * v_.chamber_pressure_max_pa) +
+        noise(v_.chamber_pressure_sigma_pa);
     f.gimbal_angle_meas_rad = gimbal_;
     return replicate_units(f);
   }
@@ -166,6 +175,16 @@ class Plant {
   /// Range error added to every valid altimeter sample from now on (e.g. a fault).
   void set_altimeter_offset(double offset_m) noexcept { altimeter_offset_ = offset_m; }
   void set_engine_failed(bool failed) noexcept { engine_failed_ = failed; }
+  /// An engine that cannot throttle below `floor` (above the vehicle's throttle_min): the
+  /// chamber pressure, and so fsw's thrust estimate, shows what it delivers.
+  void set_throttle_floor(double floor) noexcept { throttle_floor_ = floor; }
+  /// An engine that delivers `scale` of the commanded throttle (chamber pressure included).
+  void set_throttle_scale(double scale) noexcept { throttle_scale_ = scale; }
+  /// A chamber-pressure sensor that reads `scale` of the true pressure.
+  void set_pressure_scale(double scale) noexcept { pressure_scale_ = scale; }
+  /// A world-frame force on the CoM that fsw does not model (a push), from now on. The IMU
+  /// senses it like any other force.
+  void set_external_force(const Vec3& force_n) noexcept { external_force_n_ = force_n; }
 
  private:
   [[nodiscard]] Vec3 gravity() const noexcept { return Vec3{0.0, 0.0, -v_.g0_mps2}; }
@@ -174,13 +193,30 @@ class Plant {
   }
   Vec3 noise3(double sigma) { return Vec3{noise(sigma), noise(sigma), noise(sigma)}; }
 
+  /// The tip-over of PlantOptions::tip_over_at_contact: a prescribed rotation about world +x
+  /// from the attitude at contact; the CoM height follows the body rolling onto its side.
+  void step_tip_over() {
+    const double rate = options_.tip_over_rad / options_.tip_over_s;
+    const double before = tip_angle_;
+    tip_angle_ = std::min(tip_angle_ + (rate * kDt), options_.tip_over_rad);
+    const double w = (tip_angle_ - before) / kDt;
+    attitude_ = normalized(from_rotation_vector(Vec3{tip_angle_, 0.0, 0.0}) * tip_start_);
+    omega_ = rotate_inverse(attitude_, Vec3{w, 0.0, 0.0});
+    const double radius = 0.5 * v_.diameter_m;
+    const double z = std::max(radius, (v_.com_height_above_base_m * std::cos(tip_angle_)) +
+                                          (radius * std::sin(tip_angle_)));
+    velocity_ = Vec3{0.0, 0.0, (z - position_.z) / kDt};
+    position_.z = z;
+  }
+
   void step_physics(const msgs::ActuatorCommand& cmd) {
     // Engine: ignition delay, then first-order lag toward the clamped throttle.
     double target = 0.0;
     if (cmd.engine_on && !engine_failed_) {
       on_time_ += kDt;
       if (on_time_ > v_.ignition_delay_s) {
-        target = std::clamp(cmd.throttle, v_.throttle_min, v_.throttle_max);
+        target = std::clamp(cmd.throttle, std::max(v_.throttle_min, throttle_floor_), v_.throttle_max) *
+                 throttle_scale_;
       }
     } else {
       on_time_ = 0.0;
@@ -188,6 +224,10 @@ class Plant {
     throttle_ += (target - throttle_) * (kDt / (v_.throttle_time_constant_s + kDt));
     if (throttle_ < 1e-4 && target == 0.0) {
       throttle_ = 0.0;
+    }
+    if (options_.tip_over_at_contact && touchdowns_ > 0) {
+      step_tip_over();  // the engine still answers the commands; the motion is prescribed
+      return;
     }
 
     // Gimbal servo: clamp, first-order lag inside the rate limit.
@@ -210,7 +250,8 @@ class Plant {
     const double q = 0.5 * v_.air_density_kgpm3 * v_.drag_coefficient * v_.reference_area_m2;
     const Vec3 drag = air * (-q * norm(air));
 
-    const Vec3 accel = ((rotate(attitude_, force_body) + drag) * (1.0 / mass_)) + gravity();
+    const Vec3 accel =
+        ((rotate(attitude_, force_body) + drag + external_force_n_) * (1.0 / mass_)) + gravity();
     const Vec3 inertia = v_.inertia_at(mass_);
     const Vec3 iw{inertia.x * omega_.x, inertia.y * omega_.y, inertia.z * omega_.z};
     const Vec3 net = torque + options_.disturbance_torque_nm - cross(omega_, iw);
@@ -230,6 +271,7 @@ class Plant {
     if (base <= 0.0) {
       if (airborne_ && velocity_.z < 0.0) {
         if (touchdowns_ == 0) {
+          tip_start_ = attitude_;
           touchdown_vz_ = -velocity_.z;
           touchdown_lateral_ = std::hypot(velocity_.x, velocity_.y);
           touchdown_tilt_ = tilt_angle(attitude_);
@@ -262,6 +304,7 @@ class Plant {
   std::uint64_t gnss_time_us_ = 0;
   Vec3 gnss_offset_;
   double altimeter_offset_ = 0.0;
+  Vec3 external_force_n_;
   Vec3 pending_pos_;  ///< Measured fix waiting for its latency.
   Vec3 pending_vel_;
   std::uint64_t pending_tick_ = UINT64_MAX;
@@ -271,11 +314,16 @@ class Plant {
   std::optional<Vec3> next_imu_rate_;
   bool gnss_enabled_ = true;
   bool engine_failed_ = false;
+  double throttle_floor_ = 0.0;
+  double throttle_scale_ = 1.0;
+  double pressure_scale_ = 1.0;
   bool airborne_ = false;
   int touchdowns_ = 0;
   double touchdown_vz_ = 0.0;
   double touchdown_lateral_ = 0.0;
   double touchdown_tilt_ = 0.0;
+  Quat tip_start_;          ///< Attitude at the first contact (tip_over_at_contact).
+  double tip_angle_ = 0.0;  ///< Rotation fallen through so far.
 };
 
 }  // namespace hoverslam::testing

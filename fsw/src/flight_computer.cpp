@@ -55,7 +55,9 @@ constexpr unsigned kCauseTilt = 4U;
 constexpr unsigned kCauseTipOver = 8U;
 /// Tip-over: the GNSS antenna this far below its upright height on the pad, for
 /// kTipOverFixes consecutive fixes (4 sigma of the averaged vertical GNSS noise), means the
-/// vehicle is lying over by more than about 60 degrees.
+/// vehicle is lying over by more than about 60 degrees, provided the other sensors agree
+/// (track_impact): no altimeter return, and the IMU tilt beyond the touchdown limit (or the
+/// IMU lost).
 constexpr double kTipOverMarginM = 2.5;
 constexpr int kTipOverFixes = 3;
 /// NAV_RESET: the first reset of an INVALID episode, then at most one event per this period.
@@ -139,8 +141,10 @@ FlightComputer::FlightComputer(const VehicleConfig& vehicle, const FswConfig& co
       modes_(mode_timings(config)),
       faults_(config.faults,
               vehicle.ignition_delay_s + (kSettleTimeConstants * vehicle.throttle_time_constant_s)),
-      guidance_(config.guidance),
+      guidance_(config.guidance, config.abort),
       touchdown_(config.touchdown),
+      stall_(config.touchdown),
+      arrest_(config.abort),
       impact_(config.touchdown, vehicle),
       horizontal_(config.horizontal),
       vertical_(config.vertical, vehicle.g0_mps2, vehicle.max_thrust_n, vehicle.throttle_min,
@@ -396,6 +400,14 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // stays in ABORT with the engine off and a HARD_IMPACT event.
   track_impact(frame, new_fix, descending, height, source_changed);
   bool touchdown = touchdown_.update(descending && !crashed_, height, vz);
+  // A descent the ground has stopped under an estimate biased high (GroundStallDetector),
+  // against the reference the descent flies: in TERMINAL_DESCENT, LAND_AT guidance's profile.
+  const double stall_ref_m = before == FlightMode::kTerminalDescent
+                                 ? land_at_.terminal_height_ref_m(guidance_out_.height_ref_m)
+                                 : guidance_out_.height_ref_m;
+  touchdown = stall_.update(descending && !crashed_, height, vz, stall_ref_m, thrust_est_n_,
+                            mass_kg_ * vehicle_.g0_mps2, dt) ||
+              touchdown;
   const bool fast_ground_contact = descending && height < config_.touchdown.height_m &&
                                    impact_.sink_mps() > vehicle_.max_touchdown_speed_mps;
   const bool tipped_over = descending && tipped_fixes_ >= kTipOverFixes;
@@ -457,6 +469,7 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
       attitude_.reset_trim();  // each flight learns its own trim
     }
     touchdown_.reset();
+    stall_.reset();
   }
 
   // 5. Guidance. When the source changes in ABORT (the fallback descent starts in an ABORT
@@ -465,6 +478,18 @@ msgs::ActuatorCommand FlightComputer::step(const msgs::SensorFrame& packet,
   // restarts from the new estimate as on entry: bumplessly, holding the horizontal position
   // where it changed (docs/icd.md section 9.1).
   const bool restart = entered || (source_changed && mode == FlightMode::kAbort);
+  // Every descent to land where the vehicle is, entered from a moving state (an abort-class
+  // fault or the ABORT command in any airborne mode, a divert abandoned, PROPELLANT_LOW),
+  // arrests the horizontal velocity first (AbortArrest; control() flies it).
+  // Limited to the stage-1 demands (the hover hold's tilt, the stage-1 descent rate limit)
+  // without the IMU and after ENGINE_PRESSURE or ATTITUDE_LIMIT (AbortArrest).
+  const bool arrest_limit = imu_degraded_ || faults_.active(msgs::FaultCode::kEnginePressure) ||
+                            faults_.active(msgs::FaultCode::kAttitudeLimit);
+  const bool arresting =
+      arrest_.update(mode == FlightMode::kAbort || mode == FlightMode::kDescent,
+                     restart && !crashed_, hypot2(nav.velocity_mps.x, nav.velocity_mps.y), met_s,
+                     arrest_limit);
+  guidance_.set_arrest(arresting, arrest_.limited());
   guidance_out_ = guidance_.update(mode, restart, met_s - modes_.mode_entry_met_s(),
                                    modes_.target_altitude_m(), height, vz, nav.position_m, dt);
   if (is_land_at_mode(mode)) {
@@ -490,12 +515,20 @@ void FlightComputer::track_impact(const SensorSample& frame, bool new_fix, bool 
   // source changed, the height and the vertical speed step: no contact is latched on it.
   impact_.update(descending, height, imu_degraded_ ? Quat{} : nav.attitude, nav.velocity_mps.z,
                  hypot2(nav.velocity_mps.x, nav.velocity_mps.y), !source_changed);
-  // Tip-over from the raw GNSS antenna height, independent of the IMU and the estimator.
+  // Tip-over from the raw GNSS antenna height, independent of the estimator, but never on that
+  // one sensor alone: a fix counts only while the altimeter has no return (it has none beyond
+  // its 30 deg incidence limit, so a vehicle lying over has none) and the IMU shows the
+  // vehicle tilted beyond the touchdown limit, or is lost. An upright vehicle in the air with
+  // a receiver offset downwards meets neither, and its engine is not cut (docs/fsw/README.md,
+  // "Touchdown assessment").
   if (new_fix && frame.gnss_valid) {
     const double upright_m = vehicle_.com_height_above_base_m + vehicle_.gnss_antenna_body_m.z;
     const double antenna_z = std::get<2>(frame.gnss_position_m);
-    tipped_fixes_ =
-        std::isfinite(antenna_z) && antenna_z < upright_m - kTipOverMarginM ? tipped_fixes_ + 1 : 0;
+    const bool low = std::isfinite(antenna_z) && antenna_z < upright_m - kTipOverMarginM;
+    const bool lying =
+        !frame.altimeter_valid &&
+        (imu_degraded_ || tilt_angle(nav.attitude) > vehicle_.max_touchdown_tilt_rad);
+    tipped_fixes_ = low && lying ? tipped_fixes_ + 1 : 0;
   }
 }
 
@@ -603,11 +636,23 @@ void FlightComputer::control(double dt) noexcept {
     output_.gimbal_angle_cmd_rad = attitude_.hold_trim(dt);
     return;
   }
-  const Vec3 lateral =
+  Vec3 lateral =
       horizontal_.update(guidance_out_.hold_position_m, Vec3{}, nav.position_m, nav.velocity_mps);
+  double max_tilt_rad = config_.attitude.max_tilt_cmd_rad;
+  if (arrest_.limited()) {
+    // The limited arrest (no IMU, ENGINE_PRESSURE, ATTITUDE_LIMIT): the velocity null within
+    // the hover hold's tilt and the lateral acceleration that tilt gives.
+    lateral = arrest_.lateral_accel(nav.velocity_mps,
+                                    vehicle_.g0_mps2 * std::tan(config_.attitude.max_tilt_cmd_rad));
+  } else if (arrest_.active()) {
+    // The arrest: a pure velocity null with the tracker's tilt.
+    lateral = arrest_.lateral_accel(nav.velocity_mps);
+    max_tilt_rad = config_.abort.arrest_max_tilt_rad;
+  }
   const Vec3 thrust_dir{lateral.x, lateral.y, vehicle_.g0_mps2 + v.accel_cmd_mps2};
-  const AttitudeOutput a = attitude_.update(thrust_dir, nav.attitude, nav.body_rate_radps,
-                                            thrust_est_n_, vehicle_.inertia_at(mass_kg_), dt);
+  const AttitudeOutput a =
+      attitude_.update(thrust_dir, nav.attitude, nav.body_rate_radps, thrust_est_n_,
+                       vehicle_.inertia_at(mass_kg_), dt, max_tilt_rad);
   output_.gimbal_angle_cmd_rad = a.gimbal_rad;
 }
 

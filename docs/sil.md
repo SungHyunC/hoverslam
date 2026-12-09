@@ -152,7 +152,7 @@ For each precision run the runner also reports, beyond `summary.json`:
 | `sil-precision` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-10; `precision_headwind.toml` and `precision_crosswind.toml`, seeds 1-3 and 6 | the simulator's verdict (TP-1 `landing_position_ok` and `precision_landing_ok` included), the mode and fault gate and the bounds of [`tools/sil/precision_bounds.toml`](../tools/sil/precision_bounds.toml); also prints the host fingerprint | `sil-precision-report` (results table, track plot, reports, summaries, logs, `events.csv`, `libm-fingerprint.txt`), `sensor-logs-precision` |
 | `sil-dispersed` | `hover_dispersed.toml` + `hover_demo` sequence, seeds 1-10, and seeds 1-3 with the `hover_hold30` sequence (30 s on the pad before LAUNCH) | the simulator's verdict; nav flight check, dispersed campaign, and the drift test ([nav.md](nav.md) 11.2) | `sil-dispersed-report`, `sensor-logs-dispersed` |
 | `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults in hover") | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
-| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 22 faults-cell logs (21 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
+| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 34 faults-cell logs (33 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
 | `nav-crosscheck-summary` | | every cross-check cell passed; merges their summaries into one job summary | |
 
 All jobs run on the `ubuntu-26.04` runner image, pinned in `ci.yml` (see Determinism); a
@@ -170,8 +170,8 @@ twice that on CI, so one pass over all 28 logs took about 4 min on CI with 4 job
 for both passes in one job); split into four parallel cells,
 each takes 1.3-2.1 min (2.2 min with the summary job, against 8.3 min for the single
 job), and the whole CI run went from 11.0 to 4.5 min. Since #13 every cell also builds and
-runs fsw's C++ replay tool, and the two faults cells replay the 21 fault flights and the
-synthetic log. With #16's two dispersed cells and #19's faster reference, the eight cells
+runs fsw's C++ replay tool, and the two faults cells replay the fault flights (21 then,
+30 since the three DIVERT and TERMINAL_DESCENT cases) and the synthetic log. With #16's two dispersed cells and #19's faster reference, the eight cells
 take 1.6-2.5 min each (run 48058533840), and `sil-faults` takes 0.8 min with its build.
 
 ## Precision-landing bounds
@@ -586,10 +586,10 @@ scripts/montecarlo.sh --campaign tools/sil/campaigns/precision_relay_faults.toml
 **The gate thresholds, from the first run** (below; the flights CI flies are the same
 flights, bit-identical; the headline next to the baseline comparison): `precision_nominal` 0.99, so the job fails from the fifth flight
 of 1000 that is not on target (996 of 1000: 99.09 %; 995: 98.95 %); `precision_relay_faults`
-0.80, so it fails below 822 safe landings of 1000. The 0.80 was set from the first run's
-869 (47 more, about 4.4 standard deviations of the binomial count); since #29 the campaign
-lands 896, 74 more (about 7.7 standard deviations, 9.7 flights at *p* = 0.896), and the
-safe-abort PR (#30) raises the threshold. A change that redraws every flight's noise, as any
+0.98, so it fails below 988 safe landings of 1000 (988: 98.06 %; 987: 97.94 %). The first
+threshold, 0.80, was set from the first run's 869; since #29 the campaign landed 896, and
+since the safe abort of #30 every one of the 1000 (99.70 %), so the threshold was raised to
+0.98: 13 flights that do not land safely fail the job. A change that redraws every flight's noise, as any
 change to the flight does, then passes the bound unless it moves the success fraction; the
 baseline comparison catches the flights it moves.
 Re-derive both after a change that moves the numbers on purpose, from a local run of the
@@ -606,7 +606,7 @@ weekly job flies and what the baselines hold. The 1000 flights took 10.9 min (no
 landed on target. Against the run on f488bf7 (#27), nominal kept every flight on target,
 and the planner handoff of #29 moved 63 relay flights to another class (18 successes lost,
 45 gained: 869 safe landings became 896), so the relay baseline was rewritten from this
-run; #30 (safe abort) will rewrite it again. An earlier CI run of the workflow (run
+run; #30 (safe abort) rewrote it again (below, "With the safe abort"). An earlier CI run of the workflow (run
 48193410711, on the code before #27) matched its local run flight by flight in 4.5 and
 5.7 min of campaign wall time (5.4 and 6.7 min per job with the builds), well inside the
 jobs' 60-minute limit.
@@ -671,6 +671,29 @@ touchdowns (`vehicle_lost`, `hard_touchdown`) with fsw in ABORT at the end; four
 Each re-flies alone with `scripts/montecarlo.sh --campaign
 tools/sil/campaigns/precision_relay_faults.toml --flights K --port-base 52000 --out
 out/montecarlo/refly-K`.
+
+### With the safe abort (#30)
+
+The crashes above are what #30 fixed: the arrest before the descent to land here, the
+tip-over judged only on agreeing sensors, and the stalled-descent touchdown (docs/fsw/README.md,
+"Abort" and "Touchdown assessment"). On #30 rebased on main at 29c2aeb (#28, protocol 4),
+4 jobs, port base 49600, flights 1-1000 of each campaign. Protocol 4 changes every flight's
+digest against the same code on 9986d12, but no flight's class: both runs gave these rows
+and the same baseline.
+
+| Campaign | Flights | On target | Degraded | Crash | Timeout | Tool failures | Success | 95 % lower bound |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| `precision_nominal` (success: on target) | 1-1000 | 1000 | 0 | 0 | 0 | 0 | 100.00 % | 99.70 % |
+| `precision_relay_faults` (success: on target or degraded) | 1-1000 | 139 | 861 | 0 | 0 | 0 | 100.00 % | 99.70 % |
+
+Nominal changed no flight's class. Of the relay flights, the 104 crashes became safe
+landings (101 degraded, 3 on target) and no flight was lost, so the relay baseline was
+rewritten from this run and the relay threshold raised to 0.98. Per fault kind the safe-landing
+bound is 98.72 % (altimeter offset, 233), 98.85 % (GNSS outage, 260), 98.81 % (receiver
+jump, 250) and 98.76 % (receiver ramp, 241); per phase at onset 93.56 % (HOVER, 45),
+99.48 % (DIVERT, 576) and 99.18 % (TERMINAL_DESCENT, 363). The least propellant left at
+touchdown was 242.8 kg (relay) and 251.3 kg (nominal); the worst relay touchdown, over every
+contact, 0.58 m/s down, 0.39 m/s lateral and 1.9° of tilt.
 
 ## Tools
 

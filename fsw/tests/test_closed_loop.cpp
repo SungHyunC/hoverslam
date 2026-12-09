@@ -10,6 +10,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -55,6 +56,15 @@ struct FlightResult {
   bool aborted = false;
   Vec3 abort_position;           ///< True CoM position in the cycle ABORT began.
   double abort_lateral_m = 0.0;  ///< Horizontal distance from there to where the vehicle ended.
+  /// The stalled-descent touchdown rule (GroundStallDetector) evaluated on every cycle the
+  /// plant is airborne in a descending mode, with the loaded configuration: the largest
+  /// estimated height above the descent's reference while the height and speed conditions hold
+  /// (base below stall_height_m, |vz| below speed_mps), the longest run of cycles with every
+  /// condition, which must stay below stall_time_s (the rule must never confirm in the air),
+  /// and the longest run with the geometric conditions only (without the thrust condition).
+  double air_stall_gap_max_m = -std::numeric_limits<double>::infinity();  ///< -inf: never evaluated
+  double air_stall_max_s = 0.0;
+  double air_stall_geometric_max_s = 0.0;
 };
 
 /// Called before every cycle, e.g. to inject sensor failures into the plant.
@@ -72,6 +82,10 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
   std::size_t next_uplink = 0;
   msgs::SensorFrame frame = plant.sense();
   const double start_mass = plant.mass();
+  const TouchdownConfig& stall = fc.config().touchdown;  // the rule fsw flies
+  const double g0 = VehicleConfig{}.g0_mps2;
+  double stall_run_s = 0.0;
+  double geometric_run_s = 0.0;
   while (plant.time_s() < max_s) {
     while (next_uplink < uplink.size() && uplink[next_uplink].first <= plant.time_s()) {
       fc.enqueue_uplink(uplink[next_uplink].second);
@@ -103,10 +117,31 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
       r.est_height_err_max_m = std::max(r.est_height_err_max_m, std::abs(fc.height_m() - h));
       r.max_tilt_rad = std::max(r.max_tilt_rad, tilt_angle(plant.attitude()));
     }
+    const bool descending = mode == FlightMode::kDescent || mode == FlightMode::kAbort ||
+                            mode == FlightMode::kTerminalDescent;
+    if (plant.airborne() && descending && fc.height_m() < stall.stall_height_m &&
+        std::abs(fc.nav().velocity_mps.z) < stall.speed_mps) {
+      const double ref = mode == FlightMode::kTerminalDescent
+                             ? fc.land_at().terminal_height_ref_m(fc.guidance_output().height_ref_m)
+                             : fc.guidance_output().height_ref_m;
+      const double gap = fc.height_m() - ref;
+      r.air_stall_gap_max_m = std::max(r.air_stall_gap_max_m, gap);
+      const bool geometric = gap > stall.stall_ref_below_m;
+      const bool thrust =
+          fc.thrust_est_n() < (1.0 - stall.stall_thrust_margin) * fc.mass_kg() * g0;
+      geometric_run_s = geometric ? geometric_run_s + 0.01 : 0.0;
+      stall_run_s = geometric && thrust ? stall_run_s + 0.01 : 0.0;
+    } else {
+      stall_run_s = 0.0;
+      geometric_run_s = 0.0;
+    }
+    r.air_stall_max_s = std::max(r.air_stall_max_s, stall_run_s);
+    r.air_stall_geometric_max_s = std::max(r.air_stall_geometric_max_s, geometric_run_s);
     r.max_height_m = std::max(r.max_height_m, h);
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
       r.landed_time_s = plant.time_s();
+      EXPECT_TRUE(plant.touched_down()) << "touchdown confirmed in the air";
     }
     if (r.landed && mode == FlightMode::kIdle) {
       break;
@@ -130,6 +165,9 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
                                    plant.position().y - r.abort_position.y);
   }
   r.propellant_used_kg = start_mass - plant.mass();
+  // Every closed-loop flight: the stalled-descent rule never holds long enough in the air.
+  EXPECT_LT(r.air_stall_max_s, stall.stall_time_s - 0.005)
+      << "the stalled-descent touchdown rule would confirm in the air";
   return r;
 }
 
@@ -137,10 +175,12 @@ void print(const char* name, const FlightResult& r) {
   std::printf(
       "[%s] hover err max %.3f m rms %.3f m over %.1f s, lateral max %.3f m, apex %.2f m, "
       "max tilt %.2f deg, est height err max %.3f m, touchdown %.3f m/s vertical "
-      "%.3f m/s lateral %.3f m off pad, propellant %.1f kg, landed at %.1f s\n",
+      "%.3f m/s lateral %.3f m off pad, propellant %.1f kg, landed at %.1f s; in the air the "
+      "stall rule's gap reached %.2f m, held %.2f s\n",
       name, r.hover_err_max_m, r.hover_err_rms_m, r.hover_time_s, r.hover_lateral_max_m,
       r.max_height_m, r.max_tilt_rad * 180.0 / M_PI, r.est_height_err_max_m, r.touchdown_vz_mps,
-      r.touchdown_lateral_mps, r.touchdown_offset_m, r.propellant_used_kg, r.landed_time_s);
+      r.touchdown_lateral_mps, r.touchdown_offset_m, r.propellant_used_kg, r.landed_time_s,
+      r.air_stall_gap_max_m, r.air_stall_max_s);
 }
 
 /// Touchdown at the guidance touchdown speed (0.5 m/s; measured 0.50 to 0.54).
@@ -978,6 +1018,10 @@ struct EstimateFaults {
   /// Tilt error about body x while the base is below `tilt_below_m` (< 0: none).
   double tilt_rad = 0.0;
   double tilt_below_m = -1.0;
+  /// Height (position z) error from the first time the base is below `height_below_m`
+  /// (< 0: none) to the end of the flight, the ground included.
+  double height_bias_m = 0.0;
+  double height_below_m = -1.0;
 };
 
 /// Sets the EstimateFaults error for the coming cycle from the plant's truth.
@@ -1007,10 +1051,15 @@ class FaultInjector {
     if (f_.tilt_below_m > 0.0 && base_m < f_.tilt_below_m) {
       e.roll_rad = f_.tilt_rad;
     }
+    biased_ = biased_ || (f_.height_below_m > 0.0 && base_m < f_.height_below_m);
+    if (biased_) {
+      e.position_m.z += f_.height_bias_m;
+    }
     return e;
   }
 
  private:
+  bool biased_ = false;
   EstimateFaults f_;
   bool armed_ = false;
   bool glitch_started_ = false;
@@ -1245,11 +1294,117 @@ TEST_F(ClosedLoop, NoContactIsLatchedOnASourceSwitch) {
 }
 
 TEST_F(ClosedLoop, TipOverIsAHardImpact) {
-  // The GNSS antenna reads 3.2 m below its height from 0.6 m down (as if the vehicle lay
-  // over; the check needs it 2.5 m below upright): after 3 such fixes, before the filter has
-  // rejected enough of them to reset (nav.toml gnss_reject_limit), the tip-over check fires
-  // on its own, IMPACT_TIP_OVER only.
+  // A plant that really tips: at the first contact the vehicle falls over onto its side in
+  // 0.8 s (PlantOptions::tip_over_at_contact). With the IMU, the touchdown confirmation's
+  // tilt check catches it (IMPACT_TILT): HARD_IMPACT, the engine off, never LANDED.
+  PlantOptions options;
+  options.tip_over_at_contact = true;
+  Plant plant(vehicle, options);
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  const FlightResult r = fly(plant, fc, 20.0, 60.0);
+  print("tip-over", r);
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(fc.mode(), FlightMode::kAbort);
+  ASSERT_EQ(infos(r, msgs::InfoCode::kHardImpact).size(), 1U);
+  const std::vector<msgs::InfoCode> causes = impact_causes_after_hard_impact(r);
+  EXPECT_NE(std::find(causes.begin(), causes.end(), msgs::InfoCode::kImpactTilt), causes.end());
+  EXPECT_GT(tilt_angle(plant.attitude()), 1.4);
+}
+
+TEST_F(ClosedLoop, TipOverWithoutTheImuIsAHardImpact) {
+  // The same tip-over with the IMU lost in hover for good: no measured tilt. The impact
+  // assessment still catches it (the backup's IMU-free estimate sees the antenna sweep
+  // sideways as horizontal speed at contact): HARD_IMPACT, the engine off, never LANDED.
+  PlantOptions options;
+  options.tip_over_at_contact = true;
+  Plant plant(vehicle, options);
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  const CycleHook lose_imu = [](Plant& p, const FlightComputer& f) {
+    if (f.mode() == FlightMode::kHover) {
+      p.set_imu_valid(false);
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu);
+  print("tip-over, IMU lost", r);
+  EXPECT_FALSE(r.landed);
+  EXPECT_EQ(fc.mode(), FlightMode::kAbort);
+  ASSERT_EQ(infos(r, msgs::InfoCode::kHardImpact).size(), 1U);
+  EXPECT_FALSE(impact_causes_after_hard_impact(r).empty());
+  EXPECT_DOUBLE_EQ(plant.thrust(), 0.0);
+}
+
+TEST_F(ClosedLoop, TipOverOnTheEvidenceOfEverySensorIsAHardImpact) {
+  // The tip-over check's own path, which needs the other sensors to agree. The IMU is lost in
+  // hover (so no measured tilt), and from 0.6 m down the frames show what a vehicle lying
+  // over shows: the antenna 3.2 m low (the check needs 2.5 m) and no altimeter return. After
+  // 3 such fixes, before touchdown, the check fires on its own: IMPACT_TIP_OVER only.
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  const CycleHook lose_imu = [](Plant& p, const FlightComputer& f) {
+    if (f.mode() == FlightMode::kHover) {
+      p.set_imu_valid(false);
+    }
+  };
   bool armed = false;  // the vehicle has been above 2 m
+  const FrameHook lying = [&armed](msgs::SensorFrame& frame, const Plant& p,
+                                   const FlightComputer&) {
+    armed = armed || p.base_height() > 2.0;
+    if (armed && p.base_height() < 0.6) {
+      for (std::size_t u = 0; u < kFrameUnits; ++u) {
+        frame.gnss_position_m.at((3 * u) + 2) -= 3.2;
+      }
+      frame.altimeter_valid = {};
+      frame.altimeter_range_m = {};
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 90.0, {}, lose_imu, lying);
+  print("tip-over evidence", r);
+  EXPECT_FALSE(r.landed);
+  const auto tip = infos(r, msgs::InfoCode::kImpactTipOver);
+  ASSERT_EQ(tip.size(), 1U);
+  EXPECT_GE(tip[0].value, 3.0F);
+  EXPECT_EQ(impact_causes_after_hard_impact(r),
+            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactTipOver});
+}
+
+TEST_F(ClosedLoop, LowGnssHeightOnAnUprightVehicleIsNoTipOver) {
+  // The stage-3 relay-fault campaign's class V (77 of 131 crashes): a receiver offset with a
+  // downward component put the raw antenna height 2.5 m below upright while the vehicle was
+  // upright in the air, and the tip-over check cut the engine above the ground. Here the
+  // antenna reads 3.2 m low from 6 m down (well above the ground: the old check fired after
+  // 3 fixes, at about 5 m): the altimeter has its return and the IMU shows the vehicle
+  // upright, so no fix counts, and the vehicle lands.
+  bool armed = false;  // the vehicle has been above 7 m
+  const FrameHook low_antenna = [&armed](msgs::SensorFrame& frame, const Plant& p,
+                                         const FlightComputer&) {
+    armed = armed || p.base_height() > 7.0;
+    if (armed && p.base_height() < 6.0) {
+      for (std::size_t u = 0; u < kFrameUnits; ++u) {
+        frame.gnss_position_m.at((3 * u) + 2) -= 3.2;
+      }
+    }
+  };
+  const FlightResult r =
+      fly_with(vehicle, config, sequence, EstimateFaults{}, "low antenna", {}, low_antenna);
+  EXPECT_TRUE(r.landed);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kImpactTipOver).empty());
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+}
+
+TEST_F(ClosedLoop, LowGnssHeightWithTheImuLostButAnAltimeterReturnIsNoTipOver) {
+  // The tip-over check's altimeter condition on its own: the IMU is lost in hover (so the
+  // other condition, the tilt or a lost IMU, holds), and from 0.6 m down the antenna reads
+  // 3.2 m low, but the altimeter keeps its return, as it does for an upright vehicle. No fix
+  // counts and the vehicle lands; a check without the altimeter condition cuts the engine.
+  const CycleHook lose_imu = [](Plant& p, const FlightComputer& f) {
+    if (f.mode() == FlightMode::kHover) {
+      p.set_imu_valid(false);
+    }
+  };
+  bool armed = false;
   const FrameHook low_antenna = [&armed](msgs::SensorFrame& frame, const Plant& p,
                                          const FlightComputer&) {
     armed = armed || p.base_height() > 2.0;
@@ -1259,14 +1414,441 @@ TEST_F(ClosedLoop, TipOverIsAHardImpact) {
       }
     }
   };
-  const FlightResult r =
-      fly_with(vehicle, config, sequence, EstimateFaults{}, "tip-over", {}, low_antenna);
+  const FlightResult r = fly_with(vehicle, config, sequence, EstimateFaults{},
+                                  "low antenna, IMU lost, altimeter return", lose_imu, low_antenna);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kImpactTipOver).empty());
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+  EXPECT_TRUE(r.landed);
+}
+
+TEST_F(ClosedLoop, LowGnssHeightAndNoAltimeterReturnOnAnUprightVehicleIsNoTipOver) {
+  // The tip-over check's tilt condition on its own: from 0.6 m down the antenna reads 3.2 m
+  // low and the altimeter has no return (so the altimeter condition holds), but the IMU is
+  // valid and shows the vehicle upright. No fix counts and the vehicle lands; a check
+  // without the tilt condition cuts the engine.
+  bool armed = false;
+  const FrameHook low_antenna = [&armed](msgs::SensorFrame& frame, const Plant& p,
+                                         const FlightComputer&) {
+    armed = armed || p.base_height() > 2.0;
+    if (armed && p.base_height() < 0.6) {
+      for (std::size_t u = 0; u < kFrameUnits; ++u) {
+        frame.gnss_position_m.at((3 * u) + 2) -= 3.2;
+      }
+      frame.altimeter_valid = {};
+      frame.altimeter_range_m = {};
+    }
+  };
+  const FlightResult r = fly_with(vehicle, config, sequence, EstimateFaults{},
+                                  "low antenna, no altimeter, upright", {}, low_antenna);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kImpactTipOver).empty());
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+  EXPECT_TRUE(r.landed);
+}
+
+TEST_F(ClosedLoop, AShortHeightGlitchBelowTheStallHeightIsNoTouchdown) {
+  // The stalled-descent rule's hold time: at 0.8 m the estimate jumps 0.65 m up and its sink
+  // rate 0.5 m/s up for 0.4 s. Meanwhile every condition of the rule holds in the air (the
+  // estimate below 1.5 m and 0.5 m above the reference, |vz| near zero, the thrust cut back):
+  // longer than 0.1 s, shorter than the 1 s hold. The vehicle must land, not fall from 0.8 m.
+  EstimateFaults faults;
+  faults.glitch_at_m = 0.8;
+  faults.glitch_cycles = 40;
+  faults.glitch_dz_m = 0.65;
+  faults.glitch_dvz_mps = 0.5;
+  const FlightResult r = fly_with(vehicle, config, sequence, faults, "height glitch at 0.8 m");
+  EXPECT_TRUE(r.landed);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(r.touchdown_vz_mps, 0.8);
+  EXPECT_GT(r.air_stall_max_s, 0.15);  // a 0.1 s hold would have confirmed in the air
+}
+
+TEST_F(ClosedLoop, AnEngineThatCannotDescendIsNoTouchdown) {
+  // The review's counterexample to "the stall rule never confirms in the air": an engine
+  // whose minimum thrust exceeds the weight cannot descend. Here, from 1.45 m down in the
+  // descent, the engine will not throttle below 3 % over the weight (the chamber pressure
+  // shows it): the vehicle stops in the air below 1.5 m, slower than 0.25 m/s, while the
+  // reference runs on below it. The rule's geometry holds for more than its hold time; its
+  // thrust condition does not, so the engine stays on and the vehicle stays in the air (cutting
+  // it would drop the vehicle). The flight ends 10 s after the engine sticks.
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  double floor = -1.0;
+  double stuck_at_s = -1.0;
+  bool stopped = false;
+  const CycleHook stuck = [&](Plant& p, const FlightComputer& f) {
+    if (floor < 0.0 && f.mode() == FlightMode::kDescent && p.base_height() < 1.45) {
+      stuck_at_s = p.time_s();
+      floor = 0.0;
+    }
+    if (stuck_at_s > 0.0) {
+      // 3 % over the weight until the descent stops, then 0.3 % over it: the vehicle hangs.
+      stopped = stopped || p.velocity().z > -0.05;
+      floor = (stopped ? 1.003 : 1.03) * p.mass() * vehicle.g0_mps2 / vehicle.max_thrust_n;
+      p.set_throttle_floor(floor);
+    }
+  };
+  // The nominal flight lands at 36.8 s; the engine sticks about 1 s before.
+  const FlightResult r = fly(plant, fc, 20.0, 46.0, {}, stuck);
+  print("engine floor over the weight", r);
+  ASSERT_GT(stuck_at_s, 0.0);
+  EXPECT_GT(plant.time_s() - stuck_at_s, 9.0);
+  EXPECT_LT(r.max_height_m, 20.5);  // it hung near the ground, it did not climb away
+  EXPECT_GT(r.air_stall_geometric_max_s, config.touchdown.stall_time_s);
+  EXPECT_LT(r.air_stall_max_s, config.touchdown.stall_time_s);
   EXPECT_FALSE(r.landed);
-  const auto tip = infos(r, msgs::InfoCode::kImpactTipOver);
-  ASSERT_EQ(tip.size(), 1U);
-  EXPECT_GE(tip[0].value, 3.0F);
-  EXPECT_EQ(impact_causes_after_hard_impact(r),
-            std::vector<msgs::InfoCode>{msgs::InfoCode::kImpactTipOver});
+  EXPECT_FALSE(plant.touched_down());
+  EXPECT_EQ(fc.mode(), FlightMode::kDescent);
+  EXPECT_GT(plant.thrust(), 0.0);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+}
+
+TEST_F(ClosedLoop, AbortJustAfterLiftoffLandsOnTheGround) {
+  // ABORT 1 m above the pad while climbing: the vertical speed crosses zero below 1.5 m in a
+  // descending mode, the low-speed state the stalled-descent rule watches. The descent
+  // restarts from the measured state and lands; no touchdown is confirmed in the air.
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  FlightComputer* const target = &fc;
+  bool sent = false;
+  const CycleHook abort_low = [&](Plant& p, const FlightComputer& f) {
+    if (!sent && f.mode() == FlightMode::kAscent && p.base_height() > 1.0) {
+      msgs::Command abort{};
+      abort.cmd_seq = 1;
+      abort.opcode = msgs::CommandOpcode::kAbort;
+      target->enqueue_uplink(abort);
+      sent = true;
+    }
+  };
+  const FlightResult r = fly(plant, fc, 20.0, 60.0, {}, abort_low);
+  print("abort at 1 m in the climb", r);
+  ASSERT_TRUE(sent);
+  EXPECT_TRUE(r.aborted);
+  EXPECT_TRUE(r.landed);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+  EXPECT_LT(r.touchdown_vz_mps, vehicle.max_touchdown_speed_mps);
+}
+
+/// What ends the hover in the arrest flights: the operator's ABORT, or a fault.
+enum class ArrestTrigger { kCommand, kEnginePressure, kAttitudeLimit, kImuLoss };
+
+struct ArrestRun {
+  double abort_s = -1.0;     ///< ABORT entered (truth time)
+  double stopped_s = -1.0;   ///< true horizontal speed first below 0.2 m/s after it
+  double arrest_end_s = -1.0;
+  double arrest_end_est_mps = -1.0;   ///< estimated horizontal speed when the arrest ended
+  double arrest_end_true_mps = -1.0;  ///< true horizontal speed then
+  double entry_sink_mps = 0.0;        ///< true sink rate at the abort
+  double abort_height_m = 0.0;
+  double min_height_in_arrest_m = 1e9;
+  double max_tilt_rad = 0.0;  ///< true, from the abort to touchdown
+  double contact_s = -1.0;
+  double landed_s = -1.0;
+  double used_kg = 0.0;       ///< propellant from the abort to the end
+  double left_kg = 0.0;
+  double stop_m = 0.0;        ///< horizontal distance from the abort to the touchdown
+  bool limited = false;       ///< the arrest was limited (AbortArrest::limited)
+  std::vector<msgs::TelemetryEvent> events;
+};
+
+/// A push (a world-frame force fsw does not model) takes the hovering vehicle to 7.6 m/s, the
+/// largest horizontal speed at an abort in the stage-3 relay-fault campaign, and with
+/// `sink_mps` > 0 to that sink rate as well; then `trigger` ends the hover.
+ArrestRun fly_arrest(const VehicleConfig& vehicle, const FswConfig& config,
+                     const std::vector<SequenceEntry>& sequence, ArrestTrigger trigger,
+                     double sink_mps = 0.0) {
+  ArrestRun r;
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  msgs::Command abort{};
+  abort.cmd_seq = 1;
+  abort.opcode = msgs::CommandOpcode::kAbort;
+  const double push_n = 6.0 * plant.mass();         // net of the hover hold's 1.5 m/s^2
+  const double down_n = -14.0 * plant.mass();       // past the vertical loop's authority
+  double hover_since = -1.0;
+  bool released = false;
+  int tilt_error_cycles = 0;
+  Vec3 abort_at;
+  double abort_propellant_kg = 0.0;
+  bool was_arresting = false;
+  msgs::SensorFrame frame = plant.sense();
+  while (plant.time_s() < 120.0 && r.landed_s < 0.0) {
+    if (tilt_error_cycles > 0) {
+      // ATTITUDE_LIMIT: the estimated tilt over faults.max_tilt_rad for one cycle (the fault
+      // has no persistence).
+      EstimateError e;
+      e.roll_rad = 0.4;
+      fc.inject_estimate_error(e);
+      --tilt_error_cycles;
+    } else {
+      fc.inject_estimate_error(EstimateError{});
+    }
+    const msgs::ActuatorCommand cmd = fc.step(frame, plant.meta());
+    while (const std::optional<msgs::TelemetryEvent> e = fc.events().pop()) {
+      r.events.push_back(*e);
+    }
+    const double vh = std::hypot(plant.velocity().x, plant.velocity().y);
+    if (fc.mode() == FlightMode::kHover && hover_since < 0.0) {
+      hover_since = plant.time_s();
+    }
+    if (!released && hover_since >= 0.0 && plant.time_s() > hover_since + 2.0) {
+      const bool fast = vh >= 7.6;
+      const bool sinking = sink_mps <= 0.0 || -plant.velocity().z >= sink_mps;
+      plant.set_external_force(Vec3{fast ? 0.0 : push_n, 0.0, sinking ? 0.0 : down_n});
+      if (fast && sinking) {
+        released = true;
+        plant.set_external_force(Vec3{});
+        r.entry_sink_mps = -plant.velocity().z;
+        switch (trigger) {
+          case ArrestTrigger::kCommand:
+            fc.enqueue_uplink(abort);
+            break;
+          case ArrestTrigger::kEnginePressure:
+            plant.set_pressure_scale(0.5);  // the chamber pressure reads half: ENGINE_PRESSURE
+            break;
+          case ArrestTrigger::kAttitudeLimit:
+            tilt_error_cycles = 1;
+            break;
+          case ArrestTrigger::kImuLoss:
+            plant.set_imu_valid(false);
+            break;
+        }
+      }
+    }
+    if (r.abort_s < 0.0 && fc.mode() == FlightMode::kAbort) {
+      r.abort_s = plant.time_s();
+      abort_at = plant.position();
+      r.abort_height_m = plant.base_height();
+      abort_propellant_kg = plant.mass() - vehicle.dry_mass_kg;
+    }
+    if (r.abort_s >= 0.0) {
+      r.max_tilt_rad = std::max(r.max_tilt_rad, tilt_angle(plant.attitude()));
+      r.limited = r.limited || fc.arrest_limited();
+      if (r.stopped_s < 0.0) {
+        r.min_height_in_arrest_m = std::min(r.min_height_in_arrest_m, plant.base_height());
+        if (vh < 0.2) {
+          r.stopped_s = plant.time_s();
+        }
+      }
+      if (was_arresting && !fc.arresting() && r.arrest_end_s < 0.0) {
+        r.arrest_end_s = plant.time_s();
+        r.arrest_end_est_mps = std::hypot(fc.nav().velocity_mps.x, fc.nav().velocity_mps.y);
+        r.arrest_end_true_mps = vh;
+      }
+      if (r.contact_s < 0.0 && plant.touched_down()) {
+        r.contact_s = plant.time_s();
+      }
+      if (fc.mode() == FlightMode::kLanded) {
+        r.landed_s = plant.time_s();
+      }
+    }
+    was_arresting = fc.arresting();
+    plant.advance(cmd);
+    frame = plant.sense();
+  }
+  r.stop_m = std::hypot(plant.position().x - abort_at.x, plant.position().y - abort_at.y);
+  r.left_kg = plant.mass() - vehicle.dry_mass_kg;
+  r.used_kg = abort_propellant_kg - r.left_kg;
+  std::printf("[arrest 7.6 m/s, %s, sink %.1f m/s] at %.1f m: arrest ended in %.2f s at %.2f m/s "
+              "estimated (%.2f true), truth below 0.2 m/s %.2f s after the abort, %.1f m of "
+              "height lost, peak tilt %.1f deg, %s; landed %.1f m on, %.1f kg used after the "
+              "abort, %.1f kg left; touchdown %.2f m/s down, %.2f m/s lateral\n",
+              trigger == ArrestTrigger::kCommand          ? "ABORT command"
+              : trigger == ArrestTrigger::kEnginePressure ? "ENGINE_PRESSURE"
+              : trigger == ArrestTrigger::kAttitudeLimit  ? "ATTITUDE_LIMIT"
+                                                           : "IMU lost",
+              r.entry_sink_mps, r.abort_height_m, r.arrest_end_s - r.abort_s, r.arrest_end_est_mps,
+              r.arrest_end_true_mps, r.stopped_s - r.abort_s,
+              r.abort_height_m - r.min_height_in_arrest_m, r.max_tilt_rad * 180.0 / std::numbers::pi,
+              r.limited ? "limited" : "full", r.stop_m, r.used_kg, r.left_kg,
+              plant.touchdown_speed(), plant.touchdown_lateral());
+  // No touchdown confirmed in the air: LANDED only after the plant's contact.
+  if (r.landed_s > 0.0) {
+    EXPECT_GT(r.contact_s, 0.0);
+    EXPECT_GE(r.landed_s, r.contact_s);
+  }
+  EXPECT_LT(plant.touchdown_speed(), vehicle.max_touchdown_speed_mps);
+  EXPECT_LT(plant.touchdown_lateral(), vehicle.max_touchdown_lateral_mps);
+  for (const msgs::TelemetryEvent& e : r.events) {
+    EXPECT_NE(e.code, msgs::InfoCode::kHardImpact);
+  }
+  return r;
+}
+
+bool raised(const ArrestRun& r, msgs::FaultCode fault) {
+  return std::any_of(r.events.begin(), r.events.end(), [&](const msgs::TelemetryEvent& e) {
+    return e.kind == msgs::EventKind::kFaultRaised && e.fault == fault;
+  });
+}
+
+TEST_F(ClosedLoop, ArrestFromTheLargestDivertSpeedStaysInLimits) {
+  // ABORT by command at 7.6 m/s in a 20 m hover. ABORT arrests first: a velocity null at up
+  // to 2.5 m/s^2 with the tracker's 16 deg tilt, the descent slowed to 1 m/s, and then the
+  // stage-1 abort descent from where it stopped. The bounds are the shipped values', not the
+  // loaded configuration's, so a changed [abort] table fails here.
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kCommand);
+  ASSERT_GT(r.abort_s, 0.0);
+  ASSERT_GT(r.landed_s, 0.0);
+  EXPECT_FALSE(r.limited);
+  // The arrest ends on the exit speed (0.2 m/s, estimated), not before and not long after:
+  // 2.0 s saturated plus ln(2.5 / 0.2) = 2.5 s exponential, less the attitude loop's lag.
+  EXPECT_GT(r.arrest_end_est_mps, 0.15);
+  EXPECT_LT(r.arrest_end_est_mps, 0.2);
+  EXPECT_LT(r.arrest_end_true_mps, 0.3);
+  EXPECT_GT(r.arrest_end_s - r.abort_s, 3.0);
+  EXPECT_LT(r.arrest_end_s - r.abort_s, 5.0);
+  EXPECT_LT(r.stopped_s - r.abort_s, 5.5);
+  // Tilt: at most the arrest's 0.28 rad plus the attitude loop's overshoot, below the
+  // ATTITUDE_LIMIT fault (0.35 rad), which must not be raised; and more than the hover hold's
+  // 0.15 rad, which a hover-tilt arrest would keep to.
+  EXPECT_LT(r.max_tilt_rad, 0.28 + 0.03);
+  EXPECT_GT(r.max_tilt_rad, 0.2);
+  EXPECT_FALSE(raised(r, msgs::FaultCode::kAttitudeLimit));
+  EXPECT_FALSE(raised(r, msgs::FaultCode::kPropellantLow));
+  // Propellant: the arrest and the descent from 20 m, with the reserve left over.
+  EXPECT_LT(r.used_kg, 120.0);
+  EXPECT_GT(r.left_kg, vehicle.propellant_reserve_kg);
+  // Where the vehicle stopped (no swing back to the abort point): about
+  // (7.6^2 - 2.5^2) / (2 x 2.5) + 2.5 / 1 = 12.8 m plus the lag.
+  EXPECT_GT(r.stop_m, 10.0);
+  EXPECT_LT(r.stop_m, 25.0);
+}
+
+TEST_F(ClosedLoop, ArrestFromDivertSpeedWhileSinkingStaysInLimits) {
+  // The campaign's worst abort state is 7.6 m/s horizontally while sinking at up to 6 m/s
+  // (report 8.1). The same push, and one downwards until the vehicle sinks at 5 m/s, then
+  // the ABORT command: the arrest brakes the sink to 1 m/s at 2 m/s^2 meanwhile.
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kCommand, 5.0);
+  ASSERT_GT(r.abort_s, 0.0);
+  ASSERT_GT(r.landed_s, 0.0);
+  EXPECT_GT(r.entry_sink_mps, 5.0);
+  EXPECT_FALSE(r.limited);
+  // Height lost until the vehicle is stopped: the sink braked at 2 m/s^2 from 5+ m/s (about
+  // 6 m) and the 1 m/s descent through the rest of the arrest.
+  EXPECT_LT(r.abort_height_m - r.min_height_in_arrest_m, 14.0);
+  EXPECT_LT(r.max_tilt_rad, 0.28 + 0.03);
+  EXPECT_FALSE(raised(r, msgs::FaultCode::kAttitudeLimit));
+  EXPECT_GT(r.left_kg, vehicle.propellant_reserve_kg);
+}
+
+TEST_F(ClosedLoop, ArrestAfterEnginePressureKeepsToTheHoverLimits) {
+  // The chamber pressure reads half of what it is: ENGINE_PRESSURE aborts at 7.6 m/s. With
+  // an engine that cannot be trusted the arrest asks no more than the stage-1 ABORT did: the
+  // hover hold's 0.15 rad tilt and lateral acceleration, and the stage-1 descent rate limit.
+  // (A real thrust shortfall that large, the engine 34 % short, crashes from a hover at rest
+  // too: the stage-1 ABORT cannot hold it, arrest or not; docs/fsw/README.md, "Limits".)
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kEnginePressure);
+  ASSERT_GT(r.abort_s, 0.0);
+  ASSERT_GT(r.landed_s, 0.0);
+  EXPECT_TRUE(raised(r, msgs::FaultCode::kEnginePressure));
+  EXPECT_TRUE(r.limited);
+  EXPECT_LT(r.max_tilt_rad, 0.15 + 0.03);
+  EXPECT_GT(r.left_kg, 0.0);
+}
+
+TEST_F(ClosedLoop, ArrestAfterAttitudeLimitKeepsToTheHoverLimits) {
+  // ATTITUDE_LIMIT (an estimated tilt over 0.35 rad for one cycle) aborts at 7.6 m/s: the
+  // arrest then keeps to the hover hold's tilt, latched until it ends, though the fault
+  // clears 0.5 s later.
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kAttitudeLimit);
+  ASSERT_GT(r.abort_s, 0.0);
+  ASSERT_GT(r.landed_s, 0.0);
+  EXPECT_TRUE(raised(r, msgs::FaultCode::kAttitudeLimit));
+  EXPECT_TRUE(r.limited);
+  EXPECT_LT(r.max_tilt_rad, 0.15 + 0.03);
+  EXPECT_GT(r.left_kg, vehicle.propellant_reserve_kg);
+}
+
+TEST_F(ClosedLoop, ArrestAfterImuLossIsLimited) {
+  // The IMU lost at 7.6 m/s: IMU_INVALID aborts, and without a measured attitude the arrest
+  // keeps to the hover hold's limits. Whether it then lands within the limits is the stage-2
+  // IMU-loss limit (docs/fsw/README.md, "Limits of stage 2"), so only the limit is checked.
+  const ArrestRun r = fly_arrest(vehicle, config, sequence, ArrestTrigger::kImuLoss);
+  ASSERT_GT(r.abort_s, 0.0);
+  EXPECT_TRUE(raised(r, msgs::FaultCode::kImuInvalid));
+  EXPECT_TRUE(r.limited);
+}
+
+TEST_F(ClosedLoop, TheArrestRestartsWithTheFallbackDescent) {
+  // ABORT by command at rest (no arrest), then a push while ABORT flies the filter, then a
+  // receiver jump: NAV_INVALID starts the fallback descent and the ABORT profile restarts from
+  // the backup's estimate. The vehicle is moving at more than 0.5 m/s there, so the restart
+  // arrests it (icd.md section 9.1) instead of holding the point where it was.
+  Plant plant(vehicle, PlantOptions{});
+  FlightComputer fc(vehicle, config, testing::repo_nav_params(vehicle), sequence,
+                    testing::repo_site());
+  msgs::Command abort{};
+  abort.cmd_seq = 1;
+  abort.opcode = msgs::CommandOpcode::kAbort;
+  double hover_since = -1.0;
+  double abort_s = -1.0;
+  bool arrested_at_abort = false;
+  bool jumped = false;
+  bool switched = false;
+  bool arrested_at_switch = false;
+  double speed_at_switch = 0.0;
+  bool landed = false;
+  msgs::SensorFrame frame = plant.sense();
+  while (plant.time_s() < 90.0 && !landed) {
+    const bool on_backup = fc.estimator().on_backup();
+    const msgs::ActuatorCommand cmd = fc.step(frame, plant.meta());
+    while (fc.events().pop()) {
+    }
+    if (fc.mode() == FlightMode::kHover && hover_since < 0.0) {
+      hover_since = plant.time_s();
+    }
+    if (abort_s < 0.0 && hover_since >= 0.0 && plant.time_s() > hover_since + 2.0) {
+      fc.enqueue_uplink(abort);
+      abort_s = plant.time_s();
+    }
+    if (abort_s > 0.0 && fc.mode() == FlightMode::kAbort) {
+      arrested_at_abort = arrested_at_abort || (!jumped && fc.arresting());
+      const double vh = std::hypot(plant.velocity().x, plant.velocity().y);
+      if (!jumped) {
+        plant.set_external_force(Vec3{6.0 * plant.mass(), 0.0, 0.0});
+        if (vh > 2.0) {
+          jumped = true;
+          plant.set_gnss_offset(Vec3{15.0, 0.0, 8.0});
+        }
+      }
+      if (!switched && !on_backup && fc.estimator().on_backup()) {
+        switched = true;
+        plant.set_external_force(Vec3{});
+        arrested_at_switch = fc.arresting();
+        speed_at_switch = std::hypot(fc.nav().velocity_mps.x, fc.nav().velocity_mps.y);
+      }
+    }
+    landed = fc.mode() == FlightMode::kLanded;
+    plant.advance(cmd);
+    frame = plant.sense();
+  }
+  std::printf("[arrest restart] fallback at %.2f m/s estimated: arrest %d; landed %d, "
+              "touchdown %.2f m/s down %.2f m/s lateral\n",
+              speed_at_switch, arrested_at_switch ? 1 : 0, landed ? 1 : 0,
+              plant.touchdown_speed(), plant.touchdown_lateral());
+  EXPECT_FALSE(arrested_at_abort);  // the ABORT began at rest
+  ASSERT_TRUE(switched);
+  EXPECT_GT(speed_at_switch, 0.5);
+  EXPECT_TRUE(arrested_at_switch);
+  EXPECT_TRUE(landed);
+  EXPECT_LT(plant.touchdown_lateral(), vehicle.max_touchdown_lateral_mps);
+}
+
+TEST_F(ClosedLoop, AHeightEstimateBiasedHighLandsOnTheStalledDescent) {
+  // The stage-3 relay-fault campaign's class L2: with the altimeter rejected for good, the
+  // GNSS-only height read 0.35-0.9 m high on the ground, so the height-based touchdown
+  // (base below 0.15 m) never confirmed and the engine ran on. Here the estimated height is
+  // 0.6 m high from 3 m down: the ground stops the descent, the reference runs on below the
+  // estimate, and the stalled-descent rule confirms touchdown about stall_time_s later.
+  EstimateFaults faults;
+  faults.height_bias_m = 0.6;
+  faults.height_below_m = 3.0;
+  const FlightResult r = fly_with(vehicle, config, sequence, faults, "height biased high");
+  ASSERT_TRUE(r.landed);
+  EXPECT_TRUE(infos(r, msgs::InfoCode::kHardImpact).empty());
+  expect_soft_touchdown(r);
 }
 
 TEST_F(ClosedLoop, TenMinutesOnThePadKeepTheMassEstimate) {

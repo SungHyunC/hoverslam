@@ -195,6 +195,33 @@ struct TouchdownConfig {
   double speed_mps = 0.25;       ///< |vz| below which the vehicle is considered stopped.
   int confirm_cycles = 5;        ///< Consecutive cycles both conditions must hold.
   double landed_settle_s = 5.0;  ///< LANDED to IDLE after this long with the engine off.
+  /// Stalled-descent touchdown (docs/fsw/README.md, "Touchdown assessment"): in a descending
+  /// mode, touchdown is also confirmed when, for `stall_time_s`, the estimated base height is
+  /// below `stall_height_m`, |vz| is below `speed_mps` and the height reference has run more
+  /// than `stall_ref_below_m` below the estimate, and the measured thrust is below
+  /// (1 - `stall_thrust_margin`) of the estimated weight. The ground is then what stops the vehicle,
+  /// so the height estimate is biased high (a GNSS-only height after the altimeter's rejection).
+  double stall_height_m = 1.5;
+  double stall_ref_below_m = 0.5;
+  double stall_time_s = 1.0;
+  /// The thrust condition (check_fsw_against_vehicle: margin x g0 x stall_time_s > 2 speed_mps,
+  /// so a vehicle in the air cannot hold the other conditions for stall_time_s).
+  double stall_thrust_margin = 0.06;
+};
+
+/// The arrest that begins every descent to land where the vehicle is ([abort]; docs/fsw/README.md,
+/// "Abort"): on entry to ABORT (and its restart on a source change) or DESCENT faster than
+/// `arrest_enter_speed_mps` horizontally, the horizontal velocity is nulled first, then the
+/// stage-1 descent follows from where the vehicle stopped.
+struct AbortConfig {
+  double arrest_enter_speed_mps = 0.5;  ///< Arrest when |v_h| at entry is above this...
+  double arrest_exit_speed_mps = 0.2;   ///< ...until |v_h| is below this...
+  double arrest_timeout_s = 10.0;       ///< ...or for this long at most.
+  double arrest_gain_per_s = 1.0;       ///< Lateral acceleration per m/s of horizontal speed.
+  double arrest_accel_limit_mps2 = 2.5;  ///< Clamp on that lateral acceleration.
+  double arrest_max_tilt_rad = 0.28;     ///< Tilt the arrest may command (~16 deg).
+  double arrest_descent_speed_mps = 1.0;    ///< Largest descent rate while arresting.
+  double arrest_descent_accel_mps2 = 2.0;   ///< Rate limit on the descent reference meanwhile.
 };
 
 /// Fault detection thresholds ([faults]).
@@ -254,6 +281,7 @@ struct FswConfig {
   HorizontalConfig horizontal;
   GuidanceConfig guidance;
   TouchdownConfig touchdown;
+  AbortConfig abort;
   FaultConfig faults;
   LegsConfig legs;
   DivertSettings divert;
@@ -404,7 +432,9 @@ inline constexpr std::int64_t kNavFramePeriodUs = 10000;
 /// key's range it checks the trim observer against the attitude crossover (at least
 /// kTrimObserverCrossoverRatio below) and the [divert] section against the rest of the file: the
 /// plan's tilt below the tracker's, the tracker's below the ATTITUDE_LIMIT fault, and each plan
-/// handoff late enough for its work bound at kPlannerUnitBoundUs per unit.
+/// handoff late enough for its work bound at kPlannerUnitBoundUs per unit; and the [abort] and
+/// stall-touchdown keys against the rest (check_abort, in config.cpp's anonymous namespace;
+/// tested by FswConfig.AbortAndStallCrossChecks).
 [[nodiscard]] std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& out);
 
 /// Time per planner work unit that the [divert] handoff check assumes, µs: above the slowest

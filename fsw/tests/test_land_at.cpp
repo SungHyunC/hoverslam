@@ -97,9 +97,21 @@ struct Rig {
     while (const std::optional<msgs::TelemetryEvent> e = fc->events().pop()) {
       events.push_back(*e);
     }
+    expect_no_touchdown_in_the_air();
     plant->advance(cmd);
     frame = plant->sense();
   }
+
+  /// Every LAND_AT flight: LANDED only after the plant has touched the ground (the
+  /// stalled-descent rule, or any other, never confirms a touchdown in the air).
+  void expect_no_touchdown_in_the_air() {
+    if (fc->mode() == FlightMode::kLanded && !plant->touched_down() && !reported_air_touchdown) {
+      reported_air_touchdown = true;
+      ADD_FAILURE() << "touchdown confirmed in the air at " << t() << " s, base height "
+                    << plant->base_height() << " m";
+    }
+  }
+  bool reported_air_touchdown = false;
 
   void run_for(double s) {
     const double until = t() + s;
@@ -227,6 +239,7 @@ LandRun fly_land_at(Rig& rig, std::uint8_t pad_id, const Hook& hook = {}) {
                                      std::hypot(rig.plant->velocity().x, rig.plant->velocity().y));
     }
     r.max_tilt_rad = std::max(r.max_tilt_rad, tilt_angle(rig.plant->attitude()));
+    rig.expect_no_touchdown_in_the_air();
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
       r.total_s = rig.t() - t0;
@@ -952,6 +965,72 @@ TEST(LandAt, PropellantLowInDivertEndsItInDescent) {
               std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0));
 }
 
+TEST(LandAt, PropellantLowAtDivertSpeedIsCoveredByTheReserve) {
+  // The arrest is not in the DIVERT propellant requirement (reserve + the plan's propellant
+  // left + the terminal descent from the gate, + 1 s). PROPELLANT_LOW at the divert's highest
+  // speed is the worst case for it: DESCENT then arrests from there and descends where the
+  // vehicle stops, instead of flying the plan's braking and the terminal descent. The fault
+  // is handed to the monitor at the first cycle faster than 5 m/s with a plan, so the vehicle
+  // has all its propellant; the requirement at that moment and the propellant DESCENT burns
+  // from there to touchdown show what the reserve has to cover.
+  Rig rig;
+  double needed_less_reserve_kg = -1.0;
+  double mass_at_fault_kg = 0.0;
+  double speed_at_fault_mps = 0.0;
+  bool arrested = false;
+  const VehicleConfig& v = rig.vehicle;
+  const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+    const double vh = std::hypot(g.plant->velocity().x, g.plant->velocity().y);
+    double plan_left_kg = 0.0;
+    if (needed_less_reserve_kg < 0.0 && g.fc->mode() == FlightMode::kDivert && vh > 5.0 &&
+        g.fc->land_at().plan_propellant_left_kg(g.t(), plan_left_kg)) {
+      const double flow_kg_s = g.plant->mass() / v.isp_s;  // hover flow, thrust = weight
+      needed_less_reserve_kg =
+          plan_left_kg + (flow_kg_s * (g.fc->land_at().terminal_duration_s() + 1.0));
+      mass_at_fault_kg = g.plant->mass();
+      speed_at_fault_mps = vh;
+      g.fc->set_fault(msgs::FaultCode::kPropellantLow, true, 0.0F);
+    }
+    arrested = arrested || g.fc->arresting();
+  });
+  ASSERT_GT(needed_less_reserve_kg, 0.0);
+  ASSERT_TRUE(r.landed);
+  EXPECT_TRUE(visited(r, FlightMode::kDescent));
+  EXPECT_TRUE(arrested);
+  const double used_kg = mass_at_fault_kg - rig.plant->mass();
+  const double from_reserve_kg = used_kg - needed_less_reserve_kg;
+  std::printf("[propellant low at %.1f m/s] requirement less the reserve %.1f kg, DESCENT used "
+              "%.1f kg to touchdown: %.1f kg from the %.0f kg reserve\n",
+              speed_at_fault_mps, needed_less_reserve_kg, used_kg, from_reserve_kg,
+              v.propellant_reserve_kg);
+  // The reserve covers the arrest and the descent, with half of it to spare.
+  EXPECT_LT(from_reserve_kg, 0.5 * v.propellant_reserve_kg);
+}
+
+TEST(LandAt, AHeightBiasedHighInTerminalDescentLandsOnTheStalledDescent) {
+  // The stalled-descent rule in TERMINAL_DESCENT, against LAND_AT guidance's own reference
+  // (which runs on below the pad): from 3 m down the estimated height reads 0.6 m high, the
+  // height-based detector never sees the base below 0.15 m, and the ground stops the descent.
+  // The rule confirms touchdown, in TERMINAL_DESCENT, on the pad.
+  Rig rig;
+  bool biased = false;
+  const LandRun r = fly_land_at(rig, kTargetPad, [&](Rig& g) {
+    biased = biased || (g.fc->mode() == FlightMode::kTerminalDescent &&
+                        g.plant->base_height() < 3.0);
+    EstimateError e;
+    if (biased) {
+      e.position_m.z = 0.6;
+    }
+    g.fc->inject_estimate_error(e);
+  });
+  ASSERT_TRUE(biased);
+  EXPECT_TRUE(r.landed);
+  EXPECT_FALSE(r.hard_impact);
+  EXPECT_FALSE(visited(r, FlightMode::kAbort));
+  EXPECT_LT(r.miss_m, 1.0);
+  EXPECT_LT(r.touchdown_vz_mps, 0.7);
+}
+
 TEST(LandAt, PropellantLowInTerminalDescentChangesNothing) {
   // In TERMINAL_DESCENT the stage-1 requirement applies; the fault is raised and the
   // descent onto the pad goes on (icd.md section 9).
@@ -1023,6 +1102,7 @@ TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
   rig.run_for(3.0);  // flying the plan
   ASSERT_EQ(rig.fc->mode(), FlightMode::kDivert);
   const Vec3 where = rig.plant->position();
+  const double v0 = std::hypot(rig.plant->velocity().x, rig.plant->velocity().y);
   rig.fc->inject_nav_status(msgs::NavStatus::kDegraded);
   rig.cycle();
   EXPECT_EQ(rig.fc->mode(), FlightMode::kDescent);
@@ -1032,8 +1112,27 @@ TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
             static_cast<int>(guidance::AbandonReason::kNavDegraded));
   ASSERT_TRUE(run_until(rig, [&] { return rig.fc->mode() == FlightMode::kLanded; }, 60.0));
   EXPECT_TRUE(rig.infos(msgs::InfoCode::kHardImpact).empty());
-  // It was moving when it gave up: it stops and lands near where that happened.
-  EXPECT_LT(std::hypot(rig.plant->position().x - where.x, rig.plant->position().y - where.y), 15.0);
+  // It was moving when it gave up: DESCENT arrests the horizontal velocity first and lands
+  // where the vehicle stopped, not back at the point where it gave up (the stage-2 hover hold
+  // flew back there and could touch down on the swing; docs/fsw/README.md, "Abort"). So the
+  // bound is the arrest's stopping distance from the speed at the abandon: a = -gain v
+  // clamped to a_max stops from v0 in (v0^2 - v1^2) / (2 a_max) + v1 / gain, v1 = a_max /
+  // gain, plus about 1.5 s at v0 while the tilt reverses (the plan's tilt still drives the
+  // vehicle on at the abandon, then the attitude loop's lag) and 2 m of drift in the descent:
+  // 15.5 m from 5.9 m/s here. It must also not fly back toward the abandon point. The gain
+  // and the limit are the shipped values (fsw.toml [abort]), not the loaded ones, so the bound
+  // does not move with the parameters it tests.
+  constexpr double kGainPerS = 1.0;     // arrest_gain_per_s
+  constexpr double kAccelMps2 = 2.5;    // arrest_accel_limit_mps2
+  const double v1 = std::min(v0, kAccelMps2 / kGainPerS);
+  const double stop_m = ((v0 * v0 - v1 * v1) / (2.0 * kAccelMps2)) + (v1 / kGainPerS);
+  const double moved =
+      std::hypot(rig.plant->position().x - where.x, rig.plant->position().y - where.y);
+  std::printf("[abandon] v0 %.2f m/s, stopping distance %.2f m, landed %.2f m from the abandon\n",
+              v0, stop_m, moved);
+  EXPECT_GT(v0, 1.0);
+  EXPECT_LT(moved, stop_m + (1.5 * v0) + 2.0);
+  EXPECT_GT(moved, 0.5 * stop_m);  // it stopped ahead, it did not fly back
   EXPECT_GT(std::hypot(rig.plant->position().x - 40.0, rig.plant->position().y - 30.0), 5.0);
 }
 
@@ -1190,11 +1289,12 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
   // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).
   // Without the IMU there is no measured attitude, so the descent cannot fly the tilt that
-  // cancels a horizontal velocity: a loss in DIVERT ends off the pad, the known limit
+  // cancels a horizontal velocity: a loss early in DIVERT ends off the pad, the known limit
   // (docs/fsw/README.md, Limits), in a hard landing or, with a lateral speed under the
-  // HARD_IMPACT limit, a soft one (with the planner thread's handoff the -6 s and -3 s cases
-  // touch down at 0.47 and 0.33 m/s, 17 m and 2 m from TP-1; before it, at 0.97 and
-  // 0.67 m/s: HARD_IMPACT), and a loss in TERMINAL_DESCENT once the vehicle
+  // HARD_IMPACT limit, a soft one. The limited arrest (the hover tilt and rates, #30) brakes
+  // the vehicle nearer the loss point: the -9 s and -6 s cases land hard 12 m and 4 m from
+  // TP-1 (without it 47 m hard and 17 m soft), and the -3 s case lands 0.74 m from TP-1
+  // (without it 1.9 m, soft). A loss in TERMINAL_DESCENT once the vehicle
   // has settled over the pad lands. Between the two, from the last second of DIVERT to about
   // 2 s into TERMINAL_DESCENT, the vehicle is still braking the divert: touchdowns there
   // measured up to 0.66 m/s lateral on the 15-state filter, around the 0.5 m/s limit, and
@@ -1228,7 +1328,7 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   };
   for (const Expect& x : {Expect{-9.0, FlightMode::kDivert, false},
                           Expect{-6.0, FlightMode::kDivert, false},
-                          Expect{-3.0, FlightMode::kDivert, false},
+                          Expect{-3.0, FlightMode::kDivert, true},
                           Expect{3.0, FlightMode::kTerminalDescent, true},
                           Expect{5.0, FlightMode::kTerminalDescent, true}}) {
     Rig rig(o);

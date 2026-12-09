@@ -358,13 +358,14 @@ jobs:
           retention-days: 14
 
   # The sensor-fault cases of fsw/tests/sil_faults.py: hs-fsw-fault-relay between
-  # hs-sim and hs-fsw offsets or drops GNSS fixes or offsets the altimeter in
-  # HOVER, and fsw must abort and land (docs/icd.md section 9.1). Seven cases on
-  # seeds 1-3; fails if a run does not touch down inside hs-sim's limits or fsw
+  # hs-sim and hs-fsw offsets or drops GNSS fixes or offsets the altimeter, and fsw
+  # must abort and land (docs/icd.md section 9.1). Seven cases in HOVER, and three
+  # on the LAND_AT mission named by the phase of their onset (DIVERT and
+  # TERMINAL_DESCENT), on seeds 1-3; fails if a run does not touch down inside hs-sim's limits or fsw
   # reports HARD_IMPACT. The frames fsw received (the relay's records, which take
   # the filter through INVALID, resets and recovery) go to the nav cross-check.
   sil-faults:
-    name: sil-faults (hs-fsw + fault relay + hs-sim, 7 cases, seeds 1-3)
+    name: sil-faults (hs-fsw + fault relay + hs-sim, 11 cases, seeds 1-3)
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -445,9 +446,9 @@ jobs:
             expect: 13
           - logs: precision
             expect: 18
-          # 21 fault flights (7 cases x seeds 1-3) and 1 synthetic log.
+          # 33 fault flights (11 cases x seeds 1-3) and 1 synthetic log.
           - logs: faults
-            expect: 22
+            expect: 34
             extra: tools/nav/testdata/synthetic
           - pass: default
             config: ""

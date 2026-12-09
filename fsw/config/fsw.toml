@@ -64,6 +64,28 @@ height_m = 0.15                 # [m] estimated base height below which contact 
 speed_mps = 0.25                # [m/s] |vz| below which the vehicle has stopped
 confirm_cycles = 5              # [-] consecutive cycles (50 ms) before engine cut-off
 landed_settle_s = 5.0           # [s] LANDED -> IDLE (safe) after this long
+# Stalled-descent touchdown: in a descending mode, also confirmed when for stall_time_s the
+# estimated base height is below stall_height_m, |vz| below speed_mps, the height reference
+# more than stall_ref_below_m below the estimate, and the measured thrust below the estimated
+# weight by stall_thrust_margin (the ground, not the engine, holds up a vehicle whose height
+# estimate reads high, e.g. GNSS-only after the altimeter's rejection).
+stall_height_m = 1.5            # [m] > height_m
+stall_ref_below_m = 0.5         # [m]
+stall_time_s = 1.0              # [s]
+stall_thrust_margin = 0.06      # [-] thrust below (1 - this) x weight; x g0 x stall_time_s > 2 x speed_mps
+
+[abort]                         # arrest before the descent to land here (docs/fsw/README.md, "Abort")
+# On entry to ABORT (or its restart on a source change) or DESCENT faster than
+# arrest_enter_speed_mps horizontally, the horizontal velocity is nulled first (a = -gain v,
+# clamped), then the stage-1 descent follows from where the vehicle stopped.
+arrest_enter_speed_mps = 0.5    # [m/s]
+arrest_exit_speed_mps = 0.2     # [m/s] < enter
+arrest_timeout_s = 10.0         # [s] longest arrest
+arrest_gain_per_s = 1.0         # [1/s] lateral acceleration per m/s of horizontal speed
+arrest_accel_limit_mps2 = 2.5   # [m/s^2] clamp on it (atan(2.5 / g) = 14.3 deg)
+arrest_max_tilt_rad = 0.28      # [rad] ~16 deg, as divert.tracker_max_tilt_rad; < faults.max_tilt_rad
+arrest_descent_speed_mps = 1.0  # [m/s] largest descent rate while arresting
+arrest_descent_accel_mps2 = 2.0 # [m/s^2] rate limit on the descent reference while arresting
 
 [faults]
 max_tilt_rad = 0.35             # [rad] ~20 deg: ATTITUDE_LIMIT in flight

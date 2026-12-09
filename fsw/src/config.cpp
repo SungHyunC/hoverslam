@@ -410,7 +410,22 @@ void read_fsw(Section& root, FswConfig& c) {
   td.number("speed_mps", c.touchdown.speed_mps, 0.0);
   td.integer("confirm_cycles", c.touchdown.confirm_cycles, 1, 1000);
   td.number("landed_settle_s", c.touchdown.landed_settle_s, 0.0);
+  td.number("stall_height_m", c.touchdown.stall_height_m, 0.0, 5.0);
+  td.number("stall_ref_below_m", c.touchdown.stall_ref_below_m, 0.05, 5.0);
+  td.number("stall_time_s", c.touchdown.stall_time_s, 0.1, 10.0);
+  td.number("stall_thrust_margin", c.touchdown.stall_thrust_margin, 0.0, 0.5);
   td.finish();
+
+  Section ab = root.sub("abort");
+  ab.number("arrest_enter_speed_mps", c.abort.arrest_enter_speed_mps, 0.0, 10.0);
+  ab.number("arrest_exit_speed_mps", c.abort.arrest_exit_speed_mps, 0.01, 10.0);
+  ab.number("arrest_timeout_s", c.abort.arrest_timeout_s, 0.1, 60.0);
+  ab.number("arrest_gain_per_s", c.abort.arrest_gain_per_s, 0.01, 10.0);
+  ab.number("arrest_accel_limit_mps2", c.abort.arrest_accel_limit_mps2, 0.1, 5.0);
+  ab.number("arrest_max_tilt_rad", c.abort.arrest_max_tilt_rad, 0.01, 0.5);
+  ab.number("arrest_descent_speed_mps", c.abort.arrest_descent_speed_mps, 0.01, 10.0);
+  ab.number("arrest_descent_accel_mps2", c.abort.arrest_descent_accel_mps2, 0.01, 10.0);
+  ab.finish();
 
   Section f = root.sub("faults");
   f.number("max_tilt_rad", c.faults.max_tilt_rad, 0.0, 3.2);
@@ -495,6 +510,31 @@ std::optional<std::string> check_divert(const FswConfig& c) {
   return std::nullopt;
 }
 
+/// Cross-checks of [abort] and the stall-touchdown keys against the rest of fsw.toml.
+std::optional<std::string> check_abort(const FswConfig& c) {
+  const AbortConfig& a = c.abort;
+  if (a.arrest_exit_speed_mps >= a.arrest_enter_speed_mps) {
+    return "abort.arrest_exit_speed_mps must be below abort.arrest_enter_speed_mps";
+  }
+  if (a.arrest_max_tilt_rad < c.attitude.max_tilt_cmd_rad) {
+    return "abort.arrest_max_tilt_rad must be at least attitude.max_tilt_cmd_rad (the arrest "
+           "brakes harder than the hover hold)";
+  }
+  if (a.arrest_max_tilt_rad >= c.faults.max_tilt_rad) {
+    return "abort.arrest_max_tilt_rad must be below faults.max_tilt_rad (ATTITUDE_LIMIT)";
+  }
+  if (a.arrest_descent_speed_mps < c.guidance.touchdown_speed_mps ||
+      a.arrest_descent_speed_mps > c.guidance.descent_speed_mps ||
+      a.arrest_descent_speed_mps > c.guidance.abort_descent_speed_mps) {
+    return "abort.arrest_descent_speed_mps must lie between guidance.touchdown_speed_mps and "
+           "the DESCENT and ABORT descent speeds";
+  }
+  if (c.touchdown.stall_height_m <= c.touchdown.height_m) {
+    return "touchdown.stall_height_m must be above touchdown.height_m";
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 double attitude_crossover_radps(const AttitudeConfig& a) noexcept {
@@ -514,6 +554,15 @@ std::optional<std::string> check_fsw_against_vehicle(const FswConfig& fsw,
     return "divert.plan_throttle_min and plan_throttle_max must lie inside the engine's "
            "throttle range [" +
            std::to_string(vehicle.throttle_min) + ", " + std::to_string(vehicle.throttle_max) + "]";
+  }
+  // The stalled-descent rule's thrust condition must make a stall in the air impossible: with
+  // the thrust below (1 - margin) of the weight the vehicle accelerates down at margin g at
+  // least, so over stall_time_s its vertical speed changes by more than the 2 speed_mps the
+  // |vz| < speed_mps window allows.
+  const TouchdownConfig& td = fsw.touchdown;
+  if (td.stall_thrust_margin * vehicle.g0_mps2 * td.stall_time_s <= 2.0 * td.speed_mps) {
+    return "touchdown.stall_thrust_margin x g0 x stall_time_s must exceed 2 x touchdown.speed_mps "
+           "(a vehicle in the air cannot then meet the stalled-descent rule for stall_time_s)";
   }
   return std::nullopt;
 }
@@ -871,6 +920,9 @@ std::optional<std::string> load_fsw_config(const std::string& path, FswConfig& o
   }
   if (!error.has_value()) {
     error = check_divert(c);
+  }
+  if (!error.has_value()) {
+    error = check_abort(c);
   }
   if (error.has_value()) {
     return prefixed(path, error);

@@ -1065,8 +1065,8 @@ refuses to run (exit code 2) if one fails:
    `set_change_misalignment_rad` are finite and ≥ 0; each
    `tie_break_separation` is in (0, 1].
    A reader that does not implement section 12 refuses
-   `management.enabled = true` (hs-navcfg and fsw: "not implemented in this
-   build").
+   `management.enabled = true` (fsw, until its port lands: "not implemented
+   in this build"); hs-navcfg accepts it, since hs-nav implements section 12.
 
 hs-sim additionally checks the scenario against nav.toml (section 4.1: the
 GNSS latency; section 7.5: the initial yaw) and refuses a scenario that does
@@ -1157,7 +1157,10 @@ output files and reports the first frame and quantity that differ.
 | `hs-nav-compare REFERENCE CANDIDATE` ([`tools/nav-replay`](../tools/nav-replay)) | (compares) |
 
 The replay tools take `--vehicle`, `--site` and `--nav` (default
-`config/*.toml`) and `--stats PATH` (timing and final state as JSON). Exit
+`config/*.toml`) and `--stats PATH` (timing and final state as JSON);
+`replay_ref.py` and `hs-nav-replay` also take `--management PATH`, the
+management record of every frame as JSON lines (section 12.9; empty with
+management off). Exit
 code 0: written; 1: the log could not be read (a record section 10.1
 refuses) or the output could not be written; 2: usage or configuration error
 (section 9.2); `replay_ref.py` and `hs-fsw-nav-replay` exit with 3 on an
@@ -1187,7 +1190,22 @@ scripts/nav-crosscheck.sh --no-build --vector --jobs 4 --out out/nav-crosscheck-
 [`scripts/nav-crosscheck.sh`](../scripts/nav-crosscheck.sh) builds the Rust
 tools and runs [`tools/nav/crosscheck.py`](../tools/nav/crosscheck.py) on every
 `.hssens` under the given files or directories. `--vector` adds the reference
-vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py));
+vector's sensor stream ([`tools/nav/vector_log.py`](../tools/nav/vector_log.py))
+and the five cases of the management vector (section 12.9) as sensor logs of
+three units each, `reference-vector-mm/*`, replayed with management on: each
+case's `nav.toml` is the given one with `management.enabled = true` and the
+case's overrides. On those the Python reference, Rust and every `--impl`
+tool declared as writing management records (`--impl
+NAME+management=COMMAND`, which then gets `--management PATH`, or a
+`{management}` placeholder) must also write identical management records
+(section 12.9; and, when the given configuration is the vector's, the
+vector's). A tool that refuses management on as not implemented (exit 2
+saying so: fsw's until its port lands) is reported as not ported, unless
+`--require-management NAME` names it: then that, or no management records
+from it, is a tool failure (exit 2). When fsw's port lands, CI's
+nav-crosscheck cells declare it (`cpp+management=...`) and add
+`--require-management rust --require-management cpp`, so that its records
+can never go unchecked;
 `--conformance` adds the committed logs of the section 10.1 rules
 ([`tools/nav/conformance_logs.py`](../tools/nav/conformance_logs.py)), which
 every implementation must refuse (`testdata/conformance/refuse`: a bad CRC, a
@@ -1201,8 +1219,8 @@ an implementation code of its own: the cross-check requires 3 from the
 reference, 2 from Rust and a different code from every other tool. It writes
 `out/nav-crosscheck/summary.md`, `summary.json` and one comparison report per
 log and pair. Exit code 0: every implementation read every input log and
-refused every log it must refuse, and every pair agrees; 1: a pair differs,
-some implementations refused a log that others read, or one read a log it
+refused every log it must refuse, and every pair agrees; 1: a pair differs
+(filter or management records), some implementations refused a log that others read, or one read a log it
 must refuse; 2: a tool failed (another exit code, no output, or a wrong or
 shared implementation code), every implementation refused an input log, or a
 usage error.
@@ -1520,11 +1538,12 @@ and `b_h` are the biases of the fused measurement.
   management-off identity, which feeds the same frames through the managed
   filter and requires the stage-2 records bit for bit. The ports of this
   section (fdir.md section 9) run the management-off vector too.
-* **true**: everything below. Only the Python reference implements it so far
+* **true**: everything below. The Python reference
   ([`tools/nav/mm_ref.py`](../tools/nav/mm_ref.py), normative where this text
-  is ambiguous); hs-nav, hs-nav-replay and fsw refuse such a file (exit
-  code 2) until their ports land (fdir.md section 9), so that no tool flies
-  the stage-2 path on a file that asks for management.
+  is ambiguous) and hs-nav ([`crates/hs-nav/src/management.rs`](../crates/hs-nav/src/management.rs),
+  `ManagedNavFilter`, run by hs-nav-replay) implement it; fsw refuses such a
+  file (exit code 2) until its port lands (fdir.md section 9), so that no
+  tool flies the stage-2 path on a file that asks for management.
 
 Vectors in the frame are unit-major: unit `u` (A = 0), axis `i` at index
 `3u + i`. Units are always visited in the order A, B, C, and the pairs in the
@@ -1843,9 +1862,63 @@ fix instead of the window mean, `S = R`, `tie_break_separation` ×0.5, no
 withholding on a 2-of-3 miscompare, the GNSS NIS limit ×2, an implausible
 run that never resets) each fail the vector replay.
 
-`replay_ref.py` applies management when the nav.toml asks for it and lists
-the management events in its `--stats`; the nav output stays format 2 (the
-filter's records). The alternative, a **recorded selection** (fsw logs which
+hs-nav replays the vector in
+[`crates/hs-nav/tests/reference_vector_mm.rs`](../crates/hs-nav/tests/reference_vector_mm.rs):
+every management record and event identical, the filter records with a
+largest normalized difference of 0; and the management-off vector bit for
+bit through `ManagedNavFilter` (with unit A's fields at index 0 and garbage
+in units B and C). Its unit tests (`crates/hs-nav/src/management/tests.rs`)
+take each branch of this section one by one, and re-create the review's
+mutants in Rust (`cfg(test)` hooks, compiled out of every other build): each
+of the second list above, and the newest-first window sum, `≥` in the
+miscompare, the ω̂ shift only when fused, no tilt skip, the statistic kept
+and no `excluded` count of the first, fails the vector replay. The unit
+tests also pin what the vector cannot, since its decisions stay 1e−6 from
+their limits: each limit's own side (`within`, both altimeter range ends,
+the bias monitors, the tie-break gate and near limit); the stated order of
+`squared_norm` and of the IMU widening, with operands that round
+differently in another order; the filter at `τ` (a buffered frame at `τ`,
+this frame's sample against the held one, `τ` before the fused epoch); the
+calibration gate on the frame the still run reaches the window; a count
+first seen invalid; the tie-break persistence restarting on an epoch
+without a miscompare; and an ignored frame after an event frame.
+
+`replay_ref.py` and `hs-nav-replay` apply management when the nav.toml asks
+for it, list the management events in their `--stats`, and with
+`--management PATH` write every frame's management record as one JSON line
+(an empty file with management off); the nav output stays format 2 (the
+filter's records).
+
+**The management record** is one JSON object per frame, ignored frames
+included, with these keys in this order (kinds in the order IMU, GNSS,
+altimeter; units A, B, C):
+
+| Key | Value |
+|---|---|
+| `set_status` | 3 integers, `SensorSetStatus` |
+| `health` | 3 × 3 integers, `SensorHealth` |
+| `isolation` | 3 × 3 integers, `IsolationReason` |
+| `statistic` | 3 × 3 floats |
+| `excluded` | 3 × 3 integers |
+| `gnss_calibrated` | boolean |
+| `gnss_calibration_m` | 3 × 3 floats, per receiver E N U |
+| `monitor_flags` | integer |
+| `events` | this frame's events, each `[name, value]`: `["SENSOR_ISOLATED", integer]`, `["GNSS_CALIBRATED", float]`, `["NAV_MONITOR_CHANGE", float]` (the flags as a float) |
+| `fused` | the fused frame given to the filter, without `tick` and `met_us`: `imu_specific_force_mps2` (3 floats), `imu_angular_rate_radps` (3 floats), `imu_valid` (boolean), `gnss_position_m`, `gnss_velocity_mps` (3 floats each), `gnss_valid` (boolean), `gnss_fix_count`, `gnss_time_met_us` (integers), `altimeter_range_m` (float), `altimeter_valid` (boolean), `altimeter_count`, `altimeter_time_met_us` (integers) |
+
+A non-finite float is the string `"nan"`, `"inf"` or `"-inf"`. **Records
+are compared as parsed JSON values**: an integer equals only the same
+integer (a counter written as a float differs), a float only a float of the
+same value and the same sign of zero, a string, boolean or list only its
+equal; key order, whitespace and number spelling are not significant. Both
+replay tools nevertheless write the same bytes, `json.dumps` of
+`MgmtRecord.to_json` (separators `", "` and `": "`, floats as Python's
+`repr`), and the cross-check reports whether they do.
+
+The cross-check's `--vector` (section 10.3) replays the vector's five cases
+as sensor logs with management on and requires the management records of
+every implementation that writes them identical, to each other and, with
+the repository's configuration, to the vector's. The alternative, a **recorded selection** (fsw logs which
 units it fused and the replay tools replay that choice), would keep the
 replay tools simple but leave the selection logic itself without a
 cross-check; this specification takes the full route so that the Python,

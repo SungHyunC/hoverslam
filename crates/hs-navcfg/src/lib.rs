@@ -16,16 +16,24 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// A 3-vector key: an array of exactly three numbers. `[f64; 3]` alone would
+/// read the first three elements of a longer array and drop the rest
+/// (docs/nav.md section 9.2: a reader refuses a malformed file).
+fn exactly_three<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    let v = Vec::<f64>::deserialize(d)?;
+    <[f64; 3]>::try_from(v.as_slice()).map_err(|_| {
+        serde::de::Error::custom(format!(
+            "must be an array of 3 numbers, not {} elements",
+            v.len()
+        ))
+    })
+}
 
 /// Nav file schema version this reader understands (2: the GNSS and
 /// altimeter bias keys; 3: measurement management and monitors).
 pub const SCHEMA_VERSION: u32 = 3;
-/// Whether this build implements measurement management (docs/nav.md
-/// section 12). Until hs-nav and fsw do, `management.enabled = true` is
-/// refused, so no Rust or C++ tool silently flies the stage-2 filter on a
-/// file that asks for management.
-pub const MANAGEMENT_IMPLEMENTED: bool = false;
 /// Largest comparison window and persistence count the readers accept.
 pub const MAX_MANAGEMENT_COUNT: u32 = 1000;
 /// SensorFrame period of the stage-2 configuration [us]: `fsw_rate_divider /
@@ -85,10 +93,12 @@ pub struct NavSection {
 pub struct Alignment {
     pub frames: u32,
     pub initial_yaw_rad: f64,
+    #[serde(deserialize_with = "exactly_three")]
     pub position_sigma_m: [f64; 3],
     pub velocity_sigma_mps: f64,
     pub tilt_sigma_rad: f64,
     pub yaw_sigma_rad: f64,
+    #[serde(deserialize_with = "exactly_three")]
     pub gnss_bias_sigma_m: [f64; 3],
     pub altimeter_bias_sigma_m: f64,
 }
@@ -186,12 +196,15 @@ pub struct ImuManagement {
 #[allow(missing_docs)]
 pub struct GnssManagement {
     pub window_fixes: u32,
+    #[serde(deserialize_with = "exactly_three")]
     pub position_threshold_m: [f64; 3],
     pub velocity_threshold_mps: f64,
     pub isolate_fixes: u32,
     pub implausible_isolate_fixes: u32,
     pub calibration_fixes: u32,
+    #[serde(deserialize_with = "exactly_three")]
     pub calibration_limit_m: [f64; 3],
+    #[serde(deserialize_with = "exactly_three")]
     pub set_change_sigma_m: [f64; 3],
     pub tie_break_separation: f64,
 }
@@ -410,12 +423,9 @@ impl NavConfig {
     }
 
     /// The management and monitor checks of docs/nav.md section 9.2.
+    /// `management.enabled` may be either value: hs-nav implements section 12
+    /// (`hs_nav::management`).
     fn validate_management(&self) -> Result<()> {
-        ensure!(
-            !self.management.enabled || MANAGEMENT_IMPLEMENTED,
-            "management.enabled = true: measurement management (docs/nav.md section 12) \
-             is not implemented in this build"
-        );
         let i = &self.imu_management;
         count("imu_management.window_frames", i.window_frames)?;
         positive(
@@ -531,27 +541,81 @@ mod tests {
     }
 
     #[test]
-    fn management_keys_are_checked_and_enabled_is_refused() {
+    fn management_keys_are_checked_and_enabled_is_accepted() {
         let n = NavConfig::baseline();
         assert!(!n.management.enabled);
         assert_eq!(n.gnss_management.position_threshold_m, [3.0, 3.0, 6.0]);
         assert_eq!(n.monitor.nis_window, 20);
-        let e = err(&BASE.replace("enabled = false", "enabled = true"));
-        assert!(e.contains("not implemented"), "{e}");
-        for (from, to) in [
-            (
-                "window_frames = 10                  # [-] frames averaged",
-                "window_frames = 0 # ",
-            ),
-            ("threshold_m = 0.25 ", "threshold_m = -0.25 "),
-            ("isolate_fixes = 3 ", "isolate_fixes = 1001 "),
-            ("set_change_sigma_m = 0.02 ", "set_change_sigma_m = -0.02 "),
-            ("gnss_nis_limit = 8.0 ", "gnss_nis_limit = nan "),
-        ] {
-            assert!(BASE.contains(from), "{from}");
-            assert!(NavConfig::parse(&BASE.replace(from, to)).is_err(), "{to}");
+        let on = BASE.replace("enabled = false", "enabled = true");
+        assert_ne!(on, BASE);
+        let n = NavConfig::parse(&on).expect("management.enabled = true is accepted");
+        assert!(n.management.enabled);
+        assert!(NavConfig::parse(&BASE.replace("enabled = false", "enabled = 1")).is_err());
+        // Every management key is checked as strictly with management on.
+        for text in [BASE.to_string(), on] {
+            for (from, to) in [
+                (
+                    "window_frames = 10                  # [-] frames averaged",
+                    "window_frames = 0 # ",
+                ),
+                ("threshold_m = 0.25 ", "threshold_m = -0.25 "),
+                ("isolate_fixes = 3 ", "isolate_fixes = 1001 "),
+                ("set_change_sigma_m = 0.02 ", "set_change_sigma_m = -0.02 "),
+                ("gnss_nis_limit = 8.0 ", "gnss_nis_limit = nan "),
+                ("calibration_fixes = 20 ", "calibration_fixes = 0 "),
+                (
+                    "tie_break_separation = 0.25 ",
+                    "tie_break_separation = 1.5 ",
+                ),
+                (
+                    "set_change_misalignment_rad = 0.002 ",
+                    "set_change_misalignment_rad = inf ",
+                ),
+            ] {
+                assert!(text.contains(from), "{from}");
+                assert!(NavConfig::parse(&text.replace(from, to)).is_err(), "{to}");
+            }
+            assert!(NavConfig::parse(&text.replace("[monitor]", "[monitor]\nextra = 1")).is_err());
+            assert!(NavConfig::parse(&text.replace("nis_window = 20 ", "")).is_err());
         }
-        assert!(NavConfig::parse(&BASE.replace("[monitor]", "[monitor]\nextra = 1")).is_err());
+    }
+
+    #[test]
+    fn three_vectors_have_exactly_three_numbers() {
+        // A longer array is refused, not cut to its first three elements.
+        let on = BASE.replace("enabled = false", "enabled = true");
+        for (key, values) in [
+            ("position_sigma_m", "[0.1, 0.1, 0.05]"),
+            ("gnss_bias_sigma_m", "[0.3, 0.3, 0.5]"),
+            ("position_threshold_m", "[3.0, 3.0, 6.0]"),
+            ("calibration_limit_m", "[2.0, 2.0, 3.5]"),
+            ("set_change_sigma_m", "[0.1, 0.1, 0.2]"),
+        ] {
+            let line = format!("{key} = {values}");
+            assert_eq!(on.matches(&line).count(), 1, "{line}");
+            assert!(NavConfig::parse(&on).is_ok());
+            let inner = &values[1..values.len() - 1];
+            for bad in [
+                format!("[{inner}, 1.0]"),
+                format!("[{inner}, \"x\"]"),
+                format!("[{inner}, [1.0]]"),
+                "[1.0, 2.0]".to_string(),
+                "[]".to_string(),
+                "1.0".to_string(),
+            ] {
+                let text = on.replace(&line, &format!("{key} = {bad}"));
+                let e = err(&text);
+                assert!(
+                    e.contains(key) || e.contains("3 numbers"),
+                    "{key} = {bad}: {e}"
+                );
+                let off = BASE.replace(&line, &format!("{key} = {bad}"));
+                assert!(
+                    NavConfig::parse(&off).is_err(),
+                    "management off: {key} = {bad}"
+                );
+            }
+        }
     }
 
     #[test]

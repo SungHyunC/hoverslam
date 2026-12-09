@@ -26,10 +26,10 @@ pub const N: usize = 19;
 const P: usize = 0;
 const V: usize = 3;
 const TH: usize = 6;
-const BA: usize = 9;
-const BG: usize = 12;
-const BP: usize = 15;
-const BH: usize = 18;
+pub(crate) const BA: usize = 9;
+pub(crate) const BG: usize = 12;
+pub(crate) const BP: usize = 15;
+pub(crate) const BH: usize = 18;
 
 /// The 19 × 19 error-state covariance.
 pub type Cov = Mat<N, N>;
@@ -315,7 +315,14 @@ fn process_noise(p: &Params, dt: f64) -> [f64; N] {
 }
 
 /// One propagation step of state and covariance (sections 3.1 to 3.5).
-fn propagate(params: &Params, x: &State, cov: &Cov, f: &Vec3, w: &Vec3, dt: f64) -> (State, Cov) {
+pub(crate) fn propagate(
+    params: &Params,
+    x: &State,
+    cov: &Cov,
+    f: &Vec3,
+    w: &Vec3,
+    dt: f64,
+) -> (State, Cov) {
     let m = mechanize(x, f, w, dt, params.g0_mps2);
     let fm = transition(&m.rb, &m.f, &m.dq, dt);
     let mut c = mul_t(&mul(&fm, cov), &fm);
@@ -332,7 +339,7 @@ fn propagate(params: &Params, x: &State, cov: &Cov, f: &Vec3, w: &Vec3, dt: f64)
 
 /// GNSS position (section 5.1): the antenna position plus the receiver's
 /// bias, `h` and `H`.
-fn h_gnss_position(params: &Params, x: &State) -> (Vec3, Mat<3, N>) {
+pub(crate) fn h_gnss_position(params: &Params, x: &State) -> (Vec3, Mat<3, N>) {
     let r = quat::rot(&x.q);
     let ra = params.gnss_antenna_body_m;
     let rr = matvec(&r, &ra);
@@ -396,7 +403,7 @@ fn h_zupt(params: &Params, x: &State, w_meas: &Vec3) -> (Vec3, Mat<3, N>) {
 
 /// Laser altimeter (section 5.3): the slant range `s` plus the altimeter's
 /// bias, `h`, `H` and `c = R₃₃`.
-fn h_altimeter(params: &Params, x: &State) -> (f64, Mat<1, N>, f64) {
+pub(crate) fn h_altimeter(params: &Params, x: &State) -> (f64, Mat<1, N>, f64) {
     let r = quat::rot(&x.q);
     let rm = params.altimeter_mount_body_m;
     let c = r[2][2];
@@ -422,8 +429,9 @@ fn base_height_m(params: &Params, x: &State) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// The gated Joseph-form update with injection and reset (sections 6.1 to
-/// 6.3). Returns whether the measurement was accepted; `x` and `cov` change
-/// only if it was.
+/// 6.3). Returns whether the measurement was accepted, and its `d²` once the
+/// factorization succeeded (the innovation statistic the monitors of section
+/// 12.8 average); `x` and `cov` change only if it was accepted.
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // `!(d2 <= gate)` also rejects NaN
 fn update<const M: usize>(
     x: &mut State,
@@ -433,7 +441,7 @@ fn update<const M: usize>(
     hm: &Mat<M, N>,
     r: &[f64; M],
     gate: f64,
-) -> bool {
+) -> (bool, Option<f64>) {
     // 6.1: innovation, its covariance and the gate.
     let mut y = [0.0; M];
     for i in 0..M {
@@ -445,7 +453,7 @@ fn update<const M: usize>(
         s[i][i] += r[i];
     }
     let Some(l) = cholesky(&s) else {
-        return false;
+        return (false, None);
     };
     let w = forward(&l, &y);
     let mut d2 = 0.0;
@@ -453,7 +461,7 @@ fn update<const M: usize>(
         d2 += w[i] * w[i];
     }
     if !(d2 <= gate) {
-        return false;
+        return (false, Some(d2));
     }
     // 6.2: gain row by row, correction, Joseph form.
     let mut k: Mat<N, M> = [[0.0; M]; N];
@@ -489,7 +497,7 @@ fn update<const M: usize>(
         }
     }
     *cov = sym(&mul_t(&mul(&g, &c1), &g));
-    true
+    (true, Some(d2))
 }
 
 /// Error injection (section 6.3, steps 1 and 2).
@@ -605,6 +613,55 @@ impl EpochBuffer {
 }
 
 // ---------------------------------------------------------------------------
+// Innovation statistics (for the monitors of section 12.8)
+// ---------------------------------------------------------------------------
+
+/// The measurement of a gated update whose `d²` the monitors average.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NisKind {
+    /// A GNSS position update (section 5.1).
+    GnssPosition,
+    /// An altimeter update (section 5.3).
+    Altimeter,
+}
+
+/// The `d²` of one frame's gated updates, in order, in a fixed array: one
+/// frame fuses at most one epoch (section 4.2), so at most one of each; the
+/// capacity covers a whole buffer anyway, and a further entry is dropped
+/// rather than panicking.
+#[derive(Debug, Clone)]
+struct NisTrace {
+    entries: [(NisKind, f64); 2 * BUFFER_CAPACITY],
+    len: usize,
+}
+
+impl NisTrace {
+    const fn new() -> Self {
+        Self {
+            entries: [(NisKind::GnssPosition, 0.0); 2 * BUFFER_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Records `d²` if the factorization succeeded (section 12.8: every
+    /// gated update, accepted or not).
+    fn push(&mut self, kind: NisKind, d2: Option<f64>) {
+        if let Some(d2) = d2 {
+            // At most one GNSS and one altimeter update per frame (section 4.2).
+            debug_assert!(self.len < 2, "more than two gated updates in one frame");
+            if self.len < self.entries.len() {
+                self.entries[self.len] = (kind, d2);
+                self.len += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The filter (sections 4 and 7)
 // ---------------------------------------------------------------------------
 
@@ -647,6 +704,9 @@ pub struct NavFilter {
     alt_reject_run: u32,
     /// The record of the newest frame (section 10.2).
     record: NavRecord,
+    /// The `d²` of the gated GNSS position and altimeter updates of the
+    /// newest processed frame, in order (section 12.8 reads them).
+    nis: NisTrace,
 }
 
 impl NavFilter {
@@ -693,6 +753,7 @@ impl NavFilter {
             reject_run: 0,
             alt_reject_run: 0,
             record: NavRecord::default(),
+            nis: NisTrace::new(),
         })
     }
 
@@ -722,6 +783,37 @@ impl NavFilter {
         &self.record
     }
 
+    /// `met_us` of the last processed frame (section 4.2), if any.
+    pub fn prev_met_us(&self) -> Option<u64> {
+        self.prev_met_us
+    }
+
+    /// Consecutive stationary frames (section 5.4).
+    pub fn still_run(&self) -> u32 {
+        self.still_run
+    }
+
+    /// The `d²` of the newest processed frame's gated GNSS position and
+    /// altimeter updates, in order (section 12.8).
+    pub(crate) fn frame_nis(&self) -> &[(NisKind, f64)] {
+        &self.nis.entries[..self.nis.len]
+    }
+
+    /// The buffered epochs, oldest first: `(met_us, f, ω)` (section 4.1).
+    pub(crate) fn buffered(&self) -> impl Iterator<Item = (u64, &Vec3, &Vec3)> + '_ {
+        self.buffer.iter().map(|e| (e.met_us, &e.imu_f, &e.imu_w))
+    }
+
+    /// The last usable IMU sample (section 3.1).
+    pub(crate) fn last_imu(&self) -> &(Vec3, Vec3) {
+        &self.last_imu
+    }
+
+    /// The fused-epoch covariance, once initialized (section 12.7 widens it).
+    pub(crate) fn fused_cov_mut(&mut self) -> Option<&mut Cov> {
+        self.initialized.then_some(&mut self.cov)
+    }
+
     /// Processes one `SensorFrame` (section 4.2) and returns its record.
     pub fn step(&mut self, frame: &Frame) -> &NavRecord {
         // 1. Ignored frames: the previous record with this frame's tick and MET.
@@ -732,6 +824,7 @@ impl NavFilter {
                 return &self.record;
             }
         }
+        self.nis.clear();
         // 2. IMU checks on the raw sample.
         let f = frame.imu_specific_force_mps2;
         let w = frame.imu_angular_rate_radps;
@@ -980,7 +1073,9 @@ impl NavFilter {
         let gate = p.gnss_position_chi2;
         let confirm_fixes = p.confirm_fixes;
         let reject_limit = p.gnss_reject_limit;
-        if update(&mut self.x, &mut self.cov, &fix.position, &h, &hm, &r, gate) {
+        let (accepted, d2) = update(&mut self.x, &mut self.cov, &fix.position, &h, &hm, &r, gate);
+        self.nis.push(NisKind::GnssPosition, d2);
+        if accepted {
             self.bump(count::GNSS_POS_ACCEPTED);
             self.last_pos_time_us = fix.time_us;
             self.reject_run = 0;
@@ -1017,7 +1112,7 @@ impl NavFilter {
         let sv = p.gnss_velocity_sigma_mps;
         let r = [sv * sv; 3];
         let gate = p.gnss_velocity_chi2;
-        if update(&mut self.x, &mut self.cov, &fix.velocity, &h, &hm, &r, gate) {
+        if update(&mut self.x, &mut self.cov, &fix.velocity, &h, &hm, &r, gate).0 {
             self.bump(count::GNSS_VEL_ACCEPTED);
         } else {
             self.bump(count::GNSS_VEL_REJECTED);
@@ -1088,7 +1183,9 @@ impl NavFilter {
         let r = [p.altimeter_sigma_m * p.altimeter_sigma_m];
         let gate = p.altimeter_chi2;
         let limit = p.altimeter_reject_limit;
-        if update(&mut self.x, &mut self.cov, &[range], &[h], &hm, &r, gate) {
+        let (accepted, d2) = update(&mut self.x, &mut self.cov, &[range], &[h], &hm, &r, gate);
+        self.nis.push(NisKind::Altimeter, d2);
+        if accepted {
             self.bump(count::ALTIMETER_ACCEPTED);
             self.alt_reject_run = 0;
         } else {
@@ -1118,7 +1215,7 @@ impl NavFilter {
         let (h, hm) = h_zupt(p, &self.x, w_meas);
         let r = [p.zupt_sigma_mps * p.zupt_sigma_mps; 3];
         let gate = p.zupt_chi2;
-        if update(&mut self.x, &mut self.cov, &[0.0; 3], &h, &hm, &r, gate) {
+        if update(&mut self.x, &mut self.cov, &[0.0; 3], &h, &hm, &r, gate).0 {
             self.bump(count::ZUPT_ACCEPTED);
         } else {
             self.bump(count::ZUPT_REJECTED);

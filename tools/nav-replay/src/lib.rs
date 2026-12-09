@@ -2,7 +2,9 @@
 //!
 //! * [`replay`]: runs the Rust filter ([`hs_nav`]) over a sensor replay log
 //!   (`.hssens`, section 10.1) and writes its nav output (`.hsnav`, section
-//!   10.2) as implementation 2;
+//!   10.2) as implementation 2; with `management.enabled = true` the frames
+//!   go through the measurement management of section 12 first, and the
+//!   management records can be written as JSON lines ([`management_json`]);
 //! * [`compare_files`]: applies the agreement test of section 8.3 to two nav
 //!   output files made from the same log and configuration by different
 //!   implementations.
@@ -17,7 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use hs_msgs::{Message, NavStatus, SensorFrame};
 use hs_nav::compare::{Comparison, Difference, Quantity, Tolerance, Values};
-use hs_nav::{Frame, NavFilter, Params, VehicleValues};
+use hs_nav::management::{Event, MgmtRecord};
+use hs_nav::{ManagedNavFilter, MgmtParams, Params, UnitsFrame, VehicleUnitValues, VehicleValues};
 use hs_sensorlog::{
     config_hash, fnv1a64, implementation, NavOutputHeader, NavOutputReader, NavRecord,
     SensorLogReader, FILE_HEADER_SIZE,
@@ -52,6 +55,9 @@ pub fn status_name(value: u8) -> String {
 pub struct Config {
     /// What the filter reads.
     pub params: Params,
+    /// What measurement management reads (docs/nav.md section 12); it
+    /// applies if `mgmt.enabled`.
+    pub mgmt: MgmtParams,
     /// `config_hash` of vehicle.toml.
     pub vehicle_hash: u64,
     /// `config_hash` of site.toml.
@@ -95,8 +101,30 @@ impl Config {
             altimeter_sigma_m: v.sensors.altimeter.sigma_m,
             altimeter_mount_body_m: v.sensors.altimeter.mount_body_m[0],
         };
+        let (imu, gnss, alt) = (&v.sensors.imu, &v.sensors.gnss, &v.sensors.altimeter);
+        let unit_values = VehicleUnitValues {
+            imu_mount_body_m: imu.mount_body_m,
+            imu_misalignment_rad: imu.misalignment_rad,
+            gyro_range_radps: imu.gyro_range_radps,
+            accel_range_mps2: imu.accel_range_mps2,
+            accel_noise_density_mps2_rthz: imu.accel_noise_density_mps2_rthz,
+            gyro_noise_density_radps_rthz: imu.gyro_noise_density_radps_rthz,
+            accel_bias_instability_mps2: imu.accel_bias_instability_mps2,
+            gyro_bias_instability_radps: imu.gyro_bias_instability_radps,
+            gnss_antenna_body_m: gnss.antenna_body_m,
+            gnss_position_range_m: gnss.position_range_m,
+            gnss_velocity_range_mps: gnss.velocity_range_mps,
+            gnss_position_sigma_m: gnss.position_sigma_m,
+            gnss_position_bias_sigma_m: gnss.position_bias_sigma_m,
+            gnss_velocity_sigma_mps: gnss.velocity_sigma_mps,
+            altimeter_mount_body_m: alt.mount_body_m,
+            altimeter_max_range_m: alt.max_range_m,
+            altimeter_sigma_m: alt.sigma_m,
+            altimeter_bias_sigma_m: alt.bias_sigma_m,
+        };
         Ok(Self {
             params: Params::from_config(&vehicle_values, &s, &n),
+            mgmt: MgmtParams::from_config(&unit_values, &n),
             vehicle_hash,
             site_hash,
             nav_hash,
@@ -124,6 +152,12 @@ pub struct ReplayStats {
     pub last: NavRecord,
     /// Header mismatches between the log and the given configuration.
     pub warnings: Vec<String>,
+    /// Measurement management applied (docs/nav.md section 12).
+    pub managed: bool,
+    /// Every management event: `(frame, met_us, event)`.
+    pub events: Vec<(u64, u64, Event)>,
+    /// The last management record, with management on.
+    pub last_management: Option<MgmtRecord>,
 }
 
 impl ReplayStats {
@@ -168,14 +202,165 @@ impl ReplayStats {
             "final_status": status_name(self.last.nav_status),
             "final_counts": self.last.counts,
             "warnings": self.warnings,
+            "management": self.managed.then(|| serde_json::json!({
+                "events": self.events.iter().map(|(frame, met_us, e)| serde_json::json!({
+                    "frame": frame, "met_us": met_us, "event": e.name(),
+                    "value": serde_json::from_str::<serde_json::Value>(&event_value(e))
+                        .expect("an event value is JSON"),
+                })).collect::<Vec<_>>(),
+                "final": self.last_management.as_ref().map(|r| {
+                    serde_json::from_str::<serde_json::Value>(&management_json(r))
+                        .expect("a management record is JSON")
+                }),
+            })),
         })
     }
 }
 
+/// A float as Python's `repr` spells it (shortest round-trip digits; fixed
+/// notation for decimal exponents -4 < e <= 16, else `d.ddde±XX`), and
+/// non-finite values as the strings `"nan"`, `"inf"`, `"-inf"`, as
+/// `replay_ref.py`'s `json_safe` writes them.
+pub fn py_float(x: f64) -> String {
+    if x.is_nan() {
+        return "\"nan\"".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "\"inf\"" } else { "\"-inf\"" }.into();
+    }
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    if x == 0.0 {
+        return format!("{sign}0.0");
+    }
+    // `{:e}` gives the shortest round-trip digits: "1.1478020213544369e-5".
+    let e = format!("{:e}", x.abs());
+    let (mantissa, exp) = e.split_once('e').expect("{:e} has an exponent");
+    let exp: i32 = exp.parse().expect("an integer exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let n = digits.len() as i32;
+    let point = exp + 1; // the value is 0.DIGITS x 10^point
+    if -4 < point && point <= 16 {
+        if point <= 0 {
+            format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+        } else if point >= n {
+            format!("{sign}{digits}{}.0", "0".repeat((point - n) as usize))
+        } else {
+            let (a, b) = digits.split_at(point as usize);
+            format!("{sign}{a}.{b}")
+        }
+    } else {
+        let (a, b) = digits.split_at(1);
+        let frac = if b.is_empty() {
+            String::new()
+        } else {
+            format!(".{b}")
+        };
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{a}{frac}e{esign}{:02}", exp.abs())
+    }
+}
+
+fn list<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
+    let v: Vec<String> = items.into_iter().map(f).collect();
+    format!("[{}]", v.join(", "))
+}
+
+fn object(fields: &[(&str, String)]) -> String {
+    let v: Vec<String> = fields
+        .iter()
+        .map(|(k, v)| format!("\"{k}\": {v}"))
+        .collect();
+    format!("{{{}}}", v.join(", "))
+}
+
+fn floats(a: &[f64]) -> String {
+    list(a.iter().copied(), py_float)
+}
+
+fn ints<T: fmt::Display>(a: &[T]) -> String {
+    list(a.iter(), |v| v.to_string())
+}
+
+/// An event's value as the reference writes it (`tools/nav/mm_ref.py`): an
+/// integer for `SENSOR_ISOLATED`, a float for `GNSS_CALIBRATED` and for
+/// `NAV_MONITOR_CHANGE` (`float(flags)`).
+pub fn event_value(e: &Event) -> String {
+    match *e {
+        Event::SensorIsolated(v) => v.to_string(),
+        Event::NavMonitorChange(v) => py_float(f64::from(v)),
+        Event::GnssCalibrated(v) => py_float(v),
+    }
+}
+
+/// A management record as one JSON object, byte for byte as `replay_ref.py`
+/// writes `json.dumps(json_safe(MgmtRecord.to_json()))` (`tools/nav/mm_ref.py`):
+/// the keys in `to_json`'s order (`set_status`, `health`, `isolation`,
+/// `statistic`, `excluded`, `gnss_calibrated`, `gnss_calibration_m`,
+/// `monitor_flags`, `events`, `fused`), kinds in the order IMU, GNSS,
+/// altimeter, events as `[name, value]` ([`event_value`]), the fused frame
+/// without `tick` and `met_us`, separators `", "` and `": "`, integers as
+/// integers and floats as [`py_float`] spells them.
+pub fn management_json(r: &MgmtRecord) -> String {
+    let f = &r.fused;
+    let b = |v: bool| if v { "true" } else { "false" }.to_string();
+    let fused = [
+        (
+            "imu_specific_force_mps2",
+            floats(&f.imu_specific_force_mps2),
+        ),
+        ("imu_angular_rate_radps", floats(&f.imu_angular_rate_radps)),
+        ("imu_valid", b(f.imu_valid)),
+        ("gnss_position_m", floats(&f.gnss_position_m)),
+        ("gnss_velocity_mps", floats(&f.gnss_velocity_mps)),
+        ("gnss_valid", b(f.gnss_valid)),
+        ("gnss_fix_count", f.gnss_fix_count.to_string()),
+        ("gnss_time_met_us", f.gnss_time_met_us.to_string()),
+        ("altimeter_range_m", py_float(f.altimeter_range_m)),
+        ("altimeter_valid", b(f.altimeter_valid)),
+        ("altimeter_count", f.altimeter_count.to_string()),
+        ("altimeter_time_met_us", f.altimeter_time_met_us.to_string()),
+    ];
+    let record = [
+        ("set_status", ints(&r.set_status)),
+        ("health", list(r.health.iter(), |k| ints(k))),
+        ("isolation", list(r.isolation.iter(), |k| ints(k))),
+        ("statistic", list(r.statistic.iter(), |k| floats(k))),
+        ("excluded", list(r.excluded.iter(), |k| ints(k))),
+        ("gnss_calibrated", b(r.gnss_calibrated)),
+        (
+            "gnss_calibration_m",
+            list(r.gnss_calibration_m.iter(), |k| floats(k)),
+        ),
+        ("monitor_flags", r.monitor_flags.to_string()),
+        (
+            "events",
+            list(r.events.as_slice().iter(), |e| {
+                format!("[\"{}\", {}]", e.name(), event_value(e))
+            }),
+        ),
+        ("fused", object(&fused)),
+    ];
+    object(&record)
+}
+
 /// Runs the Rust filter over the sensor log `log` (the whole file) and writes
 /// the nav output to `out`: the header (implementation 2), then one record
-/// per SensorFrame, ignored frames included.
-pub fn replay<W: Write>(log: &[u8], config: &Config, mut out: W) -> Result<ReplayStats> {
+/// per SensorFrame, ignored frames included. With management on (the
+/// configuration's `mgmt.enabled`) the frames go through measurement
+/// management first (docs/nav.md section 12), and `management`, if given,
+/// receives one JSON line per frame ([`management_json`]).
+pub fn replay<W: Write>(log: &[u8], config: &Config, out: W) -> Result<ReplayStats> {
+    replay_managed(log, config, out, None::<std::io::Sink>)
+}
+
+/// [`replay`], also writing the management records as JSON lines to
+/// `management` (nothing with management off).
+pub fn replay_managed<W: Write, M: Write>(
+    log: &[u8],
+    config: &Config,
+    mut out: W,
+    mut management: Option<M>,
+) -> Result<ReplayStats> {
     let start = Instant::now();
     let mut reader = SensorLogReader::new(log).context("reading the sensor log header")?;
     let h = reader.header();
@@ -209,7 +394,10 @@ pub fn replay<W: Write>(log: &[u8], config: &Config, mut out: W) -> Result<Repla
     };
     out.write_all(&header.encode())?;
 
-    let mut nav = NavFilter::new(config.params.clone())?;
+    let mut nav = ManagedNavFilter::new(config.params.clone(), Some(config.mgmt.clone()))?;
+    let managed = nav.managed();
+    let mut events = Vec::new();
+    let mut last_management = None;
     let mut step_times = Vec::with_capacity(log.len() / (2 + SensorFrame::PACKET_SIZE) + 1);
     let mut offset = FILE_HEADER_SIZE as u64;
     let mut frames = 0u64;
@@ -221,20 +409,33 @@ pub fn replay<W: Write>(log: &[u8], config: &Config, mut out: W) -> Result<Repla
             anyhow::anyhow!("record {frames} at byte {offset}: not a valid SensorFrame ({e})")
         })?;
         offset += 2 + packet.len() as u64;
-        let frame = Frame::from_packet(&meta, &f);
+        let frame = UnitsFrame::from_packet(&meta, &f);
         if last_met.is_some_and(|m| frame.met_us <= m) {
             ignored += 1;
         } else {
             last_met = Some(frame.met_us);
         }
         let t0 = Instant::now();
-        let record = nav.step(&frame);
+        let (record, mr) = nav.step(&frame);
         step_times.push(t0.elapsed());
         out.write_all(&record.encode())?;
         last = record.clone();
+        if let Some(mr) = mr {
+            for e in mr.events.as_slice() {
+                events.push((frames, frame.met_us, *e));
+            }
+            if let Some(m) = management.as_mut() {
+                m.write_all(management_json(mr).as_bytes())?;
+                m.write_all(b"\n")?;
+            }
+            last_management = Some(*mr);
+        }
         frames += 1;
     }
     out.flush()?;
+    if let Some(m) = management.as_mut() {
+        m.flush()?;
+    }
     Ok(ReplayStats {
         frames,
         ignored,
@@ -242,6 +443,9 @@ pub fn replay<W: Write>(log: &[u8], config: &Config, mut out: W) -> Result<Repla
         step_times,
         last,
         warnings,
+        managed,
+        events,
+        last_management,
     })
 }
 
@@ -255,17 +459,45 @@ pub fn replay_file(
     output: &Path,
     stats: Option<&Path>,
 ) -> Result<ReplayStats> {
+    replay_file_managed(log, config, output, stats, None)
+}
+
+/// [`replay_file`], also writing the management records as JSON lines to
+/// `management` if given (with management off the file is empty). Like the
+/// output, it appears only when the replay is complete.
+pub fn replay_file_managed(
+    log: &Path,
+    config: &Config,
+    output: &Path,
+    stats: Option<&Path>,
+    management: Option<&Path>,
+) -> Result<ReplayStats> {
     let bytes =
         std::fs::read(log).with_context(|| format!("reading sensor log {}", log.display()))?;
     let mut tmp = output.as_os_str().to_owned();
     tmp.push(".partial");
     let tmp = std::path::PathBuf::from(tmp);
+    let mgmt_tmp = management.map(|m| {
+        let mut t = m.as_os_str().to_owned();
+        t.push(".partial");
+        std::path::PathBuf::from(t)
+    });
     let mut stats_written = false;
     let result = (|| {
         let file =
             std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        let replayed = replay(&bytes, config, std::io::BufWriter::new(file))
+        let mgmt_file = match &mgmt_tmp {
+            Some(t) => Some(std::io::BufWriter::new(
+                std::fs::File::create(t).with_context(|| format!("creating {}", t.display()))?,
+            )),
+            None => None,
+        };
+        let replayed = replay_managed(&bytes, config, std::io::BufWriter::new(file), mgmt_file)
             .with_context(|| format!("replaying {}", log.display()))?;
+        if let (Some(t), Some(m)) = (&mgmt_tmp, management) {
+            std::fs::rename(t, m)
+                .with_context(|| format!("renaming {} to {}", t.display(), m.display()))?;
+        }
         if let Some(path) = stats {
             std::fs::write(path, format!("{:#}\n", replayed.to_json()))
                 .with_context(|| format!("writing {}", path.display()))?;
@@ -277,6 +509,12 @@ pub fn replay_file(
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        if let Some(t) = &mgmt_tmp {
+            let _ = std::fs::remove_file(t);
+        }
+        if let Some(m) = management {
+            let _ = std::fs::remove_file(m);
+        }
         if let (true, Some(path)) = (stats_written, stats) {
             let _ = std::fs::remove_file(path);
         }

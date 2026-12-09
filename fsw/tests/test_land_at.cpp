@@ -97,9 +97,21 @@ struct Rig {
     while (const std::optional<msgs::TelemetryEvent> e = fc->events().pop()) {
       events.push_back(*e);
     }
+    expect_no_touchdown_in_the_air();
     plant->advance(cmd);
     frame = plant->sense();
   }
+
+  /// Every LAND_AT flight: LANDED only after the plant has touched the ground (the
+  /// stalled-descent rule, or any other, never confirms a touchdown in the air).
+  void expect_no_touchdown_in_the_air() {
+    if (fc->mode() == FlightMode::kLanded && !plant->touched_down() && !reported_air_touchdown) {
+      reported_air_touchdown = true;
+      ADD_FAILURE() << "touchdown confirmed in the air at " << t() << " s, base height "
+                    << plant->base_height() << " m";
+    }
+  }
+  bool reported_air_touchdown = false;
 
   void run_for(double s) {
     const double until = t() + s;
@@ -227,6 +239,7 @@ LandRun fly_land_at(Rig& rig, std::uint8_t pad_id, const Hook& hook = {}) {
                                      std::hypot(rig.plant->velocity().x, rig.plant->velocity().y));
     }
     r.max_tilt_rad = std::max(r.max_tilt_rad, tilt_angle(rig.plant->attitude()));
+    rig.expect_no_touchdown_in_the_air();
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
       r.total_s = rig.t() - t0;

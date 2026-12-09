@@ -152,7 +152,7 @@ For each precision run the runner also reports, beyond `summary.json`:
 | `sil-precision` | `precision_landing.toml` + `precision_landing` sequence, seeds 1-10; `precision_headwind.toml` and `precision_crosswind.toml`, seeds 1-3 and 6 | the simulator's verdict (TP-1 `landing_position_ok` and `precision_landing_ok` included), the mode and fault gate and the bounds of [`tools/sil/precision_bounds.toml`](../tools/sil/precision_bounds.toml); also prints the host fingerprint | `sil-precision-report` (results table, track plot, reports, summaries, logs, `events.csv`, `libm-fingerprint.txt`), `sensor-logs-precision` |
 | `sil-dispersed` | `hover_dispersed.toml` + `hover_demo` sequence, seeds 1-10, and seeds 1-3 with the `hover_hold30` sequence (30 s on the pad before LAUNCH) | the simulator's verdict; nav flight check, dispersed campaign, and the drift test ([nav.md](nav.md) 11.2) | `sil-dispersed-report`, `sensor-logs-dispersed` |
 | `sil-faults` | `hover.toml` + `hover_demo` sequence with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting what fsw receives: seven sensor-fault cases, seeds 1-3 ([fsw/README.md](fsw/README.md), "Sensor faults in hover") | every flight touches down inside the simulator's limits without HARD_IMPACT | `sil-faults-report`, `sensor-logs-faults` (the frames fsw received) |
-| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 22 faults-cell logs (21 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
+| `nav-crosscheck` | eight cells, {default, variant} configuration × {hover, dispersed, precision, faults} logs: each `sensor-logs-*` artifact replayed by the Python reference, the Rust filter and fsw's C++ filter (`hs-fsw-nav-replay`); the reference vector in the hover cells, the section 10.1 conformance logs and the end-to-end tests in the default hover cell, the synthetic log of `tools/nav/testdata/synthetic` in the faults cells | frame-by-frame agreement ([nav.md](nav.md) 8.3); exactly 10 hover, 13 dispersed, 18 precision and 31 faults-cell logs (30 flights and the synthetic log; `--expect-logs`) | `nav-crosscheck-report-<pass>-<logs>` |
 | `nav-crosscheck-summary` | | every cross-check cell passed; merges their summaries into one job summary | |
 
 All jobs run on the `ubuntu-26.04` runner image, pinned in `ci.yml` (see Determinism); a
@@ -170,8 +170,8 @@ twice that on CI, so one pass over all 28 logs took about 4 min on CI with 4 job
 for both passes in one job); split into four parallel cells,
 each takes 1.3-2.1 min (2.2 min with the summary job, against 8.3 min for the single
 job), and the whole CI run went from 11.0 to 4.5 min. Since #13 every cell also builds and
-runs fsw's C++ replay tool, and the two faults cells replay the 21 fault flights and the
-synthetic log. With #16's two dispersed cells and #19's faster reference, the eight cells
+runs fsw's C++ replay tool, and the two faults cells replay the fault flights (21 then,
+30 since the three DIVERT and TERMINAL_DESCENT cases) and the synthetic log. With #16's two dispersed cells and #19's faster reference, the eight cells
 take 1.6-2.5 min each (run 48058533840), and `sil-faults` takes 0.8 min with its build.
 
 ## Precision-landing bounds

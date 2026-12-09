@@ -56,6 +56,13 @@ struct FlightResult {
   bool aborted = false;
   Vec3 abort_position;           ///< True CoM position in the cycle ABORT began.
   double abort_lateral_m = 0.0;  ///< Horizontal distance from there to where the vehicle ended.
+  /// The stalled-descent touchdown rule (GroundStallDetector) evaluated on every cycle the
+  /// plant is airborne in a descending mode: the largest estimated height above the guidance
+  /// reference while the other two conditions hold (base below stall_height_m, |vz| below
+  /// speed_mps), and the longest run of cycles with all three, which must stay below
+  /// stall_time_s: the rule must never confirm in the air.
+  double air_stall_gap_max_m = -std::numeric_limits<double>::infinity();  ///< -inf: never evaluated
+  double air_stall_max_s = 0.0;
 };
 
 /// Called before every cycle, e.g. to inject sensor failures into the plant.
@@ -73,6 +80,8 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
   std::size_t next_uplink = 0;
   msgs::SensorFrame frame = plant.sense();
   const double start_mass = plant.mass();
+  const TouchdownConfig stall;  // the shipped stall rule (FswConfig.AbortAndStallCrossChecks)
+  double stall_run_s = 0.0;
   while (plant.time_s() < max_s) {
     while (next_uplink < uplink.size() && uplink[next_uplink].first <= plant.time_s()) {
       fc.enqueue_uplink(uplink[next_uplink].second);
@@ -104,10 +113,22 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
       r.est_height_err_max_m = std::max(r.est_height_err_max_m, std::abs(fc.height_m() - h));
       r.max_tilt_rad = std::max(r.max_tilt_rad, tilt_angle(plant.attitude()));
     }
+    const bool descending = mode == FlightMode::kDescent || mode == FlightMode::kAbort ||
+                            mode == FlightMode::kTerminalDescent;
+    if (plant.airborne() && descending && fc.height_m() < stall.stall_height_m &&
+        std::abs(fc.nav().velocity_mps.z) < stall.speed_mps) {
+      const double gap = fc.height_m() - fc.guidance_output().height_ref_m;
+      r.air_stall_gap_max_m = std::max(r.air_stall_gap_max_m, gap);
+      stall_run_s = gap > stall.stall_ref_below_m ? stall_run_s + 0.01 : 0.0;
+    } else {
+      stall_run_s = 0.0;
+    }
+    r.air_stall_max_s = std::max(r.air_stall_max_s, stall_run_s);
     r.max_height_m = std::max(r.max_height_m, h);
     if (mode == FlightMode::kLanded && !r.landed) {
       r.landed = true;
       r.landed_time_s = plant.time_s();
+      EXPECT_TRUE(plant.touched_down()) << "touchdown confirmed in the air";
     }
     if (r.landed && mode == FlightMode::kIdle) {
       break;
@@ -131,6 +152,9 @@ FlightResult fly(Plant& plant, FlightComputer& fc, double target_m, double max_s
                                    plant.position().y - r.abort_position.y);
   }
   r.propellant_used_kg = start_mass - plant.mass();
+  // Every closed-loop flight: the stalled-descent rule never holds long enough in the air.
+  EXPECT_LT(r.air_stall_max_s, stall.stall_time_s - 0.005)
+      << "the stalled-descent touchdown rule would confirm in the air";
   return r;
 }
 
@@ -138,10 +162,12 @@ void print(const char* name, const FlightResult& r) {
   std::printf(
       "[%s] hover err max %.3f m rms %.3f m over %.1f s, lateral max %.3f m, apex %.2f m, "
       "max tilt %.2f deg, est height err max %.3f m, touchdown %.3f m/s vertical "
-      "%.3f m/s lateral %.3f m off pad, propellant %.1f kg, landed at %.1f s\n",
+      "%.3f m/s lateral %.3f m off pad, propellant %.1f kg, landed at %.1f s; in the air the "
+      "stall rule's gap reached %.2f m, held %.2f s\n",
       name, r.hover_err_max_m, r.hover_err_rms_m, r.hover_time_s, r.hover_lateral_max_m,
       r.max_height_m, r.max_tilt_rad * 180.0 / M_PI, r.est_height_err_max_m, r.touchdown_vz_mps,
-      r.touchdown_lateral_mps, r.touchdown_offset_m, r.propellant_used_kg, r.landed_time_s);
+      r.touchdown_lateral_mps, r.touchdown_offset_m, r.propellant_used_kg, r.landed_time_s,
+      r.air_stall_gap_max_m, r.air_stall_max_s);
 }
 
 /// Touchdown at the guidance touchdown speed (0.5 m/s; measured 0.50 to 0.54).

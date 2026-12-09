@@ -115,9 +115,12 @@ before the thread the filter step took 27.8 to 30.7 µs on average, p99 55 to 78
   frames 373 to 377 on the flights and at frame 282 on the vector. This was measured before
   #15, on 20 logs: the 10 hover flights, 9 of the fault flights and the vector.
 
-**Sensor faults in hover** (`scripts/sil-faults.sh`, the CI job `sil-faults`: seven cases
-on seeds 1 to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames
-fsw receives from 2 s into HOVER, `fsw/tests/sil_faults.py`). A jump, the altimeter offset
+**Sensor faults** (`scripts/sil-faults.sh`, the CI job `sil-faults`: ten cases on seeds 1
+to 3, with `hs-fsw-fault-relay` between hs-sim and hs-fsw corrupting the frames fsw
+receives, `fsw/tests/sil_faults.py`). Seven are in hover, on the hover demo from 2 s into
+HOVER; three are on the precision-landing mission, named by their phase: two in DIVERT,
+9.2 s after HOVER began (8.2 s after `LAND_AT`, the vehicle at divert speed), and one in
+TERMINAL_DESCENT, 14.5 s after HOVER began. A jump, the altimeter offset
 and the 20 s ramp make the filter `INVALID`; fsw aborts and flies the fallback descent on
 the gated backup to touchdown (docs/icd.md section 9.1). The 60 s ramp is not caught while
 it matters: the filter takes the drift into its receiver bias estimate `b_p` and stays
@@ -140,6 +143,17 @@ reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md sec
 | The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, possibly only after touchdown or not in flight at all (seed 7: 0.16 s after `LANDED`); on seeds 1 to 3 0.7 to 1.9 s before touchdown, observed, not a bound | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
 | No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.04 to 0.17 m | 0.10 to 0.19 m | none | GNSS_LOST | 0 | 0 / 0 | none |
 | No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.06 m/s | 0.03 to 0.11 m | 0.10 to 0.22 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+| In DIVERT: no GNSS fix for 8 s | 0.51 to 0.52 / 0.02 to 0.04 m/s | 4.27 to 4.46 m | 47.88 to 48.41 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+| In DIVERT: receiver off by (15, 0, −8) m for good | 0.51 to 0.52 / 0.01 to 0.04 m/s | 5.49 to 5.64 m | 46.80 to 47.24 m | none | NAV_INVALID | 1 (cleared on the ground) | 11 / 103 to 104 | 16.72 to 18.66 m |
+| In TERMINAL_DESCENT: altimeter reads 8 m long for good | 0.51 to 0.53 / 0.10 to 0.21 m/s | 0.54 to 0.75 m | 49.13 to 49.25 m | none | NAV_INVALID | 1 (never cleared) | 10 / 95 to 96 | 2.30 to 2.62 m |
+
+The DIVERT cases abort at divert speed; the arrest (Flight modes) stops the vehicle 4 to 6 m
+on, and it lands there. Before the arrest both ended off the limits on every seed: after the
+outage the vehicle overshot the hold point and touched down on the swing back at 1.93 to
+1.96 m/s lateral (`IMPACT_SINK_RATE` on one seed, the simulator's limits on all three); with
+the receiver 8 m low the antenna check read a tip-over and cut the engine of an upright
+vehicle in the air (`IMPACT_TIP_OVER`, 8.76 to 9.76 m/s at contact). The TERMINAL_DESCENT case
+aborts nearly at rest over the pad (no arrest) and is unchanged.
 
 On the 15-state filter (before #16) the jumps, the altimeter offset and the outages gave
 the same rows to within 0.02 m and 0.01 m/s (140 to 142 altimeter resets). The ramps
@@ -148,7 +162,7 @@ resets, and landed 0.55 to 0.70 m from the abort start. The 60 s ramp was caught
 12.7 s after its onset, early in the descent; the vehicle then followed the backup 0.92 to
 1.15 m from the abort start, at 0.20 to 0.25 m/s laterally.
 
-All 21 flights end LANDED within the touchdown limits, and no fallback descent switches
+All 30 flights end LANDED within the touchdown limits, and no fallback descent switches
 back to the filter: after the 3 s jump the filter is valid again 2.9 s after it became
 `INVALID` and is reported so, but the descent stays on the backup. Before the fallback was
 held to touchdown (on the 15-state filter), the descent went back to the filter whenever it
@@ -411,7 +425,7 @@ IDLE is the safe state ("SAFE"): engine off, disarmed.
 | HOVER → DESCENT | hover duration elapsed |
 | ASCENT/HOVER → DESCENT | `PROPELLANT_LOW`: remaining propellant < reserve + hover flow × (h / descent speed + 6 s) |
 | ASCENT/HOVER/DESCENT → ABORT | `ABORT` command, or an abort-class fault (IMU_INVALID, GNSS_LOST, ENGINE_PRESSURE, ATTITUDE_LIMIT, NAV_INVALID) |
-| DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
+| DESCENT/ABORT → LANDED | touchdown confirmed: h < 0.15 m and \|v_z\| < 0.25 m/s for 5 cycles, or a stalled descent (h < 1.5 m, \|v_z\| < 0.25 m/s and the height reference more than 0.5 m below h, for 1 s; see Touchdown assessment), and the touchdown was inside the vehicle limits (see Touchdown assessment). The engine is cut in the same cycle (INFO `TOUCHDOWN`, `ENGINE_CUTOFF`) |
 | DESCENT → ABORT | out-of-limits impact (INFO `HARD_IMPACT`); the engine is cut and the vehicle stays in ABORT |
 | LANDED → IDLE | 5 s after touchdown with the engine off (a timer: fsw does not check that the vehicle has settled) |
 
@@ -421,11 +435,28 @@ before the mode: an out-of-range LAUNCH gets `BAD_ARGUMENT`. All 35 (mode, opcod
 are covered by `ModeMachineTest.CommandMatrix`.
 
 ABORT is a controlled descent: it starts bumplessly from the measured height and vertical
-speed, holds the horizontal position where the abort began, and descends at up to 3 m/s
+speed, holds the horizontal position where the vehicle is, and descends at up to 3 m/s
 (DESCENT: 2 m/s). It slows to 0.5 m/s for the last metre and lands like a normal descent.
 When the fallback descent of ICD §9.1 starts in an ABORT already flying the filter, the
 profile restarts the same way from the backup's estimate. The fallback lasts until
 touchdown, so this happens at most once per ABORT.
+
+**The arrest (ICD §9).** DESCENT and ABORT entered from a moving state (estimated horizontal
+speed over 0.5 m/s at entry or at the fallback restart: an abort in DIVERT, a divert
+abandoned, PROPELLANT_LOW while moving) first stop the vehicle (`AbortArrest`): a velocity
+null, −1/s × v_h limited to 2.5 m/s², flown with a 16° tilt limit instead of the hover
+hold's 8.6° (the hover limit without the IMU, whose attitude is then not measured), while
+the descent is held to 1 m/s reached at 2 m/s² and the hold point follows the vehicle. It
+ends below 0.2 m/s or after 10 s, and the vehicle descends at the hold point where it ended.
+Before it, ABORT held the position where the abort began: a vehicle moving at divert speed
+overshot that point by up to 27 m on the slow position loop and touched down on the swing
+back at up to 2.3 m/s lateral, and a DIVERT abandoned flew back to where it gave up. From
+the largest divert speed, 7.6 m/s, the arrest stops the vehicle in 3.4 s, losing 3.2 m of
+height, at a 14.2° peak tilt and with 58 kg of propellant used to touchdown
+(`ClosedLoop.ArrestFromTheLargestDivertSpeedStaysInLimits`). A hover that ends on its
+timer is at rest and is not arrested, so nominal flights are unchanged. Parameters: the
+`[abort]` table (Configuration); guidance details in
+[guidance.md](guidance.md#the-arrest).
 
 INFO event codes (`TelemetryEvent.code`) are the generated `msgs::InfoCode` enum, defined in
 `interface/messages.toml` and listed with their `value` in [docs/icd.md](../icd.md) §7.1:
@@ -461,6 +492,8 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   with reserve + the active plan's propellant left + the terminal descent from the gate. → ABORT on an abort fault or
   `nav_status` INVALID. DESCENT starts from the measured state, so the vehicle stops and
   lands where it is.
+  DESCENT and ABORT entered while moving arrest the horizontal velocity first (Flight modes,
+  "The arrest"), so the vehicle lands where the arrest ends, not where it gave up.
 * **TERMINAL_DESCENT** descends vertically onto the pad with the stage-1 descent profile
   (2 m/s, 0.5 m/s for the last metre) while the tracker, its wind integrator carried over,
   nulls the horizontal error over the pad centre. Touchdown is assessed as in DESCENT
@@ -492,7 +525,9 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   GNSS-driven observer (Estimation). That is enough to keep a descent from a hover upright
   (`ClosedLoop.ImuLoss*`), not to fly the tilt that would cancel a divert's horizontal
   velocity, so the ABORT descent reaches the ground still moving sideways (the review
-  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s).
+  measured 1.0–3.6 m/s lateral at touchdown, limit 0.5 m/s). The arrest (Flight modes) runs
+  without the IMU too, but at the hover hold's tilt limit, since the attitude is not
+  measured: it brakes the vehicle nearer the loss point, not below the limit.
   `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
   3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.5 s after LAND_AT). Lost 9 s before it, in
   DIVERT, the vehicle lands hard (1.42 m/s lateral) 46.66 m from TP-1; lost 6 and 3 s before
@@ -568,10 +603,43 @@ these checks trips it:
   25-40 m/s were all of those two kinds (docs/sil.md, wind sweep)
 * the estimated tilt at touchdown confirmation exceeds `max_touchdown_tilt_rad` (only
   while the IMU is valid)
-* tip-over, which is independent of the IMU and the estimator: the raw GNSS antenna height is
-  more than 2.5 m below its upright height on the pad for 3 consecutive fixes. That is 4 σ of
-  the averaged GNSS vertical noise, and it means the vehicle lies over by more than about 60°.
-  Before touchdown confirmation it emits only `IMPACT_TIP_OVER`.
+* tip-over, independent of the estimator: the raw GNSS antenna height is more than 2.5 m
+  below its upright height on the pad for 3 consecutive fixes. That is 4 σ of the averaged
+  GNSS vertical noise, and it means the vehicle lies over by more than about 60°. A fix
+  counts only while the other sensors agree: the altimeter has no return (it has none beyond
+  its 30° incidence limit, so a vehicle lying over has none) and the estimated tilt exceeds
+  `max_touchdown_tilt_rad`, or the IMU is lost. One sensor alone never cuts the engine.
+  Before this rule a receiver offset downwards (a jump, a slow drift) cut the engine of an
+  upright vehicle in the air: in the stage-3 relay-fault trials, 77 crashes, the engine cut
+  0.4 to 14 m above the ground (`ClosedLoop.LowGnssHeightOnAnUprightVehicleIsNoTipOver`).
+  With the IMU valid a real tip-over is caught at touchdown confirmation by the tilt check
+  (`ClosedLoop.TipOverIsAHardImpact`, the test plant tipping 85° about a foot); with the IMU
+  lost, by the horizontal speed at contact (`ClosedLoop.TipOverWithoutTheImuIsAHardImpact`);
+  the antenna check is the backstop when every sensor shows a vehicle lying over
+  (`ClosedLoop.TipOverOnTheEvidenceOfEverySensorIsAHardImpact`). Before touchdown
+  confirmation it emits only `IMPACT_TIP_OVER`. A tip-over judged from the legs alone, with
+  no GNSS, comes with the leg contact sensors of #18.
+
+**Stalled-descent touchdown.** The 5-cycle rule needs the estimated base height below
+0.15 m. An estimate biased high (an altimeter offset upwards that the filter accepts, a
+receiver offset upwards on the backup) holds the vehicle's estimate above that on the
+ground, and the descent never ends: the engine keeps thrusting a vehicle that is down. In
+a descending mode fsw therefore also confirms touchdown when, for 1 s
+(`touchdown.stall_time_s`), the estimated base height is below 1.5 m
+(`stall_height_m`), \|v_z\| < 0.25 m/s and the guidance height reference is more than
+0.5 m (`stall_ref_below_m`) below the estimate (`GroundStallDetector`). In the air the
+vertical loop follows the reference down at up to 0.5 m/s, so the estimate and the
+reference do not part by 0.5 m with the descent stopped; only the ground stops a vehicle
+the profile keeps commanding down. The same limits then judge the touchdown. It confirms
+on the ground (`ClosedLoop.AHeightEstimateBiasedHighLandsOnTheStalledDescent`,
+`GroundStallDetector.*`) and never in the air. Hover is not a descending mode, so the rule
+is off there. Every `ClosedLoop` and `LandAt` flight, the arrests among them, checks that
+LANDED comes only after the plant's contact, and the `ClosedLoop` flights also evaluate the
+rule's conditions on every airborne cycle: in 36 of 40 the vehicle is never below 1.5 m
+and slower than 0.25 m/s in the air, and in the other 4 the estimate stays at or below the
+reference (gap at most 0.00 m, against the 0.5 m needed). The nominal SIL flights are
+byte-identical to those before the rule, and in the 10 sil-faults cases each touchdown is
+confirmed after the simulator's contact.
 
 The estimates, and the tilt, are those of the source the cycle flies on, after the source
 selection (Estimation).
@@ -961,8 +1029,15 @@ sample dropouts every second. The filter's `recovery.max_imu_hold_frames` is als
   accepts; the filter takes its alignment position from the launch pad.
 * `config/nav.toml`: the filter's tuning, read strictly with the checks of docs/nav.md §9.2.
 * `fsw/config/fsw.toml`: gains, guidance profile, `LAND_AT` guidance (`[divert]`), touchdown
-  and fault thresholds, the backup's gates (`[estimator]`) and executive timeouts. It is
-  strict in the same way. The defaults in `config.hpp` mirror this file, and a test keeps the
+  (with the stalled-descent rule: `stall_height_m`, `stall_ref_below_m`, `stall_time_s`) and
+  fault thresholds, the arrest (`[abort]`: `arrest_enter_speed_mps`, `arrest_exit_speed_mps`,
+  `arrest_timeout_s`, `arrest_gain_per_s`, `arrest_accel_limit_mps2`, `arrest_max_tilt_rad`,
+  `arrest_descent_speed_mps`, `arrest_descent_accel_mps2`), the backup's gates
+  (`[estimator]`) and executive timeouts. It is strict in the same way, and cross-checked:
+  the arrest's exit speed below its entry speed, its tilt limit from the hover hold's
+  `attitude.max_tilt_cmd_rad` up to below the `ATTITUDE_LIMIT` threshold
+  (`faults.max_tilt_rad`), its descent speed from `guidance.touchdown_speed_mps` up to the
+  slower of the DESCENT and ABORT speeds, and `stall_height_m` above `touchdown.height_m`. The defaults in `config.hpp` mirror this file, and a test keeps the
   two in sync.
 
 ## Build, test, run
@@ -1025,12 +1100,12 @@ telemetry it saw as JSON (`--out`) and can record the frames fsw received (`--re
 | Area | Tests |
 |---|---|
 | Math | `Linalg.*` |
-| Config | `VehicleConfig.*`, `FswConfig.*`: shared files load; unknown, missing, mistyped and out-of-range keys are rejected |
+| Config | `VehicleConfig.*`, `FswConfig.*`: shared files load; unknown, missing, mistyped and out-of-range keys are rejected; `FswConfig.AbortAndStallCrossChecks`: the `[abort]` and stall settings against each other, the attitude limits and the descent speeds |
 | Commands | `EventQueue.*`, `CommandArguments.*`, `CommandHandler.*` (order, nack, duplicate re-ack, stale, separate source spaces, QUEUE_FULL and retry), `CommandSequence.*` (including `wait_nav_nominal`) |
 | Modes | `ModeMachineTest.*`: every transition, abort from every airborne mode by command and by fault, the full command matrix |
 | Navigation filter | `NavReference.*` (every frame of the reference vector per nav.md §8.3; two runs bit-identical), `NavAgreement.*` (the §8.3 rules), `NavFilter.*` (configuration, alignment and status, frames that are not newer, IMU hold, late and replaced measurements), `ReplayFiles.*`, `ReplayTool.*`, `hs_fsw_nav_replay.help` |
 | Backup estimator | `AxisKalman.*`, `EstimatorTest.*`: static, gravity correction, gyro integration, constant vertical and horizontal acceleration, noisy, invalid IMU, altimeter gating, innovation gates with and without the IMU |
-| Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*`, `Touchdown.*` against small plant models |
+| Control | `VerticalTest.*` (feedforward, shaped tracking with mass error, anti-windup, limits), `AttitudeTest.*` (recovery, tracking, gimbal limits, sign, gimbal trim: offset torque, settling, windup at the gimbal limit, freeze and reset), `Horizontal.*`, `Guidance.*` (with `Guidance.ArrestHoldsTheVehicleAndSlowsTheDescent`), `AbortArrest.*`, `Touchdown.*`, `GroundStallDetector.*` against small plant models |
 | FDIR | `FaultMonitorTest.*` (including NAV_INVALID), `CycleStats.*` (the slowest cycle's MET, mode and planner units) |
 | Powered-descent guidance | `GuidanceSocp.*` (solver), `GuidancePdg.*` (against the Clarabel reference, infeasible and invalid targets, determinism, work bound, timing, 300 random states), `GuidanceSearch.*` and `GuidanceDivert.*` (search against a scan, below-cone rules, ceiling), `GuidanceTracking.*` (closed-loop diverts) |
 | Executive | `ExecutiveTest.*`: handshake statuses, duplicate hello, telemetry rate, duplicate, stale and gap frames, uplink ack and nack, CRC drop, shutdown and linger, handshake and lockstep timeouts |
@@ -1046,10 +1121,17 @@ The `ClosedLoop.*` flights cover:
 - sensor faults in hover: a receiver jump for 3 s and for good, an altimeter offset
   (NAV_INVALID, the fallback descent, the NAV_RESET rate limit)
 - an engine failure that must not be reported LANDED
+- the arrest from the largest divert speed, 7.6 m/s (tilt, propellant, touchdown)
+- tip-over: a plant that really tips 85° after contact, with and without the IMU, the
+  antenna check on the evidence of every sensor, and a low GNSS height on an upright
+  vehicle that must not cut the engine
+- a height estimate biased high, landed by the stalled-descent rule
 - 10 minutes on the pad, and mass tracking through the burn
 
 Their bounds are about 2× the measured values, with lower bounds on the touchdown speed, so
-a regression fails them.
+a regression fails them. Every flight also checks that LANDED comes only after the plant's
+contact and that the stalled-descent rule's conditions never hold for its hold time in the
+air (`FlightResult::air_stall_max_s`); the `LandAt.*` flights check the first.
 
 The closed-loop harness (`fsw/tests/support/plant.hpp`) is a 6-DOF rigid body at 1 kHz.
 It models the actuators from `vehicle.toml` (ignition delay, throttle lag and clamp,

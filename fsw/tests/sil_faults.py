@@ -36,7 +36,7 @@ cases of the stage-3 relay-fault campaign's crash classes (docs/fsw/README.md, "
                                        ABORT on GNSS heights that read high, so the descent
                                        stalls on the ground and only the stalled-descent
                                        touchdown stops the engine (without it the engine ran on
-                                       the ground and the vehicle skidded 130 m)
+                                       the ground and the vehicle skidded up to 128 m)
 
 The jumps, the altimeter and the 20 s ramp make the navigation filter INVALID; fsw aborts
 into the fallback descent on the gated backup estimator and stays on it until touchdown

@@ -771,7 +771,7 @@ a 20 m hover, then the ABORT command): stopped in 3.36 s, 3.2 m of height lost, 
 down and 0.00 m/s lateral 14.3 m beyond the abort point. Sinking 5.1 m/s at entry it loses
 7.6 m of height (`…WhileSinkingStaysInLimits`); limited, after ENGINE_PRESSURE or
 ATTITUDE_LIMIT, it takes 4.6 to 5.1 s, 4.1 to 4.3 m of height, at an 8.6 to 8.7° peak. The distance covered is about
-(v0² − v1²)/(2 a_max) + v1/gain with v1 = min(v0, a_max/gain) (7.3 m from the 5.5 m/s of
+(v0² − v1²)/(2 a_max) + v1/gain with v1 = min(v0, a_max/gain) (8.1 m from the 5.9 m/s of
 `LandAt.NavDegradedInDivertAbandonsTheTarget`), plus the attitude loop's lag.
 
 ### Telemetry

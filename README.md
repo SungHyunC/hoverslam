@@ -333,10 +333,10 @@ limits without HARD_IMPACT.
 | `receiver-ramp-60s` | 3/3, LANDED | not caught while it matters: absorbed into `b_p`, `INVALID` only near or after touchdown | NAV_INVALID | 0.50 / 0.07 m/s | 0.79-1.02 m |
 | `gnss-outage-3s` | 3/3, LANDED | `GNSS_LOST`, ABORT, descent on the filter | GNSS_LOST | 0.52 / 0.03 m/s | 0.10-0.19 m |
 | `gnss-outage-8s` | 3/3, LANDED | `GNSS_LOST`, ABORT, descent on the filter | GNSS_LOST | 0.52 / 0.06 m/s | 0.10-0.22 m |
-| `divert-gnss-outage-8s` | 3/3, LANDED | `GNSS_LOST` at divert speed, ABORT, the arrest, descent on the filter | GNSS_LOST | 0.52 / 0.04 m/s | 4.27-4.46 m from the abort |
-| `divert-receiver-jump-down-permanent` | 3/3, LANDED | receiver (15, 0, −8) m off at divert speed: filter `INVALID`, ABORT, the arrest, fallback descent | NAV_INVALID | 0.52 / 0.04 m/s | 5.49-5.64 m from the abort |
-| `terminal-altimeter-plus-8m` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent | NAV_INVALID | 0.53 / 0.21 m/s | 0.54-0.75 m from the abort |
-| `terminal-altimeter-plus-30cm` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent on heights that read high, the stalled-descent touchdown | NAV_INVALID | 0.51 / 0.18 m/s | 0.59-0.85 m from the abort |
+| `divert-gnss-outage-8s` | 3/3, LANDED | `GNSS_LOST` at divert speed, ABORT, the arrest, descent on the filter | GNSS_LOST | 0.51 / 0.08 m/s | 3.58-3.68 m from the abort |
+| `divert-receiver-jump-down-permanent` | 3/3, LANDED | receiver (15, 0, −8) m off at divert speed: filter `INVALID`, ABORT, the arrest, fallback descent | NAV_INVALID | 0.52 / 0.07 m/s | 4.33-4.54 m from the abort |
+| `terminal-altimeter-plus-8m` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent | NAV_INVALID | 0.53 / 0.18 m/s | 0.52-1.04 m from the abort |
+| `terminal-altimeter-plus-30cm` | 3/3, LANDED | filter `INVALID` over the pad, ABORT, fallback descent on heights that read high, the stalled-descent touchdown | NAV_INVALID | 0.51 / 0.16 m/s | 0.62-1.21 m from the abort |
 
 A jump or an altimeter offset makes the filter `INVALID`: fsw aborts and flies the fallback
 descent on the stage-1 estimator, whose innovation gates keep the bad fixes or samples out
@@ -344,12 +344,13 @@ descent on the stage-1 estimator, whose innovation gates keep the bad fixes or s
 matters: the filter takes the drift into its receiver-bias estimate, so the vehicle lands
 where the filter put it, about 1 m from the launch point (docs/nav.md section 7.4). An abort
 at divert speed first stops the vehicle (the arrest, docs/icd.md section 9) and lands it
-where it stopped; before it, both DIVERT cases crashed on every seed: the outage on the
-swing back to where the abort began (1.9 m/s lateral), the low receiver on a false
-tip-over that cut the engine in the air. A height estimate that reads high on the ground
+where it stopped. Without it the outage once crashed on the swing back to where the abort
+began (1.9 m/s lateral; since the planner thread the vehicle is slower there and lands),
+and the low receiver still crashes on main on every seed, on a false tip-over that cuts the
+engine in the air. A height estimate that reads high on the ground
 is ended by the stalled-descent touchdown (the descent stopped by the ground, below 1.5 m,
 with the thrust under the weight): before it, `terminal-altimeter-plus-30cm` ran the engine
-on the ground for about a minute and skidded 96-130 m on every seed. The 8 m case lands
+on the ground for about a minute and skidded 97-128 m on every seed. The 8 m case lands
 with or without the safe-abort fixes; it guards the fallback descent. Details:
 [docs/fsw/README.md](docs/fsw/README.md).
 
@@ -399,7 +400,7 @@ What stage 2 does not do yet, all on the stage-3 list:
 * **The arrest nulls the estimate's velocity.** After a GNSS fault it flies the backup,
   whose velocity lags the truth by up to 0.5 m/s while manoeuvring, so the arrest can end
   with the true speed near the lateral limit; its propellant comes out of the reserve, not
-  the PROPELLANT_LOW requirement (9 kg of 40 kg at 5 m/s).
+  the PROPELLANT_LOW requirement (7.5 kg of 40 kg at 5 m/s).
 * **The planner's solver rules are tested only through flights.** The step undo, the dual
   acceptance and the failed-solve window rule have no deterministic unit tests of their own
   (#24).

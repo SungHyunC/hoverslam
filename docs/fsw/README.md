@@ -143,23 +143,24 @@ reset takes `b_p` off the fix, so it includes the bias estimate (docs/icd.md sec
 | The same ramped over 60 s | 0.50 / 0.05 to 0.07 m/s | 0.05 to 0.09 m | 0.79 to 1.02 m | none | NAV_INVALID, possibly only after touchdown or not in flight at all (seed 7: 0.16 s after `LANDED`); on seeds 1 to 3 0.7 to 1.9 s before touchdown, observed, not a bound | 1 | 1 / 1 to 2 | 2.42 to 3.79 m |
 | No GNSS fix for 3 s | 0.51 to 0.52 / 0.00 to 0.03 m/s | 0.04 to 0.17 m | 0.10 to 0.19 m | none | GNSS_LOST | 0 | 0 / 0 | none |
 | No GNSS fix for 8 s | 0.51 to 0.52 / 0.04 to 0.06 m/s | 0.03 to 0.11 m | 0.10 to 0.22 m | none | GNSS_LOST | 0 | 0 / 0 | none |
-| In DIVERT: no GNSS fix for 8 s | 0.51 to 0.52 / 0.02 to 0.04 m/s | 4.27 to 4.46 m | 47.88 to 48.41 m | none | GNSS_LOST | 0 | 0 / 0 | none |
-| In DIVERT: receiver off by (15, 0, −8) m for good | 0.51 to 0.52 / 0.01 to 0.04 m/s | 5.49 to 5.64 m | 46.80 to 47.24 m | none | NAV_INVALID | 1 (cleared on the ground) | 11 / 103 to 104 | 16.72 to 18.66 m |
-| In TERMINAL_DESCENT: altimeter reads 8 m long for good | 0.51 to 0.53 / 0.10 to 0.21 m/s | 0.54 to 0.75 m | 49.13 to 49.25 m | none | NAV_INVALID | 1 (never cleared) | 10 / 95 to 96 | 2.30 to 2.62 m |
-| In TERMINAL_DESCENT: altimeter reads 0.3 m long for good | 0.49 to 0.51 / 0.14 to 0.18 m/s | 0.59 to 0.85 m | 49.04 to 49.20 m | none | NAV_INVALID | 1 (cleared 0.33 s later) | 1 / 1 | 0.89 to 1.76 m |
+| In DIVERT: no GNSS fix for 8 s | 0.50 to 0.51 / 0.07 to 0.08 m/s | 3.58 to 3.68 m | 48.04 to 48.45 m | none | GNSS_LOST | 0 | 0 / 0 | none |
+| In DIVERT: receiver off by (15, 0, −8) m for good | 0.51 to 0.52 / 0.02 to 0.07 m/s | 4.33 to 4.54 m | 46.75 to 47.26 m | none | NAV_INVALID | 1 (cleared on the ground) | 10 / 93 to 95 | 16.72 to 18.66 m |
+| In TERMINAL_DESCENT: altimeter reads 8 m long for good | 0.50 to 0.53 / 0.14 to 0.18 m/s | 0.52 to 1.04 m | 48.84 to 49.50 m | none | NAV_INVALID | 1 (never cleared) | 10 / 92 to 94 | 2.30 to 2.62 m |
+| In TERMINAL_DESCENT: altimeter reads 0.3 m long for good | 0.49 to 0.51 / 0.13 to 0.16 m/s | 0.62 to 1.21 m | 48.67 to 49.38 m | none | NAV_INVALID | 1 (cleared 0.33 s later) | 1 / 1 | 0.89 to 1.76 m |
 
-The DIVERT cases abort at divert speed; the arrest (Flight modes) stops the vehicle 4 to 6 m
-on, and it lands there. Before the arrest both ended off the limits on every seed: after the
-outage the vehicle overshot the hold point and touched down on the swing back at 1.93 to
-1.96 m/s lateral (`IMPACT_SINK_RATE` on one seed, the simulator's limits on all three); with
-the receiver 8 m low the antenna check read a tip-over and cut the engine of an upright
-vehicle in the air (`IMPACT_TIP_OVER`, 8.76 to 9.76 m/s at contact). Both TERMINAL_DESCENT
+The DIVERT cases abort while moving; the arrest (Flight modes) stops the vehicle 3.6 to
+4.5 m on, and it lands there. Without the fixes (main at #29), the receiver 8 m low made the
+antenna check read a tip-over and cut the engine of an upright vehicle in the air on every
+seed (8.2 to 9.1 m/s at contact). The outage lands on main too: with the planner thread the
+vehicle is slower at the onset and the hold point's loop brings it down 0.17 to 0.28 m from
+where the abort began. Before the planner thread it overshot the hold point and touched
+down on the swing back at 1.93 to 1.96 m/s lateral, which the arrest fixed. Both TERMINAL_DESCENT
 cases abort nearly at rest over the pad (no arrest). The 8 m case is unchanged by the
 safe-abort fixes: a regression guard of the fallback descent, not evidence for them. The
 0.3 m case is the stalled-descent touchdown's: the fallback descent flies GNSS heights that
 read high, the descent stalls on the ground with the estimate above it, and the stall rule
 (Touchdown assessment) lands it. Without the rule the engine ran on the ground for about
-60 s and the vehicle skidded 96 to 130 m from the launch point (0/3, the simulator's lateral
+60 s and the vehicle skidded 97 to 128 m from the launch point (0/3, the simulator's lateral
 and tilt limits, fsw still in ABORT). Offsets of 0.6, 1.2 and 2.5 m land with or without the
 rule.
 
@@ -546,16 +547,19 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   without the IMU too, but limited to the hover hold's tilt and rates, since the attitude is
   not measured: it brakes the vehicle nearer the loss point, not always below the limit.
   `LandAt.ImuLossMidDivertOutcomes` times the losses from the TERMINAL_DESCENT entry (seed
-  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.5 s after LAND_AT). Lost 9 s before it, in
-  DIVERT, the vehicle lands hard (1.42 m/s lateral) 46.66 m from TP-1; lost 6 and 3 s before
-  it, it touches down at 0.47 and 0.33 m/s lateral, under the HARD_IMPACT limit, but 16.72
-  and 1.87 m from TP-1, off the pad. Lost 3 and 5 s after it, settled over the pad, it lands
-  0.05 and 0.11 m from the centre. Before the planner thread (first plan 0.53 s, re-plans
-  0.42 s after their state; TERMINAL_DESCENT 12.8 s after LAND_AT) all three DIVERT losses
-  were hard landings, 47.93, 17.09 and 1.65 m from TP-1 (0.97 and 0.67 m/s lateral for the
-  last two), and the TERMINAL_DESCENT ones 0.32 and 0.10 m (on the 15-state filter 47.55,
-  17.29, 1.77, 0.29 and 0.08 m). Which side of the 0.5 m/s limit a DIVERT loss lands on
-  depends on the speed at the loss; none lands on the pad. From the
+  3, wind (2, 1) m/s; TERMINAL_DESCENT begins 12.5 s after LAND_AT). Lost 9 and 6 s before
+  it, in DIVERT, the vehicle lands hard 12.20 and 4.20 m from TP-1, at 1.02 and 1.10 m/s
+  lateral; lost 3 s before it, it lands 0.74 m from TP-1 at 0.04 m/s. Lost 3 and 5 s after
+  it, settled over the pad, it lands 0.05 and 0.11 m from the centre. Without the limited
+  arrest (main at the planner thread, #29) the DIVERT losses ended 46.66 m from TP-1, hard
+  at 1.42 m/s, and 16.72 and 1.87 m off, under the HARD_IMPACT limit at 0.47 and 0.33 m/s:
+  the arrest brings each nearer the pad and the -3 s loss onto it, but turns the -6 s loss
+  from a soft landing off the pad into a hard one. Before the planner thread (first plan
+  0.53 s, re-plans 0.42 s after their state; TERMINAL_DESCENT 12.8 s after LAND_AT) all
+  three DIVERT losses were hard landings without the arrest, 47.93, 17.09 and 1.65 m from
+  TP-1, and the TERMINAL_DESCENT ones 0.32 and 0.10 m (on the 15-state filter 47.55, 17.29,
+  1.77, 0.29 and 0.08 m). Which side of the 0.5 m/s limit a DIVERT loss lands on depends on
+  the speed at the loss and on the IMU-free velocity estimate the arrest nulls. From the
   last second of DIVERT to about 2 s into TERMINAL_DESCENT the vehicle is still braking the
   divert: touchdowns there measured up to 0.66 m/s lateral on the 15-state filter, and either
   outcome occurs. A
@@ -582,7 +586,7 @@ guidance telemetry (ICD §7–§9). fsw flies `LAND_AT` with the powered-descent
   sound (`ClosedLoop.ArrestAfterEnginePressureKeepsToTheHoverLimits`).
 * **The arrest is paid from the propellant reserve.** PROPELLANT_LOW in DIVERT compares the
   propellant with reserve + plan left + terminal descent; the arrest and the slower descent
-  of the DESCENT that follows are not in it. At 5 m/s that DESCENT used 9.1 kg more than
+  of the DESCENT that follows are not in it. At 5 m/s that DESCENT used 7.5 kg more than
   the requirement less the reserve, out of the 40 kg reserve
   (`LandAt.PropellantLowAtDivertSpeedIsCoveredByTheReserve`). PROPELLANT_LOW is not
   evaluated in DESCENT or ABORT, so it rising during an arrest changes nothing: the

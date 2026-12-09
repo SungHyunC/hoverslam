@@ -1119,7 +1119,7 @@ TEST(LandAt, NavDegradedInDivertAbandonsTheTarget) {
   // clamped to a_max stops from v0 in (v0^2 - v1^2) / (2 a_max) + v1 / gain, v1 = a_max /
   // gain, plus about 1.5 s at v0 while the tilt reverses (the plan's tilt still drives the
   // vehicle on at the abandon, then the attitude loop's lag) and 2 m of drift in the descent:
-  // 15.0 m from 5.5 m/s here. It must also not fly back toward the abandon point. The gain
+  // 15.5 m from 5.9 m/s here. It must also not fly back toward the abandon point. The gain
   // and the limit are the shipped values (fsw.toml [abort]), not the loaded ones, so the bound
   // does not move with the parameters it tests.
   constexpr double kGainPerS = 1.0;     // arrest_gain_per_s
@@ -1289,11 +1289,12 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   // The response follows icd.md section 9 (ABORT, plan dropped, the fallback descent without
   // the IMU: attitude control on the backup's IMU-free estimate, plus the held gimbal trim).
   // Without the IMU there is no measured attitude, so the descent cannot fly the tilt that
-  // cancels a horizontal velocity: a loss in DIVERT ends off the pad, the known limit
+  // cancels a horizontal velocity: a loss early in DIVERT ends off the pad, the known limit
   // (docs/fsw/README.md, Limits), in a hard landing or, with a lateral speed under the
-  // HARD_IMPACT limit, a soft one (with the planner thread's handoff the -6 s and -3 s cases
-  // touch down at 0.47 and 0.33 m/s, 17 m and 2 m from TP-1; before it, at 0.97 and
-  // 0.67 m/s: HARD_IMPACT), and a loss in TERMINAL_DESCENT once the vehicle
+  // HARD_IMPACT limit, a soft one. The limited arrest (the hover tilt and rates, #30) brakes
+  // the vehicle nearer the loss point: the -9 s and -6 s cases land hard 12 m and 4 m from
+  // TP-1 (without it 47 m hard and 17 m soft), and the -3 s case lands 0.74 m from TP-1
+  // (without it 1.9 m, soft). A loss in TERMINAL_DESCENT once the vehicle
   // has settled over the pad lands. Between the two, from the last second of DIVERT to about
   // 2 s into TERMINAL_DESCENT, the vehicle is still braking the divert: touchdowns there
   // measured up to 0.66 m/s lateral on the 15-state filter, around the 0.5 m/s limit, and
@@ -1327,7 +1328,7 @@ TEST(LandAt, ImuLossMidDivertOutcomes) {
   };
   for (const Expect& x : {Expect{-9.0, FlightMode::kDivert, false},
                           Expect{-6.0, FlightMode::kDivert, false},
-                          Expect{-3.0, FlightMode::kDivert, false},
+                          Expect{-3.0, FlightMode::kDivert, true},
                           Expect{3.0, FlightMode::kTerminalDescent, true},
                           Expect{5.0, FlightMode::kTerminalDescent, true}}) {
     Rig rig(o);

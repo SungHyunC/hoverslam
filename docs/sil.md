@@ -436,7 +436,8 @@ says how many were retried. Only the last attempt counts, so a host stall (Host 
 below) is a tool failure only when it persists.
 
 **Host stalls.** Campaigns fly in afap pacing, and lockstep has wall-clock timeouts: hs-sim
-retransmits an unanswered `SensorFrame` every 20 ms, 5 times, and fsw gives up after 2 s
+retransmits an unanswered `SensorFrame` every 20 ms, 99 times as fast as possible (about 2 s,
+since #29 lets fsw hold a cycle for the divert planner; 5 in real time), and fsw gives up after 2 s
 without a frame (`docs/icd.md` section 6.3). A late answer never changes the flight (fsw
 re-sends its cached command and never re-runs GNC, and its LOOP_OVERRUN warning drives no
 command), but giving up did: on a loaded host, flights ended as `fsw_timeout`, or fsw's

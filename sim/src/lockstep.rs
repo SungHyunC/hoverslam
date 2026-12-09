@@ -4,8 +4,9 @@
 //! handshake, then the link acts as a [`FlightComputer`]: every
 //! `SensorFrame(n)` is sent (after real-time pacing, if enabled) and the call
 //! blocks until `ActuatorCommand(n)` arrives, retransmitting the identical
-//! datagram every 20 ms up to 5 times before declaring fsw dead (real-time
-//! pacing) or the run a host stall (as-fast-as-possible pacing).
+//! datagram every 20 ms, up to 5 times in real-time pacing before declaring
+//! fsw dead, up to 99 times (about 2 s) as fast as possible before ending the
+//! run as a host stall.
 //! [`LockstepLink::shutdown`] ends the run with `SimShutdown`.
 
 use std::io::ErrorKind;

@@ -260,7 +260,6 @@ class ClassifierTest(unittest.TestCase):
                                                                            touchdown_ok=False), mc.TIMEOUT)
         self.check(result("hs-sim exit 4"), sim_summary("fsw_timeout", touchdown=False, touchdown_ok=False),
                    mc.TIMEOUT)
-        self.check(result("hs-sim timed out", "no summary.json"), None, mc.TIMEOUT)
 
     def test_tool_failure(self) -> None:
         self.check(result("runner error: OSError()"), None, mc.TOOL)
@@ -268,6 +267,20 @@ class ClassifierTest(unittest.TestCase):
         self.check(result("fault relay exit 1, no relay.json"), sim_summary(), mc.TOOL)
         self.check(result("fsw events: received 10 of 12 sent"), sim_summary(), mc.TOOL)
         self.check(result("hs-sim exit 1"), sim_summary("sim_error", touchdown=False), mc.TOOL)
+
+    def test_host_stall_is_a_tool_failure(self) -> None:
+        # afap: a stall ends the run as host_stall, whatever the truth says so far.
+        stalled = sim_summary("host_stall", touchdown=False, touchdown_ok=False)
+        reasons = self.check(result("hs-sim exit 1", "host stall: no answer to SensorFrame(990) in 125 ms"),
+                             stalled, mc.TOOL)
+        self.assertEqual(reasons, ["host stall: no answer to SensorFrame(990) in 125 ms"])
+        # The sim stalled after the last frame, before SimShutdown: fsw lost lockstep on a finished
+        # flight, and its LOCKSTEP_LOST event trips the fault gate. Still the host, not the vehicle.
+        self.check(result("host stall: hs-fsw lost lockstep (exit 4)",
+                          "fsw event: FAULT_RAISED LOCKSTEP_LOST at MET 39.20 s (value 2)"), sim_summary(), mc.TOOL)
+        # hs-sim hit the wall-clock limit: the host was slow, the flight is bounded in sim time.
+        reasons = self.check(result("hs-sim timed out", "no summary.json"), None, mc.TOOL)
+        self.assertTrue(reasons[0].startswith("host stall"))
 
 
 class DetectionAndStatsTest(unittest.TestCase):

@@ -4,7 +4,8 @@
 //! handshake, then the link acts as a [`FlightComputer`]: every
 //! `SensorFrame(n)` is sent (after real-time pacing, if enabled) and the call
 //! blocks until `ActuatorCommand(n)` arrives, retransmitting the identical
-//! datagram every 20 ms up to 5 times before declaring fsw dead.
+//! datagram every 20 ms up to 5 times before declaring fsw dead (real-time
+//! pacing) or the run a host stall (as-fast-as-possible pacing).
 //! [`LockstepLink::shutdown`] ends the run with `SimShutdown`.
 
 use std::io::ErrorKind;
@@ -398,6 +399,11 @@ impl LockstepLink {
                     Err(_) => self.stats.decode_errors += 1,
                 }
             }
+        }
+        if self.cfg.pacing == Pacing::Afap {
+            // No deadline to miss in afap: the stall belongs to the host, not the flight.
+            let waited_ms = u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Err(CycleError::HostStall { tick, waited_ms });
         }
         Err(CycleError::FswTimeout { tick })
     }

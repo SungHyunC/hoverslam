@@ -181,10 +181,22 @@ class Evaluate(unittest.TestCase):
         r = hs_sil.evaluate(self.spec, 4, 4, None, None, hs_sil.Criteria())
         self.assertEqual(
             r["failures"],
-            ["hs-sim exit 4", "hs-fsw exit 4", "no summary.json", "no execution-time statistics in hs-fsw output"],
+            ["hs-sim exit 4", "host stall: hs-fsw lost lockstep (exit 4)", "no summary.json",
+             "no execution-time statistics in hs-fsw output"],
         )
         r = hs_sil.evaluate(self.spec, None, None, summary(), self.fsw, hs_sil.Criteria())
         self.assertEqual(r["failures"], ["hs-sim timed out", "hs-fsw still running after hs-sim ended"])
+
+    def test_host_stall_is_named(self) -> None:
+        # afap: hs-sim gave up on an unanswered frame; fsw had already lost lockstep.
+        stalled = dict(summary(passed=False), end={"kind": "host_stall", "tick": 1230, "waited_ms": 131})
+        r = hs_sil.evaluate(self.spec, 1, 4, stalled, self.fsw, hs_sil.Criteria())
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["failures"][:3], [
+            "hs-sim exit 1",
+            "host stall: hs-fsw lost lockstep (exit 4)",
+            "host stall: no answer to SensorFrame(1230) in 131 ms",
+        ])
 
     def test_overrun_limit_is_optional(self) -> None:
         fsw = dict(self.fsw, overruns=2)
@@ -701,7 +713,7 @@ class AggregateAndReport(unittest.TestCase):
         }
         md = hs_sil.render_markdown(report)
         self.assertIn("**2 of 3 runs passed.**", md)
-        self.assertIn("| 3 | **FAIL**: hs-sim exit 6; hs-fsw exit 4;", md)
+        self.assertIn("| 3 | **FAIL**: hs-sim exit 6; host stall: hs-fsw lost lockstep (exit 4);", md)
         self.assertIn("| fsw cycle time, max | 128 µs | 214 µs | 300 µs |", md)
 
 

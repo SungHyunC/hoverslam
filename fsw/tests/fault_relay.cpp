@@ -345,6 +345,9 @@ class Relay {
     if (apid == msgs::TelemetryEvent::kApid) {
       msgs::TelemetryEvent e{};
       if (msgs::decode(packet, e, meta) == msgs::DecodeError::kOk) {
+        // Stamped with the last frame seen, not the event's own cycle: telemetry races the
+        // next SensorFrame, so relay.json's met_s may be one fsw cycle (10 ms) late. Use
+        // the event's own tick (hs_sil's event log) for timing.
         events_.push_back({static_cast<double>(last_met_us_) * 1e-6, e});
       }
     } else if (apid == msgs::TelemetryState::kApid) {

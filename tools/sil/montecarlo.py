@@ -422,7 +422,7 @@ def parse_flights(text: str, total: int) -> list[int]:
 # hs_sil failure texts that say the tools, not the vehicle, failed.
 TOOL_FAILURE_PREFIXES = (
     "runner error", "interrupted", "not run", "no summary.json", "no execution-time statistics",
-    "fsw events:", "fault relay", "bounds: none for scenario",
+    "fsw events:", "fault relay", "bounds: none for scenario", "host stall",
 )
 
 
@@ -434,15 +434,19 @@ def classify(result: dict[str, Any], summary: dict[str, Any] | None) -> tuple[st
     target when the run passed every check (the simulator's verdict, the bounds file's
     per-run bounds and mode and fault gates on fsw's events), and degraded otherwise.
     A tool failure (no summary, a failed relay, lost telemetry events) is never a vehicle
-    outcome; only a wall-clock timeout of hs-sim without a summary is a timeout.
+    outcome. Nor is a host stall: campaigns fly in afap pacing, where hs-sim ends a run
+    whose frame went unanswered as `host_stall`, and a run that hits the wall-clock limit
+    was slowed by the host; both are tool failures, flown again by main().
     """
     failures = list(result.get("failures") or [])
     tool = [f for f in failures if f.startswith(TOOL_FAILURE_PREFIXES)]
     if summary is None:
         if "hs-sim timed out" in failures:
-            return TIMEOUT, failures
+            return TOOL, ["host stall: hs-sim hit the wall-clock limit"] + failures
         return TOOL, failures or ["no summary.json"]
     end = (summary.get("end") or {}).get("kind")
+    if end == "host_stall":
+        return TOOL, tool or [f"hs-sim end: {end}"]
     if end in ("sim_error", "operator"):
         return TOOL, [f"hs-sim end: {end}"] + failures
     verdict = summary.get("pass") or {}
@@ -927,8 +931,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--restart", action="store_true", help="discard earlier results in --out")
     p.add_argument("--retry-tool-failures", action="store_true",
                    help="fly the tool failures already in results.jsonl again")
-    p.add_argument("--tool-retries", type=int, default=1,
-                   help="fly a flight that ends in a tool failure again, up to this many times (default: 1)")
+    p.add_argument("--tool-retries", type=int, default=3,
+                   help="fly a flight that ends in a tool failure again, up to this many times (default: 3)")
     p.add_argument("--plan-only", action="store_true", help="print the flights' draws as JSON lines and exit")
     p.add_argument("--report-only", action="store_true", help="write the report from results.jsonl, fly nothing")
     return p

@@ -230,7 +230,7 @@ format the replay tools write, are specified in nav.md section 10.
 | Situation | Behavior |
 |---|---|
 | sim: no `ActuatorCommand(n)` within 20 ms (wall) | Retransmit the identical `SensorFrame(n)` (same bytes, same sequence count). Up to 5 retransmissions in real time, 99 as fast as possible (section 6.5: fsw may wait there for a divert plan). |
-| sim: still nothing after the last retransmission (~120 ms total in real time, ~2 s as fast as possible) | Declare fsw dead: send `SimShutdown(FSW_TIMEOUT)`, exit code 4. |
+| sim: still nothing after the last retransmission (~120 ms total in real time, ~2 s as fast as possible) | Real time: declare fsw dead, send `SimShutdown(FSW_TIMEOUT)`, exit code 4. As fast as possible: end the run as a host stall (`end.kind` `host_stall` in summary.json), send `SimShutdown(SIM_ERROR)`, exit code 1. Without deadlines a missing answer is the host's (or a dead fsw's, or a planner that never finishes), never a flight outcome, so every SIL tool scores it a tool failure. |
 | fsw: receives `SensorFrame(n)` it already answered | Re-send the cached `ActuatorCommand(n)` without running GNC again (cycles are idempotent). |
 | fsw: receives `SensorFrame(m)` with `m` < last tick | Drop and count as stale. |
 | fsw: receives `SensorFrame(m)` with `m` > last + 10 | Process it, and raise a lockstep-gap warning event (frames were skipped; should not happen on loopback). |
@@ -242,13 +242,14 @@ format the replay tools write, are specified in nav.md section 10.
 
 1. The sim ends a run when the scenario completes (duration reached, or
    vehicle landed and settled for 2 s), on operator Ctrl-C, on fsw timeout, or
-   when the vehicle is lost (crash per `[landing]` limits or out of bounds).
+   when the vehicle is lost (crash per `[landing]` limits or out of bounds), or
+   on a host stall (section 6.3).
 2. It sends `SimShutdown(reason, final_tick)` every 100 ms, at most 10 times,
    until `FswShutdownAck` arrives.
 3. fsw answers with `FswShutdownAck` (cycles completed, worst execution time,
    overruns), flushes pending telemetry and exits 0.
 4. The sim prints a run summary and exits 0 for `COMPLETE` / `OPERATOR`, 4 for
-   `FSW_TIMEOUT`, 6 for `VEHICLE_LOST`, 1 for `SIM_ERROR`.
+   `FSW_TIMEOUT`, 6 for `VEHICLE_LOST`, 1 for `SIM_ERROR` (a host stall included).
 
 ### 6.5 Pacing
 

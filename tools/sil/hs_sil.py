@@ -48,6 +48,8 @@ from typing import Any, Iterable, Sequence
 PORT_SLOT_STRIDE = 200
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
 
+# hs-fsw's exit code after LOCKSTEP_LOST (fsw/include/hoverslam/exit_code.hpp).
+FSW_EXIT_LOCKSTEP_TIMEOUT = 4
 # hs-fsw prints this at exit (fsw/src/app.cpp). The runner fails a run whose
 # output does not match, so a format change cannot silently drop the numbers.
 _FSW_EXIT_RE = re.compile(r"^hs-fsw: exit (?P<code>-?\d+), final mode (?P<mode>\w+)\s*$", re.M)
@@ -719,10 +721,21 @@ def evaluate(
         failures.append(f"hs-sim exit {sim_rc}" + (f" ({sim_log_tail})" if sim_log_tail else ""))
     if fsw_rc is None:
         failures.append("hs-fsw still running after hs-sim ended")
+    elif fsw_rc == FSW_EXIT_LOCKSTEP_TIMEOUT:
+        # LOCKSTEP_LOST: hs-sim was silent for 2 s. In afap pacing only a stalled host does
+        # that (docs/icd.md section 6.3); a tool error, never a flight outcome.
+        failures.append(f"host stall: hs-fsw lost lockstep (exit {fsw_rc})")
     elif fsw_rc != 0:
         failures.append(f"hs-fsw exit {fsw_rc}" + (f" ({fsw_log_tail})" if fsw_log_tail else ""))
     if summary is None:
         failures.append("no summary.json")
+    elif (summary.get("end") or {}).get("kind") == "host_stall":
+        # afap pacing: the host stalled (or fsw died) past the retransmissions;
+        # a tool error, never a flight outcome (docs/icd.md section 6.3).
+        end = summary["end"]
+        failures.append(
+            f"host stall: no answer to SensorFrame({end.get('tick')}) in {end.get('waited_ms')} ms"
+        )
     if fsw is None:
         failures.append("no execution-time statistics in hs-fsw output")
 

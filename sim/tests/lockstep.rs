@@ -376,15 +376,20 @@ fn wrong_tick_and_garbage_are_dropped() {
 }
 
 #[test]
-fn silent_fsw_times_out_after_retransmissions() {
+fn silent_fsw_in_afap_is_a_host_stall_after_retransmissions() {
     let b = MockBehavior {
         die_at: Some(300),
         ..Default::default()
     };
     let t0 = Instant::now();
     let (end, _, link, log) = lockstep_run(52_600, b, Pacing::Afap, 5.0, Duration::from_millis(20));
-    assert_eq!(end, EndReason::FswTimeout { tick: 300 });
-    assert_eq!(end.exit_code(), 4);
+    // afap has no deadline: an unanswered frame is the host's (or a dead fsw's), not the flight's.
+    let EndReason::HostStall { tick, waited_ms } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(tick, 300);
+    assert!(waited_ms >= 2000, "{waited_ms}");
+    assert_eq!(end.exit_code(), 1);
     // The dead fsw forces all the afap retransmissions of frame 300 (a slow host
     // may add retransmissions of earlier frames, which fsw then answered).
     assert!(
@@ -396,7 +401,22 @@ fn silent_fsw_times_out_after_retransmissions() {
     // At least 100 transmissions x 20 ms passed before giving up: as fast as
     // possible, fsw may hold a cycle while its planner finishes (about 2 s).
     assert!(t0.elapsed() >= Duration::from_millis(2000));
-    assert_eq!(log.shutdown, Some((ShutdownReason::FswTimeout, 300)));
+    assert_eq!(log.shutdown, Some((ShutdownReason::SimError, 300)));
+}
+
+#[test]
+fn silent_fsw_in_realtime_times_out_after_retransmissions() {
+    let b = MockBehavior {
+        die_at: Some(30),
+        ..Default::default()
+    };
+    let (end, _, link, log) =
+        lockstep_run(52_650, b, Pacing::Realtime, 5.0, Duration::from_millis(20));
+    assert_eq!(end, EndReason::FswTimeout { tick: 30 });
+    assert_eq!(end.exit_code(), 4);
+    assert!(link.stats.retransmissions >= 5, "{:?}", link.stats);
+    assert_eq!(link.stats.commands_received, 3);
+    assert_eq!(log.shutdown, Some((ShutdownReason::FswTimeout, 30)));
 }
 
 #[test]

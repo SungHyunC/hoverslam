@@ -250,6 +250,34 @@ struct Shell {
     recording: Recording,
     faults: LinkFaults,
     send_errors: u64,
+    downlink: [DownlinkStream; CHANNELS],
+}
+
+/// One replica's downlink as received: datagrams and an FNV-1a 64 over each datagram's length
+/// (u16 little-endian) and bytes. Equal on healthy replicas (docs/fdir.md section 5.3, FDIR-15).
+#[derive(Clone, Copy)]
+struct DownlinkStream {
+    datagrams: u64,
+    digest: u64,
+}
+
+impl Default for DownlinkStream {
+    fn default() -> Self {
+        Self {
+            datagrams: 0,
+            digest: 0xCBF2_9CE4_8422_2325,
+        }
+    }
+}
+
+impl DownlinkStream {
+    fn add(&mut self, bytes: &[u8]) {
+        let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX).to_le_bytes();
+        for b in len.iter().chain(bytes) {
+            self.digest = (self.digest ^ u64::from(*b)).wrapping_mul(0x0100_0000_01B3);
+        }
+        self.datagrams += 1;
+    }
 }
 
 impl Io for Shell {
@@ -452,6 +480,7 @@ fn run(cli: &Cli) -> Result<u8> {
         recording: Recording::with_capacity(cfg.recording_bytes()),
         faults,
         send_errors: 0,
+        downlink: [DownlinkStream::default(); CHANNELS],
     };
     if !cli.quiet {
         eprintln!(
@@ -510,7 +539,10 @@ fn event_loop(
                             voter.on_replica(now, k, &b, shell);
                         }
                     },
-                    Source::Downlink(k) => voter.on_downlink(k, &d.bytes, shell),
+                    Source::Downlink(k) => {
+                        shell.downlink[k].add(&d.bytes);
+                        voter.on_downlink(k, &d.bytes, shell);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -620,6 +652,8 @@ struct ChannelSummary {
     planner_wait_max_us: u32,
     loop_overruns: u32,
     last_stamp_acked: u32,
+    downlink_datagrams: u64,
+    downlink_digest: String,
     exit: Option<String>,
 }
 
@@ -648,6 +682,8 @@ struct Summary {
     recording_bytes: usize,
     recording_overflow: bool,
     send_errors: u64,
+    /// Every channel's downlink stream has the same datagram count and digest.
+    downlinks_identical: bool,
     channels: Vec<ChannelSummary>,
 }
 
@@ -687,6 +723,9 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
         recording_bytes: shell.recording.len(),
         recording_overflow: shell.recording.overflowed(),
         send_errors: shell.send_errors,
+        downlinks_identical: shell.downlink.iter().all(|d| {
+            d.datagrams == shell.downlink[0].datagrams && d.digest == shell.downlink[0].digest
+        }),
         channels: (0..CHANNELS)
             .map(|k| ChannelSummary {
                 channel: CHANNEL_NAMES[k],
@@ -700,6 +739,8 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
                 planner_wait_max_us: st.planner_wait_max_us[k],
                 loop_overruns: st.loop_overruns[k],
                 last_stamp_acked: st.last_stamp_acked[k],
+                downlink_datagrams: shell.downlink[k].datagrams,
+                downlink_digest: format!("{:016x}", shell.downlink[k].digest),
                 exit: shell.exit_status[k].clone(),
             })
             .collect(),
@@ -725,7 +766,7 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
     for c in &summary.channels {
         println!(
             "  {}: {} {} at tick {}, miscompares {}, omissions {}, retransmissions {}, answer time max {} us, \
-             planner wait max {} us, loop overruns {}, stamps acked {}, exit {}",
+             planner wait max {} us, loop overruns {}, stamps acked {}, downlink {} datagrams {}, exit {}",
             c.channel,
             c.state,
             c.fault,
@@ -737,18 +778,21 @@ fn print_summary(cli: &Cli, voter: &Voter, shell: &Shell, code: u8) -> Result<()
             c.planner_wait_max_us,
             c.loop_overruns,
             c.last_stamp_acked,
+            c.downlink_datagrams,
+            c.downlink_digest,
             c.exit.as_deref().unwrap_or("-")
         );
     }
     println!(
         "  stamps: {} commands, {} PLAN_TAKE, {} PLAN_LATE; telemetry relayed {}, duplicates dropped {}; \
-         VoterStatus {}; recording {} bytes{}",
+         VoterStatus {}; downlinks identical {}; recording {} bytes{}",
         summary.stamps_command,
         summary.stamps_plan_take,
         summary.stamps_plan_late,
         summary.telemetry_forwarded,
         summary.telemetry_dropped,
         summary.status_sent,
+        summary.downlinks_identical,
         summary.recording_bytes,
         if summary.recording_overflow {
             " (overflowed: re-integration disabled)"

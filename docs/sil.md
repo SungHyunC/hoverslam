@@ -767,7 +767,9 @@ gives.
 (`scripts/voter-overhead.sh --seeds 1-3`) flies the precision landing in real time, simplex
 then triplex, one flight at a time, and takes the voter's added wall time per cycle as the
 difference of the median and of the largest round trip hs-sim measured (`summary.json`
-`link`: SensorFrame sent to ActuatorCommand accepted). The workflow's `voter_overhead` job
+`link`: SensorFrame sent to ActuatorCommand accepted). A third flight per seed, simplex with
+measurement management on, gives fsw's worst cycle with management on (the largest cycle
+time of fsw's exit statistics, next to the management-off flight's). The workflow's `voter_overhead` job
 runs it on a runner of its own, so no other flight shares its cores.
 
 ## Tools

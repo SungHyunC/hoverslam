@@ -179,6 +179,7 @@ class Tools:
     scenario: str
     sequence: str
     voter_config: str | None
+    fsw_args: tuple[str, ...] = ()  # Extra hs-fsw options of a simplex flight.
 
 
 def fly(flight: Flight, tools: Tools, out: Path, base: int, procs: hs_sil.ProcessGroups) -> dict[str, Any]:
@@ -200,7 +201,7 @@ def fly(flight: Flight, tools: Tools, out: Path, base: int, procs: hs_sil.Proces
         fsw_cmd += ["--", "--sequence", tools.sequence]
         fsw_log = d / "voter.log"
     else:
-        fsw_cmd = [tools.fsw, "--sequence", tools.sequence, "--port-base", str(base)]
+        fsw_cmd = [tools.fsw, "--sequence", tools.sequence, "--port-base", str(base), *tools.fsw_args]
         fsw_log = d / "fsw.log"
     rec: dict[str, Any] = {"key": flight.key, "seed": flight.seed, "port_base": base, "pacing": pacing,
                            "command": fsw_cmd, "sim_command": sim_cmd}

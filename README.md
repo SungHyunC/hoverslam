@@ -12,6 +12,15 @@ packets, commands only an engine and a gimbal, and runs in lockstep with an
 independent 6-DOF physics simulator, while a ground station receives telemetry
 and uplinks commands, all over UDP with CCSDS framing.
 
+## Overview video and slides
+
+[![hoverslam overview video](https://sunghyunc.github.io/projects/hoverslam/poster.jpg)](https://sunghyunc.github.io/projects/hoverslam/hoverslam-overview.mp4)
+
+A 2.5-minute overview, captions on screen and no sound, rendered from real SIL
+flights. The [slides](https://sunghyunc.github.io/projects/hoverslam/slides/)
+cover the same ground; [`media/`](media/README.md) regenerates the video and the
+slides' charts and stills.
+
 ## Architecture
 
 ```mermaid

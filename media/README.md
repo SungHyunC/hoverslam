@@ -17,6 +17,9 @@ gh run download 48340606695 -D ~/hoverslam-run
 media/make_all.sh --run-dir ~/hoverslam-run
 ```
 
+GitHub keeps the run's artifacts for 90 days (until 2027-03-09); to rebuild after that, keep a
+copy of the downloaded directory.
+
 Most of the time goes to the 200 flights of the twin step (the common-drift campaign and each
 flight's fault-free twin). Options:
 `--port-base P` (default 30000; uses P to P+1599), `--jobs N` (1-4, default 4),

@@ -12,8 +12,8 @@ As fast as possible (the CI runners, so each flight is the one CI's gates judge)
               the same in triplex, and X1 (replica B crashes at frame tick 16000)
 
 In real time, each recorded by `hs-ground live` for the dashboard captures (the same flights:
-lockstep makes a seed's flight identical in either pacing; fly.json records whether each
-real-time truth.csv is byte-identical to its as-fast-as-possible twin):
+lockstep makes a seed's flight identical in either pacing; fly.py fails unless each real-time
+truth.csv is byte-identical to its as-fast-as-possible twin):
 
   rt-crosswind, rt-s7, rt-x1
 
@@ -37,9 +37,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "sil"))
 import sil_fdir  # noqa: E402  (management_nav: config/nav.toml with management on)
+import sil_triplex  # noqa: E402  (T_DIVERT: X1's crash tick)
 
 S7_FAULTS = "sim/scenarios/faults/s07_receiver_ramp_20s.toml"
-X1_TICK = 16_000  # sil_triplex.T_DIVERT: X1's crash tick, in DIVERT
+X1_TICK = sil_triplex.T_DIVERT  # X1's crash tick, in DIVERT
+PORT_SPAN = 1600  # make_all.sh's whole range: base .. base + 1599
 
 
 def sha256(p: Path) -> str:
@@ -133,8 +135,8 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--only", default="", help="comma list of flights to fly (default: all)")
     a = ap.parse_args()
-    if not (30000 <= a.port_base and a.port_base + 1400 <= 32000):
-        ap.error("--port-base must keep every port within 30000-31999 (base .. base + 1399)")
+    if not (1024 <= a.port_base and a.port_base + PORT_SPAN - 1 <= 65535):
+        ap.error(f"--port-base must keep base .. base + {PORT_SPAN - 1} within 1024-65535")
     build = Path(os.environ["HS_BUILD_ROOT"])
     target = Path(os.environ["CARGO_TARGET_DIR"]) / "release"
     fsw_dir = build / "fsw-faults"
@@ -146,7 +148,7 @@ def main() -> int:
     only = set(filter(None, a.only.split(",")))
     want = lambda n: not only or n in only  # noqa: E731
     fly_json = out / "fly.json"
-    rec = json.loads(fly_json.read_text()) if fly_json.is_file() else {}
+    rec: dict = {}  # this run's flights only: nothing is carried over from an earlier fly.json
     procs = Procs()
     base = a.port_base
     try:
@@ -209,12 +211,20 @@ def main() -> int:
              "rt-s7": out / "s7/S7/sim/truth.csv",
              "rt-x1": out / "triplex/simplex-seed-1/sim/truth.csv"}
     for k, afap in pairs.items():
-        if k in rec and afap.is_file():
+        if k in rec:
             rec[k]["afap_truth"] = str(afap.relative_to(out))
-            rec[k]["truth_identical_to_afap"] = rec[k]["truth_sha256"] == sha256(afap)
+            rec[k]["truth_identical_to_afap"] = afap.is_file() and rec[k]["truth_sha256"] == sha256(afap)
     fly_json.write_text(json.dumps(rec, indent=2, default=str) + "\n")
     print(json.dumps(rec, indent=2, default=str), file=sys.stderr)
-    bad = [k for k, v in rec.items() if v.get("exit", 0) not in (0, None) or v.get("sim_pass") is False]
+
+    def failed(v: dict) -> bool:
+        if "exit" in v:  # an as-fast-as-possible runner
+            return v["exit"] != 0
+        # a real-time flight: both processes clean, the sim's gate passed, and the same flight
+        return (v["sim_exit"] != 0 or v["fsw_exit"] != 0 or v["sim_pass"] is not True
+                or v.get("truth_identical_to_afap") is not True)
+
+    bad = [k for k, v in rec.items() if failed(v)]
     if bad:
         print(f"fly.py: flights that failed: {bad}", file=sys.stderr)
         return 1

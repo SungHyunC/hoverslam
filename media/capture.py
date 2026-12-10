@@ -17,7 +17,6 @@ writes a H.264 clip. The last frame is also kept as a still.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import signal
@@ -74,11 +73,13 @@ def capture(name: str, work: Path, out: Path, port_base: int, ground: Path) -> d
             rp = subprocess.Popen([str(ground), "replay", str(rec), "--speed", f"{SPEED}x", "--exit-at-end",
                                    "--start-delay", str(START_DELAY), "--port-base", str(port_base)],
                                   cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            for _ in range(100):
+            for tries in range(100):
                 try:
                     pg.goto(url)
                     break
-                except Exception:
+                except Exception as e:
+                    if tries == 99:
+                        raise RuntimeError(f"the dashboard at {url} did not load in 100 tries (see {fdir / 'replay.log'})") from e
                     pg.wait_for_timeout(100)
             if zoom != 1.0:
                 pg.evaluate(f"() => {{ document.body.style.zoom = '{zoom}'; }}")
@@ -107,7 +108,12 @@ def capture(name: str, work: Path, out: Path, port_base: int, ground: Path) -> d
     finally:
         if rp is not None and rp.poll() is None:
             os.killpg(rp.pid, signal.SIGINT)
-            rp.wait(timeout=10)
+            try:
+                rp.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(rp.pid, signal.SIGKILL)
+                rp.wait()
+        log.close()
     # A constant 30 fps timeline: each output frame shows the newest screenshot.
     n_out = int(stamps[-1] * style.FPS) + 1
     out.mkdir(parents=True, exist_ok=True)

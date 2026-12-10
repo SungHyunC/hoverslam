@@ -248,7 +248,7 @@ class Scene:
         a.text(0.4, 1.08, "isolation threshold", fontsize=13, color=style.TEXT2, va="bottom")
         a.set_xlim(0, t_end)
         a.set_ylim(0, 2.5)
-        a.text(0.995, 0.96, "GNSS test statistic, as a multiple of the threshold · a line ends at isolation",
+        a.text(0.995, 0.96, "GNSS statistic ÷ threshold, clipped at 2.4× · lines end at isolation",
                transform=a.transAxes, ha="right", va="top", fontsize=13, color=style.TEXT2)
         a.tick_params(labelsize=14)
         a.legend([lines[u] for u in sorted(lines)], [f"receiver {u}" for u in sorted(lines)],
@@ -305,7 +305,7 @@ class Scene:
             p0, p1 = to_d(foot + sgn * n * R * 0.8 + b * 1.0 * px), to_d(sgn * n * 2.0 * px)
             self.legs[k].set_data([p0[0], p1[0]], [p0[1], p1[1]])
         thrust = tr["thrust_n"][i]
-        flick = 1.0 + 0.08 * math.sin(t * 47.0) + 0.05 * math.sin(t * 91.0)
+        flick = 1.0 + 0.08 * math.sin(t * 47.0) + 0.05 * math.sin(t * 91.0)  # cosmetic (media/README)
         plen = 4.5 * px * thrust / 20000.0 * flick
         nz = foot + b * 0.1 * px
         if thrust > 50:

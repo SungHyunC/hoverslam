@@ -2,8 +2,8 @@
 """Every number the video and the charts use, each with its source, into <out>/data.json.
 
 Sources, and nothing else:
-  * the weekly Monte Carlo run 48340606695 (its artifacts, downloaded with
-    `gh run download 48340606695`): each number names the artifact file;
+  * the weekly Monte Carlo run 48340606695, on cd73c97 (the #40 branch), by its artifacts,
+    downloaded with `gh run download 48340606695`: each number names the artifact file;
   * the README at main 8233d1c, by section, for what the run does not hold (stage 2, the
     relay history, the per-push cases, what testing caught);
   * the media flights and the drift twins this pipeline flies (media/fly.py,
@@ -24,9 +24,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "sil"))
 from montecarlo import clopper_pearson_lower  # noqa: E402  (the repository's own bound)
+import sil_triplex  # noqa: E402  (T_DIVERT: X1's crash tick)
 
 RUN = "48340606695"
-COMMIT = "8233d1c"
+RUN_COMMIT = "cd73c97"  # the run's head: the #40 branch, before its squash into main
+COMMIT = "8233d1c"  # the README cited, and the media flights' checkout
 
 
 def run_src(artifact: str, key: str = "") -> str:
@@ -97,6 +99,8 @@ def main() -> int:
     ap.add_argument("--run-dir", type=Path, required=True, help="gh run download 48340606695 -D <dir>")
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--no-twins", action="store_true",
+                    help="build without <work>/drift-twins/results.json (chart 06 then lacks its right half)")
     a = ap.parse_args()
     D = Data()
     rd = a.run_dir
@@ -181,6 +185,8 @@ def main() -> int:
     D.put("drift.pad_ratio_max", round(pr["ratio"], 3), "", run_src("campaign-fdir_common_drift/results.json", "stats.drift_landing_ratio"))
     D.check("drift pad ratio max", round(pr["ratio"], 3), 0.340, "Stage 3, FDIR-10 is not met at its edge")
     tw_path = a.work / "drift-twins" / "results.json"
+    if not tw_path.is_file() and not a.no_twins:
+        raise SystemExit(f"data.py: {tw_path} is missing (scripts/drift-twins.sh); pass --no-twins to build without it")
     if tw_path.is_file():
         tw = json.loads(tw_path.read_text())
         rows = tw["flights"] if isinstance(tw, dict) and "flights" in tw else tw
@@ -283,15 +289,16 @@ def main() -> int:
     same = h(fl / "triplex/X1/sim/truth.csv") == h(fl / "triplex/simplex-seed-1/sim/truth.csv")
     cx = fly["triplex"]["command"]
     D.put("flight.x1.truth_identical", same, "", f"command: {cx}; sha256 of X1 and simplex-seed-1 truth.csv")
-    D.put("flight.x1.crash_tick", 16000, "tick (ms)", f"command: {cx}; tools/sil/sil_triplex.py T_DIVERT")
+    D.put("flight.x1.crash_tick", sil_triplex.T_DIVERT, "tick (ms)", f"command: {cx}; tools/sil/sil_triplex.py T_DIVERT")
     D.put("flight.x1.truth_miss_m", round(x1s["landing"]["miss_distance_m"], 3), "m", f"command: {cx}; X1/sim/summary.json")
     for k in ("rt-crosswind", "rt-s7", "rt-x1"):
         D.put(f"flight.{k}.truth_identical_to_afap", fly[k]["truth_identical_to_afap"], "",
               "command: python3 media/fly.py (real-time flight recorded by hs-ground live, truth.csv sha256 against the afap flight)")
 
     out = {"about": "Every number the hoverslam overview video and the deck charts use, with its source. "
-                    f"Run {RUN} is the stage-3 weekly Monte Carlo run (GitHub Actions); README.md is at main {COMMIT}.",
-           "run": RUN, "commit": COMMIT, "values": D.d, "checks": D.checks}
+                    f"Run {RUN} is the stage-3 weekly Monte Carlo run (GitHub Actions) on {RUN_COMMIT}, the #40 "
+                    f"branch; README.md and the media flights are at main {COMMIT}.",
+           "run": RUN, "run_commit": RUN_COMMIT, "commit": COMMIT, "values": D.d, "checks": D.checks}
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "data.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"data.py: {len(D.d)} values, {len(D.checks)} checks against the README, all match", file=sys.stderr)

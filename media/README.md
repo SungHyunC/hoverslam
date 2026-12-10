@@ -3,26 +3,39 @@
 The media that explains hoverslam: a 2.5-minute captioned overview video, and the charts and
 stills for a slide deck. Everything is made from real SIL flights flown here, the real ground
 station dashboard, and the records of the stage-3 weekly Monte Carlo run
-([run 48340606695](https://github.com/SungHyunC/hoverslam/actions/runs/48340606695)), at
-main `8233d1c`. Nothing is drawn by hand: every number on screen is a key in `data.json`, with
-its source.
+([run 48340606695](https://github.com/SungHyunC/hoverslam/actions/runs/48340606695)). That run
+ran on `cd73c97`, the #40 branch; the README cited and the media flights are at main
+`8233d1c`. Nothing is drawn by hand. The captions' numbers, the cards' numbers and the
+charts' data are keys in `data.json`, each with its source; a few labels in the drawing code
+(the voter chart's note on its worst round trip, some chart titles, the architecture's
+link labels) are the README's own words and numbers, typed in.
 
 ## Regenerate
 
 On Linux (WSL 2 Ubuntu 24.04 was used), with the repository's own prerequisites
-([docs/dev-setup.md](../docs/dev-setup.md): CMake, Ninja, a C++20 compiler, Rust, Python 3.12):
+([docs/dev-setup.md](../docs/dev-setup.md): CMake, Ninja, a C++20 compiler, Rust, Python 3.12)
+and these:
+
+- [`gh`](https://cli.github.com/), signed in, to download the run's artifacts;
+- `python3-venv` (stock Ubuntu has no `ensurepip`), `curl` and `xz-utils` (for Node.js);
+- Chromium's system libraries for Playwright, once, with sudo:
+  `sudo ~/.cache/hoverslam/media/venv/bin/python -m playwright install-deps chromium` after
+  `setup.sh` (or the same under your `$MEDIA_CACHE`).
 
 ```sh
-gh run download 48340606695 -D ~/hoverslam-run
+gh run download 48340606695 -D ~/hoverslam-run   -n campaign-fdir_sensor_faults -n campaign-fdir_second_fault -n campaign-fdir_relay_faults   -n campaign-fdir_control -n campaign-fdir_common_drift -n campaign-fdir_pad   -n campaign-triplex -n voter-overhead
 media/make_all.sh --run-dir ~/hoverslam-run
 ```
+
+Those 8 artifacts (about 27 MB) are all `data.py` reads; `make_all.sh` checks for each before
+it flies anything.
 
 GitHub keeps the run's artifacts for 90 days (until 2027-03-09); to rebuild after that, keep a
 copy of the downloaded directory.
 
 Most of the time goes to the 200 flights of the twin step (the common-drift campaign and each
 flight's fault-free twin). Options:
-`--port-base P` (default 30000; uses P to P+1599), `--jobs N` (1-4, default 4),
+`--port-base P` (default 30000; uses P to P+1599, so 1024 to 63936), `--jobs N` (1-4, default 4),
 `--skip-setup`, `--skip-build`. Tools and builds go to `$MEDIA_CACHE` (default
 `~/.cache/hoverslam/media`), outputs to `media/out/` (ignored by git).
 
@@ -30,8 +43,8 @@ flight's fault-free twin). Options:
 |---|---|---|
 | Pinned tools | `setup.sh` | Python venv (`requirements.txt`), Node.js, Playwright's Chromium |
 | Builds | `build.sh` | hs-fsw (+ the fault relay, the nav replay), hs-sim, hs-ground, hs-voter, the dashboard |
-| Flights | `fly.py` | crosswind seed 1, S7 seed 1, X1 seed 1 (+ simplex seed 1), each also flown in real time and recorded by `hs-ground live` |
-| Twin flights | `scripts/drift-twins.sh` | FDIR-10's second clause, for the common-drift chart |
+| Flights | `fly.py` | crosswind seed 1, S7 seed 1, X1 seed 1 (+ simplex seed 1), each also flown in real time and recorded by `hs-ground live`; fails unless each real-time flight is the same flight |
+| Twin flights | `scripts/drift-twins.sh` | FDIR-10's second clause, for the common-drift chart; required (`data.py --no-twins` builds without it, by hand only) |
 | Renders | `render.py` | `clips/render-*.mp4`, `stills/render-*.png` |
 | Captures | `capture.py` | `clips/gs-*.mp4`, `stills/gs-*.png`: the dashboard in headless Chromium, on `hs-ground replay` of the recordings |
 | Numbers | `data.py` | `data.json`: every number, with its source, cross-checked against the README |
@@ -66,8 +79,14 @@ out/
 Flights are shown at 2x real time (renders) and 4x (dashboard replays); each says so on
 screen. Renders show the simulator's truth; the fault views add the ground station's own
 telemetry export (`hs-ground export-csv`) of the same flight, flown in real time. Lockstep
-makes the two pacings fly the same flight: `fly.py` checks each real-time truth is
-byte-identical to the as-fast-as-possible one.
+makes the two pacings fly the same flight: `fly.py` fails unless each real-time truth is
+byte-identical to the as-fast-as-possible one, and `video.py` checks the data behind its
+"lands on target" and "bit for bit" captions before it draws them.
+
+What is not data: the plume's length follows the true thrust, with a small flicker on top that
+is cosmetic only. The S7 sensor chart clips the test statistic at 2.4× the threshold, as its
+label says. The video's clip trims and last-frame holds are listed per scene in `storyboard.md`, and its
+fades at each cut are described there.
 
 Colours are the dataviz palette's dark categorical slots (blue `#338ced`, orange `#e76624`,
 aqua `#00a888`) on `#16191e`, checked for colour-vision deficiency; series also differ by

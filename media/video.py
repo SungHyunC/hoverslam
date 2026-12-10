@@ -100,7 +100,7 @@ def scenes(V: Values) -> list[Scene]:
         (9.0, 13.5, f"It lands {V('flight.crosswind.truth_miss_m')} m from the pad centre,\n"
                     f"touching down at {V('flight.crosswind.touchdown_down_mps')} m/s"),
         (13.5, 18.0, f"Stage 2: all {cw['passed']} crosswind seeds land,\n"
-                     f"median {cw['truth_median_m']} m, worst {cw['truth_max_m']} m off"),
+                     f"median {cw['truth_median_m']:.2f} m, worst {cw['truth_max_m']:.2f} m off"),
     ])
     add("Precision landing: the ground station", "clips/gs-crosswind.mp4", 10.0, [
         (0.0, 5.0, "The same flight on the ground station,\nreplayed from its recording"),
@@ -109,13 +109,14 @@ def scenes(V: Values) -> list[Scene]:
 
     s7_lat = V("flight.s7.latency_s", "{:.1f}")
     ramp = V("latency.S7.fault")  # "receiver ramp over 20 s"
+    # "this flight lands on target", below
+    assert V.raw("flight.s7.class") == "ON_TARGET", V.raw("flight.s7.class")
     add("A sensor unit fails (S7)", "clips/render-s7.mp4", 13.0, [
         (0.0, 4.5, f"Case S7: one of three GNSS receivers\nramps away over {ramp.split(' over ')[1]}"),
         (4.5, 9.0, f"fsw isolates it {s7_lat} s after onset\nand flies on with the other two"),
         (9.0, 13.0, f"Over the campaign: median {V('latency.S7.median_s', '{:.1f}')} s,\n"
                     f"worst {V('latency.S7.max_s', '{:.1f}')} s; this flight lands on target"),
     ], note="S7 seed 1, measurement management on")
-    V("flight.s7.class")
     V("flight.s7.onset_met_s")
     V("flight.s7.isolation_met_s")
     S[-1].keys += V.take()
@@ -123,12 +124,12 @@ def scenes(V: Values) -> list[Scene]:
         (0.0, 10.0, "The ground station's sensor view: the\nreceiver's test statistic, then isolation"),
     ])
     crash_s = V.raw("flight.x1.crash_tick") // 1000
+    # "the flight is the simplex flight, bit for bit", below
+    assert V.raw("flight.x1.truth_identical") is True, V.raw("flight.x1.truth_identical")
     add("A replica fails (X1)", "clips/render-x1.mp4", 12.0, [
         (0.0, 6.0, f"Triplex: three fsw replicas, voted bit\nfor bit every cycle; B crashes at {crash_s} s"),
         (6.0, 12.0, "The voter isolates B; the flight is the\nsimplex flight, bit for bit"),
     ], note="X1 seed 1, simplex seed 1 drawn under it")
-    V("flight.x1.truth_identical")
-    S[-1].keys += V.take()
     add("A replica fails: the ground station", "clips/gs-x1.mp4", 9.0, [
         (0.0, 9.0, "The ground station's voter view marks\nreplica B isolated, A and C agreeing"),
     ])
@@ -140,7 +141,7 @@ def scenes(V: Values) -> list[Scene]:
     assert total == V.raw("stage3.flights_weekly") == safe, (total, safe)
     add("Results: the weekly Monte Carlo", "charts/01-campaigns.png", 10.0, [
         (0.0, 5.0, f"The weekly run: {total:,} flights in {len(camp)}\ncampaigns, and every one is safe"),
-        (5.0, 10.0, f"Each clears its gate on the {V('stage3.confidence_pct')} % lower\nbound of the safe rate"),
+        (5.0, 10.0, "Each clears its gate"),
     ])
     h = [r["safe"] for r in V.raw("relay.history")]
     add("Results: relay faults over time", "charts/02-relay-history.png", 8.0, [
@@ -153,10 +154,10 @@ def scenes(V: Values) -> list[Scene]:
                    f"{V('fsw.worst_cycle_managed_us')} µs of its {V('fsw.cycle_budget_ms')} ms budget"),
     ])
 
+    V.raw("caught.fdir10_late_s")  # the two late flights, which the first card's "two" counts
     caught = [
         lambda: (f"FDIR-10's {V('drift.fdir10_limit_s')} s had about {V('caught.fdir10_margin_s')} s of margin;\n"
-                 f"{V('caught.fdir10_dispersed_flights')} flights found two past it, all safe"
-                 + ("" if V("caught.fdir10_late_s") else "")),
+                 f"{V('caught.fdir10_dispersed_flights')} flights found two past it, all safe"),
         lambda: ("An unbounded rule turned one height fault\n"
                  f"into a {'-'.join(str(x) for x in V.raw('caught.lower_height_impact_mps'))} m/s impact; it is bounded now"),
         lambda: "A bit flip landed on a word rewritten\nevery cycle: a test that tested nothing",
@@ -200,7 +201,8 @@ class Source:
         self.proc = None
         self.last = None
         if s.visual.startswith("caught:"):
-            im = stills.caught_card(int(s.visual.split(":")[1]))
+            data = json.loads((out / "data.json").read_text(encoding="utf-8"))
+            im = stills.caught_card(data, int(s.visual.split(":")[1]))
             self.last = np.asarray(im.resize((PW, PH), Image.LANCZOS))
         elif s.visual.endswith(".png"):
             im = Image.open(out / s.visual).convert("RGB")
@@ -259,6 +261,8 @@ def write_storyboard(S: list[Scene], data: dict, holds: dict, path: Path) -> Non
          "(`sil_triplex.py`, `precision_landing`, triplex, with simplex seed 1). Each was also flown in real "
          "time with `hs-ground live` recording it; the real-time truth is byte-identical to the as-fast-as-"
          "possible flight rendered here (`flight.rt-*.truth_identical_to_afap` in data.json).", "",
+         f"Editing: each cut fades through the background colour over {FADE} frames; a clip shorter than its "
+         "scene holds its last frame, and a longer one is cut at the scene's end, as the Visual column says.", "",
          "| # | Time | Scene | Visual | Captions |", "|---|---|---|---|---|"]
     t0 = 0.0
     for i, s in enumerate(S, 1):
@@ -286,7 +290,7 @@ def write_storyboard(S: list[Scene], data: dict, holds: dict, path: Path) -> Non
         L.append("")
     L += ["## Not from data.json", "",
           "- The architecture's parts and links: the README's Architecture section.",
-          "- The caught items' wording: the README's Stage 3, What testing caught.",
+          "- The caught items' wording: the README's Stage 3, What testing caught (their numbers: the `caught.*` keys).",
           "- Renders: the flights' truth.csv and fsw's event log; ground-station clips: the real dashboard "
           "(ground/web) on `hs-ground replay` of the real-time recording, in headless Chromium.", ""]
     path.write_text("\n".join(L), encoding="utf-8", newline="\n")

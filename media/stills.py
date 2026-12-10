@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The drawn stills: the architecture diagram, the title and closing cards and the
 "what testing caught" card, 1920x1080 PNGs in <out>/stills/. Every word and number on them
-comes from the README at main 8233d1c (the numbers through data.json)."""
+comes from the README at main 8233d1c. The numbers are read from data.json, except the
+architecture's link labels and the parts' own descriptions, which are the README's
+Architecture section as written."""
 
 from __future__ import annotations
 
@@ -81,7 +83,9 @@ def header(d, title, sub=None):
 
 
 def architecture(data) -> Image.Image:
-    frames = data["values"]["nav.crosscheck_frames"]["value"]
+    v = lambda k: data["values"][k]["value"]  # noqa: E731
+    frames = v("nav.crosscheck_frames")
+    sim_khz, fsw_hz, states = v("arch.sim_rate_hz") // 1000, v("arch.fsw_rate_hz"), v("nav.states")
     im, d = canvas()
     header(d, "Five parts in one lockstep loop",
            "Every packet is a CCSDS packet over UDP, defined once for C++ and Rust")
@@ -92,20 +96,20 @@ def architecture(data) -> Image.Image:
     arrow(d, (1735, 262), (1735, top - 2), None, dashed=True, width=2)
     t = "TruthState (simulation only), for the ground station's error views"
     d.text((560, 226), t, font=font(20), fill=rgb(style.TEXT2))
-    box(d, (80, top, 440, bot), "hs-sim", ["6-DoF physics at 1 kHz", "sensors, actuators, wind", "the clock master"],
+    box(d, (80, top, 440, bot), "hs-sim", [f"6-DoF physics at {sim_khz} kHz", "sensors, actuators, wind", "the clock master"],
         accent=style.AQUA, tag="Rust")
     box(d, (680, top + 20, 960, bot - 20), "hs-voter", ["votes 3 replicas", "bit for bit", "triplex only"],
         accent=style.ORANGE, tag="Rust")
     for off in (40, 20):
         d.rounded_rectangle((1060 + off, top + off, 1400 + off, bot + off), radius=14, fill=rgb("#1a1e24"),
                             outline=rgb(style.AXIS), width=2)
-    box(d, (1060, top, 1400, bot), "hs-fsw", ["GNC at 100 Hz", "modes, abort, FDIR", "no allocation in flight",
+    box(d, (1060, top, 1400, bot), "hs-fsw", [f"GNC at {fsw_hz} Hz", "modes, abort, FDIR", "no allocation in flight",
                                              "3 replicas in triplex"], accent=style.BLUE, tag="C++20")
     box(d, (1610, top, 1860, bot - 60), "hs-ground", ["record, replay,", "uplink"], accent=style.AQUA, tag="Rust")
     box(d, (1610, 760, 1860, 900), "dashboard", [], accent=style.AQUA, tag="TypeScript")
     arrow(d, (1735, bot - 60), (1735, 758), "WebSocket", label_dy=-12, label_dx=70)
     # main loop arrows
-    arrow(d, (440, 420), (678, 420), "SensorFrame 100 Hz")
+    arrow(d, (440, 420), (678, 420), f"SensorFrame {fsw_hz} Hz")
     arrow(d, (678, 520), (440, 520), "ActuatorCommand", label_dy=10)
     arrow(d, (960, 420), (1058, 420))
     arrow(d, (1058, 520), (960, 520))
@@ -114,7 +118,7 @@ def architecture(data) -> Image.Image:
     # navigation callout
     d.line((1230, bot + 40, 1230, 720), fill=rgb(style.BLUE), width=3)
     d.rounded_rectangle((680, 720, 1500, 880), radius=14, fill=rgb(style.PANEL), outline=rgb(style.BLUE), width=2)
-    d.text((710, 742), "Navigation: a 19-state EKF", font=font(32, bold=True), fill=rgb(style.TEXT))
+    d.text((710, 742), f"Navigation: a {states}-state EKF", font=font(32, bold=True), fill=rgb(style.TEXT))
     d.text((710, 794), "in C++ (the one that flies), Rust and Python;", font=font(24), fill=rgb(style.TEXT2))
     d.text((710, 830), f"bit-identical on {frames:,} recorded frames", font=font(24), fill=rgb(style.TEXT2))
     d.text((80, 990), "Simplex: hs-sim talks to one hs-fsw directly. Triplex: hs-voter sits between them and runs three.",
@@ -149,26 +153,36 @@ def close_card() -> Image.Image:
     return im
 
 
-CAUGHT = [
-    ("FDIR-10's 50 s, at its edge",
-     ["A 5-seed study gave about 2 s of margin.", "100 dispersed flights found two past it:",
-      "51.2 and 52.9 s, all safe (#42)."]),
-    ("An unbounded lower-height rule",
-     ["One height fault on a legal 50 m, 60 s hover", "ran out of propellant: 10-16 m/s impacts.",
-      "12 of 16 failed before the bound; 16 land now."]),
-    ("A stale bit-flip target",
-     ["A new field moved the flip onto a word", "rewritten every cycle: a test that passed",
-      "while testing nothing. Flips now name fields."]),
-    ("Events lost on long flights",
-     ["The harness checked CRCs in Python, bit", "by bit; on CI's 208 KB buffer it fell behind",
-      "after about 43 s. The 4 MB local buffer hid it."]),
-]
+def caught(data) -> list[tuple[str, list[str]]]:
+    """The README's "What testing caught" items, their numbers from data.json."""
+    v = lambda k: data["values"][k]["value"]  # noqa: E731
+    late = " and ".join(f"{x}" for x in v("caught.fdir10_late_s"))
+    hover = v("caught.lower_height_hover")
+    lo, hi = v("caught.lower_height_impact_mps")
+    n = v("caught.lower_height_cases")
+    return [
+        (f"FDIR-10's {v('drift.fdir10_limit_s')} s, at its edge",
+         [f"A {v('caught.fdir10_study_seeds')}-seed study gave about {v('caught.fdir10_margin_s')} s of margin.",
+          f"{v('caught.fdir10_dispersed_flights')} dispersed flights found two past it:",
+          f"{late} s, all safe (#42)."]),
+        ("An unbounded lower-height rule",
+         [f"One height fault on a legal {hover['height_m']} m, {hover['duration_s']} s hover",
+          f"ran out of propellant: {lo}-{hi} m/s impacts.",
+          f"{v('caught.lower_height_before_fail')} of {n} failed before the bound; {n} land now."]),
+        ("A stale bit-flip target",
+         ["A new field moved the flip onto a word", "rewritten every cycle: a test that passed",
+          "while testing nothing. Flips now name fields."]),
+        ("Events lost on long flights",
+         ["The harness checked CRCs in Python, bit",
+          f"by bit; on CI's {v('caught.socket_buffer_kb')} KB buffer it fell behind",
+          f"after about {v('caught.events_lost_after_s')} s. The {v('caught.local_socket_buffer_mb')} MB local buffer hid it."]),
+    ]
 
 
-def caught_card(highlight: int | None = None) -> Image.Image:
+def caught_card(data, highlight: int | None = None) -> Image.Image:
     im, d = canvas()
     header(d, "What testing caught", "From the README's stage-3 list")
-    for i, (t, lines) in enumerate(CAUGHT):
+    for i, (t, lines) in enumerate(caught(data)):
         x0 = 80 + (i % 2) * 900
         y0 = 230 + (i // 2) * 330
         on = highlight is None or highlight == i
@@ -192,7 +206,7 @@ def main() -> int:
     architecture(data).save(o / "architecture.png", optimize=True)
     title_card().save(o / "title.png", optimize=True)
     close_card().save(o / "close.png", optimize=True)
-    caught_card().save(o / "what-testing-caught.png", optimize=True)
+    caught_card(data).save(o / "what-testing-caught.png", optimize=True)
     print("stills.py: architecture, title, close, what-testing-caught", file=sys.stderr)
     return 0
 

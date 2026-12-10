@@ -238,8 +238,15 @@ def drift(d, out):
     late = [p for p in det if p["rate_mps"] >= rate and p["latency_s"] > lim]
     a1.plot([p["rate_mps"] for p in det], [p["latency_s"] for p in det], "o", ms=10, color=style.BLUE,
             mec=style.SURFACE, mew=1, label=f"monitor bit 0 set ({len(det)})")
-    a1.plot([p["rate_mps"] for p in miss], [92] * len(miss), "x", ms=11, mew=2.5, color=style.ORANGE,
-            label=f"landed before it was set ({len(miss)})")
+    # The flights that landed before bit 0 was set have no detection time: a band above the
+    # seconds scale, labelled, not a y value.
+    band = (86, 100)
+    a1.axhspan(*band, color=style.PANEL, zorder=0)
+    a1.axhline(band[0], color=style.AXIS, lw=1.5)
+    a1.text(0.103, (band[0] + band[1]) / 2, "not set before landing (no time)", ha="right", va="center",
+            fontsize=16, color=style.TEXT2)
+    a1.plot([p["rate_mps"] for p in miss], [(band[0] + band[1]) / 2] * len(miss), "x", ms=11, mew=2.5,
+            color=style.ORANGE, label=f"landed before it was set ({len(miss)})")
     a1.axhline(lim, color=style.GATE, ls="--", lw=2)
     a1.axvline(rate, color=style.GATE, ls=":", lw=2)
     a1.text(0.102, lim + 1.5, "FDIR-10: 50 s at 0.05 m/s", ha="right", va="bottom", fontsize=17, color=style.TEXT)
@@ -249,6 +256,7 @@ def drift(d, out):
                     fontsize=17, color=style.TEXT, arrowprops=dict(arrowstyle="-", color=style.TEXT2))
     a1.set_xlim(0.015, 0.105)
     a1.set_ylim(0, 100)
+    a1.set_yticks(range(0, 81, 20))
     a1.set_xlabel("drift rate (m/s)")
     a1.set_ylabel("onset to monitor bit 0 (s)")
     a1.set_title("Detection time against drift rate", fontsize=24, pad=12)

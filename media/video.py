@@ -110,7 +110,8 @@ def scenes(V: Values) -> list[Scene]:
     s7_lat = V("flight.s7.latency_s", "{:.1f}")
     ramp = V("latency.S7.fault")  # "receiver ramp over 20 s"
     # "this flight lands on target", below
-    assert V.raw("flight.s7.class") == "ON_TARGET", V.raw("flight.s7.class")
+    if V.raw("flight.s7.class") != "ON_TARGET":
+        raise SystemExit(f"video.py: flight.s7.class is {V.raw('flight.s7.class')!r}, not ON_TARGET")
     add("A sensor unit fails (S7)", "clips/render-s7.mp4", 13.0, [
         (0.0, 4.5, f"Case S7: one of three GNSS receivers\nramps away over {ramp.split(' over ')[1]}"),
         (4.5, 9.0, f"fsw isolates it {s7_lat} s after onset\nand flies on with the other two"),
@@ -125,7 +126,8 @@ def scenes(V: Values) -> list[Scene]:
     ])
     crash_s = V.raw("flight.x1.crash_tick") // 1000
     # "the flight is the simplex flight, bit for bit", below
-    assert V.raw("flight.x1.truth_identical") is True, V.raw("flight.x1.truth_identical")
+    if V.raw("flight.x1.truth_identical") is not True:
+        raise SystemExit("video.py: flight.x1.truth_identical is not true: X1 is not the simplex flight")
     add("A replica fails (X1)", "clips/render-x1.mp4", 12.0, [
         (0.0, 6.0, f"Triplex: three fsw replicas, voted bit\nfor bit every cycle; B crashes at {crash_s} s"),
         (6.0, 12.0, "The voter isolates B; the flight is the\nsimplex flight, bit for bit"),
@@ -138,7 +140,8 @@ def scenes(V: Values) -> list[Scene]:
             "fdir_common_drift", "fdir_pad", "triplex"]
     total = sum(V.raw(f"stage3.{c}.flights") for c in camp)
     safe = sum(V.raw(f"stage3.{c}.safe") for c in camp)
-    assert total == V.raw("stage3.flights_weekly") == safe, (total, safe)
+    if not total == V.raw("stage3.flights_weekly") == safe:  # "every one is safe", below
+        raise SystemExit(f"video.py: {safe} safe of {total} flights")
     add("Results: the weekly Monte Carlo", "charts/01-campaigns.png", 10.0, [
         (0.0, 5.0, f"The weekly run: {total:,} flights in {len(camp)}\ncampaigns, and every one is safe"),
         (5.0, 10.0, "Each clears its gate"),

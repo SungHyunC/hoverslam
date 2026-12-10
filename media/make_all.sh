@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Regenerates every file in media/out from a clean checkout plus the weekly run's artifacts:
 #
-#   gh run download 48340606695 -D <run-dir> -n campaign-fdir_sensor_faults -n campaign-fdir_second_fault #     -n campaign-fdir_relay_faults -n campaign-fdir_control -n campaign-fdir_common_drift #     -n campaign-fdir_pad -n campaign-triplex -n voter-overhead
+#   gh run download 48340606695 -D <run-dir> -n campaign-fdir_sensor_faults -n campaign-fdir_second_fault \
+#     -n campaign-fdir_relay_faults -n campaign-fdir_control -n campaign-fdir_common_drift \
+#     -n campaign-fdir_pad -n campaign-triplex -n voter-overhead
 #   media/make_all.sh --run-dir <run-dir> [--port-base 30000] [--jobs 4] [--skip-setup] [--skip-build]
 #
 # Steps: pinned tools (setup.sh) -> the repository's builds (build.sh) -> the media flights
@@ -24,7 +26,7 @@ while [ $# -gt 0 ]; do
     --jobs) jobs="$2"; shift ;;
     --skip-setup) setup=0 ;;
     --skip-build) build=0 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "make_all.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift

@@ -23,7 +23,10 @@ and these:
   `setup.sh` (or the same under your `$MEDIA_CACHE`).
 
 ```sh
-gh run download 48340606695 -D ~/hoverslam-run   -n campaign-fdir_sensor_faults -n campaign-fdir_second_fault -n campaign-fdir_relay_faults   -n campaign-fdir_control -n campaign-fdir_common_drift -n campaign-fdir_pad   -n campaign-triplex -n voter-overhead
+gh run download 48340606695 -D ~/hoverslam-run \
+  -n campaign-fdir_sensor_faults -n campaign-fdir_second_fault -n campaign-fdir_relay_faults \
+  -n campaign-fdir_control -n campaign-fdir_common_drift -n campaign-fdir_pad \
+  -n campaign-triplex -n voter-overhead
 media/make_all.sh --run-dir ~/hoverslam-run
 ```
 

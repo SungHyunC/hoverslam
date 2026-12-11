@@ -21,6 +21,7 @@ from pathlib import Path
 # render.py's clip frames (f00001.png) and its log (render-clip.json, render-stills.json), its
 # stills (still-<name>.png), and stamp.py's record of the commit (rendered_at.txt).
 PICTURE_FILES = re.compile(r"f\d{5}\.png|still-[a-z0-9-]+\.png|render-(clip|stills)\.json|rendered_at\.txt")
+PNG = bytes([0x89]) + b"PNG" + bytes([0x0D, 0x0A, 0x1A, 0x0A])  # every PNG's first eight bytes
 MARK = ".make_3d-flight-copy"
 
 
@@ -31,14 +32,24 @@ class Foreign(RuntimeError):
 def check_pictures(d: Path) -> None:
     """Foreign, naming the first entry, unless every entry of d is a file the pipeline writes."""
     d = Path(d)
+    if d.is_symlink():
+        raise Foreign(f"{d} is a link; nothing was removed (the pipeline clears only a folder of its own)")
     if not d.exists():
         return
     if not d.is_dir():
         raise Foreign(f"{d} is not a folder")
     for e in sorted(d.iterdir()):
-        if e.is_symlink() or not e.is_file() or not PICTURE_FILES.fullmatch(e.name):
+        if e.is_symlink() or not e.is_file() or not PICTURE_FILES.fullmatch(e.name) or not _content_fits(e):
             raise Foreign(f"{d} holds {e.name}, which the pipeline does not write there; "
                           "nothing was removed (choose another --out, or move it)")
+
+
+def _content_fits(f: Path) -> bool:
+    """A .png the pipeline wrote is a PNG: a file named like a frame that is not one is not ours."""
+    if f.suffix != ".png":
+        return True
+    with open(f, "rb") as h:
+        return h.read(len(PNG)) == PNG
 
 
 def clear_pictures(d: Path) -> None:

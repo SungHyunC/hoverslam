@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
     --skip-render) render=0 ;;
     --out) out="$2"; shift ;;
     --review) review=(--review) ;;
-    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "make_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -63,6 +63,9 @@ out="${out:-$here/out/$flight}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 work="$MEDIA_CACHE/work/3d-$flight"
+# Removals: recursive only in $work (the cache's, this script's own), and in --out only through
+# owned.py (the picture sets, the flight copy) or by a fixed file name.
+case "$out/" in "$MEDIA_CACHE/work/"*) echo "make_3d.sh: --out must not be inside $MEDIA_CACHE/work" >&2; exit 2 ;; esac
 mkdir -p "$MEDIA_CACHE" "$work"
 step() { echo "== make_3d.sh ($flight): $*" >&2; }
 

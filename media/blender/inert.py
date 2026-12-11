@@ -11,9 +11,9 @@ on this machine and how fast each peer answered; in hs-sim's summary.json also t
 transport counts (SimHello packets sent before the peer listened, sensor frames sent again after
 a late answer, and the late answers then dropped); in the fault relay's relay.json the time each
 event was received; in a runner's report.json its command lines and output directories. These
-differ between any two runs of the same flight, whose lockstep makes the flight itself the same. Every other value, at any other path, must be equal (hs-voter's
-per-channel retransmissions, for one, are its recovery count, FDIR-16, and are compared); the
-hash printed is that of the remaining JSON. Exit 1 if any file differs or is missing.
+differ between any two runs of the same flight, whose lockstep makes the flight itself the same;
+so do hs-voter's counters driven by its wall clock (VOTER_HOST) and the overrun counts. Every
+other value, at any other path, must be equal; the hash printed is that of the remaining JSON. Exit 1 if any file differs or is missing.
 """
 
 from __future__ import annotations
@@ -26,14 +26,26 @@ from pathlib import Path
 
 # Host-dependent values, by file name and path (sim/src/bin/hs-sim.rs's summary.json, hs-voter's
 # summary, the fault relay's relay.json, hs-fsw-nav-replay's replay.json, the runners' report.json).
+# media/blender/README.md ("Every counter") lists every value of these files as a flight result
+# (compared) or host timing (here), with the reason for each.
+# hs-voter's host-timed counters (voter/hs-voter-core/src/lib.rs; the shell's clock is Instant::now):
+# a vote's wait, a channel's answer time and planner wait; hs-sim's frames sent again on a 20 ms
+# timeout, answered from the cached vote or dropped (sim_duplicates_*); a datagram or frame sent
+# again to a replica on the 20 ms link timer (channels[].retransmissions: with no lost or corrupted
+# datagram in the flight, a slow answer, not a recovery); a replica cycle over its time budget
+# (loop_overruns); downlink copies dropped as duplicates or too old (telemetry_dropped: which copy
+# comes first); real-time deadlines (deadline_misses, host_overruns; 0 under afap pacing).
+VOTER_HOST = ("vote_latency_max_us", "sim_duplicates_answered", "sim_duplicates_dropped", "telemetry_dropped",
+              "deadline_misses", "host_overruns", "channels[].answer_time_max_us", "channels[].planner_wait_max_us",
+              "channels[].retransmissions", "channels[].loop_overruns")
 HOST_PATHS = {
     "summary.json": {
-        "wall_time_s", "speed_factor", "fsw.exec_time_max_us",
+        "wall_time_s", "speed_factor", "fsw.exec_time_max_us", "fsw.overruns",
         "link.max_round_trip_us", "link.mean_round_trip_us", "link.median_round_trip_us",
         "link.p99_round_trip_us", "link.round_trips_over_2ms", "link.hellos_sent",
-        "link.retransmissions", "link.dropped_packets",
+        "link.retransmissions", "link.dropped_packets", "link.deadline_misses",
     },
-    "voter.json": {"vote_latency_max_us", "channels[].answer_time_max_us", "channels[].planner_wait_max_us"},
+    "voter.json": set(VOTER_HOST),
     "relay.json": {"events[].met_s"},
     # The runners' reports: hs_sil.py's (config.command, runs[], aggregate.stats) and sil_triplex.py's
     # (command, flights[]). Their command lines name the output directories and, on the export side,
@@ -42,13 +54,12 @@ HOST_PATHS = {
         "wall_time_s", "config.command", "runs[].dir", "runs[].sim_args",
         *(f"{w}.{k}" for w in ("runs[].metrics", "aggregate.stats")
           for k in ("wall_time_s", "exec_mean_us", "exec_p50_us", "exec_p99_us", "exec_p999_us", "exec_max_us",
-                    "retransmissions")),
+                    "retransmissions", "overruns")),
         "runs[].metrics.max_round_trip_us",
         "command", "flights[].command", "flights[].sim_command", "flights[].wall_s",
         # where the binaries are and the machine: absolute paths, the CPU count, the ports chosen
         "config.fsw", "config.sim", "host.platform", "host.cpus", "runs[].port_base", "flights[].port_base",
-        "flights[].voter.vote_latency_max_us", "flights[].voter.channels[].answer_time_max_us",
-        "flights[].voter.channels[].planner_wait_max_us",
+        *(f"flights[].voter.{k}" for k in VOTER_HOST),
     },
     "replay.json": {"elapsed_s", "throughput_frames_per_s", "step_us.mean", "step_us.p50", "step_us.p99",
                     "step_us.max"},

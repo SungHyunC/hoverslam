@@ -10,8 +10,9 @@
 #
 # Writes DIR (default media/blender/out/overview/): hoverslam-overview.mp4, hoverslam-overview.vtt,
 # storyboard.md and poster.jpg (the 3D crosswind frame at T+20 s), guard.json, stamps.json and
-# before-after.png. --review accepts 3D clips composed at another commit than their frames
-# (compose.py --review); not for publishing.
+# before-after.png, and nothing else there: the media copy and both cuts are made in
+# $MEDIA_CACHE/work/overview/, the only folder this script removes. --review accepts 3D clips
+# composed at another commit than their frames (compose.py --review); not for publishing.
 #
 # Both cuts are made here by media/video.py from one copy of media/out: --flight-shots 2d (the
 # 2D renders) and --flight-shots 3d (the three 3D 2x clips as clips/3d-<flight>-2x.mp4). They
@@ -58,6 +59,14 @@ out="${out:-$here/out/overview}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 step() { echo "== overview_3d.sh: $*" >&2; }
+# Everything this script makes is made in its own work folder in the cache, $w, and only there is
+# anything removed; into --out it copies its named final files (RESULTS), overwriting those names
+# and touching nothing else there.
+w="$MEDIA_CACHE/work/overview"
+case "$out/" in "$w"/*) echo "overview_3d.sh: --out must not be inside the work folder $w" >&2; exit 2 ;; esac
+rm -rf "${w:?}"
+mkdir -p "$w"
+RESULTS=(hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md poster.jpg guard.json stamps.json before-after.png)
 
 step "the 3D clips' and poster's commits (stamp.py --composed-from)"
 # The 3D clips (the overview's 2x, the sheet's real-time) and the poster: each was composed at the
@@ -66,34 +75,32 @@ step "the 3D clips' and poster's commits (stamp.py --composed-from)"
 clips=()
 for n in crosswind s7 x1; do clips+=("$here/out/$n/hoverslam-3d-$n-2x.mp4" "$here/out/$n/hoverslam-3d-$n.mp4"); done
 "$py" "$here/stamp.py" --composed-from $review "${clips[@]}" "$here/out/crosswind/poster.jpg" \
-  > "$out/stamps.json" || { echo "overview_3d.sh: a 3D clip was not composed at its frames' commit" >&2; exit 1; }
+  > "$w/stamps.json" || { echo "overview_3d.sh: a 3D clip was not composed at its frames' commit" >&2; exit 1; }
 step "the overview's inputs: one copy of media/out, with the 3D 2x clips added"
-m="$out/media"
-rm -rf "$m"
+m="$w/media"
 mkdir -p "$m/clips"
 cp -r "$two/data.json" "$two/stills" "$two/charts" "$m/"
 cp "$two"/clips/gs-*.mp4 "$two"/clips/render-*.mp4 "$m/clips/"
 for n in crosswind s7 x1; do cp "$here/out/$n/hoverslam-3d-$n-2x.mp4" "$m/clips/3d-$n-2x.mp4"; done
 
-cutv() {  # cutv <2d|3d>: video.py over the copy, its outputs moved to $out/<2d|3d>/
-  rm -rf "${out:?}/$1"
-  mkdir -p "$out/$1"
-  "$py" "$media/video.py" --out "$m" --flight-shots "$1" --frame-hashes "$out/$1/frames.json"
-  for f in hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md; do mv "$m/$f" "$out/$1/$f"; done
+cutv() {  # cutv <2d|3d>: video.py over the copy, its outputs moved to $w/<2d|3d>/
+  mkdir -p "$w/$1"
+  "$py" "$media/video.py" --out "$m" --flight-shots "$1" --frame-hashes "$w/$1/frames.json"
+  for f in hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md; do mv "$m/$f" "$w/$1/$f"; done
 }
 step "video.py --flight-shots 2d (the reference for the guard)"
 cutv 2d
 step "video.py --flight-shots 3d"
 cutv 3d
-cmp "$out/2d/hoverslam-overview.vtt" "$out/3d/hoverslam-overview.vtt" \
+cmp "$w/2d/hoverslam-overview.vtt" "$w/3d/hoverslam-overview.vtt" \
   || { echo "overview_3d.sh: the 3D overview's captions differ from the 2D overview's" >&2; exit 1; }
 
 step "guard: every frame outside the flight scenes"
-"$py" "$here/overview_guard.py" --data "$m/data.json" --two "$out/2d/hoverslam-overview.mp4" \
-  --three "$out/3d/hoverslam-overview.mp4" --two-hashes "$out/2d/frames.json" --three-hashes "$out/3d/frames.json" \
-  --out "$out/guard.json" || { echo "overview_3d.sh: the guard failed, see $out/guard.json" >&2; exit 1; }
-for f in hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md; do cp "$out/3d/$f" "$out/$f"; done
-cp "$here/out/crosswind/poster.jpg" "$out/poster.jpg"
+"$py" "$here/overview_guard.py" --data "$m/data.json" --two "$w/2d/hoverslam-overview.mp4" \
+  --three "$w/3d/hoverslam-overview.mp4" --two-hashes "$w/2d/frames.json" --three-hashes "$w/3d/frames.json" \
+  --out "$w/guard.json" || { echo "overview_3d.sh: the guard failed, see $w/guard.json" >&2; exit 1; }
+for f in hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md; do cp "$w/3d/$f" "$w/$f"; done
+cp "$here/out/crosswind/poster.jpg" "$w/poster.jpg"
 
 step "before/after sheet"
 # Flight spans (media/render.py, compose.py --speed 2): the 2x clips start at MET t0 (crosswind 1 s,
@@ -120,9 +127,9 @@ for mo in "26.0|overview 0:26, crosswind scene: T+11 s, the climb" \
           "82.0|overview 1:22, X1 scene: T+32 s, the flight goes on" \
           "90.0|overview 1:30, ground station (X1): recorded again from the same flight"; do
   t="$(at "${mo%%|*}")"
-  rows+=(--row "${mo#*|}|$published|$t|$out/hoverslam-overview.mp4|$t")
+  rows+=(--row "${mo#*|}|$published|$t|$w/hoverslam-overview.mp4|$t")
 done
-"$py" "$here/before_after.py" --out "$out/before-after.png" "${rows[@]}" \
+"$py" "$here/before_after.py" --out "$w/before-after.png" "${rows[@]}" \
   --source "source: media/blender/overview_3d.sh (the 2D renders from media/out, the published overview, the new cut)"
-rm -rf "$m"
-step "done: $out"
+for f in "${RESULTS[@]}"; do cp "$w/$f" "$out/$f"; done
+step "done: $out (the cuts, their frame hashes and the media copy stay in $w)"

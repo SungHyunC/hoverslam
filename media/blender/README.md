@@ -51,7 +51,8 @@ out/overview/                         overview_3d.sh
   guard.json                          the guard's result (below)
   stamps.json                         each 3D clip's and the poster's commits (compose.py's .stamp.json)
   before-after.png                    each shot that differs from the published overview, old beside new
-  2d/  3d/                            both cuts from the same media/out, with each frame's sha256
+$MEDIA_CACHE/work/overview/           overview_3d.sh's own: the media/out copy, both cuts (2d/, 3d/) with
+                                      each frame's sha256; removed and made again on each run
 ```
 
 The steps:
@@ -103,14 +104,33 @@ so the same key elsewhere is still compared:
 
 | File | Values dropped |
 |---|---|
-| `summary.json` (hs-sim) | wall time, speed factor, fsw's longest cycle; under `link`: the round-trip times, how many SimHello packets the simulator sent before its peer was listening, and the sensor frames the simulator's link sent again after a late answer, with the late answers it then dropped |
-| `voter.json` (hs-voter) | the longest vote latency; each channel's longest answer time and planner wait. Each channel's `retransmissions` (the voter's recovery count, FDIR-16) is compared |
+| `summary.json` (hs-sim) | wall time, speed factor, fsw's longest cycle and its overruns (cycles over the 10 ms budget); under `link`: the round-trip times, how many SimHello packets the simulator sent before its peer was listening, the sensor frames the simulator's link sent again after a late answer, with the late answers it then dropped, and the real-time deadline misses (0 under afap pacing) |
+| `voter.json` (hs-voter) | the host-timed counters (`inert.VOTER_HOST`): the longest vote latency; hs-sim's frames sent again and answered from the cached vote or dropped (`sim_duplicates_answered`, `sim_duplicates_dropped`); downlink copies dropped as duplicates or too old (`telemetry_dropped`); the real-time deadline counts (`deadline_misses`, `host_overruns`); each channel's longest answer time and planner wait, cycles over budget (`loop_overruns`) and datagrams sent again on the voter's 20 ms link timer (`retransmissions`) |
 | `relay.json` (the fault relay) | the time each event was received (`events[].met_s`); the fault's start and end and every event's content are compared |
 | `replay.json` (the nav replay) | how long the replay took on this machine |
-| `report.json` (`hs_sil.py`, `sil_triplex.py`) | the command lines and output directories (the export side's include `--render-export`), the binaries' absolute paths (`config.fsw`, `config.sim`), the machine (`host.platform`, `host.cpus`), the ports chosen (`port_base`), and the timing above as each report repeats it |
+| `report.json` (`hs_sil.py`, `sil_triplex.py`) | the command lines and output directories (the export side's include `--render-export`), the binaries' absolute paths (`config.fsw`, `config.sim`), the machine (`host.platform`, `host.cpus`), the ports chosen (`port_base`), and the host timing above as each report repeats it (`overruns`, `retransmissions`, the exec-time statistics, and `flights[].voter`'s host-timed counters) |
 
 These differ between any two runs of the same flight on one machine; the lockstep keeps the flight
-itself the same. Left out: each flight's `commands.txt` (its command lines, which name the output
+itself the same. hs-voter's clock is the host's (`Instant::now` in `voter/hs-voter/src/main.rs`), so
+its timers (the 20 ms link retransmission; hs-sim's resend of a frame not yet answered) fire by
+how fast the host answers: on three clean runs X1's `sim_duplicates_dropped` was 1 plain and 2 with
+the export, then 2 and 1, then 1 and 0.
+
+### Every counter
+
+Each value of these files is a flight result, compared, or host timing, dropped; a value not in
+`inert.HOST_PATHS` is compared. The counters, file by file:
+
+| File | Flight results (compared) | Host timing (dropped) |
+|---|---|---|
+| `summary.json` | `final_tick`, `sim_time_s`, `exit_code`, `end`; every `flight.*`, `touchdown*`, `landing.*`, `dispersions.*` and `pass.*` value; `touchdown_count`, `hover_time_s`, propellant; `clamped_throttle_commands`, `clamped_gimbal_commands`; `link.frames_sent`, `link.commands_received` (one per cycle in lockstep), `link.decode_errors` (0 unless a datagram is corrupt); `fsw.cycles_completed` | `wall_time_s`, `speed_factor`; `fsw.exec_time_max_us`, `fsw.overruns`; `link.*_round_trip_us`, `link.round_trips_over_2ms`, `link.hellos_sent`, `link.retransmissions`, `link.dropped_packets`, `link.deadline_misses` |
+| `voter.json` | `frames`, `votes`, `results.*`, `last_vote`, `no_majority_votes`, `exit_code`, `pacing`; `decode_errors`, `send_errors`, `uplink_oversize` (0 unless a datagram or a socket fails); `stamps_command`, `stamps_plan_take`, `stamps_plan_late`, `ground_command_answers` (ground commands; a late plan would change the commands and so `truth.csv`); `telemetry_forwarded` (each downlink packet once), `status_sent` (one per status tick), `recording_bytes`, `recording_overflow`, `downlinks_identical`; per channel `channel`, `state`, `fault`, `isolated_tick`, `miscompares`, `omissions` (an isolation; on a 5 s timeout, only a hung replica reaches it), `last_stamp_acked`, `downlink_datagrams`, `downlink_digest`, `exit` | `vote_latency_max_us`, `sim_duplicates_answered`, `sim_duplicates_dropped`, `telemetry_dropped`, `deadline_misses`, `host_overruns`; per channel `answer_time_max_us`, `planner_wait_max_us`, `loop_overruns`, `retransmissions` |
+| `relay.json` | the fault (`gnss_offset_m`, `altimeter_offset_m`, `ramp_s`, `gnss_outage`, `after_*`, `duration_s`, `below_range_m`), `hover_entry_met_s`, `fault_start_met_s`, `fault_end_met_s` (by MET), `frames`, `fixes_modified`, `fixes_dropped`, `altimeter_modified`, `final.*`; each event's `kind`, `fault`, `code`, `mode_to`, `value` | `events[].met_s` (when the relay received the event) |
+| `replay.json` | `frames`, `ignored_frames`, `final_status`, `final_counts`, `management` | `elapsed_s`, `throughput_frames_per_s`, `step_us.*` |
+| `report.json` (`hs_sil.py`) | `schema`, `interrupted`, `config` but the paths and command (scenario, sequence, seeds, bounds), `aggregate.runs`/`passed`/`failed`; every `runs[].metrics` value and `aggregate.stats` statistic but those dropped (the flight's: altitude, hover, touchdown, miss, propellant, `cycles`, `events_sent`, `events_dropped`, `fsw_events`, `clamped_commands`, modes); `runs[].name`, `seed`, `pass`, `fsw_exit`, `sim_exit` | `wall_time_s`, `config.command`, `config.fsw`, `config.sim`, `host.*`, `runs[].dir`, `runs[].sim_args`, `runs[].port_base`; in `runs[].metrics` and `aggregate.stats`: `wall_time_s`, the `exec_*_us` statistics, `retransmissions`, `overruns`, `max_round_trip_us` |
+| `report.json` (`sil_triplex.py`) | `pass`; per flight `key`, `seed`, `pacing`, `title`, `pass`, `sim_pass`, `sim_failed`, `failures`, `sim_exit`, `fsw_exit`, `truth_outside`, `truth_identical`, and `voter`'s flight results as in `voter.json` | `command`; per flight `command`, `sim_command`, `port_base`, `wall_s`, and `voter`'s host timing as in `voter.json` |
+
+`fsw_landed.json` and `results.json` hold flight results only and are compared whole. Left out: each flight's `commands.txt` (its command lines, which name the output
 directories and `--render-export` itself) and the logs (`fsw.log`, `sim.log`, `relay.log`,
 `voter.log`: host timing and paths).
 
@@ -138,10 +158,33 @@ change in the tree); if the two differ, or the stamp is `-dirty` (two dirty tree
 `compose.py` refuses, and with `--review` names both and marks the frame "review frame, not for
 publishing". `make_3d.sh` refuses a dirty tree before it renders, unless `--review`. Running
 `render.py` by hand into a recorded set bypasses the stamp: those frames carry the set's commit
-whether or not they were rendered at it. The pipeline removes a folder only when it can show the
-folder is its own (`owned.py`): a picture set only if every entry is a file `render.py` or
-`stamp.py` writes there, the flight copy only if it carries the mark `make_3d.sh` leaves in it;
-anything else stops the run with nothing removed.
+whether or not they were rendered at it.
+
+### What the pipeline removes
+
+The pipeline removes a folder only when it can show the folder is its own: recursively only in its
+cache work folders (`$MEDIA_CACHE/work/3d-<flight>`, `$MEDIA_CACHE/work/overview`; `--out` may not
+be inside them), and in `--out` only through `owned.py` or by a fixed file name. Every removal in
+`make_3d.sh`, `overview_3d.sh` and the Python they run, which `test_removals.py` keeps complete
+(a new one fails it until it is listed):
+
+| Where | What is removed | Bounded by |
+|---|---|---|
+| `make_3d.sh` | `$work/plain`, `$work/export`, `$work/media` (recursive) | the cache's work folder for the flight |
+| `make_3d.sh` | `*.hssens`, `*.hsnav` in `$out/flight` | files of the flight copy just made |
+| `make_3d.sh` | `$out/check.json` | one file by name |
+| `owned.py` (via `stamp.py --render-set`) | the files of `$out/frames`, `$out/stills` | every entry is a PNG named `f#####.png` or `still-<name>.png`, or `render-clip.json`, `render-stills.json`, `rendered_at.txt`; no sub-folder, no link, and the folder not a link; else nothing is removed |
+| `owned.py --remove-copy` | `$out/flight` (recursive) | the folder carries `.make_3d-flight-copy`, written by `make_3d.sh` after its copy; else nothing is removed |
+| `compose.py` | `<clip>.stamp.json`, `poster.stamp.json` | one file by name, beside the file being written |
+| `overview_3d.sh` | `$MEDIA_CACHE/work/overview` (recursive); moves inside it | the cache's work folder |
+| `media/fly.py` | the files in `<--work>/<flight>/rec` | its own recording folder; `make_3d.sh` passes `--work "$work/media"` |
+| `tools/sil/hs_sil.py` | `<--out>/<run>/sim` (recursive), three named files of the run, `seed-*` folders holding its `commands.txt` | the runner's `--out`, which `make_3d.sh` sets under `$work` (`test_removals.py` checks every call) |
+| `tools/sil/sil_fdir.py` | the relay's record file, merged into the run's sensor log | the same |
+
+Overwritten in `--out`, by fixed names only: `make_3d.sh`'s `inert.json`, `inert-relay.json`,
+`story.json`, `scene.blend` (Blender keeps the last as `scene.blend1`), `check.json`, the frames
+and stills in their own folders, the clips, stills, contact sheet and poster with their
+`.stamp.json`; `overview_3d.sh`'s seven named files (`RESULTS`).
 
 ## The overview with the 3D shots
 

@@ -452,6 +452,15 @@ STILL_TEXT = {
 }
 
 
+def review_mark(d: ImageDraw.ImageDraw, title: str) -> None:
+    """On a still or the contact sheet composed with --review: REVIEW_LABEL at the top right, in
+    the title's row (their source lines leave no room at the bottom)."""
+    label = stamps.footer_left("", REVIEW_FRAME)
+    if label:
+        no_overlap(d, (title, font(42, bold=True)), (label, font(26, bold=True)), "review label")
+        d.text((style.W - 42, 50), label, font=font(26, bold=True), fill=rgb(style.ORANGE), anchor="rm")
+
+
 def stills(a) -> dict:
     a.out.mkdir(parents=True, exist_ok=True)
     made = []
@@ -463,6 +472,7 @@ def stills(a) -> dict:
         im.paste(Image.open(src).convert("RGB"), (0, TOP))
         d = ImageDraw.Draw(im)
         d.text((42, 50), title, font=font(42, bold=True), fill=rgb(style.TEXT), anchor="lm")
+        review_mark(d, title)
         if d.textlength(sub, font=font(26)) > style.W - 84:
             raise ValueError(f"still {name}: the subtitle is wider than the frame")
         d.text((42, 94), sub, font=font(26), fill=rgb(style.TEXT2), anchor="lm")
@@ -486,8 +496,9 @@ def sheet(a) -> dict:
     ts = [round(t * F.FPS) / F.FPS for t in ts]
     im = Image.new("RGB", (style.W, style.H), rgb(style.SURFACE))
     d = ImageDraw.Draw(im)
-    d.text((42, 50), "Contact sheet: twelve frames across the flight", font=font(42, bold=True), fill=rgb(style.TEXT),
-           anchor="lm")
+    title = "Contact sheet: twelve frames across the flight"
+    d.text((42, 50), title, font=font(42, bold=True), fill=rgb(style.TEXT), anchor="lm")
+    review_mark(d, title)
     d.text((42, 94), "precision_crosswind seed 1, LP-1 to TP-1 · the hero clip's cameras at evenly spaced times",
            font=font(26), fill=rgb(style.TEXT2), anchor="lm")
     cols, rows = 4, 3

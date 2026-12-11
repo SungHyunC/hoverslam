@@ -126,16 +126,37 @@ class Inert(unittest.TestCase):
             self.pair(d, "other.json", {"wall_time_s": 1}, {"wall_time_s": 2})
             self.assertEqual(self.run_inert(d, "other.json"), 1)
 
-    def test_voter_channel_retransmissions_are_compared(self):
+    def test_voter_host_counters_ignored_flight_counters_compared(self):
+        ch = {"channel": "B", "state": "ISOLATED", "isolated_tick": 16000, "miscompares": 0, "retransmissions": 0,
+              "loop_overruns": 0, "answer_time_max_us": 300, "planner_wait_max_us": 40000}
+        v = {"vote_latency_max_us": 44000, "sim_duplicates_dropped": 1, "sim_duplicates_answered": 0,
+             "telemetry_dropped": 4534, "telemetry_forwarded": 2267, "results": {"UNANIMOUS": 16000}, "channels": [ch]}
+        host = dict(v, vote_latency_max_us=51000, sim_duplicates_dropped=2, sim_duplicates_answered=1,
+                    telemetry_dropped=4533, channels=[dict(ch, retransmissions=2, loop_overruns=1,
+                                                           answer_time_max_us=410, planner_wait_max_us=9)])
+        flight = {"telemetry_forwarded": 2266, "results": {"UNANIMOUS": 15999}}
+        flight_ch = {"isolated_tick": 16010, "miscompares": 1, "state": "LIVE"}
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            ch = {"channel": "B", "retransmissions": 0, "answer_time_max_us": 300, "planner_wait_max_us": 40000}
-            v = {"vote_latency_max_us": 44000, "channels": [ch]}
-            self.pair(d, "voter.json", v, {"vote_latency_max_us": 51000,
-                                           "channels": [dict(ch, answer_time_max_us=410, planner_wait_max_us=9)]})
-            self.assertEqual(self.run_inert(d, "voter.json"), 0)
-            self.pair(d, "voter.json", v, dict(v, channels=[dict(ch, retransmissions=2)]))
-            self.assertEqual(self.run_inert(d, "voter.json"), 1)
+            for name, wrap in (("voter.json", lambda x: x), ("report.json", lambda x: {"flights": [{"voter": x}]})):
+                self.pair(d, name, wrap(v), wrap(host))
+                self.assertEqual(self.run_inert(d, name), 0, name)
+                for k, val in flight.items():
+                    self.pair(d, name, wrap(v), wrap(dict(v, **{k: val})))
+                    self.assertEqual(self.run_inert(d, name), 1, (name, k))
+                for k, val in flight_ch.items():
+                    self.pair(d, name, wrap(v), wrap(dict(v, channels=[dict(ch, **{k: val})])))
+                    self.assertEqual(self.run_inert(d, name), 1, (name, k))
+
+    def test_overruns_are_host_timing(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            s = {"fsw": {"overruns": 0, "cycles_completed": 3684}, "link": {"deadline_misses": 0}}
+            self.pair(d, "summary.json", s, {"fsw": {"overruns": 3, "cycles_completed": 3684},
+                                             "link": {"deadline_misses": 1}})
+            self.assertEqual(self.run_inert(d, "summary.json"), 0)
+            self.pair(d, "summary.json", s, dict(s, fsw={"overruns": 0, "cycles_completed": 3685}))
+            self.assertEqual(self.run_inert(d, "summary.json"), 1)
 
     def test_relay_event_times_only(self):
         with tempfile.TemporaryDirectory() as d:
@@ -202,17 +223,17 @@ class RenderedAt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fr = Path(d) / "frames"
             fr.mkdir()
-            (fr / "f00001.png").write_text("old")
+            (fr / "f00001.png").write_bytes(owned.PNG)
             self.assertFalse(stamp.render_set(fr, "aaaaaaa"))  # missing: the old frames go
             self.assertFalse((fr / "f00001.png").exists())
             self.assertEqual(stamp.read_rendered(fr), "aaaaaaa")
-            (fr / "f00001.png").write_text("a")
+            (fr / "f00001.png").write_bytes(owned.PNG)
             (fr / "render-clip.json").write_text("{}")
             self.assertTrue(stamp.render_set(fr, "aaaaaaa"))  # equal: resumed
             self.assertTrue((fr / "f00001.png").exists())
             self.assertFalse(stamp.render_set(fr, "bbbbbbb"))  # different: the old frames go
             self.assertFalse((fr / "f00001.png").exists())
-            (fr / "f00001.png").write_text("b")
+            (fr / "f00001.png").write_bytes(owned.PNG)
             self.assertFalse(stamp.render_set(fr, "bbbbbbb-dirty"))  # dirty: never resumed
             self.assertFalse(stamp.render_set(fr, "bbbbbbb-dirty"))
             self.assertEqual(stamp.read_rendered(fr), "bbbbbbb-dirty")
@@ -220,14 +241,16 @@ class RenderedAt(unittest.TestCase):
     def test_render_set_refuses_a_folder_it_did_not_write(self):
         with tempfile.TemporaryDirectory() as d:
             for name, foreign in (("file", "thesis.docx"), ("folder", "notes"), ("framename", "f00002.png"),
-                                  ("resumed", "thesis.docx")):
+                                                    ("resumed", "thesis.docx"), ("notpng", "f00003.png")):
                 fr = Path(d) / name
                 fr.mkdir()
-                (fr / "f00001.png").write_text("x")
-                (fr / "still-in-flight.png").write_text("x")
+                (fr / "f00001.png").write_bytes(owned.PNG)
+                (fr / "still-in-flight.png").write_bytes(owned.PNG)
                 if name == "resumed":  # a set at this very commit, which would be resumed
                     (fr / stamp.RENDERED_AT).write_text("aaaaaaa\n")
-                if name not in ("file", "resumed"):  # a sub-folder, also one named like a frame
+                if name == "notpng":  # a file named like a frame that is not a PNG
+                    (fr / foreign).write_text("a thesis chapter, named oddly")
+                elif name not in ("file", "resumed"):  # a sub-folder, also one named like a frame
                     (fr / foreign).mkdir()
                     (fr / foreign / "a.txt").write_text("keep me")
                 else:
@@ -239,6 +262,24 @@ class RenderedAt(unittest.TestCase):
                 self.assertEqual(sorted(p.relative_to(fr).as_posix() for p in fr.rglob("*")), before)
                 self.assertEqual(stamp.main(["--render-set", str(fr), "aaaaaaa"]), 1)
                 self.assertEqual(sorted(p.relative_to(fr).as_posix() for p in fr.rglob("*")), before)
+
+    @unittest.skipIf(sys.platform == "win32", "symlinks need privileges on Windows")
+    def test_links_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            real = d / "real"
+            real.mkdir()
+            (real / "f00001.png").write_bytes(owned.PNG)
+            (d / "linked").symlink_to(real, target_is_directory=True)
+            with self.assertRaises(owned.Foreign):
+                stamp.render_set(d / "linked", "aaaaaaa")  # the folder itself is a link
+            fr = d / "frames"
+            fr.mkdir()
+            (fr / "f00002.png").symlink_to(real / "f00001.png")  # a link named like a frame
+            with self.assertRaises(owned.Foreign):
+                stamp.render_set(fr, "aaaaaaa")
+            self.assertTrue((real / "f00001.png").exists())
+            self.assertTrue((fr / "f00002.png").is_symlink())
 
     def test_usage_errors(self):
         self.assertEqual(stamp.main(["--render-set"]), 2)
@@ -340,6 +381,36 @@ class ComposeWiring(unittest.TestCase):
             self.assertEqual(texts[0], left)
             self.assertIn("hoverslam 4e381b7 ", texts[1])
 
+    def test_review_mark_draws_the_label(self):
+        d = mock.MagicMock()
+        d.textlength.return_value = 10.0
+        for review in (False, True):
+            d.text.reset_mock()
+            with mock.patch.object(compose, "REVIEW_FRAME", review):
+                compose.review_mark(d, "a title")
+            texts = [c.args[1] for c in d.text.call_args_list]
+            self.assertEqual(texts, ["review frame, not for publishing"] if review else [])
+
+    def test_stills_and_sheet_use_the_review_mark(self):
+        class Marked(Exception):
+            pass
+
+        def mark(d, title):
+            raise Marked(title)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "stills").mkdir()
+            from PIL import Image
+            Image.new("RGB", (8, 8)).save(d / "stills" / "still-in-flight.png")
+            a = mock.Mock(stills=d / "stills", out=d / "o", frames=d / "frames", flight=d)
+            with mock.patch.object(compose, "review_mark", mark):
+                with self.assertRaises(Marked):
+                    compose.stills(a)
+                with mock.patch.object(compose.F, "load_flight", return_value=mock.Mock(t_end=37.0)):
+                    with self.assertRaises(Marked) as e:
+                        compose.sheet(a)
+                self.assertIn("Contact sheet", str(e.exception))
+
     def test_refuses_labels_and_records(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -356,6 +427,47 @@ class ComposeWiring(unittest.TestCase):
             side = json.loads(stamp.sidecar(d / "clip.mp4").read_text())
             self.assertEqual(side, {"rendered_at": "4e381b7", "composed_at": "4e381b7", "footer": "4e381b7",
                                     "review": False})
+
+
+try:
+    import numpy as np
+    import overview_guard  # numpy and media/style.py (matplotlib); its decoding needs imageio-ffmpeg, not these tests
+except ImportError:
+    overview_guard = None
+
+
+@unittest.skipIf(overview_guard is None, "needs numpy and matplotlib")
+class OverviewGuard(unittest.TestCase):
+    SPANS = [(100, 200, "a"), (300, 350, "b")]
+
+    def test_window_follows_rc_lookahead(self):
+        for n in (10, 50):
+            w = overview_guard.windows(400, self.SPANS, n)
+            self.assertEqual(list(np.flatnonzero(w)), list(range(100 - n, 100)) + list(range(300 - n, 300)))
+        self.assertEqual(int(overview_guard.windows(400, [(5, 9, "c")], 50).sum()), 5)  # clipped at frame 0
+
+    def test_zero_outside_the_window_tolerance_inside(self):
+        near = overview_guard.windows(400, self.SPANS, 50)
+        ok = {49: 0.0, 60: 7.2, 99: 0.5, 250: 0.0}
+        self.assertEqual(overview_guard.judge(ok, near, 8.0), ([], [], 2))
+        over, outside, _ = overview_guard.judge({**ok, 49: 0.01}, near, 8.0)  # one block, one level, outside
+        self.assertEqual((over, outside), ([], [(49, 0.01)]))
+        over, outside, _ = overview_guard.judge({**ok, 60: 8.5}, near, 8.0)
+        self.assertEqual((over, outside), ([(60, 8.5)], []))
+
+    def test_lookahead_read_from_the_stream_and_must_agree(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for name, n in (("a.mp4", 50), ("b.mp4", 50), ("c.mp4", 40)):
+                (d / name).write_bytes(b"ftyp junk x264 - core 159 - options: cabac=1 rc_lookahead=" + str(n).encode()
+                                       + b" rc=crf mbtree=1")
+            (d / "none.mp4").write_bytes(b"ftyp no encoder settings here")
+            self.assertEqual(overview_guard.lookahead(d / "c.mp4"), 40)
+            self.assertEqual(overview_guard.common_lookahead(d / "a.mp4", d / "b.mp4"), 50)
+            with self.assertRaises(SystemExit):
+                overview_guard.common_lookahead(d / "a.mp4", d / "c.mp4")
+            with self.assertRaises(SystemExit):
+                overview_guard.lookahead(d / "none.mp4")
 
 
 if __name__ == "__main__":

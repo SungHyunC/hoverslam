@@ -27,22 +27,25 @@ import subprocess
 import sys
 from pathlib import Path
 
-import imageio_ffmpeg
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import style  # noqa: E402
-import video  # noqa: E402
+
+FPS = style.FPS  # media/video.py's frame rate and size are style's
+W, H = style.W, style.H
 
 BLOCK = 8
 
 
 def flight_frames(data: dict) -> tuple[int, list[tuple[int, int, str]]]:
     """(total frames, [(first, end, title)] of the flight scenes), from video.py's scenes."""
+    import video  # media/video.py (imageio-ffmpeg); here, so the pure functions test without it
+
     spans, n0 = [], 0
     for s in video.scenes(video.Values(data)):
-        n = int(round(s.dur * video.FPS))
+        n = int(round(s.dur * FPS))
         if s.visual.startswith(("clips/render-", "clips/3d-")):
             spans.append((n0, n0 + n, s.title))
         n0 += n
@@ -68,16 +71,40 @@ def windows(total: int, spans: list[tuple[int, int, str]], n: int) -> np.ndarray
     return w
 
 
+def common_lookahead(two: Path, three: Path) -> int:
+    """The rc_lookahead both MP4s were encoded with; SystemExit if they differ."""
+    la = {lookahead(two), lookahead(three)}
+    if len(la) != 1:
+        raise SystemExit(f"overview_guard.py: the two MP4s were encoded with different rc_lookahead: {sorted(la)}")
+    return la.pop()
+
+
+def judge(scores: dict[int, float], near: np.ndarray, tolerance: float) -> tuple[list, list, int]:
+    """(frames over the tolerance inside the windows, non-zero frames outside them, non-zero frames
+    inside): scores by frame, for the frames outside the flight scenes; near: the windows."""
+    over, outside, nonzero_near = [], [], 0
+    for n, sc in scores.items():
+        if near[n]:
+            nonzero_near += sc > 0
+            if sc > tolerance:
+                over.append((n, round(sc, 2)))
+        elif sc > 0:
+            outside.append((n, round(sc, 2)))
+    return over, outside, nonzero_near
+
+
 def frames(path: Path):
+    import imageio_ffmpeg
+
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    size = style.W * style.H * 3
+    size = W * H * 3
     while True:
         b = p.stdout.read(size)
         if len(b) < size:
             break
-        yield np.frombuffer(b, np.uint8).reshape(style.H, style.W, 3)
+        yield np.frombuffer(b, np.uint8).reshape(H, W, 3)
     p.wait()
 
 
@@ -101,29 +128,18 @@ def main() -> int:
     skip = np.zeros(total, bool)
     for f0, f1, _ in spans:
         skip[f0:f1] = True
-    la = {lookahead(a.two), lookahead(a.three)}
-    if len(la) != 1:
-        raise SystemExit(f"overview_guard.py: the two MP4s were encoded with different rc_lookahead: {sorted(la)}")
-    look = la.pop()
+    look = common_lookahead(a.two, a.three)
     near = windows(total, spans, look) & ~skip
     h2 = json.loads(a.two_hashes.read_text(encoding="utf-8"))["frames"]
     h3 = json.loads(a.three_hashes.read_text(encoding="utf-8"))["frames"]
     exact_diff = [k for k in range(min(len(h2), len(h3), total)) if not skip[k] and h2[k] != h3[k]]
-    worst, over, compared, n = (0.0, -1), [], 0, -1
-    nonzero_near, outside = 0, []
+    scores, n = {}, -1
     for n, (x, y) in enumerate(zip(frames(a.two), frames(a.three))):
-        if n >= total or skip[n]:
-            continue
-        sc = block_score(x, y)
-        compared += 1
-        if sc > worst[0]:
-            worst = (sc, n)
-        if near[n]:
-            nonzero_near += sc > 0
-            if sc > a.tolerance:
-                over.append((n, round(sc, 2)))
-        elif sc > 0:
-            outside.append((n, round(sc, 2)))
+        if n < total and not skip[n]:
+            scores[n] = block_score(x, y)
+    compared = len(scores)
+    worst = max(((sc, k) for k, sc in scores.items()), default=(0.0, -1))
+    over, outside, nonzero_near = judge(scores, near, a.tolerance)
     counts = {"expected": total, "two_hashes": len(h2), "three_hashes": len(h3), "decoded": n + 1}
     ok = not over and not outside and not exact_diff and len(set(counts.values())) == 1
     res = {"pass": ok, "frame_counts": counts, "flight_scenes": [list(s) for s in spans],
@@ -131,13 +147,13 @@ def main() -> int:
            "rc_lookahead": look, "window_frames": int(near.sum()), "window_nonzero": int(nonzero_near),
            "outside_window_nonzero": len(outside), "outside_first": outside[:20],
            "tolerance": a.tolerance, "largest_block_diff": round(worst[0], 3), "largest_at_frame": worst[1],
-           "largest_at_s": round(worst[1] / video.FPS, 3), "frames_over": len(over), "over": over[:50]}
+           "largest_at_s": round(worst[1] / FPS, 3), "frames_over": len(over), "over": over[:50]}
     if a.out:
         a.out.write_text(json.dumps(res, indent=1) + "\n")
     print(f"overview_guard.py: {compared} frames outside the flight scenes; composed frames differing: "
           f"{len(exact_diff)}; encoded: {len(outside)} non-zero outside the {look}-frame windows before the flight "
           f"scenes, {nonzero_near} non-zero inside, largest 8x8 block difference {worst[0]:.2f} at "
-          f"{worst[1] / video.FPS:.2f} s, {len(over)} over {a.tolerance:g}; frame counts {counts}: {'pass' if ok else 'FAIL'}", file=sys.stderr)
+          f"{worst[1] / FPS:.2f} s, {len(over)} over {a.tolerance:g}; frame counts {counts}: {'pass' if ok else 'FAIL'}", file=sys.stderr)
     return 0 if ok else 1
 
 

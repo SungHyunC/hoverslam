@@ -57,16 +57,18 @@ case "$flight" in
 esac
 [ "$port" -ge 1024 ] && [ "$((port + 1599))" -le 65535 ] || { echo "make_3d.sh: --port-base must be 1024-63936" >&2; exit 2; }
 
-export MEDIA_CACHE="${MEDIA_CACHE:-$HOME/.cache/hoverslam-3d}"
+# Every path a removal depends on is resolved first (paths.sh: symbolic links, relative paths,
+# trailing slashes); one that cannot be resolved stops the script before anything is removed.
+. "$here/paths.sh"
+MEDIA_CACHE="$(canonical_dir "${MEDIA_CACHE:-$HOME/.cache/hoverslam-3d}")"   || { echo "make_3d.sh: cannot resolve MEDIA_CACHE" >&2; exit 2; }
+export MEDIA_CACHE
 . "$here/../env.sh"
-out="${out:-$here/out/$flight}"
-mkdir -p "$out"
-out="$(cd "$out" && pwd)"
-work="$MEDIA_CACHE/work/3d-$flight"
+out="$(canonical_dir "${out:-$here/out/$flight}")" || { echo "make_3d.sh: cannot resolve --out" >&2; exit 2; }
 # Removals: recursive only in $work (the cache's, this script's own), and in --out only through
 # owned.py (the picture sets, the flight copy) or by a fixed file name.
-case "$out/" in "$MEDIA_CACHE/work/"*) echo "make_3d.sh: --out must not be inside $MEDIA_CACHE/work" >&2; exit 2 ;; esac
-mkdir -p "$MEDIA_CACHE" "$work"
+own_work make_3d.sh "$MEDIA_CACHE/work" > /dev/null || exit 2
+work="$(own_work make_3d.sh "$MEDIA_CACHE/work/3d-$flight")" || exit 2
+outside make_3d.sh "$out" "$MEDIA_CACHE/work" || exit 2
 step() { echo "== make_3d.sh ($flight): $*" >&2; }
 
 # ---- Blender

@@ -4,16 +4,32 @@ Standard library only: python3 -m unittest discover -s media/blender -p 'test_*.
 
 A new removal (rm, mv, find -delete, rmtree, unlink, os.remove, a rename) fails test_every_removal_is_listed
 until it is added to REMOVALS with its bound, so the table in media/blender/README.md stays the whole
-list."""
+list.
+
+What the scan does not see: a removal whose command is held in a variable or built by eval, backticks
+or $(...), rsync --delete, a truncating redirect (> file), python -c, or one run through subprocess
+or os.system. The scanned files have no eval, backticks, rsync or python -c, and no command substitution
+that builds a removal. Their truncating redirects write only into the work folders ($work/requirements.txt,
+the runner logs, $work/check.log, $w/stamps.json). Their subprocesses are git and wslpath (read only),
+ffmpeg, Blender, and the flight binaries under the runner's --out in $work. A review has to catch a new
+use of any of these.
+
+ShellPaths runs both scripts: --out inside their work folder is refused, with nothing removed, however
+the path is written (trailing slash, relative or linked MEDIA_CACHE, linked or not yet made --out)."""
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHELL = ["media/blender/make_3d.sh", "media/blender/overview_3d.sh", "media/env.sh", "scripts/env.sh"]
+SHELL = ["media/blender/make_3d.sh", "media/blender/overview_3d.sh", "media/blender/paths.sh", "media/env.sh",
+         "scripts/env.sh"]
 # The Python the two scripts run: everything in media/blender but the tests, media/video.py and
 # media/fly.py, and the runners make_3d.sh calls with the modules they import.
 PYTHON = sorted({p.relative_to(ROOT).as_posix() for p in (ROOT / "media/blender").glob("*.py")
@@ -95,11 +111,101 @@ class Removals(unittest.TestCase):
         for c in calls:
             self.assertTrue(c.startswith("$work/"), c)
 
-    def test_out_may_not_be_inside_the_work_folders(self):
-        for f, case in (("media/blender/make_3d.sh", 'case "$out/" in "$MEDIA_CACHE/work/"*)'),
-                        ("media/blender/overview_3d.sh", 'case "$out/" in "$w"/*)')):
-            self.assertIn(case, (ROOT / f).read_text(encoding="utf-8"), f)
+    def test_out_is_checked_after_paths_sh_resolves_it(self):
+        for f in ("media/blender/make_3d.sh", "media/blender/overview_3d.sh"):
+            text = (ROOT / f).read_text(encoding="utf-8")
+            first_rm = text.index("rm -")
+            for call in ('. "$here/paths.sh"', 'MEDIA_CACHE="$(canonical_dir ', 'out="$(canonical_dir ',
+                         "own_work ", "outside "):
+                self.assertLess(text.index(call), first_rm, (f, call))
 
+
+BASH = shutil.which("bash")
+HERE = ROOT / "media/blender"
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "runs the scripts under bash with symbolic links")
+class ShellPaths(unittest.TestCase):
+    """Each case puts a user's file where the script would empty its work folder and points --out
+    there; the script must stop with exit 2 before removing anything."""
+
+    WORK = {"overview_3d.sh": "work/overview", "make_3d.sh": "work/3d-crosswind/plain"}
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="hs paths "))  # a space in every path
+        self.addCleanup(shutil.rmtree, self.t)
+        self.cache = self.t / "cache"
+        (self.t / "pub.mp4").write_bytes(b"")
+        for w in self.WORK.values():
+            (self.cache / w / "mine").mkdir(parents=True)
+            (self.cache / w / "mine" / "keep.txt").write_text("the user's", encoding="utf-8")
+
+    def run_script(self, script, out, cache, cwd=None):
+        args = [BASH, str(HERE / script), "--out", str(out)]
+        args += ["--published", str(self.t / "pub.mp4")] if script == "overview_3d.sh" else ["--skip-build"]
+        env = {**os.environ, "MEDIA_CACHE": str(cache), "HOME": str(self.t / "home")}
+        return subprocess.run(args, env=env, cwd=cwd or self.t, capture_output=True, text=True, timeout=60)
+
+    def assert_refused(self, script, out, cache, cwd=None, says="inside the work folder"):
+        r = self.run_script(script, out, cache, cwd)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(says, r.stderr)
+        for w in self.WORK.values():
+            self.assertEqual((self.cache / w / "mine" / "keep.txt").read_text(encoding="utf-8"), "the user's")
+
+    def test_inside_the_work_folder_is_refused_however_written(self):
+        (self.t / "cachelink").symlink_to(self.cache)
+        for script, w in self.WORK.items():
+            mine = self.cache / w / "mine"
+            (self.t / f"outlink-{script}").symlink_to(mine)
+            with self.subTest(script=script, case="trailing slash"):
+                self.assert_refused(script, mine, str(self.cache) + "/")
+            with self.subTest(script=script, case="relative MEDIA_CACHE"):
+                self.assert_refused(script, mine, "cache", cwd=self.t)
+            with self.subTest(script=script, case="linked MEDIA_CACHE"):
+                self.assert_refused(script, mine, self.t / "cachelink")
+            with self.subTest(script=script, case="--out through the linked MEDIA_CACHE"):
+                self.assert_refused(script, self.t / "cachelink" / w / "mine", self.cache)
+            with self.subTest(script=script, case="linked --out"):
+                self.assert_refused(script, self.t / f"outlink-{script}", self.cache)
+            with self.subTest(script=script, case="--out not made yet"):
+                self.assert_refused(script, mine / "new" / "deeper", self.cache)
+
+    def test_a_linked_work_folder_is_refused(self):
+        for script, w in (("overview_3d.sh", "work/overview"), ("make_3d.sh", "work/3d-crosswind")):
+            with self.subTest(script=script):
+                user = self.t / f"user-{script}"
+                user.mkdir()
+                (user / "keep.txt").write_text("theirs", encoding="utf-8")
+                shutil.rmtree(self.cache / w)
+                (self.cache / w).symlink_to(user)
+                r = self.run_script(script, self.t / "out", self.cache)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("is a link", r.stderr)
+                self.assertEqual((user / "keep.txt").read_text(encoding="utf-8"), "theirs")
+
+    def test_an_unresolvable_path_stops_the_script(self):
+        (self.t / "a file").write_text("", encoding="utf-8")
+        for script in self.WORK:
+            with self.subTest(script=script, case="MEDIA_CACHE"):
+                self.assert_refused(script, self.t / "out", self.t / "a file" / "cache", says="cannot resolve MEDIA_CACHE")
+            with self.subTest(script=script, case="--out"):
+                self.assert_refused(script, self.t / "a file" / "out", self.cache, says="cannot resolve --out")
+
+    def test_an_ordinary_new_out_passes_the_check(self):
+        # overview_3d.sh goes on to its input checks (no venv here); nothing in the cache is removed.
+        out = self.t / "new out" / "overview"
+        r = self.run_script("overview_3d.sh", out, str(self.cache) + "/")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("no venv", r.stderr)
+        self.assertTrue(out.is_dir())
+        # make_3d.sh would go on to build, so its check is run through paths.sh with the same calls.
+        sh = (f'. "{HERE}/paths.sh"; c="$(canonical_dir "$1")" && o="$(canonical_dir "$2")" '
+              f'&& w="$(own_work t "$c/work/3d-x")" && outside t "$o" "$c/work" && echo "$o"')
+        r = subprocess.run([BASH, "-c", sh, "-", str(self.cache) + "/", str(self.t / "new out" / "3d")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, str((self.t / "new out" / "3d").resolve())), r.stderr)
+        self.assertTrue((self.cache / "work/3d-crosswind/plain/mine/keep.txt").exists())
 
 if __name__ == "__main__":
     unittest.main()

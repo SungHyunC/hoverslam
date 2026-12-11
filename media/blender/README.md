@@ -186,6 +186,25 @@ Overwritten in `--out`, by fixed names only: `make_3d.sh`'s `inert.json`, `inert
 and stills in their own folders, the clips, stills, contact sheet and poster with their
 `.stamp.json`; `overview_3d.sh`'s seven named files (`RESULTS`).
 
+Before any removal, both scripts resolve `MEDIA_CACHE`, `--out` and their work folders with
+`paths.sh`. It makes each folder and takes its physical absolute path (`cd -P`, `pwd -P`), so
+relative paths, links and trailing slashes compare as the folders they name. A path that cannot be
+resolved stops the script with nothing removed. A work folder that is a link is refused, and so is
+an `--out` that is the work folder or inside it. `test_removals.py` runs both scripts on these
+cases: a trailing slash, a relative or linked `MEDIA_CACHE`, a linked `--out`, an `--out` not made
+yet, a linked work folder and an unresolvable path.
+
+What `test_removals.py`'s scan does not see: a removal whose command is held in a variable or built
+by `eval`, backticks or `$(...)`; `rsync --delete`; a truncating redirect (`> file`); `python -c`;
+or one run through `subprocess` or `os.system`. The scanned files use no `eval`, backticks,
+`rsync` or `python -c`, and no command substitution that builds a removal. Two of the forms are
+used, and neither removes anything outside the work folders:
+- The truncating redirects write files in the work folders: `$work/requirements.txt`, the runner
+  logs (`$work/...log`) and `$work/check.log` in `make_3d.sh`, and `$w/stamps.json` in `overview_3d.sh`.
+- The subprocesses are git and wslpath (read only), ffmpeg (encoding the files listed above),
+  Blender, and the flight binaries, which write under the runner's `--out` in `$work`.
+A new use of any of these forms would have to be caught in review.
+
 ## The overview with the 3D shots
 
 `overview_3d.sh` runs `media/video.py` twice over one copy of `media/out`: `--flight-shots 2d`

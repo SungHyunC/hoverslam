@@ -4,6 +4,7 @@ python3 -m unittest discover -s media/blender -p 'test_*.py'"""
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import shutil
@@ -468,6 +469,37 @@ class OverviewGuard(unittest.TestCase):
                 overview_guard.common_lookahead(d / "a.mp4", d / "c.mp4")
             with self.assertRaises(SystemExit):
                 overview_guard.lookahead(d / "none.mp4")
+
+    def test_main_judges_with_the_lookahead_read_from_the_files(self):
+        """main() on a stub MP4 pair encoded with rc_lookahead=10, one flight scene at 100-200: a frame
+        that differs 8 before the scene passes, one that differs 15 before it fails, so main() uses
+        neither a fixed 50 nor any other window than the files'."""
+        def run(d, diff_at):
+            (d / "two.mp4").write_bytes(b"x264 - core 159 - options: cabac=1 rc_lookahead=10 rc=crf")
+            (d / "three.mp4").write_bytes(b"x264 - core 159 - options: cabac=1 rc_lookahead=10 rc=crf")
+            hashes = json.dumps({"frames": ["h"] * 300})
+            for n in ("two.json", "three.json", "data.json"):
+                (d / n).write_text(hashes if n != "data.json" else "{}", encoding="utf-8")
+
+            def frames(path):
+                for k in range(300):
+                    f = np.zeros((8, 8, 3), np.uint8)
+                    if path.name == "three.mp4" and k == diff_at:
+                        f[:] = 2
+                    yield f
+
+            argv = ["--data", str(d / "data.json"), "--two", str(d / "two.mp4"), "--three", str(d / "three.mp4"),
+                    "--two-hashes", str(d / "two.json"), "--three-hashes", str(d / "three.json"),
+                    "--out", str(d / "guard.json")]
+            with mock.patch.object(overview_guard, "flight_frames", return_value=(300, [(100, 200, "a")])),                     mock.patch.object(overview_guard, "frames", frames),                     mock.patch.object(sys, "stderr", io.StringIO()):
+                rc = overview_guard.main(argv)
+            return rc, json.loads((d / "guard.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as d:
+            rc, res = run(Path(d), 92)
+            self.assertEqual((rc, res["rc_lookahead"], res["window_frames"], res["outside_window_nonzero"]), (0, 10, 10, 0))
+            rc, res = run(Path(d), 85)
+            self.assertEqual((rc, res["outside_window_nonzero"], res["outside_first"]), (1, 1, [[85, 2.0]]))
 
 
 if __name__ == "__main__":

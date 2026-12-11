@@ -41,7 +41,18 @@ while [ $# -gt 0 ]; do
 done
 [ -f "$published" ] || { echo "overview_3d.sh: --published <the published hoverslam-overview.mp4> is required" >&2; exit 2; }
 published="$(cd "$(dirname "$published")" && pwd)/$(basename "$published")"
-export MEDIA_CACHE="${MEDIA_CACHE:-$HOME/.cache/hoverslam-3d}"
+# Every path a removal depends on is resolved first (paths.sh: symbolic links, relative paths,
+# trailing slashes); one that cannot be resolved stops the script before anything is removed.
+# Everything this script makes is made in its own work folder in the cache, $w, and only there is
+# anything removed; into --out it copies its named final files (RESULTS), overwriting those names
+# and touching nothing else there.
+. "$here/paths.sh"
+MEDIA_CACHE="$(canonical_dir "${MEDIA_CACHE:-$HOME/.cache/hoverslam-3d}")"   || { echo "overview_3d.sh: cannot resolve MEDIA_CACHE" >&2; exit 2; }
+export MEDIA_CACHE
+out="$(canonical_dir "${out:-$here/out/overview}")" || { echo "overview_3d.sh: cannot resolve --out" >&2; exit 2; }
+own_work overview_3d.sh "$MEDIA_CACHE/work" > /dev/null || exit 2
+w="$(own_work overview_3d.sh "$MEDIA_CACHE/work/overview")" || exit 2
+outside overview_3d.sh "$out" "$w" || exit 2
 py="$MEDIA_CACHE/venv/bin/python"
 [ -x "$py" ] || { echo "overview_3d.sh: no venv at $MEDIA_CACHE/venv; run make_3d.sh first" >&2; exit 2; }
 two="$media/out"
@@ -55,15 +66,7 @@ for n in crosswind s7 x1; do
   done
 done
 [ -f "$here/out/crosswind/poster.jpg" ] || { echo "overview_3d.sh: no 3D poster; run make_3d.sh --flight crosswind" >&2; exit 2; }
-out="${out:-$here/out/overview}"
-mkdir -p "$out"
-out="$(cd "$out" && pwd)"
 step() { echo "== overview_3d.sh: $*" >&2; }
-# Everything this script makes is made in its own work folder in the cache, $w, and only there is
-# anything removed; into --out it copies its named final files (RESULTS), overwriting those names
-# and touching nothing else there.
-w="$MEDIA_CACHE/work/overview"
-case "$out/" in "$w"/*) echo "overview_3d.sh: --out must not be inside the work folder $w" >&2; exit 2 ;; esac
 rm -rf "${w:?}"
 mkdir -p "$w"
 RESULTS=(hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md poster.jpg guard.json stamps.json before-after.png)

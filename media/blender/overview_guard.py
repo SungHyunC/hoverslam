@@ -114,7 +114,7 @@ def block_score(a: np.ndarray, b: np.ndarray) -> float:
     return float(d[:h, :w].reshape(h // BLOCK, BLOCK, w // BLOCK, BLOCK).mean(axis=(1, 3)).max())
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--two", type=Path, required=True)
@@ -123,7 +123,7 @@ def main() -> int:
     ap.add_argument("--three-hashes", type=Path, required=True)
     ap.add_argument("--tolerance", type=float, default=8.0)
     ap.add_argument("--out", type=Path)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     total, spans = flight_frames(json.loads(a.data.read_text(encoding="utf-8")))
     skip = np.zeros(total, bool)
     for f0, f1, _ in spans:

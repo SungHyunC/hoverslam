@@ -187,8 +187,13 @@ class Public(unittest.TestCase):
              # URL-encoded
              "%2Fhome%2Fa%2Fb", "C%3A%5CUsers%5Cx", "%252Fhome%252Fa",
              # the other roots, UNC
-             "/opt/x/y", "/srv/x", "/__w/hoverslam/hoverslam/x", "/github/workspace/x", r"\\fileserver\share\x"]
-    NAMED = ["made by zedkin on", "made by ZEDKIN on", "built on qorvath-pc.lan", "host QORVATH-PC", "Zedkin's"]
+             "/opt/x/y", "/srv/x", "/__w/hoverslam/hoverslam/x", "/github/workspace/x", r"\\fileserver\share\x",
+             # a drive letter is not a scheme; schemes other than http(s) are not web addresses
+             "C://Users/someone/out.mp4", "vscode://file/home/a/b.py", "sftp://box/home/a/b"]
+    NAMED = ["made by zedkin on", "made by ZEDKIN on", "built on qorvath-pc.lan", "host QORVATH-PC", "Zedkin's",
+             # names inside URL-shaped text, and schemes that name local paths
+             "http://QORVATH-PC:5173/", "http://qorvath-pc.local/x", "https://example.org/~zedkin/notes",
+             "vscode://file/home/zedkin/a.py", "sftp://box/home/zedkin/a"]
     CLEAN = ["https://github.com/SungHyunC/hoverslam/pull/46", "crosswind/hoverslam-3d-crosswind.mp4",
              "T+20.0 s, 1:30 of the overview", "media/blender/out/<flight>/", "rendered_at: d338717",
              "00:01:02.500 --> 00:01:05.000", "sim/truth.csv and events.csv", "a/b and /c: ratio 3/4",
@@ -253,12 +258,38 @@ class Public(unittest.TestCase):
         rnd = random.Random(7)
         noise = bytes(rnd.getrandbits(8) for _ in range(4096))
         for enc, at in (("ascii", 0), ("utf-16-le", 0), ("utf-16-le", 1), ("utf-16-be", 0), ("utf-16-be", 1)):
-            for needle in ("/home/someone/x", "zedkin", "qorvath-pc"):
+            for needle in ("/home/someone/x", "/Users/someone/x", r"\\wsl.localhost\Ubuntu\home",
+                           r"\\wsl$\Ubuntu\home", r"\\fileserver\share\x", "zedkin", "ZEDKIN", "qorvath-pc",
+                           "Qorvath-PC"):
                 with self.subTest(enc=enc, at=at, needle=needle):
                     self.assertTrue(self.scan(noise + bytes(at) + needle.encode(enc) + noise))
 
+    # What d39f55f's raw needles matched in 4,295 MB of random bytes (a UNC host with no share, a
+    # root in any case with no path after it), and a near miss of each kept needle.
+    CHANCE = [rb"\\vQC\ ", rb"\\iXd\ ", rb"\\UKf\ ", rb"\\mlc\ ", rb"\\pNm\ ", rb"\\KaW\ ", b"/ruN/ ",
+              b"/run/x ", b"/home/ab/", rb"\\host\ab\ ", b"Zedkin", b"qorvath-p "]
+
+    def test_chance_matches_in_raw_bytes_pass(self):
+        rnd = random.Random(5)
+        for c in self.CHANCE:
+            with self.subTest(c=c):
+                self.assertEqual(self.scan(rnd.randbytes(64) + c + b"\0" + rnd.randbytes(64)), [])
+
+    def test_the_raw_needles_chance_rate(self):
+        # Each needle's rate is its parts' (k/256)^n; their sum is at or below 1e-12 per byte
+        # offset, with the test's names, this machine's, and made-up long and short ones.
+        needles = dict(public.raw_needles([]))
+        self.assertAlmostEqual(public.rate(needles["/mnt/ + path"]), 256 ** -5 * (65 / 256) ** 3 * (2 / 256),
+                               delta=1e-22)
+        self.assertAlmostEqual(public.rate(needles["\\\\host\\share\\"]), 256 ** -4 * (66 / 256) ** 6, delta=1e-20)
+        for names in (NAMES, public.local_names(), ["/home/abcdef", "abcdef", "abcdefg", "ab-cd.ef", "a1b2c3d4e5"]):
+            with self.subTest(names=len(names)):
+                total = sum(public.rate(p) for _, p in public.raw_needles(names))
+                self.assertLessEqual(total, public.RAW_BUDGET)
+        # A name shorter than 6 is not looked for in raw bytes (it is in text and metadata).
+        self.assertEqual(public.raw_needles(["abcde"]), public.raw_needles([]))
+
     def test_random_bytes_are_clean(self):
-        # Compressed data turns up 2-3 byte drive forms by chance; the raw check leaves those out.
         rnd = random.Random(11)
         self.assertEqual(self.scan(rnd.randbytes(4 << 20)), [])
 

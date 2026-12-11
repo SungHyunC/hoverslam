@@ -35,9 +35,13 @@ waiting for ever on a Blender that Windows has ended. Both scripts end by runnin
 `make_3d.sh` over every file in `--out` but the intermediates (`flight/`, `frames/`, `stills/`,
 `scene.blend*`), `overview_3d.sh` over every file it copies out. The set is published, so an
 absolute path (any machine root, a drive, a UNC path, also URL-encoded or right after other text),
-the home directory, the user name or the host name, in any case, fails the run. Binaries are
-checked too: PNG text chunks, JPEG APPn and COM segments, MP4 tags, and the raw bytes as ASCII and
-UTF-16. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
+the home directory, the user name or the host name, in any case, fails the run. Names are looked for
+everywhere, web addresses included; only an `http(s)://` address's own path is not a local path.
+Binaries are checked too: PNG text chunks, JPEG APPn and COM segments and MP4 tags get every check;
+the raw bytes, read as ASCII and UTF-16, get needles long enough not to be there by chance (a root
+followed by a path, a UNC host with its share, the longer names). Their chance rates per byte are
+computed and add up to at most 1e-12 (`public.py --rates` lists them), so new random bytes, such as
+another render's, do not fail a run. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
 metadata off (`no_metadata`: no `.blend` path, date or host in the PNGs). `stamps.json` names each
 clip as `<flight>/<file>`.
 Caches go under `$MEDIA_CACHE` (default `~/.cache/hoverslam-3d`); outputs go to

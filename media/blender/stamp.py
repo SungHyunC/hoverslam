@@ -128,13 +128,13 @@ def write_sidecar(out: Path, rendered: str | None, composed: str, footer: str, r
 
 def composed_from(files: list[Path], review: bool = False) -> dict[str, dict | None]:
     """For files built from composed pictures (overview_3d.sh: the 3D clips and the poster): each
-    one's <name>.stamp.json from compose.py. StaleFrames if one has none, is a review frame, was
+    one's <name>.stamp.json from compose.py, keyed <flight folder>/<file name>. StaleFrames if one has none, is a review frame, was
     rendered at another commit than it was composed at, or is dirty; unless review."""
     out: dict[str, dict | None] = {}
     for f in files:
         side = sidecar(f)
         d = json.loads(side.read_text(encoding="utf-8")) if side.exists() else None
-        out[str(f)] = d
+        out[f"{f.parent.name}/{f.name}"] = d  # <flight>/<file>: no local path in a published file
         if review:
             continue
         if d is None:

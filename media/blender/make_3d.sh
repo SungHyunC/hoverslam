@@ -4,7 +4,7 @@
 #
 #   media/blender/make_3d.sh [--flight crosswind|s7|x1] [--port-base 37000] [--samples 48]
 #                            [--still-samples 512] [--skip-build] [--out DIR] [--skip-render]
-#                            [--review]
+#                            [--review] [--stall-seconds 300]
 #
 #   crosswind  sil-precision's crosswind case, seed 1 (tools/sil/hs_sil.py): the hero clip, its
 #              four stills, the contact sheet and the overview's poster
@@ -19,7 +19,8 @@
 # Blender 5.2: $BLENDER if set, else `blender` on PATH, else the newest
 # "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. Every Blender
 # step runs at below-normal priority (build.py, check.py and render.py lower their own priority
-# class or nice level first).
+# class or nice level first). --stall-seconds: a render step that writes nothing for that long is
+# stopped and fails the run (watch.sh).
 #
 # Steps: a small venv (Pillow, imageio-ffmpeg, matplotlib's fonts) -> the binaries, as
 # media/build.sh builds them -> the flight through its own runner twice, plain and with hs-sim's
@@ -34,7 +35,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
-flight=crosswind port=37000 samples=48 still_samples=512 build=1 render=1 out="" review=()
+flight=crosswind port=37000 samples=48 still_samples=512 build=1 render=1 out="" review=() stall=300
 while [ $# -gt 0 ]; do
   case "$1" in
     --flight) flight="$2"; shift ;;
@@ -45,7 +46,8 @@ while [ $# -gt 0 ]; do
     --skip-render) render=0 ;;
     --out) out="$2"; shift ;;
     --review) review=(--review) ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    --stall-seconds) stall="$2"; shift ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) echo "make_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -56,6 +58,8 @@ case "$flight" in
   *) echo "make_3d.sh: --flight must be crosswind, s7 or x1" >&2; exit 2 ;;
 esac
 [ "$port" -ge 1024 ] && [ "$((port + 1599))" -le 65535 ] || { echo "make_3d.sh: --port-base must be 1024-63936" >&2; exit 2; }
+case "$stall" in ''|*[!0-9]*) echo "make_3d.sh: --stall-seconds must be a whole number of seconds" >&2; exit 2 ;; esac
+[ "$stall" -ge 30 ] || { echo "make_3d.sh: --stall-seconds must be at least 30" >&2; exit 2; }
 
 # Every path a removal depends on is resolved first (paths.sh: symbolic links, relative paths,
 # trailing slashes); one that cannot be resolved stops the script before anything is removed.
@@ -208,15 +212,23 @@ fi
 # holding anything render.py does not write stops the run, untouched: owned.py). compose.py
 # reads it and refuses a footer whose commit the pictures were not rendered at.
 rstamp="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
+# The render steps are watched (watch.sh): no output for $stall s stops Blender, by its PID, and the
+# run. Each frame prints a line every 1-6 s; a Blender ended on the Windows side would otherwise
+# leave this script waiting for ever.
+. "$here/watch.sh"
+watched() {  # watched <log> <render.py args...>
+  local log="$1"; shift
+  run_watched "$stall" "$log" "$blender" -b --factory-startup --python-exit-code 1 "$(bpath "$out/scene.blend")" \
+    --python "$(bpath "$here/render.py")" -- "$@" \
+    || { echo "make_3d.sh: render.py $1 failed or stalled, see $log" >&2; exit 1; }
+}
 step "clip frames (Cycles, $samples samples)"
 "$py" "$here/stamp.py" --render-set "$out/frames" "$rstamp"
-bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- clip --out "$(bpath "$out/frames")" \
-  --samples "$samples"
+watched "$work/render-clip.log" clip --out "$(bpath "$out/frames")" --samples "$samples"
 if [ "$flight" = crosswind ]; then
   step "stills (Cycles, $still_samples samples)"
   "$py" "$here/stamp.py" --render-set "$out/stills" "$rstamp"
-  bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- stills --out "$(bpath "$out/stills")" \
-    --samples "$still_samples"
+  watched "$work/render-stills.log" stills --out "$(bpath "$out/stills")" --samples "$still_samples"
 fi
 
 # ---- compose
@@ -238,4 +250,9 @@ if [ "$flight" = crosswind ]; then
   c frames --frames "$out/frames" --flight "$out/flight" --commit "$commit" --speed 2 --met 20 --poster \
     --prefix poster- --out "$out"
 fi
+# The set is published: no text output may name this machine (public.py: no absolute path, home
+# directory or user name).
+texts=("$out/check.json" "$out"/inert*.json "$out"/*.stamp.json)
+[ -f "$out/story.json" ] && texts+=("$out/story.json")
+"$py" "$here/public.py" "${texts[@]}" || { echo "make_3d.sh: a text output names this machine" >&2; exit 1; }
 step "done: $out"

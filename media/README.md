@@ -40,7 +40,8 @@ Most of the time goes to the 200 flights of the twin step (the common-drift camp
 flight's fault-free twin). Options:
 `--port-base P` (default 30000; uses P to P+1599, so 1024 to 63936), `--jobs N` (1-4, default 4),
 `--skip-setup`, `--skip-build`. Tools and builds go to `$MEDIA_CACHE` (default
-`~/.cache/hoverslam/media`), outputs to `media/out/` (ignored by git).
+`~/.cache/hoverslam/media`; the builds in `build/<key>/`, one per checkout, so two clones can share
+the cache), outputs to `media/out/` (ignored by git).
 
 | Step | Script | Makes |
 |---|---|---|
@@ -71,6 +72,7 @@ flight's fault-free twin). Options:
 ```
 out/
   hoverslam-overview.mp4   1920x1080, 30 fps, H.264 yuv420p, faststart, no audio, captions burned in
+                           (each scene encoded on its own, the scenes joined without re-encoding)
   hoverslam-overview.vtt   the same captions, same timing
   storyboard.md            scenes, timings, captions, and each caption number's source
   data.json                every number used, with its source

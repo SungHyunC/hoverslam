@@ -1,11 +1,13 @@
 """The fault clips' pure-Python parts: story.py's decoding, the short picture's framing (cut.py)
-and inert.py's comparison. Standard library only:
+inert.py's comparison and stamp.py's commit stamp. Standard library only:
 python3 -m unittest discover -s media/blender -p 'test_*.py'"""
 
 from __future__ import annotations
 
 import json
 import math
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cut  # noqa: E402
 import inert  # noqa: E402
+import stamp  # noqa: E402
 import story  # noqa: E402
 
 
@@ -68,31 +71,110 @@ class ShortPicture(unittest.TestCase):
             cut.camera_setup("wide", 700)
 
 
+class StripHelpers(unittest.TestCase):
+    def test_clip_note_only_when_clipped(self):
+        under = {"A": ([1.0, 2.0], [0.5, 1.228]), "B": ([1.0], [1.188])}
+        self.assertFalse(story.clipped(under))
+        self.assertFalse(story.clipped({"A": ([1.0], [story.STAT_CLIP])}))
+        self.assertTrue(story.clipped(dict(under, C=([3.0], [story.STAT_CLIP + 0.01]))))
+        self.assertEqual(story.STAT_CLIP, 2.4)  # media/render.py's S7 chart clips at 2.4x
+
+    def test_end_labels_do_not_overlap(self):
+        out = story.spread_labels([(1878, 960, "A"), (1878, 961, "C"), (1400, 920, "B")], min_dy=14, near_dx=24)
+        ys = {t: y for _, y, t in out}
+        self.assertEqual(ys["B"], 920)
+        self.assertGreaterEqual(abs(ys["A"] - ys["C"]), 14)
+        self.assertEqual(max(ys["A"], ys["C"]), 961)  # the lower one stays where its line ends
+        far = story.spread_labels([(100, 50, "A"), (300, 50, "C")], min_dy=14, near_dx=24)
+        self.assertEqual([y for _, y, _ in far], [50, 50])
+
+
 class Inert(unittest.TestCase):
+    def run_inert(self, d: Path, *files: str) -> int:
+        return inert.main(["--runner", "r", "--plain", str(d / "a"), "--export", str(d / "b"),
+                           "--out", str(d / "inert.json"), *files])
+
+    def pair(self, d: Path, name: str, a, b) -> None:
+        for side, v in (("a", a), ("b", b)):
+            (d / side).mkdir(exist_ok=True)
+            (d / side / name).write_text(json.dumps(v) if not isinstance(v, str) else v)
+
     def test_host_timing_is_ignored_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            (d / "a").mkdir()
-            (d / "b").mkdir()
             base = {"landing": {"miss_distance_m": 0.06}, "wall_time_s": 3.1,
                     "link": {"p99_round_trip_us": 40, "frames": 3684}}
-            (d / "a/s.json").write_text(json.dumps(base))
-            (d / "b/s.json").write_text(json.dumps(dict(base, wall_time_s=9.9, link={"p99_round_trip_us": 77,
-                                                                                    "frames": 3684})))
-            (d / "a/t.csv").write_text("1,2\n")
-            (d / "b/t.csv").write_text("1,2\n")
-            out = d / "inert.json"
-            rc = inert.main(["--runner", "r", "--plain", str(d / "a"), "--export", str(d / "b"), "--out", str(out),
-                             "s.json", "t.csv"])
-            self.assertEqual(rc, 0)
-            res = json.loads(out.read_text())
-            self.assertEqual(res["files"][0]["host_keys_ignored"], ["p99_round_trip_us", "wall_time_s"])
-            (d / "b/s.json").write_text(json.dumps(dict(base, landing={"miss_distance_m": 0.07})))
-            self.assertEqual(inert.main(["--runner", "r", "--plain", str(d / "a"), "--export", str(d / "b"),
-                                         "--out", str(out), "s.json"]), 1)
-            (d / "b/t.csv").write_text("1,3\n")
-            self.assertEqual(inert.main(["--runner", "r", "--plain", str(d / "a"), "--export", str(d / "b"),
-                                         "--out", str(out), "t.csv"]), 1)
+            self.pair(d, "summary.json", base, dict(base, wall_time_s=9.9, link={"p99_round_trip_us": 77,
+                                                                              "frames": 3684}))
+            self.pair(d, "t.csv", "1,2\n", "1,2\n")
+            self.assertEqual(self.run_inert(d, "summary.json", "t.csv"), 0)
+            res = json.loads((d / "inert.json").read_text())
+            self.assertEqual(res["files"][0]["host_paths_ignored"], ["link.p99_round_trip_us", "wall_time_s"])
+            self.pair(d, "summary.json", base, dict(base, landing={"miss_distance_m": 0.07}))
+            self.assertEqual(self.run_inert(d, "summary.json"), 1)
+            self.pair(d, "t.csv", "1,2\n", "1,3\n")
+            self.assertEqual(self.run_inert(d, "t.csv"), 1)
+
+    def test_paths_are_scoped_to_their_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            # A summary.json key elsewhere, or in another kind of file, is compared.
+            self.pair(d, "summary.json", {"fsw": {"wall_time_s": 1}}, {"fsw": {"wall_time_s": 2}})
+            self.assertEqual(self.run_inert(d, "summary.json"), 1)
+            self.pair(d, "other.json", {"wall_time_s": 1}, {"wall_time_s": 2})
+            self.assertEqual(self.run_inert(d, "other.json"), 1)
+
+    def test_voter_channel_retransmissions_are_compared(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            ch = {"channel": "B", "retransmissions": 0, "answer_time_max_us": 300, "planner_wait_max_us": 40000}
+            v = {"vote_latency_max_us": 44000, "channels": [ch]}
+            self.pair(d, "voter.json", v, {"vote_latency_max_us": 51000,
+                                           "channels": [dict(ch, answer_time_max_us=410, planner_wait_max_us=9)]})
+            self.assertEqual(self.run_inert(d, "voter.json"), 0)
+            self.pair(d, "voter.json", v, dict(v, channels=[dict(ch, retransmissions=2)]))
+            self.assertEqual(self.run_inert(d, "voter.json"), 1)
+
+    def test_relay_event_times_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            ev = {"met_s": 21.78, "kind": "FAULT_START"}
+            r = {"fault_start_met_s": 21.78, "events": [ev]}
+            self.pair(d, "relay.json", r, dict(r, events=[dict(ev, met_s=21.79)]))
+            self.assertEqual(self.run_inert(d, "relay.json"), 0)
+            self.pair(d, "relay.json", r, dict(r, events=[dict(ev, kind="FAULT_END")]))
+            self.assertEqual(self.run_inert(d, "relay.json"), 1)
+            self.pair(d, "relay.json", r, dict(r, fault_start_met_s=21.79))
+            self.assertEqual(self.run_inert(d, "relay.json"), 1)
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class Stamp(unittest.TestCase):
+    def test_dirty_tree_says_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            g = ["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+            (d / "a.py").write_text("x = 1\n")
+            (d / ".gitignore").write_text("out/\n")
+            subprocess.run(g + ["add", "-A"], check=True)
+            subprocess.run(g + ["commit", "-q", "-m", "c"], check=True)
+            head = subprocess.run(["git", "-C", str(d), "rev-parse", "--short", "HEAD"], capture_output=True,
+                                  text=True, check=True).stdout.strip()
+            self.assertEqual(stamp.source_stamp(d), head)
+            (d / "out").mkdir()
+            (d / "out/frame.png").write_text("ignored")
+            self.assertEqual(stamp.source_stamp(d), head)
+            (d / "a.py").write_text("x = 2\n")
+            self.assertEqual(stamp.source_stamp(d), head + "-dirty")
+            subprocess.run(g + ["checkout", "-q", "--", "a.py"], check=True)
+            (d / "new.py").write_text("y = 1\n")
+            self.assertEqual(stamp.source_stamp(d), head + "-dirty")
+
+    def test_no_repository_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                stamp.source_stamp(Path(d))
 
 
 if __name__ == "__main__":

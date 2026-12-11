@@ -20,7 +20,7 @@ from the logs (below).
 ```
 media/blender/make_3d.sh [--flight crosswind|s7|x1] [--port-base 37000] [--samples 48]
                          [--still-samples 512] [--skip-build] [--out DIR] [--skip-render]
-media/blender/overview_3d.sh [--out DIR]      # after media/make_all.sh and all three flights
+media/blender/overview_3d.sh --published <mp4> [--out DIR]   # after make_all.sh and all three flights
 ```
 
 On Linux or WSL, with the repository's prerequisites ([docs/dev-setup.md](../../docs/dev-setup.md))
@@ -48,7 +48,9 @@ out/crosswind/ also
   poster.jpg                          the overview's poster: T+20 s as the overview shows it
 out/overview/                         overview_3d.sh
   hoverslam-overview.mp4  hoverslam-overview.vtt  storyboard.md  poster.jpg
-  before-after.png                    each changed shot: the 2D frame beside the 3D frame
+  guard.json                          the guard's result (below)
+  before-after.png                    each shot that differs from the published overview, old beside new
+  2d/  3d/                            both cuts from the same media/out, with each frame's sha256
 ```
 
 The steps:
@@ -61,7 +63,7 @@ The steps:
 | Check | `check.py` | evaluates the scene as the renderer does and compares it with the logs; any failure stops the run |
 | Pictures | `render.py` | the clip's frames (each frame from the camera `cut.py` names) and the stills |
 | Compose | `compose.py` | title, HUD, the fault strip and source line around the pictures; H.264 encode; contact sheet; poster |
-| Overview | `overview_3d.sh`, `before_after.py` | `media/video.py --flight-shots 3d` with the three 2x clips in place of `media/render.py`'s; fails unless its VTT equals the 2D overview's byte for byte; the before/after sheet |
+| Overview | `overview_3d.sh`, `overview_guard.py`, `before_after.py` | `media/video.py` cuts the overview twice from one copy of `media/out`, with the 2D renders and with the three 2x clips; fails unless the VTTs are equal byte for byte and every frame outside the three flight scenes is the same (the guard, below); the before/after sheet against the published overview (`--published`, the README's link) |
 
 What CI covers: the `media 3D (pure Python)` job runs `test_flight.py` and `test_story.py` (`python3 -m unittest
 discover -s media/blender -p 'test_*.py'`): the log reader, resampling, quaternion code, the HUD's
@@ -94,19 +96,29 @@ integrator uses.
 
 `make_3d.sh` proves it again for each runner the clips use, on the files the runner writes
 (`inert.py`; the hashes are in `out/<flight>/inert.json`): each flight is flown plain and with
-the export, and every listed file must be byte-identical, or for JSON equal once the host's
-timing keys are dropped (wall time, speed factor, execution and round-trip times, the voter's
-answer and wait times, how many handshake packets the simulator sent before its peer was
-listening, and the link's retransmissions after a late answer with the late answers it then
-dropped; they differ between any two runs of the same flight on one machine, and the lockstep
-keeps the flight itself the same).
+the export, and every listed file must be byte-identical, or for JSON equal once its
+host-dependent values are dropped. Those are named by path, per kind of file (`inert.HOST_PATHS`),
+so the same key elsewhere is still compared:
+
+| File | Values dropped |
+|---|---|
+| `summary.json` (hs-sim) | wall time, speed factor, fsw's longest cycle; under `link`: the round-trip times, how many SimHello packets the simulator sent before its peer was listening, and the sensor frames the simulator's link sent again after a late answer, with the late answers it then dropped |
+| `voter.json` (hs-voter) | the longest vote latency; each channel's longest answer time and planner wait. Each channel's `retransmissions` (the voter's recovery count, FDIR-16) is compared |
+| `relay.json` (the fault relay) | the time each event was received (`events[].met_s`); the fault's start and end and every event's content are compared |
+| `replay.json` (the nav replay) | how long the replay took on this machine |
+| `report.json` (`hs_sil.py`, `sil_triplex.py`) | the command lines and output directories (the export side's include `--render-export`), and the timing above as each report repeats it |
+
+These differ between any two runs of the same flight on one machine; the lockstep keeps the flight
+itself the same. Left out: each flight's `commands.txt` (its command lines, which name the output
+directories and `--render-export` itself) and the logs (`fsw.log`, `sim.log`, `relay.log`,
+`voter.log`: host timing and paths).
 
 | Runner | Flights | Files compared |
 |---|---|---|
-| `hs_sil.py` (hs-fsw + hs-sim) | crosswind, seed 1 | `truth.csv`, `events.csv`, `summary.json` |
-| `sil_fdir.py` (hs-fsw + hs-sim's fault table) | S7, seed 1 | `truth.csv`, `events.csv`, `summary.json`, the sensor log `S7.hssens`, the nav replay `replay.hsnav`, `fsw_landed`, `results.json` |
-| `sil_fdir.py` (hs-fsw + hs-fsw-fault-relay + hs-sim) | R6-DIVERT, seeds 1-3 (S7 has no relay; this is the relay's path) | each seed's `truth.csv`, `events.csv`, `summary.json`; `results.json` |
-| `sil_triplex.py` (hs-voter + 3 hs-fsw + hs-sim) | X1 seed 1, and its simplex and fault-free triplex flights | each one's `truth.csv`, `summary.json`; `voter.json` |
+| `hs_sil.py` (hs-fsw + hs-sim) | crosswind, seed 1 | `truth.csv`, `events.csv`, `summary.json`, `fsw_landed.json`, `report.json` |
+| `sil_fdir.py` (hs-fsw + hs-sim's fault table) | S7, seed 1 | `truth.csv`, `events.csv`, `summary.json`, the sensor log `S7.hssens`, the nav replay `replay.hsnav` and `replay.json`, `fsw_landed.json`, `results.json` |
+| `sil_fdir.py` (hs-fsw + hs-fsw-fault-relay + hs-sim) | R6-DIVERT, seeds 1-3 (S7 has no relay; this is the relay's path) | each seed's `truth.csv`, `events.csv`, `summary.json`, sensor log, `relay.json`, `replay.json`; `results.json` |
+| `sil_triplex.py` (hs-voter + 3 hs-fsw + hs-sim) | X1 seed 1, and its simplex and fault-free triplex flights | each one's `truth.csv`, `summary.json`; `voter.json`; `report.json` |
 
 Playback is real time: video frame k shows mission elapsed time 1.0 s + k/30 (Blender frame
 k + 30), so the video clock, the HUD's T+ and the simulator's time agree in every shot. The
@@ -121,10 +133,32 @@ Every frame's source line names the command that made the files: `media/blender/
 --flight <flight>` at a commit, and the runner with `--render-export` (and, for s7 and x1,
 `hs-ground export-csv`, which the strip reads).
 
+## The overview with the 3D shots
+
+`overview_3d.sh` runs `media/video.py` twice over one copy of `media/out`: `--flight-shots 2d`
+(the 2D renders) and `--flight-shots 3d` (the three 2x clips). Every scene, caption and timing is
+the same in both, so it requires:
+
+- the two VTTs equal byte for byte;
+- every frame outside the three flight scenes equal (`overview_guard.py`, over all of them, about
+  3,210 of the 4,500): exactly, as `video.py` composed it (a sha256 per frame, `--frame-hashes`),
+  and within 8 (the largest 8x8 block's mean absolute difference, 0-255) after encoding. The
+  encodes are not bit-equal: x264 plans its bits over the next frames, so the frames just before a
+  flight scene come out slightly differently (measured up to 7.2, all in the 40 frames before a
+  flight scene).
+
+What the guard does not cover is `media/out` itself. Its charts, stills and captions come from
+`data.json` and are rebuilt the same on every run; its ground-station clips are not: `make_all.sh`
+records them again from the real dashboard (`hs-ground replay` of a new real-time flight of the
+same case and seed) on every run, so the station's clock, datagram counts and loop timings differ
+from the published video's, while the flight they show is the same. The before/after sheet shows
+one frame of each ground-station scene beside the published one.
+
 ## The fault strip (s7, x1)
 
 The s7 and x1 clips keep the 3D picture to the truth and add a 180 px strip between it and the
-HUD. `story.py` builds it from the logs; every word and number on it comes from one:
+HUD. `story.py` builds it from the logs; every word and number on it comes from one, except the
+S7 error column, which is the fault table's formula (below):
 
 | On the strip | From |
 |---|---|
@@ -132,14 +166,16 @@ HUD. `story.py` builds it from the logs; every word and number on it comes from 
 | Detected and isolated (blue): when, by whom, why | S7, fsw's `SENSOR_ISOLATED` event in `events.csv` (value 121: reason CROSS_COMPARE, kind GNSS, unit B), checked equal to the nav replay's isolations; X1, `voter.json`'s `isolated_tick` and fault (EXITED) |
 | Touchdown (aqua): pad, miss, speed | `summary.json` and the landing class |
 | Each unit's state (OK / SUSPECT / ISOLATED) | the ground station's `sensor_health.csv` (S7) or `voter.csv` (X1) of the real-time twin, recorded by `hs-ground` and exported with `export-csv` |
-| S7: each receiver's statistic over its threshold, and the error injected into B | `sensor_health.csv`; the injected error is the fault table's linear ramp (15, 0, 8) m over 20 s at that time. The plot is clipped at 2.4x the threshold (said on the strip); a receiver's line ends when it is isolated |
+| S7: each receiver's statistic over its threshold, and "error (fault table)" for B | `sensor_health.csv` (a receiver's statistic is the largest of the pairs it belongs to, docs/messages.md, so B's drift lifts A's and C's too). The error column is not logged: it is the fault table's linear ramp to (15, 0, 8) m over 20 s at that time (`story.ramp_offset_m`), and the column's header says "(fault table)". The plot clips at 2.4x the threshold and says so only when a value is clipped (on this flight none is: the maxima are 1.23, 1.19 and 1.19); a receiver's line ends when it is isolated |
 | X1: the vote (UNANIMOUS, then DUPLEX_AGREE) and "truth.csv vs the simplex flight: identical, bit for bit" | `voter.csv`'s `last_vote`; the sha256 of X1's and simplex seed 1's `truth.csv` |
 
 The banner names the latest event and stays filled for 3 s, then outlined; events at the same
 instant (X1's crash and isolation are in the same voter frame) share the banner side by side.
-Before the first event it says that there is no fault. The ground station samples its downlink,
-so its states lag fsw's events by up to a tenth of a second (S7: fsw isolates B at T+21.95 s,
-the station shows ISOLATED from T+22.03 s); the banner's times are fsw's and the voter's.
+Before the first event it says "No fault yet". The timeline marks the events with dotted lines
+in a colour no series or state uses, and the cursor is solid with a cap. The ground station
+samples its downlink, so the state rows (headed "(ground station)") lag fsw's events by up to a
+tenth of a second (S7: fsw isolates B at T+21.95 s, the station shows ISOLATED from
+T+22.03 s). The banner's times are fsw's and the voter's.
 
 Nothing in the 3D picture changes for a fault beyond what the logs show: GNSS receiver B's drift
 is a measurement error, not a motion, and a crashed replica is a process, so the vehicle, plume

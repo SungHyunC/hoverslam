@@ -10,6 +10,7 @@ telemetry strip."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -322,6 +323,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--crf", type=int, default=20)
     ap.add_argument("--plan-only", action="store_true", help="write the VTT and storyboard, no video")
+    ap.add_argument("--frame-hashes", type=Path,
+                    help="also write each composed frame's sha256, before encoding, as JSON (overview_3d.sh's guard)")
     ap.add_argument("--flight-shots", choices=("2d", "3d"), default="2d",
                     help="the flight scenes: the 2D renders, or the 3D clips in clips/3d-<flight>-2x.mp4")
     a = ap.parse_args()
@@ -365,6 +368,7 @@ def main() -> int:
     blank_band = np.broadcast_to(SURFACE, (CAP_BOTTOM - CAP_TOP, W, 3))
     frame = np.empty((H, W, 3), np.uint8)
     n_total = 0
+    hashes: list[str] | None = [] if a.frame_hashes else None
     for s in S:
         src = Source(a.out, s)
         bands = [(int(round(x * FPS)), int(round(y * FPS)), caption_layer(c)) for x, y, c in s.captions]
@@ -383,12 +387,17 @@ def main() -> int:
                 out = (frame * w + SURFACE * (1 - w)).astype(np.uint8)
             else:
                 out = frame
-            enc.stdin.write(out.tobytes())
+            raw = out.tobytes()
+            if hashes is not None:
+                hashes.append(hashlib.sha256(raw).hexdigest())
+            enc.stdin.write(raw)
         src.close()
         n_total += n
     enc.stdin.close()
     if enc.wait() != 0:
         raise SystemExit("video.py: ffmpeg failed")
+    if hashes is not None:
+        a.frame_hashes.write_text(json.dumps({"fps": FPS, "frames": hashes}) + "\n", encoding="utf-8")
     mb = mp4.stat().st_size / 1e6
     print(f"video.py: {mp4.name}, {n_total} frames ({n_total / FPS:.1f} s), {mb:.1f} MB", file=sys.stderr)
     if mb > 30:

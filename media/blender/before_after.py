@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The before/after sheet: for each shot that changed, a frame of the old 2D video beside the same
-moment of the new 3D video, both taken from the encoded videos with ffmpeg.
+"""The before/after sheet: for each shot that changed, a frame of the old video beside the same
+moment of the new one, both taken from the encoded videos with ffmpeg.
 
   before_after.py --out <png> --row "<label>|<before.mp4>|<seconds>|<after.mp4>|<seconds>" ...
 
@@ -63,12 +63,12 @@ def main() -> int:
     d = ImageDraw.Draw(im)
     d.text((GAP + 8, 40), "Before and after: the shots that change", font=compose.font(40, bold=True),
            fill=compose.rgb(style.TEXT), anchor="ls")
-    d.text((GAP + 8, 80), "left: the published 2D frame (media/render.py) · right: the same moment in 3D "
-           "(media/blender) · times are seconds into each video", font=compose.font(20), fill=compose.rgb(style.TEXT2),
+    d.text((GAP + 8, 80), "left: the 2D render (clips) or the published overview · right: the same moment, new "
+           "(3D, or the ground station recorded again) · times are seconds into each video", font=compose.font(20), fill=compose.rgb(style.TEXT2),
            anchor="ls")
-    d.text((GAP + CELL_W // 2, HEAD_H - 8), "before (2D)", font=compose.font(22, bold=True),
+    d.text((GAP + CELL_W // 2, HEAD_H - 8), "before", font=compose.font(22, bold=True),
            fill=compose.rgb(style.TEXT2), anchor="ms")
-    d.text((2 * GAP + CELL_W + CELL_W // 2, HEAD_H - 8), "after (3D)", font=compose.font(22, bold=True),
+    d.text((2 * GAP + CELL_W + CELL_W // 2, HEAD_H - 8), "after", font=compose.font(22, bold=True),
            fill=compose.rgb(style.TEXT2), anchor="ms")
     rows = []
     for i, (label, bv, bt, av, at) in enumerate(a.row):

@@ -102,6 +102,9 @@ runner() {  # runner <log> <command...>: a runner that must pass
 }
 
 # ---- the flight through its runner, without and with the render export
+# Not compared: each flight's commands.txt (its command lines, which name the output directories and,
+# on the export side, --render-export itself) and the logs (fsw.log, sim.log, relay.log: host
+# timing and paths); inert.py compares every result file the runners write.
 rm -rf "$work/plain" "$work/export" "$work/media"
 mkdir -p "$work/plain" "$work/export"
 story=()
@@ -117,7 +120,8 @@ case "$flight" in
     hs "$work/plain/run"
     hs "$work/export/run" --sim-arg=--render-export --sim-arg="$work/export/run/seed-0001/sim/render"
     inert --runner "hs_sil.py (hs-fsw + hs-sim)" --plain "$work/plain/run" --export "$work/export/run" \
-      --out "$out/inert.json" seed-0001/sim/truth.csv seed-0001/events.csv seed-0001/sim/summary.json
+      --out "$out/inert.json" seed-0001/sim/truth.csv seed-0001/events.csv seed-0001/sim/summary.json \
+      seed-0001/fsw_landed.json report.json
     run_dir="$work/export/run/seed-0001"
     ;;
   s7)
@@ -131,14 +135,15 @@ case "$flight" in
     fdir "$work/export/fdir" S7 --render-export
     inert --runner "sil_fdir.py --cases S7 (hs-fsw + hs-sim's fault table)" --plain "$work/media/flights/s7" \
       --export "$work/export/fdir" --out "$out/inert.json" S7/sim/truth.csv S7/events.csv S7/sim/summary.json \
-      S7/S7.hssens S7/replay.hsnav S7/fsw_landed.json results.json
+      S7/S7.hssens S7/replay.hsnav S7/replay.json S7/fsw_landed.json results.json
     step "the relay's path: sil_fdir.py --cases R6-DIVERT (hs-fsw + hs-fsw-fault-relay + hs-sim), seeds 1-3, both ways"
     fdir "$work/plain/relay" R6-DIVERT
     fdir "$work/export/relay" R6-DIVERT --render-export
     files=(results.json)
     for s in 1 2 3; do
       files+=("R6-DIVERT-seed-$s/sim/truth.csv" "R6-DIVERT-seed-$s/events.csv" "R6-DIVERT-seed-$s/sim/summary.json"
-              "R6-DIVERT-seed-$s/R6-DIVERT-seed-$s.hssens")
+              "R6-DIVERT-seed-$s/R6-DIVERT-seed-$s.hssens" "R6-DIVERT-seed-$s/relay.json"
+              "R6-DIVERT-seed-$s/replay.json")
     done
     inert --runner "sil_fdir.py --cases R6-DIVERT (hs-fsw + hs-fsw-fault-relay + hs-sim)" --plain "$work/plain/relay" \
       --export "$work/export/relay" --out "$out/inert-relay.json" "${files[@]}"
@@ -154,7 +159,7 @@ case "$flight" in
     inert --runner "sil_triplex.py --seeds 1 --cases X1 (hs-voter + 3 hs-fsw + hs-sim)" \
       --plain "$work/media/flights/triplex" --export "$work/export/triplex" --out "$out/inert.json" \
       X1/sim/truth.csv X1/sim/summary.json X1/voter.json simplex-seed-1/sim/truth.csv simplex-seed-1/sim/summary.json \
-      triplex-seed-1/sim/truth.csv triplex-seed-1/sim/summary.json triplex-seed-1/voter.json
+      triplex-seed-1/sim/truth.csv triplex-seed-1/sim/summary.json triplex-seed-1/voter.json report.json
     run_dir="$work/export/triplex/X1"
     story=(x1 --triplex "$work/export/triplex" --voter-csv "$work/media/flights/rt-x1/export/voter.csv")
     ;;
@@ -193,7 +198,9 @@ fi
 
 # ---- compose
 step "compose"
-commit="${HS_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short HEAD)}"  # HS_COMMIT: for a checkout WSL git cannot read
+# The footer's commit: HEAD, with -dirty if the tree has any change (stamp.py); taken here, after the
+# pictures, so a change made while they rendered shows too.
+commit="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
 c() { "$py" "$here/compose.py" "$@"; }
 c clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" "${story_args[@]}" \
   --out "$out/hoverslam-3d-$flight.mp4"

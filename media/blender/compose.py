@@ -102,7 +102,7 @@ def font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTyp
 def source_line(commit: str, name: str = "crosswind") -> str:
     # The command that makes the files (make_3d.sh's "flights" step), not a paraphrase of it.
     f = FLIGHTS[name]
-    return f"source: {f['make']}, hoverslam {commit} ({f['run']}) · plume, dust and look illustrative"
+    return f"source: {f['make']}, hoverslam {commit} ({f['run']}) · plume, dust, look illustrative"
 
 
 def no_overlap(d: ImageDraw.ImageDraw, left: tuple, right: tuple, what: str) -> None:
@@ -193,8 +193,8 @@ def strip(d: ImageDraw.ImageDraw, st: story.Story, t: float, t_end: float) -> No
     bx0, bx1, by0, by1 = 42, W - 42, y0 + 8, y0 + 48
     ym = (by0 + by1) // 2
     if e is None:
-        text = {"S7": "No fault: the three GNSS receivers agree",
-                "X1": "No fault: the three replicas vote unanimously"}[st.name]
+        text = {"S7": "No fault yet: the three GNSS receivers agree",
+                "X1": "No fault yet: the three replicas vote unanimously"}[st.name]
         d.rounded_rectangle((bx0, by0, bx1, by1), 8, outline=rgb(style.GRID), width=2)
         d.text((bx0 + 16, ym), text, font=font(24), fill=rgb(style.TEXT2), anchor="lm")
     else:
@@ -230,11 +230,13 @@ def strip(d: ImageDraw.ImageDraw, st: story.Story, t: float, t_end: float) -> No
     # the faulted receiver's injected error (the fault table's ramp at t), X1 the vote.
     ly = y0 + 66
     if st.name == "S7":
-        d.text((42, ly), "GNSS RECEIVER", font=font(17), fill=rgb(style.TEXT2), anchor="lm")
-        d.text((450, ly), "statistic ÷ threshold", font=font(17), fill=rgb(style.TEXT2), anchor="rm")
-        d.text((680, ly), "injected error", font=font(17), fill=rgb(style.TEXT2), anchor="rm")
+        # The states and statistics are the ground station's (they lag fsw's events by its downlink);
+        # the injected error is not logged: it is the fault table's ramp at t (story.ramp_offset_m).
+        d.text((42, ly), "RECEIVER (ground station)", font=font(17), fill=rgb(style.TEXT2), anchor="lm")
+        d.text((470, ly), "statistic ÷ threshold", font=font(17), fill=rgb(style.TEXT2), anchor="rm")
+        d.text((680, ly), "error (fault table)", font=font(17), fill=rgb(style.TEXT2), anchor="rm")
     else:
-        d.text((42, ly), "FLIGHT SOFTWARE REPLICA", font=font(17), fill=rgb(style.TEXT2), anchor="lm")
+        d.text((42, ly), "REPLICA (ground station)", font=font(17), fill=rgb(style.TEXT2), anchor="lm")
     for k, u in enumerate("ABC"):
         y = ly + 30 + 28 * k
         state = st.state_at(u, t)
@@ -247,9 +249,9 @@ def strip(d: ImageDraw.ImageDraw, st: story.Story, t: float, t_end: float) -> No
             # The last value the station received, until the receiver is isolated (its line ends).
             if ts and t >= ts[0] and state in ("OK", "SUSPECT"):
                 i = bisect.bisect_right(ts, t + 1e-9) - 1
-                d.text((450, y), f"{vs[i]:5.2f}×", font=font(20, mono=True), fill=rgb(style.TEXT), anchor="rm")
+                d.text((470, y), f"{vs[i]:5.2f}×", font=font(20, mono=True), fill=rgb(style.TEXT), anchor="rm")
             else:
-                d.text((450, y), "-", font=font(20, mono=True), fill=rgb(style.TEXT2), anchor="rm")
+                d.text((470, y), "-", font=font(20, mono=True), fill=rgb(style.TEXT2), anchor="rm")
             if u == st.facts["unit"]:
                 off = story.ramp_offset_m(st.facts["fault"], st.facts["onset_met_s"], t)
                 d.text((680, y), f"{off:5.1f} m", font=font(20, bold=True, mono=True),
@@ -278,17 +280,22 @@ def strip(d: ImageDraw.ImageDraw, st: story.Story, t: float, t_end: float) -> No
             d.line((xx, yt, xx + 7, yt), fill=rgb(style.GATE), width=1)
         d.text((px0 + 8, yt - 4), "isolation threshold", font=font(14), fill=rgb(style.TEXT2), anchor="ls")
         cols = {"A": style.AQUA, "B": style.ORANGE, "C": style.BLUE}
+        ends: list[tuple[float, float, str]] = []
         for u in sorted("ABC", key=lambda u: u == st.facts["unit"]):
             ts, vs = st.series[u]
             pts = [(X(a), Y(b)) for a, b in zip(ts, vs)]
             if len(pts) > 1:
                 d.line(pts, fill=rgb(cols[u]), width=3 if u == st.facts["unit"] else 2)
             if pts:
-                d.text((pts[-1][0] + 4, pts[-1][1]), u, font=font(14, bold=True), fill=rgb(cols[u]), anchor="lm")
+                ends.append((pts[-1][0], pts[-1][1], u))
+        for x, y, u in story.spread_labels(ends, min_dy=14.0, near_dx=24.0):
+            d.text((x + 4, y), u, font=font(14, bold=True), fill=rgb(cols[u]), anchor="lm")
         # docs/messages.md: a receiver's statistic is the largest of the pairs it belongs to, so B's
-        # drift lifts A's and C's too; said here, or A and C over the line while OK look wrong.
-        caption = (f"each receiver's largest pairwise statistic ÷ threshold (B's pairs lift A and C), clipped at "
-                   f"{story.STAT_CLIP:g}× · lines end at isolation · as the ground station received them")
+        # drift lifts A's and C's too; said here, or A and C over the line while OK look wrong. The
+        # clip is said only when a value was clipped.
+        clip = f", clipped at {story.STAT_CLIP:g}×" if story.clipped(st.series) else ""
+        caption = (f"each receiver's largest pairwise statistic ÷ threshold (B's pairs lift A and C){clip} · "
+                   "lines end at isolation · as the ground station received them")
     else:
         lane = (py1 - py0 - 16) / 3
         for k, u in enumerate("ABC"):
@@ -300,21 +307,22 @@ def strip(d: ImageDraw.ImageDraw, st: story.Story, t: float, t_end: float) -> No
         caption = "each replica's state, live (aqua) or isolated (grey), as the ground station received the voter's status"
     word = {"injected": "fault", "detected": "isolated", "landed": "touchdown"}
     placed: list[float] = []
+    # Event markers in a colour no series or state uses (dotted), the cursor solid with a cap.
     for ev in st.events:
         xe = X(ev.met_s)
-        d.line((xe, py0, xe, py1), fill=rgb(KIND_COLOUR[ev.kind]), width=2)
+        for yy in range(int(py0), int(py1), 6):
+            d.line((xe, yy, xe, min(yy + 3, py1)), fill=rgb(style.GATE), width=1)
         if any(abs(xe - q) < 2 for q in placed):  # same instant: one label, on the right
-            d.text((xe + 5, py0 + 3), word[ev.kind], font=font(14, bold=True), fill=rgb(KIND_COLOUR[ev.kind]),
-                   anchor="la")
+            d.text((xe + 5, py0 + 3), word[ev.kind], font=font(14, bold=True), fill=rgb(style.GATE), anchor="la")
         else:
-            d.text((xe - 5, py0 + 3), word[ev.kind], font=font(14, bold=True), fill=rgb(KIND_COLOUR[ev.kind]),
-                   anchor="ra")
+            d.text((xe - 5, py0 + 3), word[ev.kind], font=font(14, bold=True), fill=rgb(style.GATE), anchor="ra")
         placed.append(xe)
     d.text(((px0 + px1) / 2, py1 + 2), caption, font=font(13), fill=rgb(style.TEXT2), anchor="ma")
     d.text((px0, py1 + 2), "0 s", font=font(13), fill=rgb(style.TEXT2), anchor="la")
     d.text((px1, py1 + 2), f"{t_end:.0f} s", font=font(13), fill=rgb(style.TEXT2), anchor="ra")
     xc = X(min(t, t_end))
-    d.line((xc, py0 - 4, xc, py1 + 4), fill=rgb(style.TEXT), width=2)
+    d.line((xc, py0 - 4, xc, py1 + 4), fill=rgb(style.TEXT), width=3)
+    d.polygon([(xc - 6, py0 - 10), (xc + 6, py0 - 10), (xc, py0 - 3)], fill=rgb(style.TEXT))
 
 
 # ---------------------------------------------------------------- frames and clips

@@ -105,6 +105,24 @@ def fault_table(case_id: str) -> tuple[Path, dict]:
     return path, table[0]
 
 
+def clipped(series: dict[str, tuple[list[float], list[float]]], clip: float = STAT_CLIP) -> bool:
+    """Whether any plotted value is over the plot's clip (only then does the strip say it clips)."""
+    return any(v > clip for _, vs in series.values() for v in vs)
+
+
+def spread_labels(ends: list[tuple[float, float, str]], min_dy: float, near_dx: float) -> list[tuple[float, float, str]]:
+    """End-of-line labels (x, y, text) moved apart vertically: a label within near_dx in x and
+    min_dy in y of one already placed goes min_dy above the highest such one."""
+    placed: list[tuple[float, float, str]] = []
+    for x, y, t in sorted(ends, key=lambda e: -e[1]):  # from the bottom up
+        close = [q for q in placed if abs(q[0] - x) < near_dx and abs(q[1] - y) < min_dy]
+        while close:
+            y = min(q[1] for q in close) - min_dy
+            close = [q for q in placed if abs(q[0] - x) < near_dx and abs(q[1] - y) < min_dy]
+        placed.append((x, y, t))
+    return placed
+
+
 def ramp_offset_m(fault: dict, onset: float, t: float) -> float:
     """The magnitude of the injected position offset at t: the table's ramp, linear from the
     onset to its full value over ramp_s (sim/src/faults.rs's "ramp" kind)."""
@@ -213,7 +231,7 @@ def x1(tri: Path, voter_csv: Path, case: str = "X1", seed: int = 1) -> Story:
               f"Fault injected: replica {ch}'s process crashes",
               "sil_triplex.py's X1 case"),
         Event(bad["isolated_tick"] / 1000.0, "detected",
-              (f"Same frame: the voter isolates {ch} ({bad['fault']}); {others} vote on"
+              (f"Same voter frame: the voter isolates {ch} ({bad['fault']}); {others} vote on"
                if bad["isolated_tick"] == tick else
                f"Detected at tick {bad['isolated_tick']}: the voter isolates replica {ch} ({bad['fault']}); "
                f"{others} vote on"),

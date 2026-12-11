@@ -108,12 +108,16 @@ one more cuts the overview again with the 3D shots:
 
 ```
 media/blender/make_3d.sh --flight crosswind      # and --flight s7, --flight x1
-media/blender/overview_3d.sh                     # after make_all.sh: video.py --flight-shots 3d
+media/blender/overview_3d.sh --published <mp4>    # after make_all.sh; <mp4>: the published overview
 ```
 
 The 3D overview keeps every scene, caption and timing: its flight shots are the same flights over
 the same spans at the same 2x speed (`video.py --flight-shots 3d` takes `clips/3d-<flight>-2x.mp4`
-in place of `clips/render-<flight>.mp4`), and `overview_3d.sh` fails unless its VTT equals the 2D
-overview's. The ground-station clips stay. [blender/README.md](blender/README.md) has the steps,
+in place of `clips/render-<flight>.mp4`). `overview_3d.sh` cuts both versions from the same
+`media/out` and fails unless their VTTs are equal byte for byte and every frame outside the three
+flight scenes is the same in both. The ground-station scenes are not the published video's
+frames: `make_all.sh` records them again from the real dashboard on every run, so they show the
+same flight replayed, with the station's own clock, datagram counts and timings of that run.
+[blender/README.md](blender/README.md) has the steps,
 the frame conventions, which dimensions are the simulator's and which are visual only, what the
 fault strip draws from which log, and the fidelity check's limits and last results.

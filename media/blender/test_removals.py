@@ -8,14 +8,16 @@ list.
 
 What the scan does not see: a removal whose command is held in a variable or built by eval, backticks
 or $(...), rsync --delete, a truncating redirect (> file), python -c, or one run through subprocess
-or os.system. The scanned files have no eval, backticks, rsync or python -c, and no command substitution
-that builds a removal. Their truncating redirects write only into the work folders ($work/requirements.txt,
+or os.system. The scanned files have no eval, backticks or rsync, and no command substitution that
+builds a removal. python -c runs three times, in overview_3d.sh's at, r2 and r1: arithmetic on its
+arguments that prints one number and touches no file. Their truncating redirects write only into the work folders ($work/requirements.txt,
 the runner logs, $work/check.log, $w/stamps.json). Their subprocesses are git and wslpath (read only),
 ffmpeg, Blender, and the flight binaries under the runner's --out in $work. A review has to catch a new
 use of any of these.
 
 ShellPaths runs both scripts: --out inside their work folder is refused, with nothing removed, however
-the path is written (trailing slash, relative or linked MEDIA_CACHE, linked or not yet made --out)."""
+the path is written (trailing slash, relative or linked MEDIA_CACHE, linked or not yet made --out), and
+/ is refused as MEDIA_CACHE or --out."""
 
 from __future__ import annotations
 
@@ -191,6 +193,14 @@ class ShellPaths(unittest.TestCase):
                 self.assert_refused(script, self.t / "out", self.t / "a file" / "cache", says="cannot resolve MEDIA_CACHE")
             with self.subTest(script=script, case="--out"):
                 self.assert_refused(script, self.t / "a file" / "out", self.cache, says="cannot resolve --out")
+
+    def test_the_root_is_refused(self):
+        # canonical_dir refuses / itself, so neither the cache nor --out can be the whole filesystem.
+        for script in self.WORK:
+            with self.subTest(script=script, case="MEDIA_CACHE=/"):
+                self.assert_refused(script, self.t / "out", "/", says="cannot resolve MEDIA_CACHE")
+            with self.subTest(script=script, case="--out /"):
+                self.assert_refused(script, "/", self.cache, says="cannot resolve --out")
 
     def test_an_ordinary_new_out_passes_the_check(self):
         # overview_3d.sh goes on to its input checks (no venv here); nothing in the cache is removed.

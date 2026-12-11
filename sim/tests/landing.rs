@@ -29,6 +29,7 @@ fn fly(s: &Scenario, seed: u64) -> (Summary, Vec<u8>) {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let sum = summarize(

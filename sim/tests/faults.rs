@@ -782,6 +782,7 @@ fn summary_records_the_onsets() {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let sum = summarize(
@@ -815,6 +816,7 @@ fn summary_records_the_onsets() {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let sum = summarize(

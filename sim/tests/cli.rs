@@ -344,3 +344,61 @@ fn faults_option_appends_a_table() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--render-export` is read-only: the same scenario and seed give a
+/// byte-identical truth.csv and the same summary (but its wall-clock fields)
+/// with and without it, and render.csv has one row per truth row.
+#[test]
+fn render_export_changes_nothing() {
+    let summary_without_wall = |dir: &PathBuf| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).unwrap())
+                .unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("wall_time_s");
+        o.remove("speed_factor");
+        v
+    };
+    let plain = out_dir("render-off");
+    let with = out_dir("render-on");
+    let export = with.join("render");
+    for (dir, extra) in [(&plain, None), (&with, Some(&export))] {
+        let mut c = hs_sim();
+        c.args([
+            "--scenario",
+            "sim/scenarios/precision_crosswind.toml",
+            "--seed",
+            "1",
+            "--standalone",
+        ])
+        .arg("--out-dir")
+        .arg(dir);
+        if let Some(e) = extra {
+            c.arg("--render-export").arg(e);
+        }
+        assert_eq!(c.status().unwrap().code(), Some(0));
+    }
+    let truth_off = std::fs::read(plain.join("truth.csv")).unwrap();
+    let truth_on = std::fs::read(with.join("truth.csv")).unwrap();
+    assert!(
+        truth_off == truth_on,
+        "truth.csv differs with --render-export"
+    );
+    assert_eq!(summary_without_wall(&plain), summary_without_wall(&with));
+
+    let render = std::fs::read_to_string(export.join("render.csv")).unwrap();
+    let truth = String::from_utf8(truth_on).unwrap();
+    assert_eq!(render.lines().count(), truth.lines().count());
+    // Same ticks, row for row.
+    for (r, t) in render.lines().zip(truth.lines()).skip(1) {
+        assert_eq!(r.split(',').next(), t.split(',').next());
+    }
+    let geometry: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(export.join("render_geometry.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(geometry["leg_contact_body_m"].as_array().unwrap().len(), 4);
+    assert_eq!(geometry["log_hz"], 100);
+    let _ = std::fs::remove_dir_all(&plain);
+    let _ = std::fs::remove_dir_all(&with);
+}

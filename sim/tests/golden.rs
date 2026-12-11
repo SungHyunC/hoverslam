@@ -43,6 +43,7 @@ fn hover_seed_1_matches_golden_run() {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let sum = summarize(&s, &out, 1, "standalone-builtin", Pacing::Afap, None, None);
@@ -114,6 +115,7 @@ fn hover_dispersed_seed_1_matches_golden_run() {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let sum = summarize(&s, &out, 1, "standalone-builtin", Pacing::Afap, None, None);

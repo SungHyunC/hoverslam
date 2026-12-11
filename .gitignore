@@ -26,3 +26,6 @@ __pycache__/
 
 # Media outputs (media/make_all.sh)
 media/out/
+
+# 3D render outputs (media/blender/make_3d.sh)
+media/blender/out/

@@ -17,7 +17,7 @@ SHOTS = [
     (7.0, "wide", "climb to 20 m and hover"),
     (15.0, "tele", "divert toward TP-1"),
     (21.0, "wide", "arrival over TP-1"),
-    (27.0, "pad", "terminal descent and touchdown on TP-1"),
+    (27.0, "pad", "terminal descent and touchdown"),
 ]
 
 # name: (location [m, world ENU = Blender], lens [mm, 36 mm sensor width], f-stop or None).

@@ -70,8 +70,8 @@ def font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTyp
 
 def source_line(commit: str) -> str:
     # The command that makes the files (make_3d.sh's "flights" step), not a paraphrase of it.
-    return (f"source: media/blender/make_3d.sh at hoverslam {commit}: tools/sil/hs_sil.py precision_crosswind seed 1, "
-            "hs-sim --render-export · plume, dust and the vehicle's look are illustrative")
+    return (f"source: media/blender/make_3d.sh, hoverslam {commit} (tools/sil/hs_sil.py precision_crosswind seed 1, "
+            "hs-sim --render-export) · plume, dust and look illustrative")
 
 
 def no_overlap(d: ImageDraw.ImageDraw, left: tuple, right: tuple, what: str) -> None:
@@ -193,8 +193,8 @@ def clip(a) -> dict:
 STILL_TEXT = {
     "vehicle-on-pad": ("The H-1 hopper on LP-1", "an original design at the simulator's scale: 6.0 m long, 1.2 m across, "
                        "legs on a 1.5 m footprint radius (config/vehicle.toml)"),
-    "engine-and-gimbal": ("Engine and two-axis gimbal", "the pivot at the simulator's gimbal point, 2.5 m below the nominal CoM; "
-                          "the ring turns about body y, the engine about the ring's x (docs/icd.md)"),
+    "engine-and-gimbal": ("Engine and two-axis gimbal", "pivot at the simulator's gimbal point, 2.5 m below the nominal CoM; "
+                          "ring about body y, engine about the ring's x (docs/icd.md)"),
     "leg-and-footpad": ("Landing leg and footpad", "footpad at the simulator's contact point; the shock absorber's stroke "
                         "is the logged leg compression"),
     "in-flight": ("In flight at T+12 s, climbing toward the hover", "attitude, gimbal angles and thrust from truth.csv of the same flight"),

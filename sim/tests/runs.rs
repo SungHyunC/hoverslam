@@ -27,6 +27,7 @@ fn run_to_csv(
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     (out, csv)

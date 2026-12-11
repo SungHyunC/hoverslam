@@ -127,6 +127,17 @@ jobs:
       - name: Reference filter, Jacobians and the committed vector
         run: python3 -m unittest discover -s tools/nav -v
 
+  media-3d:
+    name: media 3D (frame conventions, resampling, cut)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pure-Python tests of media/blender (no Blender needed)
+        run: python3 -m unittest discover -s media/blender -p 'test_*.py' -v
+
   web:
     name: web (build)
     runs-on: ubuntu-26.04

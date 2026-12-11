@@ -121,6 +121,9 @@ pub struct RunOptions<'a> {
     pub stop: Option<&'a AtomicBool>,
     /// Sensor replay log, if any (docs/nav.md section 10.1).
     pub sensor_log: Option<&'a mut dyn SensorSink>,
+    /// Render export CSV destination, if any ([`crate::render_export`]): one
+    /// row per truth CSV row, read-only, so the run is the same without it.
+    pub render_log: Option<&'a mut dyn Write>,
 }
 
 impl std::fmt::Debug for RunOptions<'_> {
@@ -132,6 +135,7 @@ impl std::fmt::Debug for RunOptions<'_> {
             .field("truth_udp", &self.truth_udp.is_some())
             .field("stop", &self.stop)
             .field("sensor_log", &self.sensor_log.is_some())
+            .field("render_log", &self.render_log.is_some())
             .finish()
     }
 }
@@ -218,6 +222,18 @@ pub fn run(
             };
         }
     }
+    if let Some(w) = opts.render_log.as_deref_mut() {
+        let header = crate::render_export::header(sim.plant().legs().len());
+        if let Err(e) = writeln!(w, "{header}") {
+            return RunOutcome {
+                end: EndReason::SimError {
+                    detail: format!("writing render log: {e}"),
+                },
+                sim,
+                wall: Duration::ZERO,
+            };
+        }
+    }
 
     let divider = u64::from(FSW_RATE_DIVIDER);
     // Same counter as the lockstep link's, so logged frames match the sent bytes.
@@ -228,6 +244,11 @@ pub fn run(
         if let (Some(every), Some(w)) = (log_every, opts.truth_log.as_deref_mut()) {
             if tick % every == 0 {
                 write_truth_row(w, &sim.truth())?;
+            }
+        }
+        if let (Some(every), Some(w)) = (log_every, opts.render_log.as_deref_mut()) {
+            if tick % every == 0 {
+                crate::render_export::write_row(w, sim)?;
             }
         }
         if let Some(tx) = opts.truth_udp.as_deref_mut() {
@@ -288,6 +309,17 @@ pub fn run(
         }
         sim.step();
     };
+    if let Some(w) = opts.render_log.as_deref_mut() {
+        if let Err(e) = w.flush() {
+            return RunOutcome {
+                end: EndReason::SimError {
+                    detail: format!("flushing render log: {e}"),
+                },
+                sim,
+                wall: start.elapsed(),
+            };
+        }
+    }
     if let Some(w) = opts.truth_log.as_deref_mut() {
         if let Err(e) = w.flush() {
             return RunOutcome {

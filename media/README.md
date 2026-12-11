@@ -95,3 +95,16 @@ Colours are the dataviz palette's dark categorical slots (blue `#338ced`, orange
 aqua `#00a888`) on `#16191e`, checked for colour-vision deficiency; series also differ by
 label, position or line weight. Captions are at most 2 lines of 42 characters, white on the
 plain background below the picture, inside the bottom safe area.
+
+## 3D
+
+The crosswind flight in 3D (Blender 5.2, Cycles): a hero clip, four stills and a contact sheet,
+with the vehicle and its gimbal, legs and plume driven by the same flight's logs, in real time.
+One command regenerates them into `media/blender/out/`:
+
+```
+media/blender/make_3d.sh
+```
+
+[blender/README.md](blender/README.md) has the steps, the frame conventions, which dimensions
+are the simulator's and which are visual only, and the fidelity check's limits.

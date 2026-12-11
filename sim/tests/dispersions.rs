@@ -191,6 +191,7 @@ fn dispersed_hover_flies_and_records_its_draw() {
                 truth_udp: None,
                 stop: None,
                 sensor_log: None,
+                render_log: None,
             },
         );
         assert_eq!(out.end, EndReason::Landed, "seed {seed}");
@@ -222,6 +223,7 @@ fn dispersed_hover_flies_and_records_its_draw() {
                 truth_udp: None,
                 stop: None,
                 sensor_log: None,
+                render_log: None,
             },
         );
         assert!(csv == csv2, "seed {seed} not reproducible");

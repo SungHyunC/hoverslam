@@ -215,6 +215,7 @@ fn lockstep_run(
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     let report = link.shutdown(out.end.shutdown_reason(), out.sim.tick());
@@ -266,6 +267,7 @@ fn lockstep_run_is_bit_identical_to_the_same_commands_standalone() {
             truth_udp: None,
             stop: None,
             sensor_log: None,
+            render_log: None,
         },
     );
     // The mode column differs (the script reports ASCENT/IDLE the same way), so compare all of it.
@@ -303,6 +305,7 @@ fn sensor_log_holds_exactly_the_bytes_fsw_received() {
             truth_udp: None,
             stop: None,
             sensor_log: Some(&mut writer as &mut dyn SensorSink),
+            render_log: None,
         },
     );
     link.shutdown(out.end.shutdown_reason(), out.sim.tick());

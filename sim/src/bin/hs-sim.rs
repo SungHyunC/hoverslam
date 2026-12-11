@@ -4,6 +4,7 @@
 //! hs-sim --scenario sim/scenarios/hover.toml --seed 7 --standalone      # no fsw
 //! hs-sim --scenario sim/scenarios/hover.toml --pacing afap               # with hs-fsw
 //! hs-sim --pacing afap --record-sensors out/run.hssens                   # plus a sensor replay log
+//! hs-sim --pacing afap --render-export out/render                       # plus the 3D render export
 //! hs-sim --scenario sim/scenarios/precision_landing.toml \
 //!        --faults sim/scenarios/faults/s05_receiver_offset.toml          # plus a fault table
 //! ```
@@ -73,6 +74,12 @@ struct Cli {
     /// (docs/nav.md section 10.1).
     #[arg(long, value_name = "PATH")]
     record_sensors: Option<PathBuf>,
+    /// Also write render.csv and render_geometry.json to this directory: the
+    /// forces, leg compressions and dispersed geometry a 3D render of the
+    /// flight needs (media/blender). Read-only: truth.csv and summary.json
+    /// are the same with or without it.
+    #[arg(long, value_name = "DIR")]
+    render_export: Option<PathBuf>,
     /// Append the `[[faults]]` of this file to the scenario's fault table
     /// (repeatable; docs/sim/models.md, "Sensor faults").
     #[arg(long, value_name = "PATH")]
@@ -387,6 +394,19 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         .with_context(|| format!("creating {}", csv_path.display()))
         .map_err(|e| (1, e))?;
     let mut csv = BufWriter::with_capacity(1 << 20, file);
+    let mut render_csv = match &cli.render_export {
+        None => None,
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))
+                .map_err(|e| (1, e))?;
+            let path = dir.join("render.csv");
+            let file = File::create(&path)
+                .with_context(|| format!("creating {}", path.display()))
+                .map_err(|e| (1, e))?;
+            Some(BufWriter::with_capacity(1 << 20, file))
+        }
+    };
     let out = run(
         &su.vehicle,
         &su.scenario,
@@ -398,9 +418,29 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
             truth_udp: truth_udp.as_mut(),
             stop: Some(&stop),
             sensor_log: sensor_log.as_mut().map(|w| w as &mut dyn SensorSink),
+            render_log: render_csv.as_mut().map(|w| w as &mut dyn std::io::Write),
         },
     );
     drop(csv);
+    drop(render_csv);
+    if let Some(dir) = &cli.render_export {
+        let geometry = hs_sim::render_export::Geometry::of(
+            &out.sim,
+            &su.scenario.contact,
+            su.scenario.output.truth_log_hz,
+        );
+        let path = dir.join("render_geometry.json");
+        let json = serde_json::to_string_pretty(&geometry).map_err(|e| (1, e.into()))?;
+        std::fs::write(
+            &path,
+            format!(
+                "{json}
+"
+            ),
+        )
+        .with_context(|| format!("writing {}", path.display()))
+        .map_err(|e| (1, e))?;
+    }
     if let (Some(w), Some(path)) = (sensor_log, &cli.record_sensors) {
         let records = w.records();
         w.finish()

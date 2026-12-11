@@ -268,6 +268,40 @@ impl Plant {
         l
     }
 
+    /// Gimbal pivot relative to the CoM, body frame [m] (moved by a CoM-offset
+    /// dispersion like every structural point).
+    pub fn gimbal_point(&self) -> Vec3 {
+        self.gimbal_point
+    }
+
+    /// Fixed thrust-axis misalignment about body x and y [rad] (dispersion).
+    pub fn thrust_misalignment(&self) -> [f64; 2] {
+        self.thrust_misalignment
+    }
+
+    /// Unit thrust direction in body axes for actual gimbal angles `gimbal`,
+    /// the misalignment included: the direction [`Plant::loads`] applies the
+    /// thrust along. Read-only, for the render export (`crate::render_export`).
+    pub fn thrust_direction_body(&self, gimbal: [f64; 2]) -> Vec3 {
+        let m = self.thrust_misalignment;
+        if m == [0.0; 2] {
+            thrust_direction(gimbal)
+        } else {
+            thrust_direction([gimbal[0] + m[0], gimbal[1] + m[1]])
+        }
+    }
+
+    /// Aerodynamic drag on the vehicle for state `s` in wind `wind`, world
+    /// [N]: the drag term of [`Plant::loads`]. Read-only, for the render
+    /// export.
+    pub fn drag_force(&self, s: &State, wind: Vec3) -> Vec3 {
+        if self.drag_k == 0.0 {
+            return Vec3::ZERO;
+        }
+        let v_rel = s.vel - wind;
+        v_rel * (-self.drag_k * v_rel.norm())
+    }
+
     /// Specific force (`a − g`) at the CoM in body axes, what an ideal
     /// accelerometer reads.
     pub fn specific_force_body(&self, s: &State, u: &Inputs) -> Vec3 {
@@ -427,6 +461,30 @@ mod tests {
         assert_eq!(l.legs_in_contact, 4);
         assert!((l.normal_force_n - m * p.g0()).abs() < 1e-6);
         assert!(l.torque_body.norm() < 1e-9);
+    }
+
+    /// The render export's force split adds up to the loads the plant
+    /// integrates: contact + thrust + drag, bit for bit.
+    #[test]
+    fn render_force_split_matches_loads() {
+        let (v, mut p) = airborne_plant();
+        p.thrust_misalignment = [0.002, -0.001];
+        let s = State {
+            pos: Vec3::new(1.0, 2.0, 0.004),
+            vel: Vec3::new(1.5, -0.7, -0.4),
+            q: Quat::from_rotation_vector(Vec3::new(0.03, -0.05, 0.4)),
+            omega: Vec3::new(0.01, 0.02, -0.03),
+            mass: v.wet_mass_kg(),
+        };
+        let u = Inputs {
+            thrust_n: 13_000.0,
+            gimbal: [0.04, -0.06],
+            wind: Vec3::new(3.6, -4.8, 0.2),
+        };
+        let l = p.loads(&s, &u);
+        let thrust = s.q.rotate(p.thrust_direction_body(u.gimbal) * u.thrust_n);
+        let sum = p.leg_forces(&s).force_world + thrust + p.drag_force(&s, u.wind);
+        assert_eq!(sum.to_array(), l.force_world.to_array());
     }
 
     #[test]

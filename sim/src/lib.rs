@@ -23,6 +23,7 @@
 //! | [`control`] | `FlightComputer` trait, built-in controller, scripted profile |
 //! | [`lockstep`] | UDP lockstep link to fsw, `TruthState` sender |
 //! | [`runner`] | the run loop, truth CSV, run summary |
+//! | [`render_export`] | opt-in render export: forces, leg compressions, the run's geometry |
 //!
 //! There is no global state: a [`sim::Simulation`] owns everything it uses,
 //! so many runs can execute in parallel in one process.
@@ -36,6 +37,7 @@ pub mod faults;
 pub mod lockstep;
 pub mod math;
 pub mod monitor;
+pub mod render_export;
 pub mod rng;
 pub mod runner;
 pub mod scenario;

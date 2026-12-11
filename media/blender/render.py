@@ -78,10 +78,10 @@ def frames(a) -> dict:
 
 # Stills: (name, frame, camera offset from the vehicle's CoM in world axes, aim offset, lens)
 STILLS = [
-    ("vehicle-on-pad", 30, (-7.6, -10.2, -1.2), (0.0, 0.0, 0.1), 45.0, 2.8),
+    ("vehicle-on-pad", 30, (-7.6, -10.2, -1.2), (0.0, 0.0, 0.2), 26.0, 2.8),
     ("engine-and-gimbal", 30, (-1.15, -1.55, -2.55), (0.0, 0.0, -2.35), 32.0, 2.8),
     ("leg-and-footpad", 30, (2.5, -2.65, -2.55), (0.95, -1.0, -2.55), 40.0, 4.0),
-    ("in-flight", 360, (-9.5, -13.0, -1.0), (0.0, 0.0, -1.3), 50.0, 5.6),
+    ("in-flight", 360, (-9.5, -13.0, -1.0), (0.0, 0.0, -1.6), 26.0, 5.6),
 ]
 
 

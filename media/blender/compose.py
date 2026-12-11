@@ -11,7 +11,12 @@ that moved the vehicle.
 Playback is real time: video frame k is Blender frame round(30 (T0 + k/30)), i.e. MET T0 + k/30;
 the clock on screen is that MET. The clip ends with the last truth row, held still for
 cut.HOLD_S with the clock stopped (said on screen). H.264 yuv420p, 30 fps, faststart, as
-media/render.py encodes. Needs numpy, Pillow, matplotlib (for its DejaVu fonts) and
+media/render.py encodes.
+
+The footer's commit: the --commit given (stamp.py at compose time) when the pictures' recorded
+stamp (rendered_at.txt, written by make_3d.sh before the render) is the same; otherwise compose.py
+refuses, unless --review, which puts both on the footer. A clip, and the poster, get a
+<name>.stamp.json beside them with both stamps, which overview_3d.sh reads. Needs numpy, Pillow, matplotlib (for its DejaVu fonts) and
 imageio-ffmpeg (media/requirements.txt's versions).
 """
 
@@ -32,6 +37,7 @@ sys.path.insert(0, str(HERE.parent))
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 import cut  # noqa: E402
+import stamp as stamps  # noqa: E402
 import flight as F  # noqa: E402
 import story  # noqa: E402
 import style  # noqa: E402
@@ -164,6 +170,8 @@ def hud(d: ImageDraw.ImageDraw, s: F.Sample, fl: F.Flight, tp: F.Pad) -> None:
 
 def footer(d: ImageDraw.ImageDraw, left: str, commit: str, name: str = "crosswind") -> None:
     src = source_line(commit, name)
+    if stamps.MIXED in commit:  # review frames (compose.py --review): both commits; the camera text gives way
+        left = "review frame, not for publishing"
     no_overlap(d, (left, font(16)), (src, font(15)), "footer")
     d.text((42, style.H - 12), left, font=font(16), fill=rgb(style.TEXT2), anchor="ls")
     d.text((style.W - 42, style.H - 12), src, font=font(15), fill=rgb(style.TEXT2), anchor="rs")
@@ -507,7 +515,9 @@ def main() -> int:
     for name in ("clip", "stills", "sheet", "frames"):
         p = sub.add_parser(name)
         p.add_argument("--flight", type=Path, required=True)
-        p.add_argument("--commit", required=True)
+        p.add_argument("--commit", required=True, help="stamp.py's stamp now")
+        p.add_argument("--review", action="store_true",
+                       help="review frames: if the pictures were rendered at another commit, name both")
         p.add_argument("--out", type=Path, required=True)
         if name in ("clip", "sheet", "frames"):
             p.add_argument("--frames", type=Path, required=True)
@@ -530,7 +540,20 @@ def main() -> int:
     a = ap.parse_args()
     if getattr(a, "name", "crosswind") != "crosswind" and a.story is None:
         ap.error(f"--name {a.name} needs --story")
+    rendered = stamps.read_rendered(a.stills if a.cmd == "stills" else a.frames)
+    composed = a.commit
+    try:
+        a.commit = stamps.footer_commit(rendered, composed, a.review)
+    except stamps.StaleFrames as e:
+        print(f"compose.py: {e}", file=sys.stderr)
+        return 1
     res = {"clip": clip, "stills": stills, "sheet": sheet, "frames": frames_out}[a.cmd](a)
+    side = {"rendered_at": rendered, "composed_at": composed, "footer": a.commit, "review": a.review}
+    res["stamp"] = side
+    if a.cmd == "clip":
+        a.out.with_suffix(".stamp.json").write_text(json.dumps(side, indent=1) + "\n", encoding="utf-8")
+    if a.cmd == "frames" and a.poster:
+        (a.out / "poster.stamp.json").write_text(json.dumps(side, indent=1) + "\n", encoding="utf-8")
     print("compose.py: " + json.dumps(res), file=sys.stderr)
     return 0
 

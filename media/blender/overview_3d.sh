@@ -6,10 +6,12 @@
 #                                                   # the 2D renders, the ground-station clips
 #   media/blender/make_3d.sh --flight crosswind     # and --flight s7, --flight x1
 #   curl -LO https://sunghyunc.github.io/projects/hoverslam/hoverslam-overview.mp4  # the published one
-#   media/blender/overview_3d.sh --published hoverslam-overview.mp4 [--out DIR]
+#   media/blender/overview_3d.sh --published hoverslam-overview.mp4 [--out DIR] [--review]
 #
 # Writes DIR (default media/blender/out/overview/): hoverslam-overview.mp4, hoverslam-overview.vtt,
-# storyboard.md and poster.jpg (the 3D crosswind frame at T+20 s), guard.json and before-after.png.
+# storyboard.md and poster.jpg (the 3D crosswind frame at T+20 s), guard.json, stamps.json and
+# before-after.png. --review accepts 3D clips composed at another commit than their frames
+# (compose.py --review); not for publishing.
 #
 # Both cuts are made here by media/video.py from one copy of media/out: --flight-shots 2d (the
 # 2D renders) and --flight-shots 3d (the three 3D 2x clips as clips/3d-<flight>-2x.mp4). They
@@ -25,12 +27,13 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 media="$(cd "$here/.." && pwd)"
 
-out="" published=""
+out="" published="" review=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) out="$2"; shift ;;
     --published) published="$2"; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --review) review="--review" ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "overview_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -56,6 +59,14 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 step() { echo "== overview_3d.sh: $*" >&2; }
 
+step "the 3D clips' and poster's commits (stamp.py --composed-from)"
+# The 3D clips (the overview's 2x, the sheet's real-time) and the poster: each was composed at the
+# commit its 3D frames were rendered at (compose.py's .stamp.json); otherwise this stops, unless
+# --review (frames for a look, not for publishing).
+clips=()
+for n in crosswind s7 x1; do clips+=("$here/out/$n/hoverslam-3d-$n-2x.mp4" "$here/out/$n/hoverslam-3d-$n.mp4"); done
+"$py" "$here/stamp.py" --composed-from $review "${clips[@]}" "$here/out/crosswind/poster.jpg" \
+  > "$out/stamps.json" || { echo "overview_3d.sh: a 3D clip was not composed at its frames' commit" >&2; exit 1; }
 step "the overview's inputs: one copy of media/out, with the 3D 2x clips added"
 m="$out/media"
 rm -rf "$m"

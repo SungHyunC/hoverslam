@@ -177,5 +177,53 @@ class Stamp(unittest.TestCase):
                 stamp.source_stamp(Path(d))
 
 
+class RenderedAt(unittest.TestCase):
+    """The footer names the commit the 3D pictures were rendered at, or refuses."""
+
+    def test_footer_equal_different_missing(self):
+        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7"), "4e381b7")
+        with self.assertRaises(stamp.StaleFrames):
+            stamp.footer_commit("f7c6ec2", "4e381b7")
+        with self.assertRaises(stamp.StaleFrames):
+            stamp.footer_commit(None, "4e381b7")
+        self.assertEqual(stamp.footer_commit("f7c6ec2", "4e381b7", review=True), "4e381b7, 3D rendered at f7c6ec2")
+        self.assertEqual(stamp.footer_commit(None, "4e381b7", review=True), "4e381b7, 3D rendered at unrecorded")
+        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7", review=True), "4e381b7")
+
+    def test_render_set_keeps_only_the_same_clean_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            fr = Path(d) / "frames"
+            fr.mkdir()
+            (fr / "f00001.png").write_text("old")
+            self.assertFalse(stamp.render_set(fr, "aaaaaaa"))  # missing: the old frames go
+            self.assertFalse((fr / "f00001.png").exists())
+            self.assertEqual(stamp.read_rendered(fr), "aaaaaaa")
+            (fr / "f00001.png").write_text("a")
+            self.assertTrue(stamp.render_set(fr, "aaaaaaa"))  # equal: resumed
+            self.assertTrue((fr / "f00001.png").exists())
+            self.assertFalse(stamp.render_set(fr, "bbbbbbb"))  # different: the old frames go
+            self.assertFalse((fr / "f00001.png").exists())
+            (fr / "f00001.png").write_text("b")
+            self.assertFalse(stamp.render_set(fr, "bbbbbbb-dirty"))  # dirty: never resumed
+            self.assertFalse(stamp.render_set(fr, "bbbbbbb-dirty"))
+            self.assertEqual(stamp.read_rendered(fr), "bbbbbbb-dirty")
+
+    def test_composed_from_equal_different_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            ok, mixed, bare = d / "ok.mp4", d / "mixed.mp4", d / "bare.mp4"
+            for f, side in ((ok, {"rendered_at": "a", "composed_at": "a", "footer": "a", "review": False}),
+                            (mixed, {"rendered_at": "b", "composed_at": "a", "footer": "a, 3D rendered at b",
+                                     "review": True})):
+                f.write_text("")
+                f.with_suffix(".stamp.json").write_text(json.dumps(side))
+            bare.write_text("")
+            self.assertEqual(stamp.composed_from([ok])[str(ok)]["footer"], "a")
+            for bad in (mixed, bare):
+                with self.assertRaises(stamp.StaleFrames):
+                    stamp.composed_from([ok, bad])
+            self.assertIsNone(stamp.composed_from([ok, mixed, bare], review=True)[str(bare)])
+
+
 if __name__ == "__main__":
     unittest.main()

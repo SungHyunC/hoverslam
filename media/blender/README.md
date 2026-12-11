@@ -131,7 +131,10 @@ the header, and keep the HUD's clock on mission time; they have no hold (`video.
 
 Every frame's source line names the command that made the files: `media/blender/make_3d.sh
 --flight <flight>` at a commit, and the runner with `--render-export` (and, for s7 and x1,
-`hs-ground export-csv`, which the strip reads).
+`hs-ground export-csv`, which the strip reads). The footer's commit is the one both the 3D
+pictures were rendered at and the frame was composed at (`stamp.py`: HEAD, `-dirty` for any
+change in the tree); if the two differ, `compose.py` refuses, and with `--review` names both and
+marks the frame "review frame, not for publishing".
 
 ## The overview with the 3D shots
 

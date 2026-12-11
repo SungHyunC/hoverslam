@@ -187,11 +187,17 @@ if [ "$render" = 0 ]; then
   step "done (--skip-render): $out/check.json"
   exit 0
 fi
+# The frames' commit, recorded beside them (stamp.py --render-set: an old set from another commit,
+# an unrecorded one or a dirty tree is removed first, so a set never mixes commits). compose.py
+# reads it and refuses a footer whose commit the pictures were not rendered at.
+rstamp="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
 step "clip frames (Cycles, $samples samples)"
+"$py" "$here/stamp.py" --render-set "$out/frames" "$rstamp"
 bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- clip --out "$(bpath "$out/frames")" \
   --samples "$samples"
 if [ "$flight" = crosswind ]; then
   step "stills (Cycles, $still_samples samples)"
+  "$py" "$here/stamp.py" --render-set "$out/stills" "$rstamp"
   bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- stills --out "$(bpath "$out/stills")" \
     --samples "$still_samples"
 fi
@@ -199,7 +205,7 @@ fi
 # ---- compose
 step "compose"
 # The footer's commit: HEAD, with -dirty if the tree has any change (stamp.py); taken here, after the
-# pictures, so a change made while they rendered shows too.
+# pictures, so a change made while they rendered shows too (compose.py then refuses: the stamps differ).
 commit="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
 c() { "$py" "$here/compose.py" "$@"; }
 c clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" "${story_args[@]}" \

@@ -6,7 +6,7 @@
 
 The clip's frames are the 3D picture only (1920 x 860); compose.py adds the title, the HUD and
 the source line. Frames already rendered are kept (a rerun resumes). Blender runs at below-normal
-priority (set here, for the process itself).
+priority (scene.below_normal_priority, as in build.py and check.py).
 """
 
 from __future__ import annotations
@@ -25,16 +25,6 @@ from mathutils import Vector  # noqa: E402
 
 import cut  # noqa: E402
 import scene  # noqa: E402
-
-
-def below_normal_priority() -> None:
-    if sys.platform == "win32":
-        import ctypes
-        k = ctypes.windll.kernel32
-        k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
-    else:
-        import os
-        os.nice(10)
 
 
 def render_to(path: Path) -> float:
@@ -115,7 +105,7 @@ def stills(a) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    below_normal_priority()
+    scene.below_normal_priority()
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("clip")

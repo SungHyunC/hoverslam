@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 
 import bmesh
 import bpy
@@ -42,6 +43,18 @@ DUST_EVENTS_PER_S = 7.0   # at full strength
 DUST_PER_EVENT = 8        # puffs per event, evenly spaced around the impingement point
 DUST_LIFE_S = 2.6
 PLUME_LENGTH_M = 4.2      # outer plume length at full thrust (illustrative)
+
+
+def below_normal_priority() -> None:
+    """Lowers this Blender process's priority (the PC is shared): below normal on Windows, nice 10
+    elsewhere. build.py, check.py and render.py call it first."""
+    if sys.platform == "win32":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        import os
+        os.nice(10)
 
 
 # ---------------------------------------------------------------- keys

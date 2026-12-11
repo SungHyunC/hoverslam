@@ -3,11 +3,14 @@
 # clean checkout, in one command (Linux or WSL):
 #
 #   media/blender/make_3d.sh [--port-base 37000] [--samples 48] [--still-samples 512] [--skip-build]
-#                            [--out DIR]   (default media/blender/out)
+#                            [--out DIR] (default media/blender/out) [--skip-render]
+#
+# --skip-render stops after check.py: the flights, scene.blend and check.json, no pictures.
 #
 # Blender 5.2: $BLENDER if set, else `blender` on PATH, else the newest
-# "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. It runs at
-# below-normal priority (render.py lowers its own priority class / nice level).
+# "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. Every Blender
+# step runs at below-normal priority (build.py, check.py and render.py lower their own priority
+# class or nice level first).
 #
 # Steps: a small venv (Pillow, imageio-ffmpeg, matplotlib's fonts) -> hs-fsw and hs-sim, as
 # media/build.sh builds them -> the crosswind flight twice with tools/sil/hs_sil.py, plain and with
@@ -20,15 +23,16 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
-port=37000 samples=48 still_samples=512 build=1 out="$here/out"
+port=37000 samples=48 still_samples=512 build=1 render=1 out="$here/out"
 while [ $# -gt 0 ]; do
   case "$1" in
     --port-base) port="$2"; shift ;;
     --samples) samples="$2"; shift ;;
     --still-samples) still_samples="$2"; shift ;;
     --skip-build) build=0 ;;
+    --skip-render) render=0 ;;
     --out) out="$2"; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "make_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -55,7 +59,7 @@ case "$blender" in
   *.exe) bpath() { wslpath -w "$1"; } ;;   # a Windows Blender from WSL takes Windows paths
   *) bpath() { printf '%s\n' "$1"; } ;;
 esac
-bl() { "$blender" -b --factory-startup "$@"; }
+bl() { "$blender" -b --factory-startup --python-exit-code 1 "$@"; }  # a Python error fails the step
 step "Blender: $blender ($("$blender" --version 2>/dev/null | head -1))"
 
 # ---- tools
@@ -94,15 +98,18 @@ step "truth.csv identical with and without --render-export (${a%% *})"
 rm -rf "$out/flight"
 cp -r "$work/export/seed-0001" "$out/flight"
 
-commit="${HS_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short HEAD)}"  # HS_COMMIT: for a checkout WSL git cannot read
-
 # ---- Blender: scene, checks, pictures
 step "scene"
 bl --python "$(bpath "$here/build.py")" -- --flight "$(bpath "$out/flight")" --out "$(bpath "$out/scene.blend")"
 step "checks"
+rm -f "$out/check.json"
 bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/check.py")" -- \
   --flight "$(bpath "$out/flight")" --out "$(bpath "$out/check.json")" > "$work/check.log" 2>&1 \
   || { echo "make_3d.sh: check.py failed, see $out/check.json" >&2; exit 1; }
+if [ "$render" = 0 ]; then
+  step "done (--skip-render): $out/check.json"
+  exit 0
+fi
 step "clip frames (Cycles, $samples samples)"
 bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- clip --out "$(bpath "$out/frames")" \
   --samples "$samples"
@@ -112,6 +119,7 @@ bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- stills
 
 # ---- compose
 step "compose"
+commit="${HS_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short HEAD)}"  # HS_COMMIT: for a checkout WSL git cannot read
 "$py" "$here/compose.py" clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" \
   --out "$out/hoverslam-3d-crosswind.mp4"
 "$py" "$here/compose.py" stills --stills "$out/stills" --flight "$out/flight" --commit "$commit" --out "$out"

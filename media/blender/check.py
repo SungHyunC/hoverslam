@@ -3,30 +3,37 @@
   blender -b <scene.blend> --python media/blender/check.py -- --flight <run dir> --out <check.json>
 
 It evaluates the scene the way the renderer does (depsgraph, constraints, modifiers) at every
-frame of the flight and compares with the logs, independently of the keys build.py wrote:
+Blender frame and compares it with the logs. media/blender/README.md ("Fidelity check") says which
+checks are independent of the code that wrote the keys and which are self-consistency only:
 
-  transforms  HS_vehicle's world position and attitude vs truth resampled to the frame time:
-              at most 1 mm and 0.01 deg
-  nozzle      HS_engine's +Z axis in the world vs the logged thrust line (render.csv's
-              thrust_dir in body axes, rotated by the truth attitude): at most 0.01 deg
-  contact     each footpad's lowest vertex vs the simulator's leg tip height, max(0, tip z):
-              within 1 cm at first contact, at rest on both pads, and never more than 1 cm
-              below the pad surface in any frame
-  dynamics    m a of the rendered CoM path (second difference over 1/30 s) against thrust along
-              the rendered nozzle axis + gravity + logged aerodynamic and contact forces, with
-              the same 1/30 s kernel; a mirrored or swapped axis (controls below) must fail it
-  wind        windsock heading vs the logged wind heading; each dust event's puff centroid drift
-              vs the logged wind integral over the puffs' age
-  scale       length (base plane to nose tip) and the tank shells' radius vs config/vehicle.toml:
-              within 1 mm
+  independent_pose  at frames on a truth row, Blender's pose and nozzle axis against the raw CSV
+                    through a Hamilton matrix written here (no flight.py): 1 mm, 0.01 deg
+  properness        determinants (vehicle, cameras, pad labels), label normals and reading
+                    direction, TP-1's bearing from LP-1 (pads, raw truth, rendered path) against
+                    the scenario's target pad, and the pads' left-right order in CAM_wide: what a
+                    mirrored or axis-swapped world cannot pass; its controls mirror the built
+                    world in x and in y and require a failure
+  transforms        pose at every frame against flight.sample (self-consistency) and the nozzle
+                    axis against render.csv's thrust_dir: 1 mm, 0.01 deg
+  contact           each footpad's lowest vertex vs the simulator's leg tip height, max(0, tip z):
+                    within 1 cm at first contact and at rest on both pads, never more than 1 cm
+                    below the pad
+  dynamics          m a of the rendered CoM path against thrust along the rendered nozzle axis +
+                    gravity + logged aero and contact forces, with the same 1/30 s kernel run on
+                    the logs as its floor; one-sided controls must fail it; joint mirror controls
+                    are reported only (they depend on the flight's drag)
+  wind              windsock heading and dust drift vs the logged wind (self-consistency)
+  scale             length and tank shell radius vs config/vehicle.toml: 1 mm
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import sys
+import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,12 +42,14 @@ sys.path.insert(0, str(HERE))
 import bpy  # noqa: E402
 from mathutils import Quaternion, Vector  # noqa: E402
 
+import cut  # noqa: E402
 import flight as F  # noqa: E402
 import scene as S  # noqa: E402
 
 G0 = 9.80665
 LIMITS = {"position_m": 0.001, "attitude_deg": 0.01, "nozzle_deg": 0.01, "contact_m": 0.01,
-          "below_pad_m": 0.01, "dynamics_excess_mps2": 0.005, "control_factor": 5.0, "windsock_deg": 0.5, "dust_drift_deg": 2.0}
+          "below_pad_m": 0.01, "dynamics_excess_mps2": 0.005, "control_factor": 5.0, "windsock_deg": 0.5, "dust_drift_deg": 2.0,
+          "determinant": 1e-4, "bearing_deg": 0.5, "label_normal_z": 0.999}
 
 
 def angle_deg(a, b) -> float:
@@ -70,7 +79,174 @@ def lowest_z(ob, dg) -> float:
     return z
 
 
+# ---------------------------------------------------------------- independent of flight.py
+
+def hamilton_matrix(w, x, y, z):
+    """Body-to-world rotation of a Hamilton unit quaternion (w, x, y, z), written out here so the
+    check does not use flight.py's resampling or quaternion code."""
+    n = math.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+
+
+def raw_rows(path: Path) -> list[dict]:
+    with path.open(newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def independent_pose(run: Path, s, root, eng) -> dict:
+    """At every video frame that falls exactly on a truth row (frame f = MET f/30 s; rows are
+    0.01 s apart, so f % 3 == 0), Blender's evaluated pose against the raw CSV row: position,
+    the three body axes through hamilton_matrix, and the nozzle axis against render.csv's
+    thrust_dir rotated by the same matrix. No interpolation, no flight.py."""
+    truth = raw_rows(run / "sim" / "truth.csv")
+    render = raw_rows(run / "sim" / "render" / "render.csv")
+    by_t = {round(float(r["met_s"]) * 100): k for k, r in enumerate(truth)}
+    f_last = json.loads(s["hs_meta"])["frames"][1]
+    pos = ax = noz = 0.0
+    n = 0
+    dets = []
+    for f in range(0, f_last + 1, 3):
+        k = by_t.get(f * 10 // 3)
+        if k is None:
+            continue
+        tr, rr = truth[k], render[k]
+        if tr["tick"] != rr["tick"]:
+            raise ValueError(f"row {k}: truth tick {tr['tick']} != render tick {rr['tick']}")
+        s.frame_set(f)
+        R = hamilton_matrix(*(float(tr[c]) for c in ("q_w", "q_x", "q_y", "q_z")))
+        mw = root.matrix_world
+        p = [float(tr[c]) for c in ("pos_x_m", "pos_y_m", "pos_z_m")]
+        pos = max(pos, math.sqrt(sum((float(mw.translation[i]) - p[i]) ** 2 for i in range(3))))
+        m3 = mw.to_3x3()
+        dets.append(float(m3.determinant()))
+        for j in range(3):  # body axis j in the world: column j of R
+            want = [R[i][j] for i in range(3)]
+            got = [float(m3[i][j]) for i in range(3)]
+            ax = max(ax, angle_deg(got, want))
+        d = [float(rr[c]) for c in ("thrust_dir_x", "thrust_dir_y", "thrust_dir_z")]
+        want = [sum(R[i][j] * d[j] for j in range(3)) for i in range(3)]
+        e3 = eng.matrix_world.to_3x3()
+        noz = max(noz, angle_deg([float(e3[i][2]) for i in range(3)], want))
+        n += 1
+    return {"frames_on_truth_rows": n, "max_position_err_m": pos, "max_axis_err_deg": ax,
+            "max_nozzle_err_deg": noz, "vehicle_det_min": min(dets), "vehicle_det_max": max(dets)}
+
+
+def bearing_deg(a, b) -> float:
+    """Compass bearing (degrees clockwise from north) from a to b, both (east, north, ...)."""
+    return math.degrees(math.atan2(b[0] - a[0], b[1] - a[1])) % 360
+
+
+def properness(run: Path, s, root, frames) -> dict:
+    """Assertions a mirrored or axis-swapped world cannot pass (any mirror flips a determinant,
+    a bearing or the left/right order of two pads in a fixed camera)."""
+    from bpy_extras.object_utils import world_to_camera_view
+    root_dir = HERE.parents[1]
+    site = tomllib.loads((root_dir / "config" / "site.toml").read_text())
+    scen = tomllib.loads((root_dir / "sim" / "scenarios" / "precision_crosswind.toml").read_text())
+    pads = {p["id"]: p for p in site["pad"]}
+    lp = pads[site["site"]["launch_pad_id"]]
+    tp = pads[scen["mission"]["target_pad_id"]]
+    want_bearing = bearing_deg(lp["position_m"], tp["position_m"])
+    out = {"scenario_target": tp["name"], "bearing_lp_to_target_deg": want_bearing}
+    A = {}
+
+    # 1. Determinants: the vehicle at every frame, and every camera.
+    dets = []
+    for f in frames:
+        s.frame_set(f)
+        dets.append(float(root.matrix_world.to_3x3().determinant()))
+    out["vehicle_det_min"], out["vehicle_det_max"] = min(dets), max(dets)
+    A["vehicle matrix determinant +1 at every frame"] = all(abs(d - 1) < LIMITS["determinant"] for d in dets)
+    cams = {o.name: float(o.matrix_world.to_3x3().determinant()) for o in bpy.data.objects if o.type == "CAMERA"}
+    out["camera_dets"] = cams
+    A["camera matrix determinants +1"] = all(abs(d - 1) < LIMITS["determinant"] for d in cams.values())
+
+    # 2. Bearings: the pads in Blender, and the flight (raw truth, first to last row, and the
+    #    rendered vehicle) against the scenario's target in site.toml.
+    s.frame_set(frames[0])
+    pl = bpy.data.objects[f"HS_pad_{lp['name']}"].matrix_world.translation
+    pt = bpy.data.objects[f"HS_pad_{tp['name']}"].matrix_world.translation
+    truth = raw_rows(run / "sim" / "truth.csv")
+    t0, t1 = truth[0], truth[-1]
+    r0 = root.matrix_world.translation.copy()
+    s.frame_set(frames[-1])
+    r1 = root.matrix_world.translation.copy()
+    b = {
+        "blender pads": bearing_deg(pl, pt),
+        "raw truth, first to last row": bearing_deg([float(t0["pos_x_m"]), float(t0["pos_y_m"])],
+                                                    [float(t1["pos_x_m"]), float(t1["pos_y_m"])]),
+        "rendered vehicle, first to last frame": bearing_deg(r0, r1),
+    }
+    out["bearings_deg"] = b
+    for k, v in b.items():
+        A[f"bearing of {tp['name']} from {lp['name']}: {k}"] = abs((v - want_bearing + 180) % 360 - 180) < LIMITS["bearing_deg"]
+
+    # 3. Pad labels: determinant +1, faces up (+Z), and reading along the divert (+X of the text
+    #    = the unit vector from LP-1 to TP-1), so a label cannot be mirrored.
+    dx = tp["position_m"][0] - lp["position_m"][0]
+    dy = tp["position_m"][1] - lp["position_m"][1]
+    u = Vector((dx, dy, 0)).normalized()
+    dg = bpy.context.evaluated_depsgraph_get()
+    labels = {}
+    for p in (lp, tp):
+        ob = bpy.data.objects[f"HS_pad_{p['name']}_name"]
+        m = ob.matrix_world
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        nz = [(m.to_3x3() @ poly.normal).normalized().z for poly in me.polygons]
+        ev.to_mesh_clear()
+        x_axis = (m.to_3x3() @ Vector((1, 0, 0))).normalized()
+        labels[p["name"]] = {"det": float(m.to_3x3().determinant()), "min_face_normal_z": min(nz),
+                             "text_x_dot_divert": float(x_axis.dot(u))}
+        A[f"label {p['name']} determinant +1"] = abs(labels[p["name"]]["det"] - 1) < LIMITS["determinant"]
+        A[f"label {p['name']} faces +Z"] = min(nz) > LIMITS["label_normal_z"]
+        A[f"label {p['name']} reads along the divert"] = x_axis.dot(u) > 0.999
+    out["labels"] = labels
+
+    # 4. CAM_wide: TP-1 left or right of LP-1 in the picture, against the side a right-handed
+    #    camera at cut.CAMERAS["wide"] looking at the divert's midpoint must see it on.
+    cam = bpy.data.objects["CAM_wide"]
+    c = cut.CAMERAS["wide"][0]
+    mid = [(lp["position_m"][i] + tp["position_m"][i]) / 2 for i in range(2)]
+    fwd = (mid[0] - c[0], mid[1] - c[1])
+    right = (fwd[1], -fwd[0])  # fwd x up, with up = +z, in a right-handed frame
+    want_right = right[0] * dx + right[1] * dy > 0
+    x_lp = world_to_camera_view(s, cam, Vector(lp["position_m"])).x
+    x_tp = world_to_camera_view(s, cam, Vector(tp["position_m"])).x
+    out["cam_wide_x"] = {lp["name"]: float(x_lp), tp["name"]: float(x_tp), "target_right_expected": want_right}
+    A[f"CAM_wide shows {tp['name']} on the expected side of {lp['name']}"] = (x_tp > x_lp) == want_right
+    out["assertions"] = A
+    return out
+
+
+def properness_controls(run: Path, s, root, frames) -> dict:
+    """The properness block's own controls: the whole world mirrored in x, then in y (every
+    top-level object parented for the moment to an empty with scale -1 on that axis), must fail
+    at least one assertion. The scene is restored afterwards."""
+    out = {}
+    tops = [o for o in s.objects if o.parent is None]
+    for axis, sc in (("x", (-1, 1, 1)), ("y", (1, -1, 1))):
+        m = bpy.data.objects.new("HS_check_mirror", None)
+        s.collection.objects.link(m)
+        m.scale = sc
+        for o in tops:
+            o.parent = m
+        bpy.context.view_layer.update()
+        res = properness(run, s, root, frames[::10])
+        out[f"world mirrored in {axis}"] = sorted(k for k, v in res["assertions"].items() if not v)
+        for o in tops:
+            o.parent = None
+        bpy.data.objects.remove(m)
+        bpy.context.view_layer.update()
+    return out
+
+
 def main(argv: list[str]) -> int:
+    S.below_normal_priority()
     ap = argparse.ArgumentParser()
     ap.add_argument("--flight", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
@@ -178,6 +354,7 @@ def main(argv: list[str]) -> int:
     floor = stats(residuals([Vector(smp.pos) for smp in samples], dirs))
     mirror_x = lambda v: Vector((-v.x, v.y, v.z))  # noqa: E731
     swap_xy = lambda v: Vector((v.y, v.x, v.z))  # noqa: E731
+    mirror_y = lambda v: Vector((v.x, -v.y, v.z))  # noqa: E731
     controls = {
         "positions mirrored in x": stats(residuals([mirror_x(p) for p in P], N)),
         "positions with x and y swapped": stats(residuals([swap_xy(p) for p in P], N)),
@@ -186,6 +363,17 @@ def main(argv: list[str]) -> int:
             P, [Quaternion(smp.quat).conjugated() @ (Quaternion(smp.quat).conjugated() @ n) for smp, n in
                 zip(samples, N)])),
     }
+    # A consistent convention error mirrors the path and the nozzle together; only the logged aero
+    # force stays unmirrored, so how far these rise above the floor depends on the flight's drag.
+    # They are reported, not relied on: properness below is what a mirror cannot pass.
+    joint = {
+        "path and nozzle mirrored in x": stats(residuals([mirror_x(p) for p in P], [mirror_x(n) for n in N])),
+        "path and nozzle mirrored in y": stats(residuals([mirror_y(p) for p in P], [mirror_y(n) for n in N])),
+        "path and nozzle with x and y swapped": stats(residuals([swap_xy(p) for p in P], [swap_xy(n) for n in N])),
+    }
+    for c in joint.values():
+        c["excess_mps2"] = c["rms_mps2"] - floor["rms_mps2"]
+        c["separated"] = c["excess_mps2"] > LIMITS["dynamics_excess_mps2"]
     # Typical size of the lateral specific force, for scale.
     lat = [math.hypot((N[k] * samples[k].thrust_n / samples[k].mass_kg).x, (N[k] * samples[k].thrust_n / samples[k].mass_kg).y)
            for k in range(len(frames)) if samples[k].legs_in_contact == 0 and samples[k].thrust_n > 0]
@@ -208,6 +396,10 @@ def main(argv: list[str]) -> int:
             if want.length > 0.5:
                 dust_err = max(dust_err, angle_deg(drift, want))
                 dust_n += 1
+
+    independent = independent_pose(a.flight, s, root, eng)
+    proper = properness(a.flight, s, root, frames)
+    proper["mirror_controls_failed_assertions"] = properness_controls(a.flight, s, root, frames)
 
     # Scale, from the evaluated model.
     s.frame_set(0)
@@ -237,7 +429,10 @@ def main(argv: list[str]) -> int:
         "transforms": {"max_position_err_m": pos_err, "max_attitude_err_deg": att_err,
                        "max_nozzle_axis_err_deg": noz_err},
         "contact": res_contact,
+        "independent_pose": independent,
+        "properness": proper,
         "dynamics": {"rendered": nominal, "floor_from_logs": floor, "controls": controls,
+                     "joint_mirror_controls_reported_only": joint,
                      "lateral_thrust_accel_rms_mps2": math.sqrt(sum(x * x for x in lat) / len(lat))},
         "wind": {"max_windsock_heading_err_deg": sock_err, "max_dust_drift_heading_err_deg": dust_err,
                  "dust_checks": dust_n},
@@ -261,6 +456,15 @@ def main(argv: list[str]) -> int:
     for name, c in controls.items():
         if c["rms_mps2"] < LIMITS["control_factor"] * nominal["rms_mps2"]:
             fails.append(f"dynamics control not caught: {name}")
+    if independent["max_position_err_m"] > LIMITS["position_m"]:
+        fails.append("independent position")
+    if independent["max_axis_err_deg"] > LIMITS["attitude_deg"]:
+        fails.append("independent attitude")
+    if independent["max_nozzle_err_deg"] > LIMITS["nozzle_deg"]:
+        fails.append("independent nozzle axis")
+    fails += [f"properness: {k}" for k, v in proper["assertions"].items() if not v]
+    fails += [f"properness control not caught: {k}" for k, v in proper["mirror_controls_failed_assertions"].items()
+              if not v]
     if sock_err > LIMITS["windsock_deg"]:
         fails.append("windsock")
     if dust_err > LIMITS["dust_drift_deg"]:

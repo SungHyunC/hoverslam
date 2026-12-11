@@ -431,15 +431,9 @@ fn real_main(cli: &Cli) -> Result<u8, (u8, anyhow::Error)> {
         );
         let path = dir.join("render_geometry.json");
         let json = serde_json::to_string_pretty(&geometry).map_err(|e| (1, e.into()))?;
-        std::fs::write(
-            &path,
-            format!(
-                "{json}
-"
-            ),
-        )
-        .with_context(|| format!("writing {}", path.display()))
-        .map_err(|e| (1, e))?;
+        std::fs::write(&path, format!("{json}\n"))
+            .with_context(|| format!("writing {}", path.display()))
+            .map_err(|e| (1, e))?;
     }
     if let (Some(w), Some(path)) = (sensor_log, &cli.record_sensors) {
         let records = w.records();

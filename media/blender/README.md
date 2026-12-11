@@ -1,7 +1,7 @@
 # media/blender: the crosswind landing in 3D
 
 A Blender remake of the overview video's crosswind flight (sil-precision's
-`precision_crosswind`, seed 1: LP-1 to TP-1 in a 6 m/s crosswind): one hero clip, four stills
+`precision_crosswind`, seed 1: LP-1 to TP-1 in a 6 m/s mean crosswind with Dryden turbulence): one hero clip, four stills
 and a contact sheet. The vehicle is an original model at the simulator's scale. Every motion in
 the picture is the simulator's own log, resampled to the video's frames: nothing is keyed by
 hand, simulated by Blender or smoothed.
@@ -9,13 +9,15 @@ hand, simulated by Blender or smoothed.
 ## Regenerate
 
 ```
-media/blender/make_3d.sh [--port-base 37000] [--samples 48] [--still-samples 512] [--skip-build] [--out DIR]
+media/blender/make_3d.sh [--port-base 37000] [--samples 48] [--still-samples 512] [--skip-build]
+                         [--out DIR] [--skip-render]
 ```
 
 On Linux or WSL, with the repository's prerequisites ([docs/dev-setup.md](../../docs/dev-setup.md))
 and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
-`C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Blender lowers its own
-priority (below normal on Windows, `nice 10` elsewhere). Caches go under `$MEDIA_CACHE`
+`C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Every Blender step
+(`build.py`, `check.py`, `render.py`) first lowers its own priority (below normal on Windows,
+`nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`. Caches go under `$MEDIA_CACHE`
 (default `~/.cache/hoverslam-3d`); outputs go to `media/blender/out/`, which is git-ignored:
 
 ```
@@ -40,8 +42,13 @@ The steps:
 | Pictures | `render.py` | the clip's frames (each frame from the camera `cut.py` names) and the stills |
 | Compose | `compose.py` | title, HUD and source line around the pictures; H.264 encode; contact sheet |
 
-`test_flight.py` holds the pure-Python tests (frame conventions, resampling, the cut and its
-captions). CI runs them in the `media 3D` job: `python3 -m unittest discover -s media/blender -p 'test_*.py'`.
+What CI covers: the `media 3D (pure Python)` job runs `test_flight.py` (`python3 -m unittest
+discover -s media/blender -p 'test_*.py'`): the log reader, resampling, quaternion code, the HUD's
+derived values, the cut and its captions. It does not run Blender. Its convention tests check
+Python's side only: the world mapping is an identity function, and the gimbal test uses a Python
+re-implementation of Blender's Euler XYZ. The Blender side (what the scene actually evaluates to)
+is checked locally by `check.py`, which `make_3d.sh` runs before any picture; the last local
+result is under "Last local check" below.
 
 ## What drives the picture
 
@@ -52,7 +59,7 @@ captions). CI runs them in the `media 3D` job: `python3 -m unittest discover -s 
 | Plume length, brightness and light | `truth.csv` `thrust_n` (fraction of maximum thrust) |
 | Leg stroke | `render.csv` `leg_compression_i_m` (the contact model's spring compression) |
 | Windsocks, dust drift | `truth.csv` `wind_x/y_mps` |
-| HUD | `truth.csv`: mode, altitude, speed, throttle, distance from the base center to TP-1, wind |
+| HUD | mode and speed from `truth.csv`; gear height (lowest footpad as drawn: the exported contact points raised by the logged leg compression; `truth.csv`'s `altitude_m` is the base centre, about 1 cm below the pad on loaded legs); thrust as a share of 20 kN, shown as "cut-off" once `engine_on_cmd` is 0 while it tails off through the engine's lag, and "off" before launch; distance from the base centre to TP-1; wind at the vehicle (steady 6 m/s plus turbulence; the windsocks show this same wind, not the wind at the masts) |
 
 `hs-sim --render-export DIR` is opt-in and read-only: it writes `DIR/render.csv` (per logged
 tick: aerodynamic force, contact force, thrust direction in body axes, each leg's compression)
@@ -63,15 +70,22 @@ requires a byte-identical `truth.csv` and the same summary; `render_force_split_
 (sim/src/dynamics.rs) checks that the exported forces add up, bit for bit, to the forces the
 integrator uses.
 
-Playback is real time: video frame k shows mission elapsed time 1.0 s + k/30, so the video
-clock, the HUD's T+ and the simulator's time agree in every shot. The clip ends on the last truth
-row and holds it for 2 s with the clock stopped ("still: the simulation has ended" on screen).
+Playback is real time: video frame k shows mission elapsed time 1.0 s + k/30 (Blender frame
+k + 30), so the video clock, the HUD's T+ and the simulator's time agree in every shot. The clip
+is 1,077 flight frames (T+1.00 to T+36.87, the last truth row) plus a 60-frame (2 s) hold with
+the clock stopped ("still: the simulation has ended" on screen): 1,137 frames. The scene keys
+1,107 Blender frames (0 to 1,106); frames 0 to 29 are pre-roll, not in the clip.
+
+Every frame's source line names the command that made the files: `media/blender/make_3d.sh` at
+a commit, whose flight step is `tools/sil/hs_sil.py` with `precision_crosswind`, seed 1, and
+`hs-sim --render-export`.
 
 ## Conventions
 
 - World: the simulator's ENU (x east, y north, z up), metres, origin at LP-1's center. Blender's
   world is the same frame, 1 Blender unit = 1 m, so the mapping is the identity
-  (`flight.to_blender_vec`, `to_blender_quat`; tested for a determinant of +1).
+  (`flight.to_blender_vec`, `to_blender_quat`). That the built scene is not mirrored is asserted
+  in Blender by `check.py`'s properness block (below), not by the Python tests.
 - Body: origin at the CoM, +z toward the nose; attitude is Hamilton `(w, x, y, z)`, body to
   world. The thrust line is `Ry(dy) Rx(dx) e_z` ([docs/icd.md](../../docs/icd.md)); Blender's XYZ
   Euler on the ring (y) and engine (x) children gives the same matrix (tested).
@@ -101,19 +115,29 @@ props (container, van, light towers, barriers, rocks) and the terrain are scener
 ## Fidelity check
 
 `check.py` evaluates the scene through Blender's depsgraph (constraints and parenting included)
-at all 1,107 frames, independently of the keys `build.py` wrote:
+at all 1,107 Blender frames (the clip's 1,077 flight frames and 30 pre-roll frames). Each row
+says whether it is independent of the code that wrote the keys, or self-consistency only
+(it proves the keys, parenting and constraints were applied, not that the convention is right).
 
-| Check | Limit | Why that limit |
-|---|---|---|
-| Vehicle position vs resampled truth | 1 mm | a pixel is 8 mm at the pad camera (50 mm lens, 22.6 m) and about 1 mm in the engine and leg stills (2 m away) |
-| Vehicle attitude | 0.01° | 1 mm at the nose, 3 m from the CoM, is 0.02° |
-| Nozzle axis vs logged thrust line | 0.01° | same |
-| Footpad lowest point vs the simulator's leg tip height, at first contact and at rest on LP-1 and TP-1 | 1 cm | the task's contact tolerance; the spring compresses about 1 cm at rest |
-| Footpad below the pad surface, any frame | 1 cm | same |
-| Dynamics: m·a of the rendered path vs thrust along the rendered nozzle + gravity + logged aero and contact forces | log floor + 0.005 m/s² RMS | the floor is the same 1/30 s kernel run on the logs themselves (the logs are 100 Hz samples of a 1 kHz integration) |
-| Dynamics controls: positions mirrored in x, x and y swapped, nozzle mirrored, attitude conjugated | must exceed 5x the floor | proves the check would catch a handedness or axis error |
-| Windsock heading vs logged wind | 0.5° | |
-| Dust puff centroid drift vs the logged wind integral | 2° | |
+| Check | Limit | Kind | What it proves |
+|---|---|---|---|
+| Pose at the 369 frames on a truth row (Blender frames 0 to 1,104 in steps of 3) against the raw CSV row: position, the three body axes through a Hamilton matrix written in `check.py`, the nozzle axis against `render.csv`'s `thrust_dir` | 1 mm, 0.01° | independent (no `flight.py`, no interpolation) | the drawn pose and thrust line are the simulator's, quaternion convention included |
+| Pose at all frames against `flight.sample` (lerp, slerp) | 1 mm, 0.01° | self-consistency | the in-between frames hold the resampled values |
+| Nozzle axis at all frames: Rust's `thrust_dir` rotated by the truth attitude | 0.01° | independent of the keys (gimbal angles are keyed, `thrust_dir` is Rust's own) | the gimbal hierarchy reproduces the ICD thrust line |
+| Properness: vehicle matrix determinant +1 at every frame; every camera's determinant +1; pad labels determinant +1, faces +Z, text +X along LP-1 to TP-1; TP-1's bearing from LP-1 in the Blender pads, in the raw truth (first to last row) and in the rendered vehicle path, against the scenario's target pad in `config/site.toml` (53.13°); TP-1 on the side of LP-1 in CAM_wide that a right-handed camera at its position must see | 1e-4, 0.5° | independent | the world is not mirrored or axis-swapped: any mirror flips a determinant, a bearing or the pads' left-right order. Its own controls mirror the built world in x and in y; each must fail at least one assertion (they fail 8 and 9 of 12) |
+| Footpad lowest point vs the simulator's leg tip height, at first contact and at rest on LP-1 and TP-1; never more than 1 cm below the pad | 1 cm | independent (tip from the exported contact points and truth attitude, footpad from the evaluated mesh) | the legs touch where the simulator's contact model touches |
+| Dynamics: m·a of the rendered path vs thrust along the rendered nozzle + gravity + logged aero and contact forces | log floor + 0.005 m/s² RMS | independent (physics) | the drawn motion is explained by the drawn thrust |
+| Dynamics controls, each one-sided: path mirrored in x, path with x and y swapped, nozzle mirrored in x, attitude conjugated | over 5x the rendered RMS | | the dynamics check detects a path/nozzle inconsistency |
+| Joint mirror controls (path and nozzle mirrored together in x, in y, swapped): reported only | none | | not relied on: with path and nozzle mirrored together only the logged drag stays unmirrored, so how far these rise above the floor depends on the flight (east-west, about 0.0045 m/s² on this one, below the 0.005 limit). Handedness is the properness row's job |
+| Windsock heading vs logged wind | 0.5° | self-consistency (same `atan2` as the keys) | the socks were keyed |
+| Dust puff centroid drift vs the logged wind integral | 2° | self-consistency (same `wind_integral` as the keys) | the puffs were keyed |
+| Length (base plane to nose tip) and tank shell radius vs `config/vehicle.toml` | 1 mm | independent (measured on the evaluated mesh) | the model is at the simulator's scale |
 
-The dynamics check is the handedness check: with a mirrored axis the thrust that the picture
-shows no longer explains the path the picture shows.
+Why these limits: a pixel is 8 mm at the pad camera (50 mm lens, 22.6 m) and about 1 mm in the
+engine and leg stills (2 m away); 1 mm at the nose, 3 m from the CoM, is 0.02°; the leg spring
+compresses about 1 cm at rest. The dynamics floor is the same 1/30 s kernel run on the logs
+themselves (100 Hz samples of a 1 kHz integration).
+
+## Last local check
+
+LAST_CHECK_TABLE

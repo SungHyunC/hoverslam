@@ -38,8 +38,18 @@ TOP = 124      # title band [px]
 PIC_H = 860    # the 3D picture
 BOTTOM = style.H - TOP - PIC_H  # HUD and source band (96 px)
 
-TITLE = "Precision landing in a 6 m/s crosswind, in 3D"
-SUBTITLE = "precision_crosswind seed 1 · C++ flight software against the Rust 6-DOF simulator"
+TITLE = "Precision landing in a 6 m/s mean crosswind with turbulence"
+SUBTITLE = "precision_crosswind seed 1, in 3D · C++ flight software against the Rust 6-DOF simulator"
+
+
+VEHICLE = F.load_vehicle()
+_LIFTOFF: dict = {}
+
+
+def liftoff(fl: F.Flight) -> float:
+    if id(fl) not in _LIFTOFF:
+        _LIFTOFF[id(fl)] = F.liftoff_time(fl)
+    return _LIFTOFF[id(fl)]
 
 
 def rgb(h: str) -> tuple[int, int, int]:
@@ -59,8 +69,9 @@ def font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTyp
 
 
 def source_line(commit: str) -> str:
-    return (f"source: truth.csv + render.csv of scripts/sil.sh precision_crosswind --seeds 1, hoverslam {commit} · "
-            "plume, dust and the vehicle's look are illustrative")
+    # The command that makes the files (make_3d.sh's "flights" step), not a paraphrase of it.
+    return (f"source: media/blender/make_3d.sh at hoverslam {commit}: tools/sil/hs_sil.py precision_crosswind seed 1, "
+            "hs-sim --render-export · plume, dust and the vehicle's look are illustrative")
 
 
 def no_overlap(d: ImageDraw.ImageDraw, left: tuple, right: tuple, what: str) -> None:
@@ -73,6 +84,7 @@ def no_overlap(d: ImageDraw.ImageDraw, left: tuple, right: tuple, what: str) -> 
 
 def header(d: ImageDraw.ImageDraw, title: str, subtitle: str, right1: str, right2: str) -> None:
     W = style.W
+    no_overlap(d, (title, font(42, bold=True)), (right1, font(39, mono=True)), "title")
     d.text((42, 50), title, font=font(42, bold=True), fill=rgb(style.TEXT), anchor="lm")
     no_overlap(d, (subtitle, font(26)), (right2, font(26)), "header")
     d.text((42, 94), subtitle, font=font(26), fill=rgb(style.TEXT2), anchor="lm")
@@ -81,17 +93,34 @@ def header(d: ImageDraw.ImageDraw, title: str, subtitle: str, right1: str, right
 
 
 def hud(d: ImageDraw.ImageDraw, s: F.Sample, fl: F.Flight, tp: F.Pad) -> None:
-    """One row of telemetry under the picture, every value from truth.csv at the frame's time."""
+    """One row of telemetry under the picture, every value from the logs at the frame's time:
+
+    GEAR HEIGHT  the lowest footpad above the pad as drawn (flight.gear_height: the exported
+                 contact points raised by the logged leg compression); truth.csv's altitude_m is
+                 the base centre, which sits about 1 cm below the pad on compressed legs
+    THRUST       actual thrust as a share of vehicle.toml's max_thrust_n; once engine_on_cmd is 0
+                 it reads "cut-off" with the thrust still tailing off through the engine's lag,
+                 and "off" before the first ignition
+    WIND AT VEHICLE  truth.csv's wind at the vehicle (steady 6 m/s plus Dryden turbulence)
+    """
     w = s.wind
     ws = math.hypot(w[0], w[1])
     speed = math.sqrt(sum(v * v for v in s.vel))
+    pct = 100 * s.thrust_n / VEHICLE.max_thrust_n
+    if s.engine_on:
+        thrust = f"{pct:4.0f} %"
+    elif s.t < liftoff(fl):
+        thrust = "off"
+    else:
+        thrust = f"cut-off {pct:.0f}%" if round(pct) >= 1 else "cut-off"
+    gear = round(F.gear_height(s, fl.geometry), 2) + 0.0  # + 0.0: no "-0.00"
     fields = [
         ("MODE", s.mode.replace("_", " ")),
-        ("ALTITUDE", f"{s.altitude_m:6.2f} m"),
+        ("GEAR HEIGHT", f"{gear:6.2f} m"),
         ("SPEED", f"{speed:5.2f} m/s"),
-        ("THROTTLE", f"{100 * s.throttle:4.0f} %" if s.thrust_n > 0 else "  off"),
+        ("THRUST", thrust),
         (f"TO {tp.name}", f"{F.distance_to_pad(s, fl.geometry, tp):6.2f} m"),
-        ("WIND", f"{ws:4.1f} m/s from {F.wind_from_deg(w):03.0f}°"),
+        ("WIND AT VEHICLE", f"{ws:4.1f} m/s from {F.wind_from_deg(w):03.0f}°"),
     ]
     y0 = TOP + PIC_H
     x = 42
@@ -164,8 +193,8 @@ def clip(a) -> dict:
 STILL_TEXT = {
     "vehicle-on-pad": ("The H-1 hopper on LP-1", "an original design at the simulator's scale: 6.0 m long, 1.2 m across, "
                        "legs on a 1.5 m footprint radius (config/vehicle.toml)"),
-    "engine-and-gimbal": ("Engine and two-axis gimbal", "the pivot at the simulator's gimbal point, 2.5 m below the CoM; "
-                          "the ring turns about body y, the engine about x (docs/icd.md)"),
+    "engine-and-gimbal": ("Engine and two-axis gimbal", "the pivot at the simulator's gimbal point, 2.5 m below the nominal CoM; "
+                          "the ring turns about body y, the engine about the ring's x (docs/icd.md)"),
     "leg-and-footpad": ("Landing leg and footpad", "footpad at the simulator's contact point; the shock absorber's stroke "
                         "is the logged leg compression"),
     "in-flight": ("In flight at T+12 s, climbing toward the hover", "attitude, gimbal angles and thrust from truth.csv of the same flight"),
@@ -183,11 +212,14 @@ def stills(a) -> dict:
         im.paste(Image.open(src).convert("RGB"), (0, TOP))
         d = ImageDraw.Draw(im)
         d.text((42, 50), title, font=font(42, bold=True), fill=rgb(style.TEXT), anchor="lm")
+        if d.textlength(sub, font=font(26)) > style.W - 84:
+            raise ValueError(f"still {name}: the subtitle is wider than the frame")
         d.text((42, 94), sub, font=font(26), fill=rgb(style.TEXT2), anchor="lm")
         d.text((42, TOP + PIC_H + 40), "Cycles path tracing · procedural model, materials and sky: no image "
                "textures or imported assets", font=font(20), fill=rgb(style.TEXT2), anchor="lm")
-        d.text((style.W - 42, style.H - 12), f"hoverslam {a.commit} · media/blender/rocket.py · precision_crosswind "
-               "seed 1 · the vehicle's look is illustrative, its dimensions are the simulator's",
+        d.text((style.W - 42, style.H - 12), f"source: media/blender/make_3d.sh at hoverslam {a.commit} (model: rocket.py; "
+               "pose: tools/sil/hs_sil.py precision_crosswind seed 1) · the vehicle's look is illustrative, "
+               "its dimensions are the simulator's",
                font=font(15), fill=rgb(style.TEXT2), anchor="rs")
         out = a.out / f"hoverslam-3d-{name}.png"
         im.save(out, optimize=True)
@@ -222,7 +254,7 @@ def sheet(a) -> dict:
         cam, _ = cut.shot_at(t)
         d.text((x, y + h + 18), f"T+{t:5.2f} s  {s.mode.replace('_', ' ')}", font=font(20, bold=True),
                fill=rgb(style.TEXT), anchor="lm")
-        d.text((x, y + h + 43), f"alt {s.altitude_m:5.2f} m · {cam}", font=font(18), fill=rgb(style.TEXT2), anchor="lm")
+        d.text((x, y + h + 43), f"gear {round(F.gear_height(s, fl.geometry), 2) + 0.0:5.2f} m · {cam}", font=font(18), fill=rgb(style.TEXT2), anchor="lm")
     d.text((style.W - 42, style.H - 12), source_line(a.commit), font=font(15), fill=rgb(style.TEXT2), anchor="rs")
     a.out.parent.mkdir(parents=True, exist_ok=True)
     im.save(a.out, optimize=True)

@@ -318,6 +318,7 @@ class Sample:
     altitude_m: float      # base-center height above the pad
     legs_in_contact: float
     mode: str              # of the row at or before t (a mode is not interpolated)
+    engine_on: bool        # engine_on_cmd of the same row (the flight software's command)
     compressions: list[float]
     aero_n: Vec
     contact_n: Vec
@@ -343,6 +344,7 @@ def sample(f: Flight, t: float) -> Sample:
         wind=(L("wind_x_mps"), L("wind_y_mps"), L("wind_z_mps")),
         altitude_m=L("altitude_m"), legs_in_contact=tr["legs_in_contact"][mode_row],
         mode=MODES[int(tr["mode"][mode_row])],
+        engine_on=tr["engine_on_cmd"][mode_row] > 0.5,
         compressions=[R(f"leg_compression_{k}_m") for k in range(f.legs)],
         aero_n=(R("aero_x_n"), R("aero_y_n"), R("aero_z_n")),
         contact_n=(R("contact_x_n"), R("contact_y_n"), R("contact_z_n")),
@@ -360,6 +362,18 @@ def frame_times(t0: float, t1: float, fps: int = FPS) -> list[float]:
 def base_world(s: Sample, geom: dict) -> Vec:
     b = q_rotate(s.quat, geom["base_body_m"])
     return (s.pos[0] + b[0], s.pos[1] + b[1], s.pos[2] + b[2])
+
+
+def gear_height(s: Sample, geom: dict) -> float:
+    """Height of the lowest footpad above the pad surface [m]: each leg's contact point
+    (render_geometry.json, body axes) in the world, raised by that leg's logged compression,
+    as the footpads are drawn. On the ground the compression equals the contact point's depth,
+    so this reads 0 where truth.csv's altitude_m (the base centre) reads about -0.01 m."""
+    lows = []
+    for p, c in zip(geom["leg_contact_body_m"], s.compressions):
+        w = q_rotate(s.quat, p)
+        lows.append(s.pos[2] + w[2] + c)
+    return min(lows)
 
 
 def distance_to_pad(s: Sample, geom: dict, pad: Pad) -> float:

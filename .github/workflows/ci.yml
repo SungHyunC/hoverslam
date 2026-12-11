@@ -128,7 +128,7 @@ jobs:
         run: python3 -m unittest discover -s tools/nav -v
 
   media-3d:
-    name: media 3D (frame conventions, resampling, cut)
+    name: media 3D (pure Python; the Blender side is check.py, run locally)
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4

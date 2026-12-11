@@ -27,6 +27,7 @@ import scene  # noqa: E402
 
 
 def main(argv: list[str]) -> int:
+    scene.below_normal_priority()
     ap = argparse.ArgumentParser()
     ap.add_argument("--flight", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)

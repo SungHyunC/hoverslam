@@ -129,6 +129,21 @@ class Resampling(unittest.TestCase):
             self.assertAlmostEqual(F.q_angle(s.quat, F.slerp(q1, q2, 0.5)), 0.0, places=7)
             self.assertEqual(s.mode, "ASCENT")
             self.assertEqual(len(s.compressions), 4)
+            self.assertTrue(s.engine_on)
+
+    def test_gear_height_is_the_lowest_footpad_as_drawn(self):
+        import dataclasses
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            write_synthetic_run(run)
+            f = F.load_flight(run)
+            s = F.sample(f, 0.015)  # CoM 3 m up, contact points 3 m below it: on the surface
+            self.assertAlmostEqual(F.gear_height(s, f.geometry), 0.0, places=12)
+            # Sunk 1 cm into the pad with each leg compressed 1 cm: drawn on the surface, 0.
+            sunk = dataclasses.replace(s, pos=(s.pos[0], s.pos[1], 2.99), compressions=[0.01] * 4)
+            self.assertAlmostEqual(F.gear_height(sunk, f.geometry), 0.0, places=12)
+            up = dataclasses.replace(s, pos=(s.pos[0], s.pos[1], 4.5))
+            self.assertAlmostEqual(F.gear_height(up, f.geometry), 1.5, places=12)
 
 
 def write_synthetic_run(run: Path, rows: int = 10) -> None:

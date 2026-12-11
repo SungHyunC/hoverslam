@@ -8,7 +8,7 @@ with the clock stopped, for HOLD_S (the hold is said on screen).
 
 from __future__ import annotations
 
-T0 = 1.0       # [s] MET of the first frame: ARMED, one second before the launch command
+T0 = 1.0       # [s] MET of the first frame: IDLE (ARMED from 1.01 s), one second before the launch command
 HOLD_S = 2.0   # [s] still hold of the last frame (clock stopped)
 
 # (MET start, camera, label). Each shot runs until the next one starts; the last until the end.

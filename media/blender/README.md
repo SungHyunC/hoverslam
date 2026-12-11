@@ -31,11 +31,15 @@ and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 `nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`.
 The render steps run under `watch.sh`: if Blender writes nothing for `--stall-seconds` (default
 300; a frame prints a line every 1-6 s), it is stopped by its PID and the run fails, instead of
-waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`
-over their text outputs (`check.json`, `inert*.json`, `story.json`, the `.stamp.json` files;
-`stamps.json`, `guard.json`, the VTT, the storyboard): the set is published, so any absolute path,
-home directory or user name in them fails the run. `stamps.json` names each clip as
-`<flight>/<file>`.
+waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`:
+`make_3d.sh` over every file in `--out` but the intermediates (`flight/`, `frames/`, `stills/`,
+`scene.blend*`), `overview_3d.sh` over every file it copies out. The set is published, so an
+absolute path (any machine root, a drive, a UNC path, also URL-encoded or right after other text),
+the home directory, the user name or the host name, in any case, fails the run. Binaries are
+checked too: PNG text chunks, JPEG APPn and COM segments, MP4 tags, and the raw bytes as ASCII and
+UTF-16. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
+metadata off (`no_metadata`: no `.blend` path, date or host in the PNGs). `stamps.json` names each
+clip as `<flight>/<file>`.
 Caches go under `$MEDIA_CACHE` (default `~/.cache/hoverslam-3d`); outputs go to
 `media/blender/out/`, which is git-ignored:
 
@@ -181,8 +185,9 @@ be inside them), and in `--out` only through `owned.py` or by a fixed file name.
 | `make_3d.sh` | `$work/plain`, `$work/export`, `$work/media` (recursive) | the cache's work folder for the flight |
 | `make_3d.sh` | `*.hssens`, `*.hsnav` in `$out/flight` | files of the flight copy just made |
 | `make_3d.sh` | `$out/check.json` | one file by name |
-| `owned.py` (via `stamp.py --render-set`) | the files of `$out/frames`, `$out/stills` | every entry is a PNG named `f#####.png` or `still-<name>.png`, or `render-clip.json`, `render-stills.json`, `rendered_at.txt`; no sub-folder, no link, and the folder not a link; else nothing is removed |
-| `owned.py --remove-copy` | `$out/flight` (recursive) | the folder carries `.make_3d-flight-copy`, written by `make_3d.sh` after its copy; else nothing is removed |
+| `owned.py` (via `stamp.py --render-set`) | the files of `$out/frames`, `$out/stills` | every entry is a PNG named `f#####.png` or `still-<name>.png` (or that name with `.part`), or `render-clip.json`, `render-stills.json`, `rendered_at.txt`; no sub-folder, no link, and the folder not a link; else nothing is removed |
+| `frameio.py` (in `render.py`) | in `$out/frames`, `$out/stills`: leftover `<picture>.part` files, and frames that do not end in a PNG's `IEND` chunk; a picture's older copy, replaced by its finished `.part` | render.py's own picture folders, which `stamp.py --render-set` has checked (row above) |
+| `owned.py --remove-copy` | `$out/flight` (recursive) | the folder carries `.make_3d-flight-copy`, which `make_3d.sh` writes into the empty folder before it copies the run in; else nothing is removed |
 | `compose.py` | `<clip>.stamp.json`, `poster.stamp.json` | one file by name, beside the file being written |
 | `overview_3d.sh` | `$MEDIA_CACHE/work/overview` (recursive); moves inside it | the cache's work folder |
 | `media/video.py` | its temporary folder of scene segments (`tempfile`, `video-segments-*`) | its own, made and removed in the same run when the joined MP4 is written |
@@ -218,6 +223,23 @@ removes anything:
   its arguments that prints one number (the before/after sheet's frame times) and touches no file.
 A new use of any of these forms would have to be caught in review.
 
+### What a rerun keeps
+
+A run killed part-way (a stall, a closed session) leaves files behind; the next run keeps only
+what it can show is whole:
+
+| Step | Kept on a rerun | What protects it |
+|---|---|---|
+| `render.py clip` (frames) | the frames already rendered at the same clean commit (`rendered_at.txt`) | each frame is rendered to `f#####.png.part` (Blender writes that exact name: `use_file_extension` off) and renamed only once it ends in `IEND`; on a rerun every `.part` is removed and a frame that does not end in `IEND` is rendered again (`frameio.py`). A `.part` matches no `f*.png` glob or frame count. Another commit's set is removed (`stamp.py --render-set`) |
+| `render.py stills` | nothing: every still is rendered again | the same `.part` and rename; leftovers removed |
+| `compose.py` | nothing: every clip, still and sheet is composed again | each output's `.stamp.json` is removed before it is written and written after it, and `overview_3d.sh` refuses a clip without one |
+| `media/video.py` | nothing | the scene segments are in a temporary folder of that run (`video-segments-*`) |
+| the flights (`$work/plain`, `export`, `media`) | nothing | removed and run again on every run |
+| `$out/flight` | nothing | the mark goes in first, so a copy cut short is removed by the next run, which copies the run again |
+| `overview_3d.sh` | nothing | `$MEDIA_CACHE/work/overview` is removed and made again on every run |
+| the build (`build.sh`, `make_3d.sh`) | the build folders | CMake, Ninja and Cargo rebuild what changed; a folder configured from another checkout is refused (`build_folder_ok` in `env.sh`) |
+| `setup.sh` | the venv, Node | `pip install` runs on every run; Node is kept only if it is the pinned version and `npm --version` runs |
+
 ## The overview with the 3D shots
 
 `overview_3d.sh` runs `media/video.py` twice over one copy of `media/out`: `--flight-shots 2d`
@@ -233,6 +255,10 @@ the same in both, so it requires:
   x264's rate-control look-ahead (50 frames at `-preset slow`) coded the frames just before a
   flight scene differently in the two cuts; a tolerance fitted to one render's difference failed
   on the next render. No tolerance is left to fit.
+- each file's own length: both cuts decode, each on its own and with ffmpeg's exit code checked, to
+  exactly 4,500 frames (150 s at 30 fps), and the scene list adds up to the same; each is
+  1920x1080, 30 fps, yuv420p and 150 s long. `guard.json` records the ffmpeg version and the
+  streams; the line the script prints names the first differing frames and their times.
 
 What the guard does not cover is `media/out` itself. Its charts, stills and captions come from
 `data.json` and are rebuilt the same on every run; its ground-station clips are not: `make_all.sh`

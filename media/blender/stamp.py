@@ -120,8 +120,12 @@ def sidecar(out: Path) -> Path:
     return Path(out).with_suffix(".stamp.json")
 
 
-def write_sidecar(out: Path, rendered: str | None, composed: str, footer: str, review_frame: bool) -> dict:
+def write_sidecar(out: Path, rendered: str | None, composed: str, footer: str, review_frame: bool,
+                  ffmpeg: str | None = None) -> dict:
+    """<out>.stamp.json: the commits and, for an encoded file, the ffmpeg build (media/ffpin.py)."""
     d = {"rendered_at": rendered, "composed_at": composed, "footer": footer, "review": review_frame}
+    if ffmpeg is not None:
+        d["ffmpeg"] = ffmpeg
     sidecar(out).write_text(json.dumps(d, indent=1) + "\n", encoding="utf-8")
     return d
 

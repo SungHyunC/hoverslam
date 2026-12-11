@@ -106,6 +106,7 @@ fi
 fsw_dir="$HS_BUILD_ROOT/fsw-faults"
 if [ "$build" = 1 ]; then
   step "build hs-fsw (+ the fault relay, the nav replay), hs-sim, hs-ground, hs-voter"
+  build_folder_ok "$fsw_dir" make_3d.sh || exit 2
   (cd "$REPO_ROOT" &&
     cmake -S fsw -B "$fsw_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null &&
     cmake --build "$fsw_dir" --target hs_fsw hs_fsw_fault_relay hs_fsw_nav_replay &&
@@ -182,10 +183,13 @@ case "$flight" in
     story=(x1 --triplex "$work/export/triplex" --voter-csv "$work/media/flights/rt-x1/export/voter.csv")
     ;;
 esac
-# The copy of the run; owned.py removes the old one only if make_3d.sh made it (its mark).
+# The copy of the run; owned.py removes the old one only if make_3d.sh made it (its mark). The mark
+# goes in first, so a copy cut short by a killed run is still removed by the next run, which always
+# copies the run afresh (nothing of an old copy is reused).
 "$py" "$here/owned.py" --remove-copy "$out/flight"
-cp -r "$run_dir" "$out/flight"
+mkdir "$out/flight"
 "$py" "$here/owned.py" --mark-copy "$out/flight"
+cp -r "$run_dir"/. "$out/flight"/
 rm -f "$out/flight"/*.hssens "$out/flight/sim"/*.hssens "$out/flight"/*.hsnav  # the binary sensor logs: not drawn
 story_args=()
 if [ "${#story[@]}" -gt 0 ]; then
@@ -250,9 +254,11 @@ if [ "$flight" = crosswind ]; then
   c frames --frames "$out/frames" --flight "$out/flight" --commit "$commit" --speed 2 --met 20 --poster \
     --prefix poster- --out "$out"
 fi
-# The set is published: no text output may name this machine (public.py: no absolute path, home
-# directory or user name).
-texts=("$out/check.json" "$out"/inert*.json "$out"/*.stamp.json)
-[ -f "$out/story.json" ] && texts+=("$out/story.json")
-"$py" "$here/public.py" "${texts[@]}" || { echo "make_3d.sh: a text output names this machine" >&2; exit 1; }
+# The set is published: no file of it may name this machine (public.py: no absolute path, home
+# directory, user or host name, in text, in binary metadata or in raw bytes). It walks the whole
+# folder but the intermediates (flight/, frames/, stills/, scene.blend*), so a new output is checked
+# without being named here.
+# public-check:begin
+"$py" "$here/public.py" --walk "$out" || { echo "make_3d.sh: an output names this machine" >&2; exit 1; }
+# public-check:end
 step "done: $out"

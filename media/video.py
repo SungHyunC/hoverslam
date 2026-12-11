@@ -18,11 +18,11 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ffpin  # noqa: E402  (the pinned ffmpeg: imageio-ffmpeg's own build)
 import stills  # noqa: E402
 import style  # noqa: E402
 
@@ -223,7 +223,7 @@ class Source:
             im = Image.open(out / s.visual).convert("RGB")
             self.last = np.asarray(im.resize((PW, PH), Image.LANCZOS))
         else:
-            cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-ss", f"{s.clip_start:.3f}",
+            cmd = [ffpin.exe(), "-v", "error", "-ss", f"{s.clip_start:.3f}",
                    "-t", f"{s.dur:.3f}", "-i", str(out / s.visual), "-vf", f"fps={FPS},scale={PW}:{PH}:flags=lanczos",
                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
@@ -245,6 +245,9 @@ class Source:
 
 
 def clip_seconds(path: Path) -> float:
+    import imageio_ffmpeg
+
+    ffpin.exe()  # count_frames_and_secs runs imageio-ffmpeg's ffmpeg: the pinned one only
     n, _ = imageio_ffmpeg.count_frames_and_secs(str(path))
     return n / FPS
 
@@ -327,19 +330,19 @@ def encode_segment(path: Path, crf: int) -> subprocess.Popen:
     every cut uses these settings, so equal frames give an equal stream (x264 is deterministic for
     the same input, settings and machine)."""
     return subprocess.Popen(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+        [ffpin.exe(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
          "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-an", *X264, "-crf", str(crf), "-pix_fmt", "yuv420p",
          "-map_metadata", "-1", str(path)], stdin=subprocess.PIPE)
 
 
-def join_segments(segments: list[Path], mp4: Path, listing: Path) -> None:
+def join_segments(segments: list[Path], mp4: Path, listing: Path, timeout: float = 600) -> None:
     """The scenes' MP4s joined in order by ffmpeg's concat demuxer, the streams copied, not
     re-encoded; faststart, no metadata but the title."""
     assert not any("'" in str(p) for p in segments), segments  # the listing quotes each path in '...'
     listing.write_text("".join(f"file '{p}'\n" for p in segments), encoding="utf-8")
-    r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0",
+    r = subprocess.run([ffpin.exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0",
                         "-i", str(listing), "-c", "copy", "-movflags", "+faststart", "-map_metadata", "-1",
-                        "-metadata", "title=hoverslam overview", str(mp4)])
+                        "-metadata", "title=hoverslam overview", str(mp4)], timeout=timeout)
     if r.returncode != 0:
         raise SystemExit("video.py: joining the scenes failed")
 

@@ -61,7 +61,7 @@ the cache), outputs to `media/out/` (ignored by git).
 | Tool | Version |
 |---|---|
 | Python packages | numpy 2.1.3, matplotlib 3.9.2, Pillow 11.0.0, Playwright 1.49.1, imageio-ffmpeg 0.5.1 |
-| ffmpeg | 4.2.2 static, from imageio-ffmpeg 0.5.1 (libx264) |
+| ffmpeg | 4.2.2 static, from imageio-ffmpeg 0.5.1 (libx264); `ffpin.py` refuses any other, and `IMAGEIO_FFMPEG_EXE` |
 | Chromium | Playwright 1.49.1's headless shell (Chromium 131) |
 | Node.js | v24.11.1 (for the dashboard build, `npm ci` against ground/web's lockfile) |
 | Font | DejaVu Sans, as shipped in matplotlib 3.9.2 |

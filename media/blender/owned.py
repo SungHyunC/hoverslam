@@ -8,7 +8,7 @@
   a folder without that mark is not removed.
 
   owned.py --remove-copy DIR    remove DIR if it is absent or carries MARK; exit 1 otherwise
-  owned.py --mark-copy DIR      write MARK into DIR (after the copy)
+  owned.py --mark-copy DIR      write MARK into DIR (made empty, before the copy)
 """
 
 from __future__ import annotations
@@ -20,7 +20,9 @@ from pathlib import Path
 
 # render.py's clip frames (f00001.png) and its log (render-clip.json, render-stills.json), its
 # stills (still-<name>.png), and stamp.py's record of the commit (rendered_at.txt).
-PICTURE_FILES = re.compile(r"f\d{5}\.png|still-[a-z0-9-]+\.png|render-(clip|stills)\.json|rendered_at\.txt")
+# A picture, or what is left of one a render was killed writing (<name>.part, frameio.py), and
+# render.py's and stamp.py's records.
+PICTURE_FILES = re.compile(r"(f\d{5}|still-[a-z0-9-]+)\.png(\.part)?|render-(clip|stills)\.json|rendered_at\.txt")
 PNG = bytes([0x89]) + b"PNG" + bytes([0x0D, 0x0A, 0x1A, 0x0A])  # every PNG's first eight bytes
 MARK = ".make_3d-flight-copy"
 
@@ -45,7 +47,8 @@ def check_pictures(d: Path) -> None:
 
 
 def _content_fits(f: Path) -> bool:
-    """A .png the pipeline wrote is a PNG: a file named like a frame that is not one is not ours."""
+    """A .png the pipeline wrote is a PNG: a file named like a frame that is not one is not ours. A
+    .part is whatever a killed render left (frameio.py), and is removed on the rerun."""
     if f.suffix != ".png":
         return True
     with open(f, "rb") as h:

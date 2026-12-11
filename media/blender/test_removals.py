@@ -50,7 +50,7 @@ REMOVALS = {
     ("media/blender/make_3d.sh",
      'rm -f "$out/flight"/*.hssens "$out/flight/sim"/*.hssens "$out/flight"/*.hsnav  # the binary sensor logs: '
      'not drawn'):
-        "files of the flight copy make_3d.sh has just made (owned.py --remove-copy, then cp, then --mark-copy)",
+        "files of the flight copy make_3d.sh has just made (owned.py --remove-copy, mkdir, --mark-copy, then cp)",
     ("media/blender/make_3d.sh", 'rm -f "$out/check.json"'): "one file by its fixed name, check.py's output",
     ("media/blender/overview_3d.sh", 'rm -rf "${w:?}"'):
         "$w: $MEDIA_CACHE/work/overview, the cache's, this script's own; --out may not be inside it",
@@ -73,6 +73,12 @@ REMOVALS = {
         "<--out>/seed-* folders holding the runner's commands.txt, of an earlier campaign; --out under $work",
     ("media/video.py", 'with tempfile.TemporaryDirectory(prefix="video-segments-") as tmp:'):
         "its own temporary folder of scene segments, removed when the joined MP4 is written",
+    ("media/blender/frameio.py", "p.unlink()"):
+        "a <name>.part a killed render left in render.py's picture folder (frames/ or stills/ under --out)",
+    ("media/blender/frameio.py", "f.unlink()"):
+        "a picture of the set to render that does not end in IEND: it is rendered again (frames/ under --out)",
+    ("media/blender/frameio.py", "os.replace(tmp, path)"):
+        "a picture over its own older copy, once its .part is a whole PNG (frames/ or stills/ under --out)",
     ("tools/sil/sil_fdir.py", "records.unlink()"): "the relay's record file, merged into the run's .hssens; under $work",
 }
 

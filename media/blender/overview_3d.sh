@@ -134,8 +134,10 @@ for mo in "26.0|overview 0:26, crosswind scene: T+11 s, the climb" \
 done
 "$py" "$here/before_after.py" --out "$w/before-after.png" "${rows[@]}" \
   --source "source: media/blender/overview_3d.sh (the 2D renders from media/out, the published overview, the new cut)"
-# The set is published: no text output may name this machine (public.py).
-"$py" "$here/public.py" "$w/stamps.json" "$w/guard.json" "$w/hoverslam-overview.vtt" "$w/storyboard.md" \
-  || { echo "overview_3d.sh: a text output names this machine" >&2; exit 1; }
+# The set is published: no file of it may name this machine (public.py), checked on every file
+# that is copied out, binaries too.
+# public-check:begin
+"$py" "$here/public.py" "${RESULTS[@]/#/$w/}" || { echo "overview_3d.sh: an output names this machine" >&2; exit 1; }
+# public-check:end
 for f in "${RESULTS[@]}"; do cp "$w/$f" "$out/$f"; done
 step "done: $out (the cuts, their frame hashes and the media copy stay in $w)"

@@ -38,6 +38,40 @@ CAMERA_TEXT = {
 }
 
 
+# The fault clips' shorter picture (1920 x 680, compose.py's strip under it): the wide shot's
+# 32 mm lens cannot hold both pads and the top of the DIVERT climb at that height (the S7
+# flight's nose reaches 0.267 of the focal length above the aim, the pads' near edges 0.193
+# below it, against 0.199 either way), so the short picture's wide shot is 24 mm, its lens
+# shifted up by 0.035 picture widths: 0.213 below the aim to 0.318 above it. The pad camera's
+# lens is shifted down by half of lens_shift_y, which keeps the footpads and the landed nose.
+SHORT_PICTURE_H = 680
+SHORT_WIDE = (24.0, 0.035)  # lens [mm], shift_y [picture widths]
+
+
+def lens_shift_y(picture_h: int, full_h: int = 860, width: int = 1920) -> float:
+    """The lens shift (in picture widths, Blender's unit with a horizontal sensor fit) that keeps
+    a full_h-high picture's bottom edge when the picture is only picture_h high."""
+    return -(full_h - picture_h) / 2 / width
+
+
+def camera_setup(name: str, picture_h: int) -> tuple[float, float]:
+    """(lens [mm], shift_y) of a camera for a picture picture_h high."""
+    lens = CAMERAS[name][1]
+    if picture_h == 860:
+        return lens, 0.0
+    if picture_h != SHORT_PICTURE_H:
+        raise ValueError(f"no framing for a {picture_h} px picture")
+    if name == "wide":
+        return SHORT_WIDE
+    return lens, {"pad": 0.5, "tele": 0.0}[name] * lens_shift_y(picture_h)
+
+
+def camera_text(name: str, picture_h: int = 860) -> str:
+    """CAMERA_TEXT with the lens the picture uses."""
+    lens = camera_setup(name, picture_h)[0]
+    return CAMERA_TEXT[name].replace(f"{CAMERAS[name][1]:g} mm", f"{lens:g} mm")
+
+
 def shot_at(t: float) -> tuple[str, str]:
     cam, label = SHOTS[0][1], SHOTS[0][2]
     for start, c, lab in SHOTS:

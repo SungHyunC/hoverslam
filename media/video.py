@@ -10,6 +10,7 @@ telemetry strip."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -38,6 +39,15 @@ CAP_TOP, CAP_BOTTOM = PY + PH + 8, H - 54
 FADE = 8  # frames through the surface colour at each scene boundary
 
 SURFACE = np.array(stills.rgb(style.SURFACE), dtype=np.uint8)
+
+# The flight shots: the 2D renders (media/render.py) or their 3D remakes (media/blender,
+# make_3d.sh's hoverslam-3d-<flight>-2x.mp4, copied to clips/3d-<flight>-2x.mp4): the same
+# flights over the same spans at the same 2x speed, so every scene, timing and caption is kept.
+FLIGHT_SHOTS = "2d"
+
+
+def flight_clip(name: str) -> str:
+    return f"clips/render-{name}.mp4" if FLIGHT_SHOTS == "2d" else f"clips/3d-{name}-2x.mp4"
 
 
 class Values:
@@ -94,7 +104,7 @@ def scenes(V: Values) -> list[Scene]:
     ])
 
     cw = [r for r in V.raw("stage2.scenarios") if r["scenario"].startswith("Crosswind")][0]
-    add("Precision landing in wind", "clips/render-crosswind.mp4", 18.0, [
+    add("Precision landing in wind", flight_clip("crosswind"), 18.0, [
         (0.0, 4.5, f"Crosswind, seed 1: lift off from LP-1,\ndivert {V('stage2.divert_m')} m and land on TP-1"),
         (4.5, 9.0, "The wind blows across the divert;\nfsw sees only sensor packets"),
         (9.0, 13.5, f"It lands {V('flight.crosswind.truth_miss_m')} m from the pad centre,\n"
@@ -112,7 +122,7 @@ def scenes(V: Values) -> list[Scene]:
     # "this flight lands on target", below
     if V.raw("flight.s7.class") != "ON_TARGET":
         raise SystemExit(f"video.py: flight.s7.class is {V.raw('flight.s7.class')!r}, not ON_TARGET")
-    add("A sensor unit fails (S7)", "clips/render-s7.mp4", 13.0, [
+    add("A sensor unit fails (S7)", flight_clip("s7"), 13.0, [
         (0.0, 4.5, f"Case S7: one of three GNSS receivers\nramps away over {ramp.split(' over ')[1]}"),
         (4.5, 9.0, f"fsw isolates it {s7_lat} s after onset\nand flies on with the other two"),
         (9.0, 13.0, f"Over the campaign: median {V('latency.S7.median_s', '{:.1f}')} s,\n"
@@ -128,10 +138,11 @@ def scenes(V: Values) -> list[Scene]:
     # "the flight is the simplex flight, bit for bit", below
     if V.raw("flight.x1.truth_identical") is not True:
         raise SystemExit("video.py: flight.x1.truth_identical is not true: X1 is not the simplex flight")
-    add("A replica fails (X1)", "clips/render-x1.mp4", 12.0, [
+    add("A replica fails (X1)", flight_clip("x1"), 12.0, [
         (0.0, 6.0, f"Triplex: three fsw replicas, voted bit\nfor bit every cycle; B crashes at {crash_s} s"),
         (6.0, 12.0, "The voter isolates B; the flight is the\nsimplex flight, bit for bit"),
-    ], note="X1 seed 1, simplex seed 1 drawn under it")
+    ], note="X1 seed 1, simplex seed 1 drawn under it" if FLIGHT_SHOTS == "2d" else
+        "X1 seed 1; its strip compares its truth.csv with simplex seed 1's")
     add("A replica fails: the ground station", "clips/gs-x1.mp4", 9.0, [
         (0.0, 9.0, "The ground station's voter view marks\nreplica B isolated, A and C agreeing"),
     ])
@@ -263,7 +274,11 @@ def write_storyboard(S: list[Scene], data: dict, holds: dict, path: Path) -> Non
          "S7 seed 1 (`sil_fdir.py`, the `precision_landing_managed` sequence, management on); X1 seed 1 "
          "(`sil_triplex.py`, `precision_landing`, triplex, with simplex seed 1). Each was also flown in real "
          "time with `hs-ground live` recording it; the real-time truth is byte-identical to the as-fast-as-"
-         "possible flight rendered here (`flight.rt-*.truth_identical_to_afap` in data.json).", "",
+         "possible flight rendered here (`flight.rt-*.truth_identical_to_afap` in data.json)."
+         + ("" if FLIGHT_SHOTS == "2d" else
+            " In this cut the three flight scenes are the 3D remakes (media/blender/make_3d.sh): the same flights "
+            "flown again through the same runners with `hs-sim --render-export`, whose results are identical file "
+            "for file (make_3d.sh's inert.json), shown at 2x over the spans the 2D renders showed."), "",
          f"Editing: each cut fades through the background colour over {FADE} frames; a clip shorter than its "
          "scene holds its last frame, and a longer one is cut at the scene's end, as the Visual column says.", "",
          "| # | Time | Scene | Visual | Captions |", "|---|---|---|---|---|"]
@@ -294,8 +309,12 @@ def write_storyboard(S: list[Scene], data: dict, holds: dict, path: Path) -> Non
     L += ["## Not from data.json", "",
           "- The architecture's parts and links: the README's Architecture section.",
           "- The caught items' wording: the README's Stage 3, What testing caught (their numbers: the `caught.*` keys).",
-          "- Renders: the flights' truth.csv and fsw's event log; ground-station clips: the real dashboard "
-          "(ground/web) on `hs-ground replay` of the real-time recording, in headless Chromium.", ""]
+          ("- Renders: the flights' truth.csv and fsw's event log; ground-station clips: the real dashboard "
+           if FLIGHT_SHOTS == "2d" else
+           "- 3D renders (media/blender/make_3d.sh, Blender Cycles): the flights' truth.csv and render export, "
+           "the fault strips from fsw's events, hs-voter's summary and hs-ground export-csv; the vehicle's look, "
+           "the plume and the dust are illustrative; ground-station clips: the real dashboard ")
+          + "(ground/web) on `hs-ground replay` of the real-time recording, in headless Chromium.", ""]
     path.write_text("\n".join(L), encoding="utf-8", newline="\n")
 
 
@@ -304,7 +323,13 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--crf", type=int, default=20)
     ap.add_argument("--plan-only", action="store_true", help="write the VTT and storyboard, no video")
+    ap.add_argument("--frame-hashes", type=Path,
+                    help="also write each composed frame's sha256, before encoding, as JSON (overview_3d.sh's guard)")
+    ap.add_argument("--flight-shots", choices=("2d", "3d"), default="2d",
+                    help="the flight scenes: the 2D renders, or the 3D clips in clips/3d-<flight>-2x.mp4")
     a = ap.parse_args()
+    global FLIGHT_SHOTS
+    FLIGHT_SHOTS = a.flight_shots
     data = json.loads((a.out / "data.json").read_text(encoding="utf-8"))
     V = Values(data)
     S = scenes(V)
@@ -343,6 +368,7 @@ def main() -> int:
     blank_band = np.broadcast_to(SURFACE, (CAP_BOTTOM - CAP_TOP, W, 3))
     frame = np.empty((H, W, 3), np.uint8)
     n_total = 0
+    hashes: list[str] | None = [] if a.frame_hashes else None
     for s in S:
         src = Source(a.out, s)
         bands = [(int(round(x * FPS)), int(round(y * FPS)), caption_layer(c)) for x, y, c in s.captions]
@@ -361,12 +387,17 @@ def main() -> int:
                 out = (frame * w + SURFACE * (1 - w)).astype(np.uint8)
             else:
                 out = frame
-            enc.stdin.write(out.tobytes())
+            raw = out.tobytes()
+            if hashes is not None:
+                hashes.append(hashlib.sha256(raw).hexdigest())
+            enc.stdin.write(raw)
         src.close()
         n_total += n
     enc.stdin.close()
     if enc.wait() != 0:
         raise SystemExit("video.py: ffmpeg failed")
+    if hashes is not None:
+        a.frame_hashes.write_text(json.dumps({"fps": FPS, "frames": hashes}) + "\n", encoding="utf-8")
     mb = mp4.stat().st_size / 1e6
     print(f"video.py: {mp4.name}, {n_total} frames ({n_total / FPS:.1f} s), {mb:.1f} MB", file=sys.stderr)
     if mb > 30:

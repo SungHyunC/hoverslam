@@ -135,6 +135,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Pillow, matplotlib and numpy for compose.py's and overview_guard.py's tests, pinned as in media/requirements.txt
+        run: python3 -m pip install -q $(grep -E '^(pillow|matplotlib|numpy)==' media/requirements.txt)
       - name: Pure-Python tests of media/blender (no Blender needed)
         run: python3 -m unittest discover -s media/blender -p 'test_*.py' -v
 

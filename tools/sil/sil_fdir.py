@@ -43,6 +43,7 @@ Exit code 0: every flight passed; 1: a flight failed; 2: usage error; 130: inter
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import shlex
@@ -372,6 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=180.0, help="wall-clock limit per flight [s]")
     p.add_argument("--vehicle", type=Path, default=ROOT / "config/vehicle.toml")
     p.add_argument("--fsw-config", type=Path, default=ROOT / "fsw/config/fsw.toml")
+    p.add_argument("--render-export", action="store_true",
+                   help="also write each flight's 3D render export to <out>/<flight>/sim/render (hs-sim --render-export)")
     args = p.parse_args(argv)
     if args.jobs < 1 or args.port_base < 1024 or args.port_base + SLOT_STRIDE * args.jobs > 65536:
         p.error("--jobs must be >= 1 and the port slots inside 1024-65535")
@@ -388,6 +391,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     nav = management_nav(args.out)
     specs = specs_of(cases, nav, args.relay, args.out)
+    if args.render_export:  # files beside the logs; nothing the simulator computes changes
+        specs = [dataclasses.replace(s, sim_args=(*s.sim_args, "--render-export",
+                                                  str(args.out / s.name / "sim" / "render"))) for s in specs]
     by_label = {}
     for c in cases:
         for s in c["seeds"]:

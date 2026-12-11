@@ -180,6 +180,9 @@ class Tools:
     sequence: str
     voter_config: str | None
     fsw_args: tuple[str, ...] = ()  # Extra hs-fsw options of a simplex flight.
+    # hs-sim --render-export <run>/sim/render on every flight (media/blender's 3D render); it
+    # writes files beside the logs and changes nothing the simulator computes.
+    render_export: bool = False
 
 
 def fly(flight: Flight, tools: Tools, out: Path, base: int, procs: hs_sil.ProcessGroups) -> dict[str, Any]:
@@ -189,6 +192,8 @@ def fly(flight: Flight, tools: Tools, out: Path, base: int, procs: hs_sil.Proces
     pacing = flight.case.pacing if flight.case else "afap"
     sim_cmd = [tools.sim, "--scenario", tools.scenario, "--seed", str(flight.seed), "--pacing", pacing,
                "--port-base", str(base), "--out-dir", str(d / "sim"), "--no-truth-udp", "-q"]
+    if tools.render_export:
+        sim_cmd += ["--render-export", str(d / "sim" / "render")]
     if flight.triplex:
         if pacing == "afap":
             sim_cmd += ["--max-retransmits", str(TRIPLEX_AFAP_MAX_RETRANSMITS)]
@@ -356,6 +361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--port-base", type=int, default=DEFAULT_PORT_BASE,
                    help=f"port base of slot 0; each slot takes {SLOT_PORTS} ports (default: {DEFAULT_PORT_BASE})")
     p.add_argument("--out", default="out/sil-triplex", help="output directory")
+    p.add_argument("--render-export", action="store_true",
+                   help="also write each flight's 3D render export to <out>/<flight>/sim/render (hs-sim --render-export)")
     args = p.parse_args(argv)
     try:
         seeds = parse_seeds(args.seeds)
@@ -377,7 +384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if unknown:
             p.error(f"unknown cases {sorted(unknown)}")
         cases = [c for c in cases if c.name in wanted]
-    tools = Tools(args.fsw, args.voter, args.sim, args.scenario, args.sequence, args.voter_config)
+    tools = Tools(args.fsw, args.voter, args.sim, args.scenario, args.sequence, args.voter_config,
+                  render_export=args.render_export)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     flights = plan(seeds, cases)

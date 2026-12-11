@@ -140,4 +140,21 @@ themselves (100 Hz samples of a 1 kHz integration).
 
 ## Last local check
 
-LAST_CHECK_TABLE
+`check.py` at 574de3e on the scene `build.py` made from precision_crosswind seed 1 (truth.csv
+sha256 da52e718…77d2), run locally with Blender 5.2.2. Rerun it with
+`media/blender/make_3d.sh --skip-render`; it writes `out/check.json`.
+
+| Check | Result | Limit |
+|---|---|---|
+| Independent pose, 369 frames on truth rows: position / body axes / nozzle axis | 2e-06 m / 3.9e-06° / 4.7e-06° | 1 mm / 0.01° / 0.01° |
+| Properness: 12 assertions on the built scene | all pass | all |
+| Properness controls: world mirrored in x / in y | 8 / 9 of 12 assertions fail | at least 1 each |
+| Bearing of TP-1 from LP-1: pads / raw truth / rendered path (scenario: 53.13°) | 53.13° / 53.09° / 53.09° | ±0.5° |
+| Pose at all 1,107 frames vs flight.sample (self-consistency): position / attitude | 2.1e-06 m / 5e-06° | 1 mm / 0.01° |
+| Nozzle axis at all frames vs render.csv thrust_dir | 1.7e-05° | 0.01° |
+| Footpad vs leg tip: first contact / rest LP-1 / rest TP-1 / lowest below pad | 1.3e-07 / 3.4e-07 / 3.5e-07 / 3.5e-07 m | 1 cm |
+| Dynamics RMS: rendered / floor from the logs | 0.042367 / 0.042367 m/s² | floor + 0.005 |
+| One-sided controls: path x-mirror / x-y swap / nozzle x-mirror / attitude conjugated | 1.664 / 0.328 / 1.665 / 1.896 m/s² | over 5x rendered |
+| Joint controls (reported only), excess over floor: mirror x / mirror y / swap | 0.0045 / 0.0188 / 0.0153 m/s² | none |
+| Windsock / dust drift (self-consistency) | 4.5e-06° / 0.006° | 0.5° / 2° |
+| Length / tank radius | 6.0000 m / 0.6000 m | 6.0 / 0.6 m ± 1 mm |

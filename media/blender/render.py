@@ -5,8 +5,11 @@
   blender -b <scene.blend> --python media/blender/render.py -- frames --cam wide --frames 300,600 --out <dir>
 
 The clip's frames are the 3D picture only (1920 x 860); compose.py adds the title, the HUD and
-the source line. Frames already rendered are kept (a rerun resumes). Blender runs at below-normal
-priority (scene.below_normal_priority, as in build.py and check.py).
+the source line. Frames already rendered are kept (a rerun resumes), but only complete ones: each
+picture is rendered to <name>.part and renamed once complete, and a rerun removes leftover .part
+files and renders again any picture that does not end in a PNG's IEND chunk (frameio.py). The PNGs
+carry no metadata (no_metadata: no file path, date or host). Blender runs at below-normal priority
+(scene.below_normal_priority, as in build.py and check.py).
 """
 
 from __future__ import annotations
@@ -24,14 +27,28 @@ import bpy  # noqa: E402
 from mathutils import Vector  # noqa: E402
 
 import cut  # noqa: E402
+import frameio  # noqa: E402
 import scene  # noqa: E402
 
 
+def no_metadata(s) -> None:
+    """Blender's metadata off: with any use_stamp_* on, it writes text chunks into each PNG (the
+    .blend's full path, the date, the host name). Only the files change; the pixels do not (the
+    burnt-in stamp, use_stamp, is off as well)."""
+    for k in dir(s.render):
+        if k.startswith("use_stamp") and isinstance(getattr(s.render, k), bool):
+            setattr(s.render, k, False)
+
+
 def render_to(path: Path) -> float:
+    """Render to path's .part, exactly that name (no extension appended), then rename it to path."""
     s = bpy.context.scene
-    s.render.filepath = str(path)
+    no_metadata(s)
+    s.render.use_file_extension = False
+    s.render.filepath = str(frameio.part(path))
     t0 = time.perf_counter()
     bpy.ops.render.render(write_still=True)
+    frameio.commit(path)
     return time.perf_counter() - t0
 
 
@@ -42,10 +59,11 @@ def clip(a) -> dict:
     f0 = s.frame_start if a.start is None else a.start
     f1 = s.frame_end if a.end is None else a.end
     times = []
-    todo = [int(x) for x in a.list.split(",")] if a.list else range(f0, f1 + 1, a.step)
-    for f in todo:
+    wanted = [int(x) for x in a.list.split(",")] if a.list else list(range(f0, f1 + 1, a.step))
+    todo = set(frameio.resume(a.out, [f"f{f:05d}.png" for f in wanted]))
+    for f in wanted:
         out = a.out / f"f{f:05d}.png"
-        if out.exists() and out.stat().st_size > 0:
+        if out.name not in todo:
             continue
         cam, _ = cut.shot_at(f / 30.0)
         s.camera = bpy.data.objects[f"CAM_{cam}"]
@@ -81,6 +99,7 @@ def stills(a) -> dict:
     scene.setup_render("CYCLES", a.samples)
     s.cycles.adaptive_threshold = 0.01
     a.out.mkdir(parents=True, exist_ok=True)
+    frameio.resume(a.out, [])  # a killed run's .part files; every still is rendered again
     cam_d = bpy.data.cameras.new("CAM_still")
     cam = bpy.data.objects.new("CAM_still", cam_d)
     s.collection.objects.link(cam)

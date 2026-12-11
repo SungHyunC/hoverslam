@@ -46,8 +46,8 @@ SPEED = 2.0  # flight seconds per video second
 
 
 def ffmpeg_exe() -> str:
-    import imageio_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    import ffpin  # media/ffpin.py: the pinned build only
+    return ffpin.exe()
 
 
 def load_truth(path: Path, step: int = 10) -> dict[str, np.ndarray]:

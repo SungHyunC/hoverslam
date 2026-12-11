@@ -359,8 +359,8 @@ def frame_image(pic: Path, s: F.Sample, fl, tp, commit: str, hold: bool = False,
 
 
 def ffmpeg() -> str:
-    import imageio_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    import ffpin  # media/ffpin.py: the pinned build only
+    return ffpin.exe()
 
 
 def blender_frame(t: float) -> int:
@@ -569,8 +569,12 @@ def main(argv: list[str] | None = None) -> int:
         stamps.sidecar(f).unlink(missing_ok=True)
     res = {"clip": clip, "stills": stills, "sheet": sheet, "frames": frames_out}[a.cmd](a)
     res["stamp"] = {"rendered_at": rendered, "composed_at": composed, "footer": a.commit, "review": REVIEW_FRAME}
+    ff = None
+    if a.cmd == "clip":  # an encoded clip records the ffmpeg build it was encoded with (media/ffpin.py)
+        import ffpin
+        ff = ffpin.version()
     for f in made:
-        stamps.write_sidecar(f, rendered, composed, a.commit, REVIEW_FRAME)
+        stamps.write_sidecar(f, rendered, composed, a.commit, REVIEW_FRAME, ff)
     print("compose.py: " + json.dumps(res), file=sys.stderr)
     return 0
 

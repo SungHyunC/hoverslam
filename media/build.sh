@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$REPO_ROOT"
 
 fsw_dir="$HS_BUILD_ROOT/fsw-faults"
+build_folder_ok "$fsw_dir" build.sh || exit 2
 cmake -S fsw -B "$fsw_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null
 cmake --build "$fsw_dir" --target hs_fsw hs_fsw_fault_relay hs_fsw_nav_replay
 cargo build --release --locked -p hs-sim -p hs-ground -p hs-voter

@@ -201,6 +201,10 @@ class Stamp(unittest.TestCase):
                 stamp.source_stamp(Path(d))
 
 
+def key(f: Path) -> str:
+    return f"{f.parent.name}/{f.name}"
+
+
 class RenderedAt(unittest.TestCase):
     """The footer names the commit the 3D pictures were rendered at, or refuses."""
 
@@ -288,6 +292,14 @@ class RenderedAt(unittest.TestCase):
         self.assertEqual(stamp.main(["--composed-from"]), 2)
         self.assertEqual(owned.main(["--remove-copy"]), 2)
 
+    def test_composed_from_keys_name_no_local_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "crosswind" / "hoverslam-3d-crosswind.mp4"
+            f.parent.mkdir()
+            f.write_text("")
+            stamp.write_sidecar(f, "a", "a", "a", False)
+            self.assertEqual(list(stamp.composed_from([f])), ["crosswind/hoverslam-3d-crosswind.mp4"])
+
     def test_composed_from_each_condition(self):
         ok = {"rendered_at": "a", "composed_at": "a", "footer": "a", "review": False}
         cases = {
@@ -300,26 +312,26 @@ class RenderedAt(unittest.TestCase):
             good = d / "ok.mp4"
             good.write_text("")
             stamp.sidecar(good).write_text(json.dumps(ok))
-            self.assertEqual(stamp.composed_from([good])[str(good)]["footer"], "a")
+            self.assertEqual(stamp.composed_from([good])[key(good)]["footer"], "a")
             for name, side in cases.items():
                 f = d / f"{name}.mp4"
                 f.write_text("")
                 stamp.sidecar(f).write_text(json.dumps(side))
                 with self.assertRaises(stamp.StaleFrames, msg=name):
                     stamp.composed_from([good, f])
-                self.assertEqual(stamp.composed_from([good, f], review=True)[str(f)], side)
+                self.assertEqual(stamp.composed_from([good, f], review=True)[key(f)], side)
             bare = d / "bare.mp4"
             bare.write_text("")
             with self.assertRaises(stamp.StaleFrames):
                 stamp.composed_from([good, bare])
-            self.assertIsNone(stamp.composed_from([bare], review=True)[str(bare)])
+            self.assertIsNone(stamp.composed_from([bare], review=True)[key(bare)])
 
     def test_sidecar_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "clip.mp4"
             f.write_text("")
             stamp.write_sidecar(f, "a", "a", "a", False)
-            self.assertEqual(stamp.composed_from([f])[str(f)]["composed_at"], "a")
+            self.assertEqual(stamp.composed_from([f])[key(f)]["composed_at"], "a")
 
 
 class OwnedCopy(unittest.TestCase):
@@ -426,80 +438,195 @@ class ComposeWiring(unittest.TestCase):
             rc, calls = self.run_clip(d, "4e381b7")
             self.assertEqual((rc, calls), (0, [("4e381b7", False, "wide")]))
             side = json.loads(stamp.sidecar(d / "clip.mp4").read_text())
+            import ffpin  # compose.py's: on the path once compose.py is imported
             self.assertEqual(side, {"rendered_at": "4e381b7", "composed_at": "4e381b7", "footer": "4e381b7",
-                                    "review": False})
+                                    "review": False, "ffmpeg": ffpin.PINNED})
 
 
 try:
     import numpy as np
     import overview_guard  # numpy and media/style.py (matplotlib); its decoding needs imageio-ffmpeg, not these tests
+    import ffpin  # media/ffpin.py (imageio-ffmpeg only when called)
 except ImportError:
     overview_guard = None
 
 
 @unittest.skipIf(overview_guard is None, "needs numpy and matplotlib")
 class OverviewGuard(unittest.TestCase):
-    SPANS = [(100, 200, "a"), (300, 350, "b")]
+    """main() on stub decoded frames and stub probes: 4,500 frames (EXPECTED_FRAMES), one flight scene
+    at 100-200. Every frame outside it must be equal, exactly; nothing inside it is compared; each
+    file's length, frame rate, size, pixel format and duration are required."""
 
-    def test_window_follows_rc_lookahead(self):
-        for n in (10, 50):
-            w = overview_guard.windows(400, self.SPANS, n)
-            self.assertEqual(list(np.flatnonzero(w)), list(range(100 - n, 100)) + list(range(300 - n, 300)))
-        self.assertEqual(int(overview_guard.windows(400, [(5, 9, "c")], 50).sum()), 5)  # clipped at frame 0
+    N = 4500
+    GOOD = {"width": 1920, "height": 1080, "fps": "30", "pix_fmt": "yuv420p", "duration_s": 150.0}
 
-    def test_zero_outside_the_window_tolerance_inside(self):
-        near = overview_guard.windows(400, self.SPANS, 50)
-        ok = {49: 0.0, 60: 7.2, 99: 0.5, 250: 0.0}
-        self.assertEqual(overview_guard.judge(ok, near, 8.0), ([], [], 2))
-        over, outside, _ = overview_guard.judge({**ok, 49: 0.01}, near, 8.0)  # one block, one level, outside
-        self.assertEqual((over, outside), ([], [(49, 0.01)]))
-        over, outside, _ = overview_guard.judge({**ok, 60: 8.5}, near, 8.0)
-        self.assertEqual((over, outside), ([(60, 8.5)], []))
+    def run_guard(self, d, three=lambda k, f: f, hashes3=None, n2=N, n3=N, probe3=None, scenes=N):
+        for n in ("two.mp4", "three.mp4"):
+            (d / n).write_bytes(b"")
+        (d / "data.json").write_text("{}", encoding="utf-8")
+        (d / "two.json").write_text(json.dumps({"frames": [f"h{k}" for k in range(self.N)]}), encoding="utf-8")
+        h3 = hashes3 if hashes3 is not None else [f"h{k}" for k in range(self.N)]
+        (d / "three.json").write_text(json.dumps({"frames": h3}), encoding="utf-8")
 
-    def test_lookahead_read_from_the_stream_and_must_agree(self):
+        def frames(path):
+            if path.name == "three.mp4":
+                for k in range(n3):
+                    yield three(k, overview_guard_base(k))
+            else:
+                for k in range(n2):
+                    yield overview_guard_base(k)
+
+        def probe(path):
+            return dict(probe3 if (probe3 is not None and path.name == "three.mp4") else self.GOOD)
+
+        argv = ["--data", str(d / "data.json"), "--two", str(d / "two.mp4"), "--three", str(d / "three.mp4"),
+                "--two-hashes", str(d / "two.json"), "--three-hashes", str(d / "three.json"),
+                "--out", str(d / "guard.json")]
+        err = io.StringIO()
+        with mock.patch.object(overview_guard, "flight_frames", return_value=(scenes, [(100, 200, "a")])), \
+                mock.patch.object(overview_guard, "frames", frames), mock.patch.object(overview_guard, "probe", probe), \
+                mock.patch.object(ffpin, "version", return_value="4.2.2-static"), mock.patch.object(sys, "stderr", err):
+            rc = overview_guard.main(argv)
+        self.stderr = err.getvalue()
+        return rc, json.loads((d / "guard.json").read_text(encoding="utf-8"))
+
+    def test_equal_outside_passes_whatever_the_flight_scene_holds(self):
+        def three(k, f):
+            return f + 50 if 100 <= k < 200 else f
         with tempfile.TemporaryDirectory() as d:
+            rc, res = self.run_guard(Path(d), three)
+        self.assertEqual((rc, res["frames_compared"], res["encoded_frames_differing"], res["faults"]),
+                         (0, 4400, 0, []))
+        self.assertEqual(res["ffmpeg"], "4.2.2-static")
+
+    def test_one_pixel_one_level_fails_anywhere_outside(self):
+        for at in (0, 99, 200, 4499):  # next to the scene too: no window is allowed any more
+            def three(k, f, at=at):
+                if k == at:
+                    f = f.copy()
+                    f[3, 3, 1] ^= 1
+                return f
+            with self.subTest(frame=at), tempfile.TemporaryDirectory() as d:
+                rc, res = self.run_guard(Path(d), three)
+                self.assertEqual((rc, res["encoded_frames_differing"], res["encoded_first"][0][0]), (1, 1, at))
+                self.assertIn(f"first: {at} at ", self.stderr)  # the frame is named where overview_3d.sh shows it
+
+    def test_a_swapped_pair_fails(self):
+        def three(k, f):
+            return {50: overview_guard_base(51), 51: overview_guard_base(50)}.get(k, f)
+        with tempfile.TemporaryDirectory() as d:
+            rc, res = self.run_guard(Path(d), three)
+        self.assertEqual((rc, [e[0] for e in res["encoded_first"]]), (1, [50, 51]))
+        self.assertIn("first: 50 at 1.67 s, 51 at 1.70 s", self.stderr)
+
+    def test_a_composed_difference_fails_alone(self):
+        h3 = [f"h{k}" for k in range(self.N)]
+        h3[250] = "other"
+        with tempfile.TemporaryDirectory() as d:
+            rc, res = self.run_guard(Path(d), hashes3=h3)
+        self.assertEqual((rc, res["composed_frames_differing"], res["encoded_frames_differing"]), (1, 1, 0))
+
+    def test_each_file_must_have_exactly_the_expected_frames(self):
+        for case, kw, key in (("3D one frame more", {"n3": 4501}, "three_decoded"),
+                              ("2D one frame more", {"n2": 4501}, "two_decoded"),
+                              ("3D one frame less", {"n3": 4499}, "three_decoded"),
+                              ("2D one frame less", {"n2": 4499}, "two_decoded"),
+                              ("both a second more", {"n2": 4530, "n3": 4530}, "two_decoded")):
+            with self.subTest(case), tempfile.TemporaryDirectory() as d:
+                rc, res = self.run_guard(Path(d), **kw)
+                self.assertEqual(rc, 1)
+                self.assertNotEqual(res["frame_counts"][key], 4500)
+                self.assertTrue(any(f.startswith(key) for f in res["faults"]), res["faults"])
+
+    def test_a_scene_list_of_another_length_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, res = self.run_guard(Path(d), scenes=4530)
+        self.assertEqual((rc, res["frame_counts"]["scene_list"]), (1, 4530))
+
+    def test_the_stream_must_say_30_fps_1080p_yuv420p_150_s(self):
+        for case, change in (("25 fps", {"fps": "25"}), ("720p", {"width": 1280, "height": 720}),
+                             ("yuv444p", {"pix_fmt": "yuv444p"}), ("180 s", {"duration_s": 180.0}),
+                             ("no duration", {"duration_s": None})):
+            with self.subTest(case), tempfile.TemporaryDirectory() as d:
+                rc, res = self.run_guard(Path(d), probe3={**self.GOOD, **change})
+                self.assertEqual(rc, 1)
+                self.assertTrue(any(f.startswith("three:") for f in res["faults"]), res["faults"])
+
+    def test_parse_probe_reads_ffmpeg_4_2_2(self):
+        err = ("Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':\n  Duration: 00:02:30.00, start: 0.000000, bitrate: 630 kb/s\n"
+               "    Stream #0:0(und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 1920x1080, "
+               "627 kb/s, 30 fps, 30 tbr, 15360 tbn, 60 tbc (default)\n")
+        self.assertEqual(overview_guard.parse_probe(err),
+                         {"duration_s": 150.0, "pix_fmt": "yuv420p", "width": 1920, "height": 1080, "fps": "30"})
+        self.assertEqual(overview_guard.stream_faults(overview_guard.parse_probe(err)), [])
+        self.assertEqual(overview_guard.parse_probe(err.replace("30 fps", "25 fps"))["fps"], "25")
+
+
+def overview_guard_base(k):
+    """A 16x16 frame lit at one pixel that moves with k: each frame distinct, so a swap shows."""
+    f = np.zeros((16, 16, 3), np.uint8)
+    f[k % 16, (k // 16) % 16] = 200
+    return f
+
+
+try:
+    import imageio_ffmpeg  # noqa: F401
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import video  # media/video.py: Pillow, matplotlib's fonts, imageio-ffmpeg
+except ImportError:
+    video = None
+
+
+@unittest.skipIf(video is None, "needs Pillow, matplotlib, numpy and imageio-ffmpeg")
+class SegmentedEncode(unittest.TestCase):
+    """video.py's encode_segment and join_segments with the real encoder, at 320x180: the joined MP4
+    decodes to each scene's own frames, and two cuts that differ in one scene decode equal, exactly,
+    everywhere else (the property overview_guard.py relies on)."""
+
+    def cut(self, d, name, scenes):
+        segs = []
+        for k, frames in enumerate(scenes):
+            seg = d / f"{name}-{k}.mp4"
+            enc = video.encode_segment(seg, 20)
+            for f in frames:
+                enc.stdin.write(f.tobytes())
+            enc.stdin.close()
+            self.assertEqual(enc.wait(timeout=120), 0)
+            segs.append(seg)
+        out = d / f"{name}.mp4"
+        video.join_segments(segs, out, d / f"{name}.txt", timeout=120)
+        return out, segs
+
+    def decode(self, path):
+        raw = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(path), "-f", "rawvideo",
+                              "-pix_fmt", "rgb24", "-"], capture_output=True, check=True, timeout=120).stdout
+        n = 320 * 180 * 3
+        return [raw[i:i + n] for i in range(0, len(raw), n)]
+
+    def test_scenes_outside_the_changed_one_decode_equal(self):
+        rng = np.random.default_rng(7)
+
+        def scene(seed, n):
+            r = np.random.default_rng(seed)
+            base = r.integers(0, 255, (180, 320, 3), dtype=np.uint8)
+            return [np.roll(base, 4 * i, axis=1) for i in range(n)]
+
+        a = [scene(1, 20), scene(2, 25), scene(3, 15)]
+        b = [a[0], [f ^ rng.integers(0, 255, f.shape, dtype=np.uint8) for f in a[1]], a[2]]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(video, "W", 320), mock.patch.object(video, "H", 180):
             d = Path(d)
-            for name, n in (("a.mp4", 50), ("b.mp4", 50), ("c.mp4", 40)):
-                (d / name).write_bytes(b"ftyp junk x264 - core 159 - options: cabac=1 rc_lookahead=" + str(n).encode()
-                                       + b" rc=crf mbtree=1")
-            (d / "none.mp4").write_bytes(b"ftyp no encoder settings here")
-            self.assertEqual(overview_guard.lookahead(d / "c.mp4"), 40)
-            self.assertEqual(overview_guard.common_lookahead(d / "a.mp4", d / "b.mp4"), 50)
-            with self.assertRaises(SystemExit):
-                overview_guard.common_lookahead(d / "a.mp4", d / "c.mp4")
-            with self.assertRaises(SystemExit):
-                overview_guard.lookahead(d / "none.mp4")
-
-    def test_main_judges_with_the_lookahead_read_from_the_files(self):
-        """main() on a stub MP4 pair encoded with rc_lookahead=10, one flight scene at 100-200: a frame
-        that differs 8 before the scene passes, one that differs 15 before it fails, so main() uses
-        neither a fixed 50 nor any other window than the files'."""
-        def run(d, diff_at):
-            (d / "two.mp4").write_bytes(b"x264 - core 159 - options: cabac=1 rc_lookahead=10 rc=crf")
-            (d / "three.mp4").write_bytes(b"x264 - core 159 - options: cabac=1 rc_lookahead=10 rc=crf")
-            hashes = json.dumps({"frames": ["h"] * 300})
-            for n in ("two.json", "three.json", "data.json"):
-                (d / n).write_text(hashes if n != "data.json" else "{}", encoding="utf-8")
-
-            def frames(path):
-                for k in range(300):
-                    f = np.zeros((8, 8, 3), np.uint8)
-                    if path.name == "three.mp4" and k == diff_at:
-                        f[:] = 2
-                    yield f
-
-            argv = ["--data", str(d / "data.json"), "--two", str(d / "two.mp4"), "--three", str(d / "three.mp4"),
-                    "--two-hashes", str(d / "two.json"), "--three-hashes", str(d / "three.json"),
-                    "--out", str(d / "guard.json")]
-            with mock.patch.object(overview_guard, "flight_frames", return_value=(300, [(100, 200, "a")])),                     mock.patch.object(overview_guard, "frames", frames),                     mock.patch.object(sys, "stderr", io.StringIO()):
-                rc = overview_guard.main(argv)
-            return rc, json.loads((d / "guard.json").read_text(encoding="utf-8"))
-
-        with tempfile.TemporaryDirectory() as d:
-            rc, res = run(Path(d), 92)
-            self.assertEqual((rc, res["rc_lookahead"], res["window_frames"], res["outside_window_nonzero"]), (0, 10, 10, 0))
-            rc, res = run(Path(d), 85)
-            self.assertEqual((rc, res["outside_window_nonzero"], res["outside_first"]), (1, 1, [[85, 2.0]]))
+            ja, sa = self.cut(d, "a", a)
+            jb, _ = self.cut(d, "b", b)
+            da, db = self.decode(ja), self.decode(jb)
+            self.assertEqual((len(da), len(db)), (60, 60))
+            self.assertEqual(da, sum((self.decode(s) for s in sa), []))  # the join re-encodes nothing
+            self.assertEqual((da[:20], da[45:]), (db[:20], db[45:]))
+            self.assertNotEqual(da[20:45], db[20:45])
+            p = overview_guard.probe(ja)  # the guard's stream check reads the joined file as written
+            self.assertEqual((p["width"], p["height"], p["pix_fmt"], p["duration_s"]), (320, 180, "yuv420p", 2.0))
+            # ffmpeg's average over 60 frames prints 29.99; the 4,500-frame cuts print 30, which the
+            # guard requires.
+            self.assertAlmostEqual(float(p["fps"]), 30, delta=0.02)
 
 
 if __name__ == "__main__":

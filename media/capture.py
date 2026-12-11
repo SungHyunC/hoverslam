@@ -119,8 +119,8 @@ def capture(name: str, work: Path, out: Path, port_base: int, ground: Path) -> d
     out.mkdir(parents=True, exist_ok=True)
     clip = out / "clips" / f"{name}.mp4"
     clip.parent.mkdir(parents=True, exist_ok=True)
-    import imageio_ffmpeg
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    import ffpin  # media/ffpin.py: the pinned build only
+    cmd = [ffpin.exe(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{style.W}x{style.H}", "-r", str(style.FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium",
            "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-map_metadata", "-1", str(clip)]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)

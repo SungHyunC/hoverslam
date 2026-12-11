@@ -20,7 +20,10 @@ if [ ! -x "$MEDIA_CACHE/venv/bin/python" ]; then
 fi
 "$MEDIA_CACHE/venv/bin/pip" install -q --disable-pip-version-check -r "$here/requirements.txt"
 
-if [ "$("$MEDIA_CACHE/node/bin/node" --version 2>/dev/null || true)" != "$NODE_VERSION" ]; then
+# Node.js is kept only if it runs at the pinned version and its npm runs too: an extraction cut short
+# by a killed run fails one of them, and is replaced.
+if [ "$("$MEDIA_CACHE/node/bin/node" --version 2>/dev/null || true)" != "$NODE_VERSION" ] \
+   || ! PATH="$MEDIA_CACHE/node/bin:$PATH" "$MEDIA_CACHE/node/bin/npm" --version > /dev/null 2>&1; then
   rm -rf "$MEDIA_CACHE/node" "$MEDIA_CACHE/node.tar.xz"
   curl -fsSL "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.xz" -o "$MEDIA_CACHE/node.tar.xz"
   mkdir -p "$MEDIA_CACHE/node"

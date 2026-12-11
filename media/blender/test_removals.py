@@ -30,8 +30,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHELL = ["media/blender/make_3d.sh", "media/blender/overview_3d.sh", "media/blender/paths.sh", "media/env.sh",
-         "scripts/env.sh"]
+SHELL = ["media/blender/make_3d.sh", "media/blender/overview_3d.sh", "media/blender/paths.sh",
+         "media/blender/watch.sh", "media/env.sh", "scripts/env.sh"]
 # The Python the two scripts run: everything in media/blender but the tests, media/video.py and
 # media/fly.py, and the runners make_3d.sh calls with the modules they import.
 PYTHON = sorted({p.relative_to(ROOT).as_posix() for p in (ROOT / "media/blender").glob("*.py")
@@ -41,7 +41,7 @@ PYTHON = sorted({p.relative_to(ROOT).as_posix() for p in (ROOT / "media/blender"
 
 SH_REMOVAL = re.compile(r"(^|[\s;&|(])(rm|rmdir|mv|unlink|shred|truncate)\s|\s-delete\b")
 PY_REMOVAL = re.compile(r"rmtree\(|\.unlink\(|os\.remove\(|os\.unlink\(|\.rmdir\(|shutil\.move\(|os\.replace\("
-                        r"|os\.rename\(|\.rename\(|\.replace\(\s*[A-Za-z_][\w.]*\s*\)")
+                        r"|os\.rename\(|\.rename\(|TemporaryDirectory\(|\.replace\(\s*[A-Za-z_][\w.]*\s*\)")
 
 # (file, the line, stripped) -> what bounds it. The README's removal table is this.
 CACHE = "$work: $MEDIA_CACHE/work/3d-<flight>, the cache's, this script's own; --out may not be inside it"
@@ -50,7 +50,7 @@ REMOVALS = {
     ("media/blender/make_3d.sh",
      'rm -f "$out/flight"/*.hssens "$out/flight/sim"/*.hssens "$out/flight"/*.hsnav  # the binary sensor logs: '
      'not drawn'):
-        "files of the flight copy make_3d.sh has just made (owned.py --remove-copy, then cp, then --mark-copy)",
+        "files of the flight copy make_3d.sh has just made (owned.py --remove-copy, mkdir, --mark-copy, then cp)",
     ("media/blender/make_3d.sh", 'rm -f "$out/check.json"'): "one file by its fixed name, check.py's output",
     ("media/blender/overview_3d.sh", 'rm -rf "${w:?}"'):
         "$w: $MEDIA_CACHE/work/overview, the cache's, this script's own; --out may not be inside it",
@@ -71,6 +71,14 @@ REMOVALS = {
     ("tools/sil/hs_sil.py", "(run_dir / RELAY_RESULT).unlink(missing_ok=True)"): "a named file of the run, under $work",
     ("tools/sil/hs_sil.py", "shutil.rmtree(d)"):
         "<--out>/seed-* folders holding the runner's commands.txt, of an earlier campaign; --out under $work",
+    ("media/video.py", 'with tempfile.TemporaryDirectory(prefix="video-segments-") as tmp:'):
+        "its own temporary folder of scene segments, removed when the joined MP4 is written",
+    ("media/blender/frameio.py", "p.unlink()"):
+        "a <name>.part a killed render left in render.py's picture folder (frames/ or stills/ under --out)",
+    ("media/blender/frameio.py", "f.unlink()"):
+        "a picture of the set to render that does not end in IEND: it is rendered again (frames/ under --out)",
+    ("media/blender/frameio.py", "os.replace(tmp, path)"):
+        "a picture over its own older copy, once its .part is a whole PNG (frames/ or stills/ under --out)",
     ("tools/sil/sil_fdir.py", "records.unlink()"): "the relay's record file, merged into the run's .hssens; under $work",
 }
 

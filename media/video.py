@@ -14,14 +14,15 @@ import hashlib
 import json
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ffpin  # noqa: E402  (the pinned ffmpeg: imageio-ffmpeg's own build)
 import stills  # noqa: E402
 import style  # noqa: E402
 
@@ -222,7 +223,7 @@ class Source:
             im = Image.open(out / s.visual).convert("RGB")
             self.last = np.asarray(im.resize((PW, PH), Image.LANCZOS))
         else:
-            cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-ss", f"{s.clip_start:.3f}",
+            cmd = [ffpin.exe(), "-v", "error", "-ss", f"{s.clip_start:.3f}",
                    "-t", f"{s.dur:.3f}", "-i", str(out / s.visual), "-vf", f"fps={FPS},scale={PW}:{PH}:flags=lanczos",
                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
@@ -244,6 +245,9 @@ class Source:
 
 
 def clip_seconds(path: Path) -> float:
+    import imageio_ffmpeg
+
+    ffpin.exe()  # count_frames_and_secs runs imageio-ffmpeg's ffmpeg: the pinned one only
     n, _ = imageio_ffmpeg.count_frames_and_secs(str(path))
     return n / FPS
 
@@ -318,6 +322,31 @@ def write_storyboard(S: list[Scene], data: dict, holds: dict, path: Path) -> Non
     path.write_text("\n".join(L), encoding="utf-8", newline="\n")
 
 
+X264 = ["-c:v", "libx264", "-preset", "slow"]
+
+
+def encode_segment(path: Path, crf: int) -> subprocess.Popen:
+    """An encoder for one scene: raw RGB frames on stdin, H.264 in its own MP4. Every scene of
+    every cut uses these settings, so equal frames give an equal stream (x264 is deterministic for
+    the same input, settings and machine)."""
+    return subprocess.Popen(
+        [ffpin.exe(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-an", *X264, "-crf", str(crf), "-pix_fmt", "yuv420p",
+         "-map_metadata", "-1", str(path)], stdin=subprocess.PIPE)
+
+
+def join_segments(segments: list[Path], mp4: Path, listing: Path, timeout: float = 600) -> None:
+    """The scenes' MP4s joined in order by ffmpeg's concat demuxer, the streams copied, not
+    re-encoded; faststart, no metadata but the title."""
+    assert not any("'" in str(p) for p in segments), segments  # the listing quotes each path in '...'
+    listing.write_text("".join(f"file '{p}'\n" for p in segments), encoding="utf-8")
+    r = subprocess.run([ffpin.exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0",
+                        "-i", str(listing), "-c", "copy", "-movflags", "+faststart", "-map_metadata", "-1",
+                        "-metadata", "title=hoverslam overview", str(mp4)], timeout=timeout)
+    if r.returncode != 0:
+        raise SystemExit("video.py: joining the scenes failed")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, required=True)
@@ -360,42 +389,46 @@ def main() -> int:
         return 0
 
     mp4 = a.out / "hoverslam-overview.mp4"
-    enc = subprocess.Popen(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-         "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-an", "-c:v", "libx264", "-preset", "slow",
-         "-crf", str(a.crf), "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-map_metadata", "-1",
-         "-metadata", "title=hoverslam overview", str(mp4)], stdin=subprocess.PIPE)
     blank_band = np.broadcast_to(SURFACE, (CAP_BOTTOM - CAP_TOP, W, 3))
     frame = np.empty((H, W, 3), np.uint8)
     n_total = 0
     hashes: list[str] | None = [] if a.frame_hashes else None
-    for s in S:
-        src = Source(a.out, s)
-        bands = [(int(round(x * FPS)), int(round(y * FPS)), caption_layer(c)) for x, y, c in s.captions]
-        n = int(round(s.dur * FPS))
-        for i in range(n):
-            frame[:] = SURFACE
-            frame[PY:PY + PH, PX:PX + PW] = src.frame()
-            band = blank_band
-            for x, y, b in bands:
-                if x <= i < y:
-                    band = b
-            frame[CAP_TOP:CAP_BOTTOM] = band
-            k = min(i, n - 1 - i)
-            if k < FADE:  # through the surface colour at each cut
-                w = (k + 1) / (FADE + 1)
-                out = (frame * w + SURFACE * (1 - w)).astype(np.uint8)
-            else:
-                out = frame
-            raw = out.tobytes()
-            if hashes is not None:
-                hashes.append(hashlib.sha256(raw).hexdigest())
-            enc.stdin.write(raw)
-        src.close()
-        n_total += n
-    enc.stdin.close()
-    if enc.wait() != 0:
-        raise SystemExit("video.py: ffmpeg failed")
+    # Each scene is encoded on its own (encode_segment) and the segments are joined without
+    # re-encoding (join_segments): a scene's encoded frames depend only on its own composed frames,
+    # so two cuts that differ only in the flight scenes decode equal everywhere else, exactly.
+    with tempfile.TemporaryDirectory(prefix="video-segments-") as tmp:
+        segments = []
+        for k, s in enumerate(S):
+            seg = Path(tmp) / f"scene-{k:02d}.mp4"
+            enc = encode_segment(seg, a.crf)
+            src = Source(a.out, s)
+            bands = [(int(round(x * FPS)), int(round(y * FPS)), caption_layer(c)) for x, y, c in s.captions]
+            n = int(round(s.dur * FPS))
+            for i in range(n):
+                frame[:] = SURFACE
+                frame[PY:PY + PH, PX:PX + PW] = src.frame()
+                band = blank_band
+                for x, y, bnd in bands:
+                    if x <= i < y:
+                        band = bnd
+                frame[CAP_TOP:CAP_BOTTOM] = band
+                j = min(i, n - 1 - i)
+                if j < FADE:  # through the surface colour at each cut
+                    w = (j + 1) / (FADE + 1)
+                    out = (frame * w + SURFACE * (1 - w)).astype(np.uint8)
+                else:
+                    out = frame
+                raw = out.tobytes()
+                if hashes is not None:
+                    hashes.append(hashlib.sha256(raw).hexdigest())
+                enc.stdin.write(raw)
+            src.close()
+            enc.stdin.close()
+            if enc.wait() != 0:
+                raise SystemExit(f"video.py: ffmpeg failed on scene {k} ({s.title})")
+            segments.append(seg)
+            n_total += n
+        join_segments(segments, mp4, Path(tmp) / "segments.txt")
     if hashes is not None:
         a.frame_hashes.write_text(json.dumps({"fps": FPS, "frames": hashes}) + "\n", encoding="utf-8")
     mb = mp4.stat().st_size / 1e6

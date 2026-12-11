@@ -18,8 +18,8 @@
 # 2D renders) and --flight-shots 3d (the three 3D 2x clips as clips/3d-<flight>-2x.mp4). They
 # have the same scenes, captions and timings, so this script fails unless the two VTTs are equal
 # byte for byte and every frame outside the three flight scenes is the same in both
-# (overview_guard.py: every composed frame by sha256, and every encoded frame within a stated
-# tolerance). What that does not cover: the ground-station clips come from media/out, and
+# (overview_guard.py: every composed frame by sha256, and every encoded frame decoded, both exactly;
+# video.py encodes each scene on its own, so nothing outside a flight scene depends on it). What that does not cover: the ground-station clips come from media/out, and
 # make_all.sh records them again from the real dashboard on every run, so they are the same
 # flight replayed, not the published video's frames. The sheet shows each shot that differs from
 # the published overview: the three 3D clips beside the 2D renders, two moments of each flight
@@ -134,5 +134,10 @@ for mo in "26.0|overview 0:26, crosswind scene: T+11 s, the climb" \
 done
 "$py" "$here/before_after.py" --out "$w/before-after.png" "${rows[@]}" \
   --source "source: media/blender/overview_3d.sh (the 2D renders from media/out, the published overview, the new cut)"
+# The set is published: no file of it may name this machine (public.py), checked on every file
+# that is copied out, binaries too.
+# public-check:begin
+"$py" "$here/public.py" "${RESULTS[@]/#/$w/}" || { echo "overview_3d.sh: an output names this machine" >&2; exit 1; }
+# public-check:end
 for f in "${RESULTS[@]}"; do cp "$w/$f" "$out/$f"; done
 step "done: $out (the cuts, their frame hashes and the media copy stay in $w)"

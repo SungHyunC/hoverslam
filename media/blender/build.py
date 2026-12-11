@@ -31,6 +31,9 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--flight", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--picture-height", type=int, default=860,
+                    help="the 3D picture's height in px (width 1920): 860 for the crosswind clip, 680 for a fault "
+                         "clip, whose strip under the picture tells the fault (compose.py)")
     a = ap.parse_args(argv)
 
     fl = F.load_flight(a.flight)
@@ -48,6 +51,7 @@ def main(argv: list[str]) -> int:
     frames = list(range(0, f_last + 1))
     s.frame_start = int(round(cut.T0 * F.FPS))
     s.frame_end = f_last
+    s["hs_picture"] = [1920, a.picture_height]
     scene.setup_render("CYCLES", 64)
     scene.build_world()
     scene.build_site(pads)
@@ -56,7 +60,7 @@ def main(argv: list[str]) -> int:
     socks = scene.build_windsocks(pads)
     scene.key_flight(fl, veh, rk, plume, socks, frames)
     events, puffs = scene.build_dust(fl, veh, rk["z_exit_local"], frames, 0, f_last)
-    cams = scene.build_cameras(fl, frames, pads)
+    cams = scene.build_cameras(fl, frames, pads, a.picture_height)
     s.camera = cams["wide"]
     s.frame_set(s.frame_start)
 

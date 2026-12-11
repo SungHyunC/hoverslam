@@ -42,7 +42,8 @@ def clip(a) -> dict:
     f0 = s.frame_start if a.start is None else a.start
     f1 = s.frame_end if a.end is None else a.end
     times = []
-    for f in range(f0, f1 + 1, a.step):
+    todo = [int(x) for x in a.list.split(",")] if a.list else range(f0, f1 + 1, a.step)
+    for f in todo:
         out = a.out / f"f{f:05d}.png"
         if out.exists() and out.stat().st_size > 0:
             continue
@@ -115,6 +116,7 @@ def main(argv: list[str]) -> int:
     c.add_argument("--start", type=int)
     c.add_argument("--end", type=int)
     c.add_argument("--step", type=int, default=1)
+    c.add_argument("--list", default="", help="comma list of frames instead of --start..--end")
     st = sub.add_parser("stills")
     st.add_argument("--out", type=Path, required=True)
     st.add_argument("--samples", type=int, default=512)

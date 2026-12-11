@@ -99,8 +99,11 @@ def bake_data(datablock, path, frames, values):
 
 # ---------------------------------------------------------------- render settings
 
-def setup_render(engine="CYCLES", samples=64, res=PICTURE):
+def setup_render(engine="CYCLES", samples=64, res=None):
+    """res: the picture's size; default the scene's own (build.py's --picture-height), else PICTURE."""
     s = bpy.context.scene
+    if res is None:
+        res = tuple(s.get("hs_picture", PICTURE))
     s.render.engine = engine
     s.render.resolution_x, s.render.resolution_y = res
     s.render.resolution_percentage = 100
@@ -934,11 +937,14 @@ def centered_smooth(targets, sigma_s, dt):
 CAMERAS = cut.CAMERAS  # positions, lenses and f-stops: pure Python, tested
 
 
-def build_cameras(fl: F.Flight, frames, pads):
+def build_cameras(fl: F.Flight, frames, pads, picture_h: int = PICTURE[1]):
+    """picture_h: 860 (the crosswind clip) or cut.SHORT_PICTURE_H (a fault clip's shorter
+    picture), whose lenses and shifts cut.camera_setup gives."""
     tp = Vector(pads["TP-1"].position_m)
     cams = {}
     for name, (loc, lens, fstop) in CAMERAS.items():
         cams[name] = camera(f"CAM_{name}", loc, lens, fstop)
+        cams[name].data.lens, cams[name].data.shift_y = cut.camera_setup(name, picture_h)
     # Wide: locked off, framing both pads and the whole divert.
     cams["wide"].rotation_quaternion = look_quat(CAMERAS["wide"][0], (20.0, 15.0, 15.0))
     samples = [F.sample(fl, f / F.FPS) for f in frames]

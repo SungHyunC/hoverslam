@@ -1,50 +1,66 @@
 #!/usr/bin/env bash
-# Regenerates the 3D hero clip, its four stills and the contact sheet in media/blender/out from a
-# clean checkout, in one command (Linux or WSL):
+# Regenerates one 3D clip and its outputs in media/blender/out/<flight>/ from a clean checkout, in
+# one command (Linux or WSL):
 #
-#   media/blender/make_3d.sh [--port-base 37000] [--samples 48] [--still-samples 512] [--skip-build]
-#                            [--out DIR] (default media/blender/out) [--skip-render]
+#   media/blender/make_3d.sh [--flight crosswind|s7|x1] [--port-base 37000] [--samples 48]
+#                            [--still-samples 512] [--skip-build] [--out DIR] [--skip-render]
 #
-# --skip-render stops after check.py: the flights, scene.blend and check.json, no pictures.
+#   crosswind  sil-precision's crosswind case, seed 1 (tools/sil/hs_sil.py): the hero clip, its
+#              four stills, the contact sheet and the overview's poster
+#   s7         catalogue case S7, seed 1 (tools/sil/sil_fdir.py): GNSS receiver B ramps away
+#   x1         triplex case X1, seed 1 (tools/sil/sil_triplex.py): replica B crashes
+#
+# Every flight also gets the overview's 2x cut (hoverslam-3d-<flight>-2x.mp4, the flight span
+# the 2D render showed). --skip-render stops after check.py: the flights, scene.blend, check.json.
 #
 # Blender 5.2: $BLENDER if set, else `blender` on PATH, else the newest
 # "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. Every Blender
 # step runs at below-normal priority (build.py, check.py and render.py lower their own priority
 # class or nice level first).
 #
-# Steps: a small venv (Pillow, imageio-ffmpeg, matplotlib's fonts) -> hs-fsw and hs-sim, as
-# media/build.sh builds them -> the crosswind flight twice with tools/sil/hs_sil.py, plain and with
-# hs-sim's --render-export, and a byte comparison of the two truth.csv (the export changes nothing)
-# -> build.py (scene.blend) -> check.py (pose, contact, dynamics, wind; any failure stops here)
-# -> render.py clip and stills (Cycles) -> compose.py clip, stills and contact sheet.
+# Steps: a small venv (Pillow, imageio-ffmpeg, matplotlib's fonts) -> the binaries, as
+# media/build.sh builds them -> the flight through its own runner twice, plain and with hs-sim's
+# --render-export, and inert.py's file-by-file comparison of the two (the export changes nothing);
+# for s7 also the relay case R6-DIVERT both ways (the fault relay's path), and for s7 and x1 the
+# real-time twin recorded by hs-ground (media/fly.py), whose export-csv the strip reads ->
+# story.py (s7, x1) -> build.py (scene.blend) -> check.py (pose, properness, contact, dynamics,
+# wind; any failure stops here) -> render.py (Cycles) -> compose.py.
 #
 # Caches: $MEDIA_CACHE (default ~/.cache/hoverslam-3d): venv/, build/, work/. Outputs:
-# media/blender/out/ (git-ignored). Ports: --port-base .. +199 for the two flights.
+# media/blender/out/<flight>/ (git-ignored). Ports: --port-base .. +1599 (media/fly.py's span).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
-port=37000 samples=48 still_samples=512 build=1 render=1 out="$here/out"
+flight=crosswind port=37000 samples=48 still_samples=512 build=1 render=1 out=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --flight) flight="$2"; shift ;;
     --port-base) port="$2"; shift ;;
     --samples) samples="$2"; shift ;;
     --still-samples) still_samples="$2"; shift ;;
     --skip-build) build=0 ;;
     --skip-render) render=0 ;;
     --out) out="$2"; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "make_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
+case "$flight" in
+  crosswind) pic_h=860 scenario=sim/scenarios/precision_crosswind.toml t0_2x=1.0 ;;
+  s7|x1) pic_h=680 scenario=sim/scenarios/precision_landing.toml t0_2x=12.0 ;;
+  *) echo "make_3d.sh: --flight must be crosswind, s7 or x1" >&2; exit 2 ;;
+esac
+[ "$port" -ge 1024 ] && [ "$((port + 1599))" -le 65535 ] || { echo "make_3d.sh: --port-base must be 1024-63936" >&2; exit 2; }
 
 export MEDIA_CACHE="${MEDIA_CACHE:-$HOME/.cache/hoverslam-3d}"
 . "$here/../env.sh"
+out="${out:-$here/out/$flight}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-work="$MEDIA_CACHE/work/3d"
-mkdir -p "$MEDIA_CACHE" "$out" "$work"
-step() { echo "== make_3d.sh: $*" >&2; }
+work="$MEDIA_CACHE/work/3d-$flight"
+mkdir -p "$MEDIA_CACHE" "$work"
+step() { echo "== make_3d.sh ($flight): $*" >&2; }
 
 # ---- Blender
 blender="${BLENDER:-}"
@@ -69,43 +85,99 @@ grep -E '^(numpy|matplotlib|pillow|imageio-ffmpeg)==' "$here/../requirements.txt
 "$MEDIA_CACHE/venv/bin/pip" install -q --disable-pip-version-check -r "$work/requirements.txt"
 py="$MEDIA_CACHE/venv/bin/python"
 
+fsw_dir="$HS_BUILD_ROOT/fsw-faults"
 if [ "$build" = 1 ]; then
-  step "build hs-fsw and hs-sim"
+  step "build hs-fsw (+ the fault relay, the nav replay), hs-sim, hs-ground, hs-voter"
   (cd "$REPO_ROOT" &&
-    cmake -S fsw -B "$HS_BUILD_ROOT/fsw-faults" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null &&
-    cmake --build "$HS_BUILD_ROOT/fsw-faults" --target hs_fsw &&
-    cargo build --release --locked -p hs-sim)
+    cmake -S fsw -B "$fsw_dir" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo >/dev/null &&
+    cmake --build "$fsw_dir" --target hs_fsw hs_fsw_fault_relay hs_fsw_nav_replay &&
+    cargo build --release --locked -p hs-sim -p hs-ground -p hs-voter)
 fi
-fsw="$HS_BUILD_ROOT/fsw-faults/hs-fsw"
-sim="$CARGO_TARGET_DIR/release/hs-sim"
-
-# ---- the flight, without and with the render export
-step "flights (sil-precision's crosswind case, seed 1)"
-rm -rf "$work/plain" "$work/export"
-fly() {  # fly <out> [extra hs_sil args]
-  local d="$1"; shift
-  (cd "$REPO_ROOT" && python3 tools/sil/hs_sil.py --fsw "$fsw" --sim "$sim" \
-    --scenario sim/scenarios/precision_crosswind.toml --sequence config/sequences/precision_landing.toml \
-    --bounds tools/sil/precision_bounds.toml --seeds 1 --port-base "$port" --out "$d" "$@") > "$d.log" 2>&1 \
-    || { echo "make_3d.sh: the flight in $d failed, see $d.log" >&2; exit 1; }
+fsw="$fsw_dir/hs-fsw" relay="$fsw_dir/tests/hs-fsw-fault-relay" replay="$fsw_dir/hs-fsw-nav-replay"
+sim="$CARGO_TARGET_DIR/release/hs-sim" voter="$CARGO_TARGET_DIR/release/hs-voter"
+inert() { "$py" "$here/inert.py" "$@" || { echo "make_3d.sh: the render export changed a result, see $out/inert*.json" >&2; exit 1; }; }
+runner() {  # runner <log> <command...>: a runner that must pass
+  local log="$1"; shift
+  (cd "$REPO_ROOT" && "$@") > "$log" 2>&1 || { echo "make_3d.sh: $* failed, see $log" >&2; exit 1; }
 }
-fly "$work/plain"
-fly "$work/export" --sim-arg=--render-export --sim-arg="$work/export/seed-0001/sim/render"
-a="$(sha256sum < "$work/plain/seed-0001/sim/truth.csv")"
-b="$(sha256sum < "$work/export/seed-0001/sim/truth.csv")"
-[ "$a" = "$b" ] || { echo "make_3d.sh: truth.csv differs with --render-export" >&2; exit 1; }
-step "truth.csv identical with and without --render-export (${a%% *})"
+
+# ---- the flight through its runner, without and with the render export
+rm -rf "$work/plain" "$work/export" "$work/media"
+mkdir -p "$work/plain" "$work/export"
+story=()
+case "$flight" in
+  crosswind)
+    step "flights (tools/sil/hs_sil.py: sil-precision's crosswind case, seed 1)"
+    hs() {  # hs <out> [extra hs_sil args]
+      local d="$1"; shift
+      runner "$d.log" python3 tools/sil/hs_sil.py --fsw "$fsw" --sim "$sim" \
+        --scenario sim/scenarios/precision_crosswind.toml --sequence config/sequences/precision_landing.toml \
+        --bounds tools/sil/precision_bounds.toml --seeds 1 --port-base "$port" --out "$d" "$@"
+    }
+    hs "$work/plain/run"
+    hs "$work/export/run" --sim-arg=--render-export --sim-arg="$work/export/run/seed-0001/sim/render"
+    inert --runner "hs_sil.py (hs-fsw + hs-sim)" --plain "$work/plain/run" --export "$work/export/run" \
+      --out "$out/inert.json" seed-0001/sim/truth.csv seed-0001/events.csv seed-0001/sim/summary.json
+    run_dir="$work/export/run/seed-0001"
+    ;;
+  s7)
+    step "flights (tools/sil/sil_fdir.py --cases S7, and media/fly.py's real-time twin)"
+    runner "$work/media.log" python3 "$here/../fly.py" --work "$work/media" --only s7,rt-s7 --port-base "$port" --jobs 1
+    fdir() {  # fdir <out> <cases> [--render-export]
+      local d="$1" c="$2"; shift 2
+      runner "$d.log" python3 tools/sil/sil_fdir.py --fsw "$fsw" --sim "$sim" --relay "$relay" --replay "$replay" \
+        --cases "$c" --out "$d" --port-base "$port" --jobs 1 "$@"
+    }
+    fdir "$work/export/fdir" S7 --render-export
+    inert --runner "sil_fdir.py --cases S7 (hs-fsw + hs-sim's fault table)" --plain "$work/media/flights/s7" \
+      --export "$work/export/fdir" --out "$out/inert.json" S7/sim/truth.csv S7/events.csv S7/sim/summary.json \
+      S7/S7.hssens S7/replay.hsnav S7/fsw_landed.json results.json
+    step "the relay's path: sil_fdir.py --cases R6-DIVERT (hs-fsw + hs-fsw-fault-relay + hs-sim), seeds 1-3, both ways"
+    fdir "$work/plain/relay" R6-DIVERT
+    fdir "$work/export/relay" R6-DIVERT --render-export
+    files=(results.json)
+    for s in 1 2 3; do
+      files+=("R6-DIVERT-seed-$s/sim/truth.csv" "R6-DIVERT-seed-$s/events.csv" "R6-DIVERT-seed-$s/sim/summary.json"
+              "R6-DIVERT-seed-$s/R6-DIVERT-seed-$s.hssens")
+    done
+    inert --runner "sil_fdir.py --cases R6-DIVERT (hs-fsw + hs-fsw-fault-relay + hs-sim)" --plain "$work/plain/relay" \
+      --export "$work/export/relay" --out "$out/inert-relay.json" "${files[@]}"
+    run_dir="$work/export/fdir/S7"
+    story=(s7 --run "$run_dir" --results "$work/export/fdir/results.json"
+           --sensor-health "$work/media/flights/rt-s7/export/sensor_health.csv")
+    ;;
+  x1)
+    step "flights (tools/sil/sil_triplex.py --seeds 1 --cases X1, and media/fly.py's real-time twin)"
+    runner "$work/media.log" python3 "$here/../fly.py" --work "$work/media" --only triplex,rt-x1 --port-base "$port" --jobs 3
+    runner "$work/export/triplex.log" python3 tools/sil/sil_triplex.py --fsw "$fsw" --voter "$voter" --sim "$sim" \
+      --seeds 1 --cases X1 --out "$work/export/triplex" --port-base "$port" --jobs 3 --render-export
+    inert --runner "sil_triplex.py --seeds 1 --cases X1 (hs-voter + 3 hs-fsw + hs-sim)" \
+      --plain "$work/media/flights/triplex" --export "$work/export/triplex" --out "$out/inert.json" \
+      X1/sim/truth.csv X1/sim/summary.json X1/voter.json simplex-seed-1/sim/truth.csv simplex-seed-1/sim/summary.json \
+      triplex-seed-1/sim/truth.csv triplex-seed-1/sim/summary.json triplex-seed-1/voter.json
+    run_dir="$work/export/triplex/X1"
+    story=(x1 --triplex "$work/export/triplex" --voter-csv "$work/media/flights/rt-x1/export/voter.csv")
+    ;;
+esac
 rm -rf "$out/flight"
-cp -r "$work/export/seed-0001" "$out/flight"
+cp -r "$run_dir" "$out/flight"
+rm -f "$out/flight"/*.hssens "$out/flight/sim"/*.hssens "$out/flight"/*.hsnav  # the binary sensor logs: not drawn
+story_args=()
+if [ "${#story[@]}" -gt 0 ]; then
+  step "story (story.py)"
+  "$py" "$here/story.py" "${story[@]}" --out "$out/story.json"
+  story_args=(--name "$flight" --story "$out/story.json")
+fi
 
 # ---- Blender: scene, checks, pictures
 step "scene"
-bl --python "$(bpath "$here/build.py")" -- --flight "$(bpath "$out/flight")" --out "$(bpath "$out/scene.blend")"
+bl --python "$(bpath "$here/build.py")" -- --flight "$(bpath "$out/flight")" --out "$(bpath "$out/scene.blend")" \
+  --picture-height "$pic_h"
 step "checks"
 rm -f "$out/check.json"
 bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/check.py")" -- \
-  --flight "$(bpath "$out/flight")" --out "$(bpath "$out/check.json")" > "$work/check.log" 2>&1 \
-  || { echo "make_3d.sh: check.py failed, see $out/check.json" >&2; exit 1; }
+  --flight "$(bpath "$out/flight")" --out "$(bpath "$out/check.json")" --scenario "$scenario" > "$work/check.log" 2>&1 \
+  || { echo "make_3d.sh: check.py failed, see $work/check.log" >&2; exit 1; }
 if [ "$render" = 0 ]; then
   step "done (--skip-render): $out/check.json"
   exit 0
@@ -113,16 +185,27 @@ fi
 step "clip frames (Cycles, $samples samples)"
 bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- clip --out "$(bpath "$out/frames")" \
   --samples "$samples"
-step "stills (Cycles, $still_samples samples)"
-bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- stills --out "$(bpath "$out/stills")" \
-  --samples "$still_samples"
+if [ "$flight" = crosswind ]; then
+  step "stills (Cycles, $still_samples samples)"
+  bl "$(bpath "$out/scene.blend")" --python "$(bpath "$here/render.py")" -- stills --out "$(bpath "$out/stills")" \
+    --samples "$still_samples"
+fi
 
 # ---- compose
 step "compose"
 commit="${HS_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short HEAD)}"  # HS_COMMIT: for a checkout WSL git cannot read
-"$py" "$here/compose.py" clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" \
-  --out "$out/hoverslam-3d-crosswind.mp4"
-"$py" "$here/compose.py" stills --stills "$out/stills" --flight "$out/flight" --commit "$commit" --out "$out"
-"$py" "$here/compose.py" sheet --frames "$out/frames" --flight "$out/flight" --commit "$commit" \
-  --out "$out/hoverslam-3d-contact-sheet.png"
-step "done: $out/hoverslam-3d-crosswind.mp4, $out/hoverslam-3d-*.png"
+c() { "$py" "$here/compose.py" "$@"; }
+c clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" "${story_args[@]}" \
+  --out "$out/hoverslam-3d-$flight.mp4"
+# The overview's cut: 2x real time over the 2D render's span (media/render.py: from t0 to 1.5 s
+# after the touchdown).
+c clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" "${story_args[@]}" --speed 2 \
+  --t0 "$t0_2x" --t1-after-touchdown 1.5 --out "$out/hoverslam-3d-$flight-2x.mp4"
+if [ "$flight" = crosswind ]; then
+  c stills --stills "$out/stills" --flight "$out/flight" --commit "$commit" --out "$out"
+  c sheet --frames "$out/frames" --flight "$out/flight" --commit "$commit" --out "$out/hoverslam-3d-contact-sheet.png"
+  # The poster: the 2D poster's moment (T+20 s), as the overview shows it (2x).
+  c frames --frames "$out/frames" --flight "$out/flight" --commit "$commit" --speed 2 --met 20 --poster \
+    --prefix poster- --out "$out"
+fi
+step "done: $out"

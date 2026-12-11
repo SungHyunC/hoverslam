@@ -1,50 +1,72 @@
-# media/blender: the crosswind landing in 3D
+# media/blender: the overview's flights in 3D
 
-A Blender remake of the overview video's crosswind flight (sil-precision's
-`precision_crosswind`, seed 1: LP-1 to TP-1 in a 6 m/s mean crosswind with Dryden turbulence): one hero clip, four stills
-and a contact sheet. The vehicle is an original model at the simulator's scale. Every motion in
-the picture is the simulator's own log, resampled to the video's frames: nothing is keyed by
-hand, simulated by Blender or smoothed.
+Blender remakes of the overview video's three flight shots, each flown again through the runner
+that flew it, with `hs-sim --render-export` added:
+
+| Flight | Runner | What happens |
+|---|---|---|
+| crosswind | `tools/sil/hs_sil.py`, sil-precision's `precision_crosswind`, seed 1 | LP-1 to TP-1 in a 6 m/s mean crosswind with Dryden turbulence: the hero clip, four stills, a contact sheet and the overview's poster |
+| s7 | `tools/sil/sil_fdir.py --cases S7`, seed 1 | GNSS receiver B's position ramps away from T+17 s; fsw isolates it and lands on TP-1 |
+| x1 | `tools/sil/sil_triplex.py --cases X1`, seed 1 | three fsw replicas voted by `hs-voter`; replica B's process crashes at T+16 s and the voter isolates it |
+
+The vehicle is an original model at the simulator's scale. Every motion in the picture is the
+simulator's own log, resampled to the video's frames: nothing is keyed by hand, simulated by
+Blender or smoothed. A fault changes nothing in the 3D picture that the simulator did not log:
+the picture is the truth, and what the fault and the software did is drawn in a strip under it,
+from the logs (below).
 
 ## Regenerate
 
 ```
-media/blender/make_3d.sh [--port-base 37000] [--samples 48] [--still-samples 512] [--skip-build]
-                         [--out DIR] [--skip-render]
+media/blender/make_3d.sh [--flight crosswind|s7|x1] [--port-base 37000] [--samples 48]
+                         [--still-samples 512] [--skip-build] [--out DIR] [--skip-render]
+media/blender/overview_3d.sh [--out DIR]      # after media/make_all.sh and all three flights
 ```
 
 On Linux or WSL, with the repository's prerequisites ([docs/dev-setup.md](../../docs/dev-setup.md))
 and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 `C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Every Blender step
 (`build.py`, `check.py`, `render.py`) first lowers its own priority (below normal on Windows,
-`nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`. Caches go under `$MEDIA_CACHE`
-(default `~/.cache/hoverslam-3d`); outputs go to `media/blender/out/`, which is git-ignored:
+`nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`.
+Caches go under `$MEDIA_CACHE` (default `~/.cache/hoverslam-3d`); outputs go to
+`media/blender/out/`, which is git-ignored:
 
 ```
-out/
-  hoverslam-3d-crosswind.mp4          1920x1080, 30 fps, H.264 yuv420p, faststart, no audio
+out/<flight>/
+  hoverslam-3d-<flight>.mp4           1920x1080, 30 fps, H.264 yuv420p, faststart, no audio; real time
+  hoverslam-3d-<flight>-2x.mp4        the overview's cut: 2x over the 2D render's span
+  check.json                          the fidelity check's numbers (below)
+  inert.json (s7: + inert-relay.json) the render export's file-by-file comparison (below)
+  story.json                          s7, x1: the strip's events and states (story.py)
+  flight/  scene.blend  frames/       intermediates
+out/crosswind/ also
   hoverslam-3d-vehicle-on-pad.png     the four stills (Cycles, 512 samples)
   hoverslam-3d-engine-and-gimbal.png
   hoverslam-3d-leg-and-footpad.png
   hoverslam-3d-in-flight.png
   hoverslam-3d-contact-sheet.png      12 frames across the flight
-  check.json                          the fidelity check's numbers (below)
-  flight/  scene.blend  frames/  stills/   intermediates
+  poster.jpg                          the overview's poster: T+20 s as the overview shows it
+out/overview/                         overview_3d.sh
+  hoverslam-overview.mp4  hoverslam-overview.vtt  storyboard.md  poster.jpg
+  before-after.png                    each changed shot: the 2D frame beside the 3D frame
 ```
 
 The steps:
 
 | Step | File | What it does |
 |---|---|---|
-| Flights | `tools/sil/hs_sil.py` | flies the crosswind case twice, plain and with `hs-sim --render-export`, and fails unless the two `truth.csv` are byte-identical |
+| Flights | `tools/sil/hs_sil.py`, `sil_fdir.py`, `sil_triplex.py`; `inert.py` | flies the case twice through its runner, plain and with `--render-export`, and fails unless every result file matches (below); for s7 and x1 also the real-time twin `media/fly.py` records with `hs-ground` |
+| Story | `story.py` | s7, x1: the fault's events and each unit's state over time, from the runner's logs and `hs-ground export-csv` |
 | Scene | `build.py` | builds the vehicle (`rocket.py`), the site and effects (`scene.py`) and keys every moving part at every frame from the logs (`flight.py`) |
 | Check | `check.py` | evaluates the scene as the renderer does and compares it with the logs; any failure stops the run |
 | Pictures | `render.py` | the clip's frames (each frame from the camera `cut.py` names) and the stills |
-| Compose | `compose.py` | title, HUD and source line around the pictures; H.264 encode; contact sheet |
+| Compose | `compose.py` | title, HUD, the fault strip and source line around the pictures; H.264 encode; contact sheet; poster |
+| Overview | `overview_3d.sh`, `before_after.py` | `media/video.py --flight-shots 3d` with the three 2x clips in place of `media/render.py`'s; fails unless its VTT equals the 2D overview's byte for byte; the before/after sheet |
 
-What CI covers: the `media 3D (pure Python)` job runs `test_flight.py` (`python3 -m unittest
+What CI covers: the `media 3D (pure Python)` job runs `test_flight.py` and `test_story.py` (`python3 -m unittest
 discover -s media/blender -p 'test_*.py'`): the log reader, resampling, quaternion code, the HUD's
-derived values, the cut and its captions. It does not run Blender. Its convention tests check
+derived values, the cut and its captions, the fault story's decoding and events, the
+short picture's framing, and `inert.py`. It does not run Blender. Its convention tests check
 Python's side only: the world mapping is an identity function, and the gimbal test uses a Python
 re-implementation of Blender's Euler XYZ. The Blender side (what the scene actually evaluates to)
 is checked locally by `check.py`, which `make_3d.sh` runs before any picture; the last local
@@ -70,15 +92,61 @@ requires a byte-identical `truth.csv` and the same summary; `render_force_split_
 (sim/src/dynamics.rs) checks that the exported forces add up, bit for bit, to the forces the
 integrator uses.
 
-Playback is real time: video frame k shows mission elapsed time 1.0 s + k/30 (Blender frame
-k + 30), so the video clock, the HUD's T+ and the simulator's time agree in every shot. The clip
-is 1,077 flight frames (T+1.00 to T+36.87, the last truth row) plus a 60-frame (2 s) hold with
-the clock stopped ("still: the simulation has ended" on screen): 1,137 frames. The scene keys
-1,107 Blender frames (0 to 1,106); frames 0 to 29 are pre-roll, not in the clip.
+`make_3d.sh` proves it again for each runner the clips use, on the files the runner writes
+(`inert.py`; the hashes are in `out/<flight>/inert.json`): each flight is flown plain and with
+the export, and every listed file must be byte-identical, or for JSON equal once the host's
+timing keys are dropped (wall time, speed factor, execution and round-trip times, the voter's
+answer and wait times, how many handshake packets the simulator sent before its peer was
+listening, and the link's retransmissions after a late answer with the late answers it then
+dropped; they differ between any two runs of the same flight on one machine, and the lockstep
+keeps the flight itself the same).
 
-Every frame's source line names the command that made the files: `media/blender/make_3d.sh` at
-a commit, whose flight step is `tools/sil/hs_sil.py` with `precision_crosswind`, seed 1, and
-`hs-sim --render-export`.
+| Runner | Flights | Files compared |
+|---|---|---|
+| `hs_sil.py` (hs-fsw + hs-sim) | crosswind, seed 1 | `truth.csv`, `events.csv`, `summary.json` |
+| `sil_fdir.py` (hs-fsw + hs-sim's fault table) | S7, seed 1 | `truth.csv`, `events.csv`, `summary.json`, the sensor log `S7.hssens`, the nav replay `replay.hsnav`, `fsw_landed`, `results.json` |
+| `sil_fdir.py` (hs-fsw + hs-fsw-fault-relay + hs-sim) | R6-DIVERT, seeds 1-3 (S7 has no relay; this is the relay's path) | each seed's `truth.csv`, `events.csv`, `summary.json`; `results.json` |
+| `sil_triplex.py` (hs-voter + 3 hs-fsw + hs-sim) | X1 seed 1, and its simplex and fault-free triplex flights | each one's `truth.csv`, `summary.json`; `voter.json` |
+
+Playback is real time: video frame k shows mission elapsed time 1.0 s + k/30 (Blender frame
+k + 30), so the video clock, the HUD's T+ and the simulator's time agree in every shot. The
+crosswind clip is 1,077 flight frames (T+1.00 to T+36.87, the last truth row) plus a 60-frame
+(2 s) hold with the clock stopped ("still: the simulation has ended" on screen): 1,137 frames.
+The scene keys 1,107 Blender frames (0 to 1,106); frames 0 to 29 are pre-roll, not in the clip.
+The 2x cuts (`-2x.mp4`) show frame k at T0 + 2k/30 over the span the 2D render showed (crosswind
+from T+1 s, s7 and x1 from T+12 s, each to 1.5 s after touchdown), say "shown at 2x real time" in
+the header, and keep the HUD's clock on mission time; they have no hold (`video.py` holds).
+
+Every frame's source line names the command that made the files: `media/blender/make_3d.sh
+--flight <flight>` at a commit, and the runner with `--render-export` (and, for s7 and x1,
+`hs-ground export-csv`, which the strip reads).
+
+## The fault strip (s7, x1)
+
+The s7 and x1 clips keep the 3D picture to the truth and add a 180 px strip between it and the
+HUD. `story.py` builds it from the logs; every word and number on it comes from one:
+
+| On the strip | From |
+|---|---|
+| Fault injected (orange): when, which unit, what | the runner's own record of the injection: S7, the catalogue's fault table (`sim/scenarios/faults/s07_receiver_ramp_20s.toml`, onset = DIVERT + 1 s from `summary.json`); X1, the `--inject B:crash:16000` in `report.json`, confirmed by `voter.json` |
+| Detected and isolated (blue): when, by whom, why | S7, fsw's `SENSOR_ISOLATED` event in `events.csv` (value 121: reason CROSS_COMPARE, kind GNSS, unit B), checked equal to the nav replay's isolations; X1, `voter.json`'s `isolated_tick` and fault (EXITED) |
+| Touchdown (aqua): pad, miss, speed | `summary.json` and the landing class |
+| Each unit's state (OK / SUSPECT / ISOLATED) | the ground station's `sensor_health.csv` (S7) or `voter.csv` (X1) of the real-time twin, recorded by `hs-ground` and exported with `export-csv` |
+| S7: each receiver's statistic over its threshold, and the error injected into B | `sensor_health.csv`; the injected error is the fault table's linear ramp (15, 0, 8) m over 20 s at that time. The plot is clipped at 2.4x the threshold (said on the strip); a receiver's line ends when it is isolated |
+| X1: the vote (UNANIMOUS, then DUPLEX_AGREE) and "truth.csv vs the simplex flight: identical, bit for bit" | `voter.csv`'s `last_vote`; the sha256 of X1's and simplex seed 1's `truth.csv` |
+
+The banner names the latest event and stays filled for 3 s, then outlined; events at the same
+instant (X1's crash and isolation are in the same voter frame) share the banner side by side.
+Before the first event it says that there is no fault. The ground station samples its downlink,
+so its states lag fsw's events by up to a tenth of a second (S7: fsw isolates B at T+21.95 s,
+the station shows ISOLATED from T+22.03 s); the banner's times are fsw's and the voter's.
+
+Nothing in the 3D picture changes for a fault beyond what the logs show: GNSS receiver B's drift
+is a measurement error, not a motion, and a crashed replica is a process, so the vehicle, plume
+and legs follow the truth as in any other flight. The s7 and x1 pictures are 680 px high (the
+crosswind's 860) to make room for the strip; `cut.camera_setup` widens the wide shot (24 mm lens,
+shift +0.035) so the vehicle at its highest and both pads stay in frame, and gives the pad
+camera half that shift.
 
 ## Conventions
 
@@ -115,20 +183,21 @@ props (container, van, light towers, barriers, rocks) and the terrain are scener
 ## Fidelity check
 
 `check.py` evaluates the scene through Blender's depsgraph (constraints and parenting included)
-at all 1,107 Blender frames (the clip's 1,077 flight frames and 30 pre-roll frames). Each row
+at every Blender frame the scene keys (crosswind: 1,107, the clip's 1,077 flight frames and 30
+pre-roll frames). Each row
 says whether it is independent of the code that wrote the keys, or self-consistency only
 (it proves the keys, parenting and constraints were applied, not that the convention is right).
 
 | Check | Limit | Kind | What it proves |
 |---|---|---|---|
-| Pose at the 369 frames on a truth row (Blender frames 0 to 1,104 in steps of 3) against the raw CSV row: position, the three body axes through a Hamilton matrix written in `check.py`, the nozzle axis against `render.csv`'s `thrust_dir` | 1 mm, 0.01° | independent (no `flight.py`, no interpolation) | the drawn pose and thrust line are the simulator's, quaternion convention included |
+| Pose at every frame on a truth row (every third Blender frame; crosswind: 369) against the raw CSV row: position, the three body axes through a Hamilton matrix written in `check.py`, the nozzle axis against `render.csv`'s `thrust_dir` | 1 mm, 0.01° | independent (no `flight.py`, no interpolation) | the drawn pose and thrust line are the simulator's, quaternion convention included |
 | Pose at all frames against `flight.sample` (lerp, slerp) | 1 mm, 0.01° | self-consistency | the in-between frames hold the resampled values |
 | Nozzle axis at all frames: Rust's `thrust_dir` rotated by the truth attitude | 0.01° | independent of the keys (gimbal angles are keyed, `thrust_dir` is Rust's own) | the gimbal hierarchy reproduces the ICD thrust line |
 | Properness: vehicle matrix determinant +1 at every frame; every camera's determinant +1; pad labels determinant +1, faces +Z, text +X along LP-1 to TP-1; TP-1's bearing from LP-1 in the Blender pads, in the raw truth (first to last row) and in the rendered vehicle path, against the scenario's target pad in `config/site.toml` (53.13°); TP-1 on the side of LP-1 in CAM_wide that a right-handed camera at its position must see | 1e-4, 0.5° | independent | the world is not mirrored or axis-swapped: any mirror flips a determinant, a bearing or the pads' left-right order. Its own controls mirror the built world in x and in y; each must fail at least one assertion (they fail 8 and 9 of 12) |
 | Footpad lowest point vs the simulator's leg tip height, at first contact and at rest on LP-1 and TP-1; never more than 1 cm below the pad | 1 cm | independent (tip from the exported contact points and truth attitude, footpad from the evaluated mesh) | the legs touch where the simulator's contact model touches |
 | Dynamics: m·a of the rendered path vs thrust along the rendered nozzle + gravity + logged aero and contact forces | log floor + 0.005 m/s² RMS | independent (physics) | the drawn motion is explained by the drawn thrust |
 | Dynamics controls, each one-sided: path mirrored in x, path with x and y swapped, nozzle mirrored in x, attitude conjugated | over 5x the rendered RMS | | the dynamics check detects a path/nozzle inconsistency |
-| Joint mirror controls (path and nozzle mirrored together in x, in y, swapped): reported only | none | | not relied on: with path and nozzle mirrored together only the logged drag stays unmirrored, so how far these rise above the floor depends on the flight (east-west, about 0.0045 m/s² on this one, below the 0.005 limit). Handedness is the properness row's job |
+| Joint mirror controls (path and nozzle mirrored together in x, in y, swapped): reported only | none | | not relied on: with path and nozzle mirrored together only the logged drag stays unmirrored, so how far these rise above the floor depends on the flight (east-west, about 0.0045 m/s² on the crosswind flight, below the 0.005 limit). Handedness is the properness row's job |
 | Windsock heading vs logged wind | 0.5° | self-consistency (same `atan2` as the keys) | the socks were keyed |
 | Dust puff centroid drift vs the logged wind integral | 2° | self-consistency (same `wind_integral` as the keys) | the puffs were keyed |
 | Length (base plane to nose tip) and tank shell radius vs `config/vehicle.toml` | 1 mm | independent (measured on the evaluated mesh) | the model is at the simulator's scale |
@@ -140,21 +209,24 @@ themselves (100 Hz samples of a 1 kHz integration).
 
 ## Last local check
 
-`check.py` at 574de3e on the scene `build.py` made from precision_crosswind seed 1 (truth.csv
-sha256 da52e718…77d2), run locally with Blender 5.2.2. Rerun it with
-`media/blender/make_3d.sh --skip-render`; it writes `out/check.json`.
+`check.py` on the scenes `build.py` made from each flight's runner output (crosswind:
+precision_crosswind seed 1, truth.csv sha256 da52e718…; s7: S7 seed 1, b94b0897…; x1: X1 seed 1,
+763986a5…, the simplex flight's own), run locally with Blender 5.2.2 by
+`media/blender/make_3d.sh --flight <flight>` (`--skip-render` stops after it; it writes
+`out/<flight>/check.json`). s7 has more frames: it lands at T+36.3 s, the others at T+34.3 s.
 
-| Check | Result | Limit |
-|---|---|---|
-| Independent pose, 369 frames on truth rows: position / body axes / nozzle axis | 2e-06 m / 3.9e-06° / 4.7e-06° | 1 mm / 0.01° / 0.01° |
-| Properness: 12 assertions on the built scene | all pass | all |
-| Properness controls: world mirrored in x / in y | 8 / 9 of 12 assertions fail | at least 1 each |
-| Bearing of TP-1 from LP-1: pads / raw truth / rendered path (scenario: 53.13°) | 53.13° / 53.09° / 53.09° | ±0.5° |
-| Pose at all 1,107 frames vs flight.sample (self-consistency): position / attitude | 2.1e-06 m / 5e-06° | 1 mm / 0.01° |
-| Nozzle axis at all frames vs render.csv thrust_dir | 1.7e-05° | 0.01° |
-| Footpad vs leg tip: first contact / rest LP-1 / rest TP-1 / lowest below pad | 1.3e-07 / 3.4e-07 / 3.5e-07 / 3.5e-07 m | 1 cm |
-| Dynamics RMS: rendered / floor from the logs | 0.042367 / 0.042367 m/s² | floor + 0.005 |
-| One-sided controls: path x-mirror / x-y swap / nozzle x-mirror / attitude conjugated | 1.664 / 0.328 / 1.665 / 1.896 m/s² | over 5x rendered |
-| Joint controls (reported only), excess over floor: mirror x / mirror y / swap | 0.0045 / 0.0188 / 0.0153 m/s² | none |
-| Windsock / dust drift (self-consistency) | 4.5e-06° / 0.006° | 0.5° / 2° |
-| Length / tank radius | 6.0000 m / 0.6000 m | 6.0 / 0.6 m ± 1 mm |
+| Check | crosswind | s7 | x1 | Limit |
+|---|---|---|---|---|
+| Blender frames checked | 1,107 | 1,165 | 1,105 |  |
+| Independent pose, frames on truth rows: count; position / body axes / nozzle axis | 369; 2.0e-06 m / 3.9e-06° / 4.7e-06° | 389; 2.1e-06 m / 3.8e-06° / 4.4e-06° | 369; 2.0e-06 m / 3.5e-06° / 3.2e-06° | 1 mm / 0.01° / 0.01° |
+| Properness: 12 assertions on the built scene | all pass | all pass | all pass | all |
+| Properness controls: world mirrored in x / in y | 8 / 9 of 12 fail | 8 / 9 of 12 fail | 8 / 9 of 12 fail | at least 1 each |
+| Bearing of TP-1 from LP-1: pads / raw truth / rendered path (scenario: 53.13°) | 53.13° / 53.09° / 53.09° | 53.13° / 53.08° / 53.08° | 53.13° / 53.06° / 53.06° | ±0.5° |
+| Pose at all frames vs flight.sample (self-consistency): position / attitude | 2.1e-06 m / 5.0e-06° | 2.1e-06 m / 5.1e-06° | 2.1e-06 m / 5.1e-06° | 1 mm / 0.01° |
+| Nozzle axis at all frames vs render.csv thrust_dir | 1.7e-05° | 1.7e-05° | 1.8e-05° | 0.01° |
+| Footpad vs leg tip: first contact / rest LP-1 / rest TP-1 / lowest below pad | 1.3e-07 / 3.4e-07 / 3.5e-07 / 3.5e-07 m | 1.5e-07 / 3.0e-07 / 3.8e-06 / 3.9e-07 m | 2.2e-07 / 3.0e-07 / 2.6e-07 / 4.3e-07 m | 1 cm |
+| Dynamics RMS: rendered / floor from the logs | 0.042367 / 0.042367 m/s² | 0.028896 / 0.028896 m/s² | 0.029617 / 0.029618 m/s² | floor + 0.005 |
+| One-sided controls: path x-mirror / x-y swap / nozzle x-mirror / attitude conjugated | 1.664 / 0.328 / 1.665 / 1.896 m/s² | 1.657 / 0.356 / 1.657 / 1.867 m/s² | 1.666 / 0.329 / 1.666 / 1.895 m/s² | over 5x rendered |
+| Joint controls (reported only), excess over floor: mirror x / mirror y / swap | 0.0045 / 0.0188 / 0.0153 m/s² | 0.0017 / 0.0009 / 0.0001 m/s² | 0.0017 / 0.0007 / 0.0002 m/s² | none |
+| Windsock / dust drift (self-consistency) | 4.5e-06° / 0.006° | 4.9e-06° / 0.039° | 4.7e-06° / 0.027° | 0.5° / 2° |
+| Length / tank radius | 6.0000 m / 0.6000 m | 6.0000 m / 0.6000 m | 6.0000 m / 0.6000 m | 6.0 / 0.6 m ± 1 mm |

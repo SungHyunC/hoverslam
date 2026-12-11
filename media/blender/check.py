@@ -140,13 +140,16 @@ def bearing_deg(a, b) -> float:
     return math.degrees(math.atan2(b[0] - a[0], b[1] - a[1])) % 360
 
 
+SCENARIO = "sim/scenarios/precision_crosswind.toml"  # the flight's scenario (--scenario): its target pad
+
+
 def properness(run: Path, s, root, frames) -> dict:
     """Assertions a mirrored or axis-swapped world cannot pass (any mirror flips a determinant,
     a bearing or the left/right order of two pads in a fixed camera)."""
     from bpy_extras.object_utils import world_to_camera_view
     root_dir = HERE.parents[1]
     site = tomllib.loads((root_dir / "config" / "site.toml").read_text())
-    scen = tomllib.loads((root_dir / "sim" / "scenarios" / "precision_crosswind.toml").read_text())
+    scen = tomllib.loads((root_dir / SCENARIO).read_text())
     pads = {p["id"]: p for p in site["pad"]}
     lp = pads[site["site"]["launch_pad_id"]]
     tp = pads[scen["mission"]["target_pad_id"]]
@@ -250,7 +253,9 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--flight", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--scenario", default=SCENARIO, help="the flight's scenario, relative to the repository")
     a = ap.parse_args(argv)
+    globals()["SCENARIO"] = a.scenario  # properness() reads it
     fl = F.load_flight(a.flight)
     s = bpy.context.scene
     meta = json.loads(s["hs_meta"])

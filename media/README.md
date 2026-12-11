@@ -98,13 +98,22 @@ plain background below the picture, inside the bottom safe area.
 
 ## 3D
 
-The crosswind flight in 3D (Blender 5.2, Cycles): a hero clip, four stills and a contact sheet,
-with the vehicle and its gimbal, legs and plume driven by the same flight's logs, in real time.
-One command regenerates them into `media/blender/out/`:
+The overview's three flights in 3D (Blender 5.2, Cycles): the crosswind landing (a hero clip,
+four stills, a contact sheet), and the two fault flights, S7 (a GNSS receiver ramps away and fsw
+isolates it) and X1 (a flight-software replica crashes and the voter isolates it). The vehicle
+and its gimbal, legs and plume are driven by each flight's logs, in real time; for the fault
+flights a strip under the picture shows, from the logs, when the fault came, what the software
+did and when it did it. One command per flight regenerates them into `media/blender/out/`, and
+one more cuts the overview again with the 3D shots:
 
 ```
-media/blender/make_3d.sh
+media/blender/make_3d.sh --flight crosswind      # and --flight s7, --flight x1
+media/blender/overview_3d.sh                     # after make_all.sh: video.py --flight-shots 3d
 ```
 
-[blender/README.md](blender/README.md) has the steps, the frame conventions, which dimensions
-are the simulator's and which are visual only, and the fidelity check's limits.
+The 3D overview keeps every scene, caption and timing: its flight shots are the same flights over
+the same spans at the same 2x speed (`video.py --flight-shots 3d` takes `clips/3d-<flight>-2x.mp4`
+in place of `clips/render-<flight>.mp4`), and `overview_3d.sh` fails unless its VTT equals the 2D
+overview's. The ground-station clips stay. [blender/README.md](blender/README.md) has the steps,
+the frame conventions, which dimensions are the simulator's and which are visual only, what the
+fault strip draws from which log, and the fidelity check's limits and last results.

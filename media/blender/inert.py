@@ -45,6 +45,8 @@ HOST_PATHS = {
                     "retransmissions")),
         "runs[].metrics.max_round_trip_us",
         "command", "flights[].command", "flights[].sim_command", "flights[].wall_s",
+        # where the binaries are and the machine: absolute paths, the CPU count, the ports chosen
+        "config.fsw", "config.sim", "host.platform", "host.cpus", "runs[].port_base", "flights[].port_base",
         "flights[].voter.vote_latency_max_us", "flights[].voter.channels[].answer_time_max_us",
         "flights[].voter.channels[].planner_wait_max_us",
     },

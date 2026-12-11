@@ -4,6 +4,7 @@
 #
 #   media/blender/make_3d.sh [--flight crosswind|s7|x1] [--port-base 37000] [--samples 48]
 #                            [--still-samples 512] [--skip-build] [--out DIR] [--skip-render]
+#                            [--review]
 #
 #   crosswind  sil-precision's crosswind case, seed 1 (tools/sil/hs_sil.py): the hero clip, its
 #              four stills, the contact sheet and the overview's poster
@@ -12,6 +13,8 @@
 #
 # Every flight also gets the overview's 2x cut (hoverslam-3d-<flight>-2x.mp4, the flight span
 # the 2D render showed). --skip-render stops after check.py: the flights, scene.blend, check.json.
+# A run that renders needs a clean tree (stamp.py: the footers name the commit); --review allows a
+# dirty one and marks every frame "review frame, not for publishing" (compose.py --review).
 #
 # Blender 5.2: $BLENDER if set, else `blender` on PATH, else the newest
 # "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. Every Blender
@@ -31,7 +34,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
-flight=crosswind port=37000 samples=48 still_samples=512 build=1 render=1 out=""
+flight=crosswind port=37000 samples=48 still_samples=512 build=1 render=1 out="" review=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --flight) flight="$2"; shift ;;
@@ -41,7 +44,8 @@ while [ $# -gt 0 ]; do
     --skip-build) build=0 ;;
     --skip-render) render=0 ;;
     --out) out="$2"; shift ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    --review) review=(--review) ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) echo "make_3d.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -84,6 +88,11 @@ step "venv"
 grep -E '^(numpy|matplotlib|pillow|imageio-ffmpeg)==' "$here/../requirements.txt" > "$work/requirements.txt"
 "$MEDIA_CACHE/venv/bin/pip" install -q --disable-pip-version-check -r "$work/requirements.txt"
 py="$MEDIA_CACHE/venv/bin/python"
+if [ "$render" = 1 ] && [ "${#review[@]}" = 0 ]; then
+  # Before an hour of Cycles, not after: compose.py would refuse frames rendered from a dirty tree.
+  s="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
+  case "$s" in *-dirty) echo "make_3d.sh: the tree has changes ($s); commit them, or pass --review" >&2; exit 1 ;; esac
+fi
 
 fsw_dir="$HS_BUILD_ROOT/fsw-faults"
 if [ "$build" = 1 ]; then
@@ -164,8 +173,10 @@ case "$flight" in
     story=(x1 --triplex "$work/export/triplex" --voter-csv "$work/media/flights/rt-x1/export/voter.csv")
     ;;
 esac
-rm -rf "$out/flight"
+# The copy of the run; owned.py removes the old one only if make_3d.sh made it (its mark).
+"$py" "$here/owned.py" --remove-copy "$out/flight"
 cp -r "$run_dir" "$out/flight"
+"$py" "$here/owned.py" --mark-copy "$out/flight"
 rm -f "$out/flight"/*.hssens "$out/flight/sim"/*.hssens "$out/flight"/*.hsnav  # the binary sensor logs: not drawn
 story_args=()
 if [ "${#story[@]}" -gt 0 ]; then
@@ -188,7 +199,8 @@ if [ "$render" = 0 ]; then
   exit 0
 fi
 # The frames' commit, recorded beside them (stamp.py --render-set: an old set from another commit,
-# an unrecorded one or a dirty tree is removed first, so a set never mixes commits). compose.py
+# an unrecorded one or a dirty tree is removed first, so a set never mixes commits; a folder
+# holding anything render.py does not write stops the run, untouched: owned.py). compose.py
 # reads it and refuses a footer whose commit the pictures were not rendered at.
 rstamp="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
 step "clip frames (Cycles, $samples samples)"
@@ -207,7 +219,7 @@ step "compose"
 # The footer's commit: HEAD, with -dirty if the tree has any change (stamp.py); taken here, after the
 # pictures, so a change made while they rendered shows too (compose.py then refuses: the stamps differ).
 commit="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
-c() { "$py" "$here/compose.py" "$@"; }
+c() { "$py" "$here/compose.py" "$1" "${review[@]}" "${@:2}"; }
 c clip --frames "$out/frames" --flight "$out/flight" --commit "$commit" "${story_args[@]}" \
   --out "$out/hoverslam-3d-$flight.mp4"
 # The overview's cut: 2x real time over the 2D render's span (media/render.py: from t0 to 1.5 s

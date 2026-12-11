@@ -49,6 +49,7 @@ out/crosswind/ also
 out/overview/                         overview_3d.sh
   hoverslam-overview.mp4  hoverslam-overview.vtt  storyboard.md  poster.jpg
   guard.json                          the guard's result (below)
+  stamps.json                         each 3D clip's and the poster's commits (compose.py's .stamp.json)
   before-after.png                    each shot that differs from the published overview, old beside new
   2d/  3d/                            both cuts from the same media/out, with each frame's sha256
 ```
@@ -106,7 +107,7 @@ so the same key elsewhere is still compared:
 | `voter.json` (hs-voter) | the longest vote latency; each channel's longest answer time and planner wait. Each channel's `retransmissions` (the voter's recovery count, FDIR-16) is compared |
 | `relay.json` (the fault relay) | the time each event was received (`events[].met_s`); the fault's start and end and every event's content are compared |
 | `replay.json` (the nav replay) | how long the replay took on this machine |
-| `report.json` (`hs_sil.py`, `sil_triplex.py`) | the command lines and output directories (the export side's include `--render-export`), and the timing above as each report repeats it |
+| `report.json` (`hs_sil.py`, `sil_triplex.py`) | the command lines and output directories (the export side's include `--render-export`), the binaries' absolute paths (`config.fsw`, `config.sim`), the machine (`host.platform`, `host.cpus`), the ports chosen (`port_base`), and the timing above as each report repeats it |
 
 These differ between any two runs of the same flight on one machine; the lockstep keeps the flight
 itself the same. Left out: each flight's `commands.txt` (its command lines, which name the output
@@ -133,8 +134,14 @@ Every frame's source line names the command that made the files: `media/blender/
 --flight <flight>` at a commit, and the runner with `--render-export` (and, for s7 and x1,
 `hs-ground export-csv`, which the strip reads). The footer's commit is the one both the 3D
 pictures were rendered at and the frame was composed at (`stamp.py`: HEAD, `-dirty` for any
-change in the tree); if the two differ, `compose.py` refuses, and with `--review` names both and
-marks the frame "review frame, not for publishing".
+change in the tree); if the two differ, or the stamp is `-dirty` (two dirty trees can differ),
+`compose.py` refuses, and with `--review` names both and marks the frame "review frame, not for
+publishing". `make_3d.sh` refuses a dirty tree before it renders, unless `--review`. Running
+`render.py` by hand into a recorded set bypasses the stamp: those frames carry the set's commit
+whether or not they were rendered at it. The pipeline removes a folder only when it can show the
+folder is its own (`owned.py`): a picture set only if every entry is a file `render.py` or
+`stamp.py` writes there, the flight copy only if it carries the mark `make_3d.sh` leaves in it;
+anything else stops the run with nothing removed.
 
 ## The overview with the 3D shots
 
@@ -145,10 +152,13 @@ the same in both, so it requires:
 - the two VTTs equal byte for byte;
 - every frame outside the three flight scenes equal (`overview_guard.py`, over all of them, about
   3,210 of the 4,500): exactly, as `video.py` composed it (a sha256 per frame, `--frame-hashes`),
-  and within 8 (the largest 8x8 block's mean absolute difference, 0-255) after encoding. The
-  encodes are not bit-equal: x264 plans its bits over the next frames, so the frames just before a
-  flight scene come out slightly differently (measured up to 7.2, all in the 40 frames before a
-  flight scene).
+  and after encoding (the largest 8x8 block's mean absolute difference, 0-255) exactly 0, except in
+  a window before each flight scene, where it may be up to 8. The window is x264's rate-control
+  lookahead, `rc_lookahead`: the default of `video.py`'s `-preset slow`, 50 frames, read by the
+  guard from the encoder settings x264 writes into each MP4. x264 plans each frame's bits over
+  that many following frames, so a frame that close before a scene whose frames differ is coded
+  slightly differently (measured: 90 of the 150 window frames differ, up to 7.2, all within 41
+  frames of a flight scene; the other 3,060 frames differ by 0).
 
 What the guard does not cover is `media/out` itself. Its charts, stills and captions come from
 `data.json` and are rebuilt the same on every run; its ground-station clips are not: `make_all.sh`

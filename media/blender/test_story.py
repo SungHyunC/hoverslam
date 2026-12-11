@@ -11,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cut  # noqa: E402
 import inert  # noqa: E402
+import owned  # noqa: E402
 import stamp  # noqa: E402
 import story  # noqa: E402
 
@@ -180,15 +182,21 @@ class Stamp(unittest.TestCase):
 class RenderedAt(unittest.TestCase):
     """The footer names the commit the 3D pictures were rendered at, or refuses."""
 
-    def test_footer_equal_different_missing(self):
-        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7"), "4e381b7")
-        with self.assertRaises(stamp.StaleFrames):
-            stamp.footer_commit("f7c6ec2", "4e381b7")
-        with self.assertRaises(stamp.StaleFrames):
-            stamp.footer_commit(None, "4e381b7")
-        self.assertEqual(stamp.footer_commit("f7c6ec2", "4e381b7", review=True), "4e381b7, 3D rendered at f7c6ec2")
-        self.assertEqual(stamp.footer_commit(None, "4e381b7", review=True), "4e381b7, 3D rendered at unrecorded")
-        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7", review=True), "4e381b7")
+    def test_footer_equal_different_missing_dirty(self):
+        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7"), ("4e381b7", False))
+        for rendered, composed in (("f7c6ec2", "4e381b7"), (None, "4e381b7"), ("4e381b7-dirty", "4e381b7-dirty"),
+                                   ("4e381b7", "4e381b7-dirty")):
+            with self.assertRaises(stamp.StaleFrames, msg=(rendered, composed)):
+                stamp.footer_commit(rendered, composed)
+        self.assertEqual(stamp.footer_commit("f7c6ec2", "4e381b7", review=True),
+                         ("4e381b7, 3D rendered at f7c6ec2", True))
+        self.assertEqual(stamp.footer_commit(None, "4e381b7", review=True), ("4e381b7, 3D rendered at unrecorded", True))
+        self.assertEqual(stamp.footer_commit("a-dirty", "a-dirty", review=True), ("a-dirty", True))
+        self.assertEqual(stamp.footer_commit("4e381b7", "4e381b7", review=True), ("4e381b7", False))
+
+    def test_footer_left_on_a_review_frame(self):
+        self.assertEqual(stamp.footer_left("wide · 24 mm", False), "wide · 24 mm")
+        self.assertEqual(stamp.footer_left("wide · 24 mm", True), "review frame, not for publishing")
 
     def test_render_set_keeps_only_the_same_clean_commit(self):
         with tempfile.TemporaryDirectory() as d:
@@ -199,6 +207,7 @@ class RenderedAt(unittest.TestCase):
             self.assertFalse((fr / "f00001.png").exists())
             self.assertEqual(stamp.read_rendered(fr), "aaaaaaa")
             (fr / "f00001.png").write_text("a")
+            (fr / "render-clip.json").write_text("{}")
             self.assertTrue(stamp.render_set(fr, "aaaaaaa"))  # equal: resumed
             self.assertTrue((fr / "f00001.png").exists())
             self.assertFalse(stamp.render_set(fr, "bbbbbbb"))  # different: the old frames go
@@ -208,21 +217,145 @@ class RenderedAt(unittest.TestCase):
             self.assertFalse(stamp.render_set(fr, "bbbbbbb-dirty"))
             self.assertEqual(stamp.read_rendered(fr), "bbbbbbb-dirty")
 
-    def test_composed_from_equal_different_missing(self):
+    def test_render_set_refuses_a_folder_it_did_not_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, foreign in (("file", "thesis.docx"), ("folder", "notes"), ("framename", "f00002.png"),
+                                  ("resumed", "thesis.docx")):
+                fr = Path(d) / name
+                fr.mkdir()
+                (fr / "f00001.png").write_text("x")
+                (fr / "still-in-flight.png").write_text("x")
+                if name == "resumed":  # a set at this very commit, which would be resumed
+                    (fr / stamp.RENDERED_AT).write_text("aaaaaaa\n")
+                if name not in ("file", "resumed"):  # a sub-folder, also one named like a frame
+                    (fr / foreign).mkdir()
+                    (fr / foreign / "a.txt").write_text("keep me")
+                else:
+                    (fr / foreign).write_text("keep me")
+                before = sorted(p.relative_to(fr).as_posix() for p in fr.rglob("*"))
+                with self.assertRaises(owned.Foreign) as e:
+                    stamp.render_set(fr, "aaaaaaa")
+                self.assertIn(foreign, str(e.exception))
+                self.assertEqual(sorted(p.relative_to(fr).as_posix() for p in fr.rglob("*")), before)
+                self.assertEqual(stamp.main(["--render-set", str(fr), "aaaaaaa"]), 1)
+                self.assertEqual(sorted(p.relative_to(fr).as_posix() for p in fr.rglob("*")), before)
+
+    def test_usage_errors(self):
+        self.assertEqual(stamp.main(["--render-set"]), 2)
+        self.assertEqual(stamp.main(["--render-set", "x"]), 2)
+        self.assertEqual(stamp.main(["--composed-from"]), 2)
+        self.assertEqual(owned.main(["--remove-copy"]), 2)
+
+    def test_composed_from_each_condition(self):
+        ok = {"rendered_at": "a", "composed_at": "a", "footer": "a", "review": False}
+        cases = {
+            "review": dict(ok, review=True),                       # only the review flag
+            "mixed": dict(ok, rendered_at="b"),                    # only rendered != composed
+            "dirty": dict(ok, rendered_at="a-dirty", composed_at="a-dirty", footer="a-dirty"),
+        }
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            ok, mixed, bare = d / "ok.mp4", d / "mixed.mp4", d / "bare.mp4"
-            for f, side in ((ok, {"rendered_at": "a", "composed_at": "a", "footer": "a", "review": False}),
-                            (mixed, {"rendered_at": "b", "composed_at": "a", "footer": "a, 3D rendered at b",
-                                     "review": True})):
+            good = d / "ok.mp4"
+            good.write_text("")
+            stamp.sidecar(good).write_text(json.dumps(ok))
+            self.assertEqual(stamp.composed_from([good])[str(good)]["footer"], "a")
+            for name, side in cases.items():
+                f = d / f"{name}.mp4"
                 f.write_text("")
-                f.with_suffix(".stamp.json").write_text(json.dumps(side))
+                stamp.sidecar(f).write_text(json.dumps(side))
+                with self.assertRaises(stamp.StaleFrames, msg=name):
+                    stamp.composed_from([good, f])
+                self.assertEqual(stamp.composed_from([good, f], review=True)[str(f)], side)
+            bare = d / "bare.mp4"
             bare.write_text("")
-            self.assertEqual(stamp.composed_from([ok])[str(ok)]["footer"], "a")
-            for bad in (mixed, bare):
-                with self.assertRaises(stamp.StaleFrames):
-                    stamp.composed_from([ok, bad])
-            self.assertIsNone(stamp.composed_from([ok, mixed, bare], review=True)[str(bare)])
+            with self.assertRaises(stamp.StaleFrames):
+                stamp.composed_from([good, bare])
+            self.assertIsNone(stamp.composed_from([bare], review=True)[str(bare)])
+
+    def test_sidecar_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "clip.mp4"
+            f.write_text("")
+            stamp.write_sidecar(f, "a", "a", "a", False)
+            self.assertEqual(stamp.composed_from([f])[str(f)]["composed_at"], "a")
+
+
+class OwnedCopy(unittest.TestCase):
+    def test_remove_copy_only_with_the_mark(self):
+        with tempfile.TemporaryDirectory() as d:
+            mine, other = Path(d) / "mine", Path(d) / "other"
+            for x in (mine, other):
+                (x / "sim").mkdir(parents=True)
+                (x / "sim" / "truth.csv").write_text("t")
+            owned.mark_copy(mine)
+            owned.remove_copy(mine)
+            self.assertFalse(mine.exists())
+            owned.remove_copy(mine)  # absent: nothing to do
+            with self.assertRaises(owned.Foreign):
+                owned.remove_copy(other)
+            self.assertTrue((other / "sim" / "truth.csv").exists())
+            self.assertEqual(owned.main(["--remove-copy", str(other)]), 1)
+            self.assertTrue((other / "sim" / "truth.csv").exists())
+
+
+try:
+    import compose  # Pillow, numpy, matplotlib's fonts: the media venv, not CI's pure-Python job
+except ImportError:
+    compose = None
+
+
+@unittest.skipIf(compose is None, "needs the media venv (Pillow)")
+class ComposeWiring(unittest.TestCase):
+    """compose.py's main: refuses, labels a review frame, writes the clip's record."""
+
+    def run_clip(self, d: Path, rendered: str | None, extra: list[str] = ()) -> tuple[int, list]:
+        fr = d / "frames"
+        fr.mkdir(exist_ok=True)
+        (fr / stamp.RENDERED_AT).unlink(missing_ok=True)
+        if rendered:
+            (fr / stamp.RENDERED_AT).write_text(rendered + "\n")
+        out = d / "clip.mp4"
+        calls = []
+
+        def fake_clip(a):
+            calls.append((a.commit, compose.REVIEW_FRAME,
+                          compose.stamps.footer_left("wide", compose.REVIEW_FRAME)))
+            self.assertFalse(stamp.sidecar(out).exists())  # the old record is gone before encoding
+            out.write_text("mp4")
+            return {}
+        stamp.sidecar(out).write_text("old")
+        with mock.patch.object(compose, "clip", fake_clip):
+            rc = compose.main(["clip", "--frames", str(fr), "--flight", str(d), "--commit", "4e381b7",
+                               "--out", str(out), *extra])
+        return rc, calls
+
+    def test_footer_draws_the_review_label(self):
+        d = mock.MagicMock()
+        d.textlength.return_value = 10.0
+        for review, left in ((False, "wide · 24 mm"), (True, "review frame, not for publishing")):
+            d.text.reset_mock()
+            with mock.patch.object(compose, "REVIEW_FRAME", review):
+                compose.footer(d, "wide · 24 mm", "4e381b7", "x1")
+            texts = [c.args[1] for c in d.text.call_args_list]
+            self.assertEqual(texts[0], left)
+            self.assertIn("hoverslam 4e381b7 ", texts[1])
+
+    def test_refuses_labels_and_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            rc, calls = self.run_clip(d, "f7c6ec2")
+            self.assertEqual((rc, calls), (1, []))
+            rc, calls = self.run_clip(d, None)
+            self.assertEqual((rc, calls), (1, []))
+            rc, calls = self.run_clip(d, "f7c6ec2", ["--review"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [("4e381b7, 3D rendered at f7c6ec2", True, "review frame, not for publishing")])
+            self.assertTrue(json.loads(stamp.sidecar(d / "clip.mp4").read_text())["review"])
+            rc, calls = self.run_clip(d, "4e381b7")
+            self.assertEqual((rc, calls), (0, [("4e381b7", False, "wide")]))
+            side = json.loads(stamp.sidecar(d / "clip.mp4").read_text())
+            self.assertEqual(side, {"rendered_at": "4e381b7", "composed_at": "4e381b7", "footer": "4e381b7",
+                                    "review": False})
 
 
 if __name__ == "__main__":

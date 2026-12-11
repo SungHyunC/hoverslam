@@ -10,10 +10,11 @@ every other frame:
 - exact: each frame as composed, before encoding (video.py --frame-hashes, a sha256 per frame),
   must be the same in both cuts;
 - encoded: both MP4s are decoded and compared in 8x8 blocks; a frame's score is its largest
-  block's mean absolute difference (0-255, over RGB). The encodes are not bit-equal: x264 plans
-  its bits over the next frames, so the frames just before a flight scene, whose next frames
-  differ, come out slightly differently (measured: up to 7.2, in the 40 frames before a flight
-  scene). --tolerance (default 8) bounds that.
+  block's mean absolute difference (0-255, over RGB). It must be 0, except in the window before
+  each flight scene: x264's rate control looks ahead rc_lookahead frames (video.py's -preset slow:
+  50; read here from the settings x264 writes into each MP4, which must agree), so a frame up to
+  that many frames before a scene whose frames differ is coded slightly differently. In those
+  windows --tolerance (default 8) bounds the score (measured: up to 7.2, all within 41 frames).
 Exit 1 if any frame fails either check or the frame counts differ. Needs numpy and imageio-ffmpeg.
 """
 
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +47,25 @@ def flight_frames(data: dict) -> tuple[int, list[tuple[int, int, str]]]:
             spans.append((n0, n0 + n, s.title))
         n0 += n
     return n0, spans
+
+
+def lookahead(path: Path) -> int:
+    """rc_lookahead from the encoder settings x264 writes into the stream (its SEI text)."""
+    with open(path, "rb") as f:
+        head = f.read(4 << 20)
+    i = head.find(b"x264 - core")
+    m = re.search(rb"rc_lookahead=(\d+)", head[i:i + 4096]) if i >= 0 else None
+    if m is None:
+        raise SystemExit(f"overview_guard.py: no x264 rc_lookahead setting in {path}")
+    return int(m.group(1))
+
+
+def windows(total: int, spans: list[tuple[int, int, str]], n: int) -> np.ndarray:
+    """True for the n frames before each flight scene (where the encoded frames may differ)."""
+    w = np.zeros(total, bool)
+    for f0, _, _ in spans:
+        w[max(0, f0 - n):f0] = True
+    return w
 
 
 def frames(path: Path):
@@ -80,10 +101,16 @@ def main() -> int:
     skip = np.zeros(total, bool)
     for f0, f1, _ in spans:
         skip[f0:f1] = True
+    la = {lookahead(a.two), lookahead(a.three)}
+    if len(la) != 1:
+        raise SystemExit(f"overview_guard.py: the two MP4s were encoded with different rc_lookahead: {sorted(la)}")
+    look = la.pop()
+    near = windows(total, spans, look) & ~skip
     h2 = json.loads(a.two_hashes.read_text(encoding="utf-8"))["frames"]
     h3 = json.loads(a.three_hashes.read_text(encoding="utf-8"))["frames"]
     exact_diff = [k for k in range(min(len(h2), len(h3), total)) if not skip[k] and h2[k] != h3[k]]
     worst, over, compared, n = (0.0, -1), [], 0, -1
+    nonzero_near, outside = 0, []
     for n, (x, y) in enumerate(zip(frames(a.two), frames(a.three))):
         if n >= total or skip[n]:
             continue
@@ -91,19 +118,26 @@ def main() -> int:
         compared += 1
         if sc > worst[0]:
             worst = (sc, n)
-        if sc > a.tolerance:
-            over.append((n, round(sc, 2)))
+        if near[n]:
+            nonzero_near += sc > 0
+            if sc > a.tolerance:
+                over.append((n, round(sc, 2)))
+        elif sc > 0:
+            outside.append((n, round(sc, 2)))
     counts = {"expected": total, "two_hashes": len(h2), "three_hashes": len(h3), "decoded": n + 1}
-    ok = not over and not exact_diff and len(set(counts.values())) == 1
+    ok = not over and not outside and not exact_diff and len(set(counts.values())) == 1
     res = {"pass": ok, "frame_counts": counts, "flight_scenes": [list(s) for s in spans],
            "frames_compared": compared, "exact_frames_differing": len(exact_diff), "exact_first": exact_diff[:10],
+           "rc_lookahead": look, "window_frames": int(near.sum()), "window_nonzero": int(nonzero_near),
+           "outside_window_nonzero": len(outside), "outside_first": outside[:20],
            "tolerance": a.tolerance, "largest_block_diff": round(worst[0], 3), "largest_at_frame": worst[1],
            "largest_at_s": round(worst[1] / video.FPS, 3), "frames_over": len(over), "over": over[:50]}
     if a.out:
         a.out.write_text(json.dumps(res, indent=1) + "\n")
     print(f"overview_guard.py: {compared} frames outside the flight scenes; composed frames differing: "
-          f"{len(exact_diff)}; encoded, largest 8x8 block difference {worst[0]:.2f} at {worst[1] / video.FPS:.2f} s, "
-          f"{len(over)} over {a.tolerance:g}; frame counts {counts}: {'pass' if ok else 'FAIL'}", file=sys.stderr)
+          f"{len(exact_diff)}; encoded: {len(outside)} non-zero outside the {look}-frame windows before the flight "
+          f"scenes, {nonzero_near} non-zero inside, largest 8x8 block difference {worst[0]:.2f} at "
+          f"{worst[1] / video.FPS:.2f} s, {len(over)} over {a.tolerance:g}; frame counts {counts}: {'pass' if ok else 'FAIL'}", file=sys.stderr)
     return 0 if ok else 1
 
 

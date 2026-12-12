@@ -9,7 +9,10 @@ The length is fixed, not taken from the files: EXPECTED_FRAMES, 150 s at 30 fps,
 overview's length and its captions'. Video.py's scene list must add up to it (a wrong list does not
 pass by agreeing with itself), each frame-hash list must have it, and each MP4 must decode to
 exactly that many frames, counted on its own, with ffmpeg exiting 0. Each MP4's stream must also
-say 1920x1080, 30 fps, yuv420p and 150.00 s (probe).
+say 1920x1080, 30 fps, yuv420p and 150.00 s (probe), and its packets must be evenly timed: read
+without decoding (framemd5 of a stream copy), every packet lasts exactly 1/30 s in the stream's time
+base and their timestamps, in order, step by exactly that from the first (packets). A 30.001 fps tag
+or uneven frame times, which `ffmpeg -i` still prints as 30 fps and 150.00 s, fail here.
 
 Then two checks over every frame outside the flight scenes (their spans from video.py's scene
 list), both exact:
@@ -92,6 +95,53 @@ def stream_faults(p: dict) -> list[str]:
     return bad
 
 
+def parse_packets(text: str) -> tuple[tuple[int, int] | None, list[tuple[int, int]]]:
+    """(the time base as (num, den), [(pts, duration)] of stream 0's packets) from ffmpeg's framemd5."""
+    tb, out = None, []
+    for line in text.splitlines():
+        m = re.match(r"#tb 0: (\d+)/(\d+)", line)
+        if m:
+            tb = (int(m.group(1)), int(m.group(2)))
+        elif line and not line.startswith("#"):
+            f = [x.strip() for x in line.split(",")]
+            if f[0] == "0":
+                out.append((int(f[2]), int(f[3])))
+    return tb, out
+
+
+def packet_faults(tb: tuple[int, int] | None, packets: list[tuple[int, int]], n: int = EXPECTED_FRAMES) -> list[str]:
+    """What in a file's packet timing is not n frames of exactly 1/FPS s each, evenly spaced."""
+    if tb is None:
+        return ["packets: no time base"]
+    num, den = tb
+    if den % (FPS * num):
+        return [f"packets: time base {num}/{den} cannot hold 1/{FPS} s exactly"]
+    step = den // (FPS * num)
+    bad = []
+    if len(packets) != n:
+        bad.append(f"packets {len(packets)}, not {n}")
+    odd = [d for _, d in packets if d != step]
+    if odd:
+        bad.append(f"packets: {len(odd)} last other than {step}/{den} s (first: {odd[0]})")
+    pts = sorted(t for t, _ in packets)
+    gaps = [(k, b - a) for k, (a, b) in enumerate(zip(pts, pts[1:])) if b - a != step]
+    if gaps:
+        k, g = gaps[0]
+        bad.append(f"packets: {len(gaps)} timestamp steps other than {step} (first: {g} after frame {k})")
+    return bad
+
+
+def packets(path: Path) -> tuple[tuple[int, int] | None, list[tuple[int, int]]]:
+    """The video packets' time base and timing, read without decoding; SystemExit if ffmpeg fails."""
+    import ffpin  # media/ffpin.py: the pinned build only
+
+    r = subprocess.run([ffpin.exe(), "-v", "error", "-i", str(path), "-map", "0:v:0", "-c", "copy", "-f", "framemd5",
+                        "-"], capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise SystemExit(f"overview_guard.py: ffmpeg could not read the packets of {path} (exit {r.returncode})")
+    return parse_packets(r.stdout)
+
+
 def frames(path: Path):
     """Each decoded frame, RGB; SystemExit if ffmpeg does not exit 0 (a damaged or partial file)."""
     import ffpin  # media/ffpin.py: the pinned build only
@@ -133,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     h3 = json.loads(a.three_hashes.read_text(encoding="utf-8"))["frames"]
     streams = {"two": probe(a.two), "three": probe(a.three)}
     faults = [f"{k}: {f}" for k, p in streams.items() for f in stream_faults(p)]
+    faults += [f"{k}: {f}" for k, path in (("two", a.two), ("three", a.three)) for f in packet_faults(*packets(path))]
     composed = [k for k in range(min(len(h2), len(h3), EXPECTED_FRAMES)) if not skip[k] and h2[k] != h3[k]]
     encoded, compared, n2, n3 = [], 0, 0, 0
     for n, (x, y) in enumerate(itertools.zip_longest(frames(a.two), frames(a.three))):

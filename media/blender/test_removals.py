@@ -210,6 +210,23 @@ class ShellPaths(unittest.TestCase):
             with self.subTest(script=script, case="--out /"):
                 self.assert_refused(script, "/", self.cache, says="cannot resolve --out")
 
+    def test_a_published_file_inside_the_work_folder_is_refused(self):
+        # It would be removed with the folder before before_after.py reads it.
+        mine = self.cache / "work/overview/mine"
+        (mine / "old.mp4").write_bytes(b"the old cut")
+        (self.t / "cachelink").symlink_to(self.cache)
+        for case, pub in (("as written", mine / "old.mp4"),
+                          ("through a linked MEDIA_CACHE", self.t / "cachelink/work/overview/mine/old.mp4")):
+            with self.subTest(case):
+                args = [BASH, str(HERE / "overview_3d.sh"), "--out", str(self.t / "out"), "--published", str(pub)]
+                env = {**os.environ, "MEDIA_CACHE": str(self.cache), "HOME": str(self.t / "home")}
+                r = subprocess.run(args, env=env, cwd=self.t, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("is inside the work folder", r.stderr)
+                self.assertIn("copy it elsewhere first", r.stderr)
+                self.assertEqual((mine / "old.mp4").read_bytes(), b"the old cut")
+                self.assertEqual((mine / "keep.txt").read_text(encoding="utf-8"), "the user's")
+
     def test_an_ordinary_new_out_passes_the_check(self):
         # overview_3d.sh goes on to its input checks (no venv here); nothing in the cache is removed.
         out = self.t / "new out" / "overview"

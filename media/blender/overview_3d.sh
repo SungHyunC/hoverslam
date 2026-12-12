@@ -5,8 +5,16 @@
 #   media/make_all.sh --run-dir <dir> ...           # the 2D media in media/out: charts, stills,
 #                                                   # the 2D renders, the ground-station clips
 #   media/blender/make_3d.sh --flight crosswind     # and --flight s7, --flight x1
-#   curl -LO https://sunghyunc.github.io/projects/hoverslam/hoverslam-overview.mp4  # the published one
-#   media/blender/overview_3d.sh --published hoverslam-overview.mp4 [--out DIR] [--review]
+#   media/blender/overview_3d.sh --published <mp4> [--out DIR] [--review]
+#
+# --published <mp4>: the overview the new cut is compared with in the before/after sheet: the
+# old side of its nine overview rows (the three clip rows set the 2D renders from media/out
+# beside the 3D clips). It is only read: it is not cut, and the guard does not check it. Pass the
+# overview you want to show the change from; to show what the 3D shots change, a cut with the 2D
+# renders, such as a copy of an earlier run's $MEDIA_CACHE/work/overview/2d/hoverslam-overview.mp4
+# or of an earlier published overview. It must be outside $MEDIA_CACHE/work/overview/, which
+# this script empties before it reads the file: one inside is refused before anything is removed.
+# Its sha256 goes into the log, and the first 12 hex digits into the sheet's source line.
 #
 # Writes DIR (default media/blender/out/overview/): hoverslam-overview.mp4, hoverslam-overview.vtt,
 # storyboard.md and poster.jpg (the 3D crosswind frame at T+20 s), guard.json, stamps.json and
@@ -21,9 +29,9 @@
 # (overview_guard.py: every composed frame by sha256, and every encoded frame decoded, both exactly;
 # video.py encodes each scene on its own, so nothing outside a flight scene depends on it). What that does not cover: the ground-station clips come from media/out, and
 # make_all.sh records them again from the real dashboard on every run, so they are the same
-# flight replayed, not the published video's frames. The sheet shows each shot that differs from
-# the published overview: the three 3D clips beside the 2D renders, two moments of each flight
-# scene, and one of each ground-station scene, published frame beside new frame.
+# flight replayed, not the frames of another run's cut. The sheet shows each shot that differs from
+# the --published overview: the three 3D clips beside the 2D renders, two moments of each flight
+# scene, and one of each ground-station scene, the --published frame beside the new frame.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 media="$(cd "$here/.." && pwd)"
@@ -39,8 +47,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -f "$published" ] || { echo "overview_3d.sh: --published <the published hoverslam-overview.mp4> is required" >&2; exit 2; }
-published="$(cd "$(dirname "$published")" && pwd)/$(basename "$published")"
+[ -f "$published" ] || { echo "overview_3d.sh: --published <the overview to compare with> is required" >&2; exit 2; }
+published="$(readlink -f -- "$published")" || { echo "overview_3d.sh: cannot resolve --published" >&2; exit 2; }
 # Every path a removal depends on is resolved first (paths.sh: symbolic links, relative paths,
 # trailing slashes); one that cannot be resolved stops the script before anything is removed.
 # Everything this script makes is made in its own work folder in the cache, $w, and only there is
@@ -53,6 +61,10 @@ out="$(canonical_dir "${out:-$here/out/overview}")" || { echo "overview_3d.sh: c
 own_work overview_3d.sh "$MEDIA_CACHE/work" > /dev/null || exit 2
 w="$(own_work overview_3d.sh "$MEDIA_CACHE/work/overview")" || exit 2
 outside overview_3d.sh "$out" "$w" || exit 2
+# The file --published names is read after $w is emptied: one inside it would be gone by then.
+case "$published" in
+  "$w"/*) echo "overview_3d.sh: --published $published is inside the work folder $w, which this script empties; copy it elsewhere first" >&2; exit 2 ;;
+esac
 py="$MEDIA_CACHE/venv/bin/python"
 [ -x "$py" ] || { echo "overview_3d.sh: no venv at $MEDIA_CACHE/venv; run make_3d.sh first" >&2; exit 2; }
 two="$media/out"
@@ -67,6 +79,8 @@ for n in crosswind s7 x1; do
 done
 [ -f "$here/out/crosswind/poster.jpg" ] || { echo "overview_3d.sh: no 3D poster; run make_3d.sh --flight crosswind" >&2; exit 2; }
 step() { echo "== overview_3d.sh: $*" >&2; }
+pub_sha="$(sha256sum "$published" | cut -c1-64)"
+step "--published: $(basename "$published"), sha256 $pub_sha"
 rm -rf "${w:?}"
 mkdir -p "$w"
 RESULTS=(hoverslam-overview.mp4 hoverslam-overview.vtt storyboard.md poster.jpg guard.json stamps.json before-after.png)
@@ -133,7 +147,7 @@ for mo in "26.0|overview 0:26, crosswind scene: T+11 s, the climb" \
   rows+=(--row "${mo#*|}|$published|$t|$w/hoverslam-overview.mp4|$t")
 done
 "$py" "$here/before_after.py" --out "$w/before-after.png" "${rows[@]}" \
-  --source "source: media/blender/overview_3d.sh (the 2D renders from media/out, the published overview, the new cut)"
+  --source "source: media/blender/overview_3d.sh (the 2D renders from media/out, the --published overview, sha256 ${pub_sha:0:12}, the new cut)"
 # The set is published: no file of it may name this machine (public.py), checked on every file
 # that is copied out, binaries too.
 # public-check:begin

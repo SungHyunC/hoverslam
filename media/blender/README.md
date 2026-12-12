@@ -28,21 +28,32 @@ On Linux or WSL, with the repository's prerequisites ([docs/dev-setup.md](../../
 and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 `C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Every Blender step
 (`build.py`, `check.py`, `render.py`) first lowers its own priority (below normal on Windows,
-`nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`.
+`nice 10` elsewhere; `priority.py`) and reads it back: each prints the priority it then has, and
+`render.py` records it in `render-clip.json` and `render-stills.json`. It never raises it: a
+Blender already at idle or below normal is left there. If the priority cannot be lowered, or does
+not read back as idle or below normal, the step stops before its own work: on a shared PC a render
+at normal priority is not run. Blender itself starts at the priority of the shell that runs it and
+stays there for a few seconds, while it starts and loads the `.blend`, until the script lowers
+it. `--skip-render` stops after `check.py`.
 The render steps run under `watch.sh`: if Blender writes nothing for `--stall-seconds` (default
 300; a frame prints a line every 1-6 s), it is stopped by its PID and the run fails, instead of
 waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`:
-`make_3d.sh` over every file in `--out` but the intermediates (`flight/`, `frames/`, `stills/`,
-`scene.blend*`), `overview_3d.sh` over every file it copies out. The set is published, so an
+`make_3d.sh` over every file in `--out` but the intermediates (its own `flight/`, `frames/` and
+`stills/`, and `scene.blend` and `scene.blend1`), `overview_3d.sh` over every file it copies out. The set is published, so an
 absolute path (any machine root, a drive, a UNC path, also URL-encoded or right after other text),
 the home directory, the user name or the host name, in any case, fails the run. Names are looked for
 everywhere, web addresses included; only an `http(s)://` address's own path is not a local path.
 Binaries are checked too: PNG text chunks, JPEG APPn and COM segments and MP4 tags get every check;
 the raw bytes, read as ASCII and UTF-16, get needles long enough not to be there by chance (a root
-followed by a path, a UNC host with its share, the longer names). Their chance rates per byte are
-computed and add up to at most 1e-12 (`public.py --rates` lists them), so new random bytes, such as
-another render's, do not fail a run. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
-metadata off (`no_metadata`: no `.blend` path, date or host in the PNGs). `stamps.json` names each
+followed by a path, a UNC host with its share, `X:\Users\<name>\`, `/mnt/<drive>/`, the longer
+names). Their chance rates per byte are computed (a part repeated n or more times counts every
+longer run too) and add up to at most 1e-12 (`public.py --rates` lists them), so new random bytes, such as
+another render's, do not fail a run. Their limits, in raw bytes only (the text and metadata
+checks still catch these): the drive needle is case-exact (`c:\users\bob\` and `C:\USERS\bob\`
+pass), and a user folder name under 3 characters passes. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
+metadata stamps off (`no_metadata`: no `.blend` path, date, host, frame, camera or scene in the PNGs).
+What Cycles still writes is not identifying: its timing (`tEXt` `cycles.ViewLayer.samples`,
+`total_time`, `render_time`, `synchronization_time`) and an `eXIf` with the resolution. `stamps.json` names each
 clip as `<flight>/<file>`.
 Caches go under `$MEDIA_CACHE` (default `~/.cache/hoverslam-3d`); outputs go to
 `media/blender/out/`, which is git-ignored:
@@ -243,6 +254,26 @@ what it can show is whole:
 | `overview_3d.sh` | nothing | `$MEDIA_CACHE/work/overview` is removed and made again on every run |
 | the build (`build.sh`, `make_3d.sh`) | the build folders | CMake, Ninja and Cargo rebuild what changed; a folder configured from another checkout is refused (`build_folder_ok` in `env.sh`) |
 | `setup.sh` | the venv, Node | `pip install` runs on every run; Node is kept only if it is the pinned version and `npm --version` runs |
+| `make_3d.sh`'s venv (`$MEDIA_CACHE/venv`) | the venv | `pip install -r` of the pinned lines (numpy, matplotlib, Pillow, imageio-ffmpeg) runs on every run; unless `--skip-render`, the ffmpeg pin is checked before the render (`ffpin.exe()`) |
+| `scene.blend` (and Blender's `scene.blend1`) | nothing | `build.py` writes it again on every run, before `check.py` reads it |
+| `check.json`, `inert.json`, `story.json` | nothing | written again on every run; `check.json` is removed before `check.py` runs, so a failed check leaves none |
+| `render.py frames` | nothing | no script calls it; it writes through the same `.part` and rename |
+
+`make_all.sh`'s work folders, under `$MEDIA_CACHE/work`:
+
+| Folder | Kept on a rerun | What protects it |
+|---|---|---|
+| `flights/` (`fly.py`) | nothing | each flight's `sim/`, event log and landed state are removed before it flies (`hs_sil.py`), seed folders of another run are removed, `rec/` is emptied, and `fly.json` lists this run's flights only |
+| `drift-twins/drift/` (the drift campaign) | the flights already in its `results.jsonl`, and the reference flights in its `reference.jsonl` | a record of either log is reused only if its digest (the campaign, its inputs and the executables) is this run's; a log from another build is refused (`use --restart or another --out`). A tool failure, a host stall included, is flown again, up to 3 times |
+| `drift-twins/twins/` (`drift_twins.py`) | nothing | `hs_sil.py` flies every twin again, each `sim/` removed first |
+| `drift-twins/results.json` | nothing | `make_all.sh` removes it before `drift-twins.sh`; `drift_twins.py` writes it last, only once every twin has a touchdown |
+| `capture/<view>/` | nothing | the old JPEGs are removed before the replay |
+| `render-*.log`, `<name>.json` | nothing | written again |
+
+So nothing in them is reused without a check; the one folder that is reused, the drift campaign's,
+is checked by its digest. `media/out` itself is written again in full by every `make_all.sh` run,
+but not file by file atomically: a run killed part-way leaves it mixed. Run `make_all.sh` to its
+end before `overview_3d.sh`, which copies it as it is.
 
 ## The overview with the 3D shots
 
@@ -261,8 +292,13 @@ the same in both, so it requires:
   on the next render. No tolerance is left to fit.
 - each file's own length: both cuts decode, each on its own and with ffmpeg's exit code checked, to
   exactly 4,500 frames (150 s at 30 fps), and the scene list adds up to the same; each is
-  1920x1080, 30 fps, yuv420p and 150 s long. `guard.json` records the ffmpeg version and the
-  streams; the line the script prints names the first differing frames and their times.
+  1920x1080, 30 fps, yuv420p and 150 s long, and its packets, read without decoding, each last
+  exactly 1/30 s and are evenly spaced (512 ticks of 1/15360 s). That catches a 30.001 fps tag or
+  uneven frame times, which `ffmpeg -i` still prints as 30 fps and 150.00 s. It also needs every
+  scene to last a whole number of milliseconds (a multiple of 3 frames, as every scene does): the
+  concat demuxer starts each segment at the previous one's MP4 duration, stored in milliseconds.
+  `guard.json` records the ffmpeg version and the streams; the line the script prints names the
+  first differing frames and their times.
 
 What the guard does not cover is `media/out` itself. Its charts, stills and captions come from
 `data.json` and are rebuilt the same on every run; its ground-station clips are not: `make_all.sh`

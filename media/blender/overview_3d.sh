@@ -5,8 +5,15 @@
 #   media/make_all.sh --run-dir <dir> ...           # the 2D media in media/out: charts, stills,
 #                                                   # the 2D renders, the ground-station clips
 #   media/blender/make_3d.sh --flight crosswind     # and --flight s7, --flight x1
-#   curl -LO https://sunghyunc.github.io/projects/hoverslam/hoverslam-overview.mp4  # the published one
-#   media/blender/overview_3d.sh --published hoverslam-overview.mp4 [--out DIR] [--review]
+#   media/blender/overview_3d.sh --published <mp4> [--out DIR] [--review]
+#
+# --published <mp4>: the overview the new cut is compared with in the before/after sheet: the
+# old side of its nine overview rows (the three clip rows set the 2D renders from media/out
+# beside the 3D clips). It is only read: it is not cut, and the guard does not check it. Pass the
+# overview you want to show the change from; to show what the 3D shots change, a cut with the 2D
+# renders, such as a copy of an earlier run's $MEDIA_CACHE/work/overview/2d/hoverslam-overview.mp4
+# or of an earlier published overview. Keep it outside $MEDIA_CACHE/work/overview/, which this
+# script removes before it starts.
 #
 # Writes DIR (default media/blender/out/overview/): hoverslam-overview.mp4, hoverslam-overview.vtt,
 # storyboard.md and poster.jpg (the 3D crosswind frame at T+20 s), guard.json, stamps.json and
@@ -21,9 +28,9 @@
 # (overview_guard.py: every composed frame by sha256, and every encoded frame decoded, both exactly;
 # video.py encodes each scene on its own, so nothing outside a flight scene depends on it). What that does not cover: the ground-station clips come from media/out, and
 # make_all.sh records them again from the real dashboard on every run, so they are the same
-# flight replayed, not the published video's frames. The sheet shows each shot that differs from
-# the published overview: the three 3D clips beside the 2D renders, two moments of each flight
-# scene, and one of each ground-station scene, published frame beside new frame.
+# flight replayed, not the frames of another run's cut. The sheet shows each shot that differs from
+# the --published overview: the three 3D clips beside the 2D renders, two moments of each flight
+# scene, and one of each ground-station scene, the --published frame beside the new frame.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 media="$(cd "$here/.." && pwd)"

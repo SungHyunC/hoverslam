@@ -102,6 +102,14 @@ if [ "$render" = 1 ] && [ "${#review[@]}" = 0 ]; then
   s="$("$py" "$here/stamp.py" "$REPO_ROOT")" || { echo "make_3d.sh: cannot stamp the commit" >&2; exit 1; }
   case "$s" in *-dirty) echo "make_3d.sh: the tree has changes ($s); commit them, or pass --review" >&2; exit 1 ;; esac
 fi
+if [ "$render" = 1 ]; then
+  # compose.py uses only the pinned ffmpeg (media/ffpin.py); checked here, before the render, not first
+  # in compose after it.
+  # ffpin-check:begin
+  "$py" -c 'import sys; sys.path.insert(0, sys.argv[1]); import ffpin; ffpin.exe()' "$here/.." \
+    || { echo "make_3d.sh: not the pinned ffmpeg" >&2; exit 1; }
+  # ffpin-check:end
+fi
 
 fsw_dir="$HS_BUILD_ROOT/fsw-faults"
 if [ "$build" = 1 ]; then
@@ -256,8 +264,8 @@ if [ "$flight" = crosswind ]; then
 fi
 # The set is published: no file of it may name this machine (public.py: no absolute path, home
 # directory, user or host name, in text, in binary metadata or in raw bytes). It walks the whole
-# folder but the intermediates (flight/, frames/, stills/, scene.blend*), so a new output is checked
-# without being named here.
+# folder but the intermediates (its own flight/, frames/ and stills/; scene.blend, scene.blend1), so
+# a new output is checked without being named here.
 # public-check:begin
 "$py" "$here/public.py" --walk "$out" || { echo "make_3d.sh: an output names this machine" >&2; exit 1; }
 # public-check:end

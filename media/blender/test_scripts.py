@@ -18,6 +18,7 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 BASH = shutil.which("bash")
@@ -223,6 +224,10 @@ class Public(unittest.TestCase):
         self.assertEqual(public.hits("see github.com/SungHyunC/hoverslam", ["sunghyunc"]), [])
         self.assertTrue(public.hits("by SungHyunC", ["sunghyunc"]))
         self.assertTrue(public.hits("github.com/SungHyunC/hoverslam-x /home/a/"))
+        # The address is a literal: its "." is a dot, not any character.
+        for near in ("github-com/SungHyunC/hoverslam", "githubXcom/SungHyunC/hoverslam"):
+            with self.subTest(near=near):
+                self.assertTrue(public.hits(near, ["sunghyunc"]))
 
     def test_this_machines_names(self):
         n = public.local_names()
@@ -260,7 +265,9 @@ class Public(unittest.TestCase):
         for enc, at in (("ascii", 0), ("utf-16-le", 0), ("utf-16-le", 1), ("utf-16-be", 0), ("utf-16-be", 1)):
             for needle in ("/home/someone/x", "/Users/someone/x", r"\\wsl.localhost\Ubuntu\home",
                            r"\\wsl$\Ubuntu\home", r"\\fileserver\share\x", "zedkin", "ZEDKIN", "qorvath-pc",
-                           "Qorvath-PC"):
+                           "Qorvath-PC",
+                           # a Windows user folder and a WSL drive mount, whatever the user's name
+                           r"C:\Users\bob\x", r"d:\Users\someone\x", "/mnt/c/x/", "/mnt/d/"):
                 with self.subTest(enc=enc, at=at, needle=needle):
                     self.assertTrue(self.scan(noise + bytes(at) + needle.encode(enc) + noise))
 
@@ -278,16 +285,38 @@ class Public(unittest.TestCase):
     def test_the_raw_needles_chance_rate(self):
         # Each needle's rate is its parts' (k/256)^n; their sum is at or below 1e-12 per byte
         # offset, with the test's names, this machine's, and made-up long and short ones.
+        # An open-ended part ({3,}) also matches every longer run: x 1/(1 - p) for each.
         needles = dict(public.raw_needles([]))
-        self.assertAlmostEqual(public.rate(needles["/mnt/ + path"]), 256 ** -5 * (65 / 256) ** 3 * (2 / 256),
+        p65, p66 = 65 / 256, 66 / 256
+        self.assertAlmostEqual(public.rate(needles["/mnt/ + path"]), 256 ** -5 * p65 ** 3 / (1 - p65) * (2 / 256),
                                delta=1e-22)
-        self.assertAlmostEqual(public.rate(needles["\\\\host\\share\\"]), 256 ** -4 * (66 / 256) ** 6, delta=1e-20)
+        self.assertAlmostEqual(public.rate(needles["\\\\host\\share\\"]), 256 ** -4 * (p66 ** 3 / (1 - p66)) ** 2,
+                               delta=1e-20)
+        self.assertAlmostEqual(public.rate(needles["/mnt/x/"]), 256 ** -6 * 52 / 256, delta=1e-24)
         for names in (NAMES, public.local_names(), ["/home/abcdef", "abcdef", "abcdefg", "ab-cd.ef", "a1b2c3d4e5"]):
             with self.subTest(names=len(names)):
                 total = sum(public.rate(p) for _, p in public.raw_needles(names))
                 self.assertLessEqual(total, public.RAW_BUDGET)
         # A name shorter than 6 is not looked for in raw bytes (it is in text and metadata).
         self.assertEqual(public.raw_needles(["abcde"]), public.raw_needles([]))
+
+    def test_the_open_ended_rate_is_what_random_bytes_show(self):
+        # A loose needle, so that 4 MB holds thousands of matches: one of 16 bytes, 3 or more of
+        # 128 others, one of 16 more (three disjoint classes). Without the 1/(1 - p), p = 1/2, it
+        # would predict half the matches.
+        cls = lambda lo, hi: "".join(map(chr, range(lo, hi)))  # noqa: E731
+        parts = [(cls(0, 16), 1), (cls(128, 256), 3), (cls(16, 32), 1)]
+        data = random.Random(3).randbytes(4 << 20).decode("latin-1")
+        n = len(public.re.findall("(?=" + public._regex(parts) + ")", data))
+        want = public.rate(parts) * len(data)
+        self.assertLess(abs(n / want - 1), 0.1, (n, want))
+
+    def test_a_needle_set_over_the_budget_is_refused(self):
+        # A home this short ($HOME=/ab, 3 characters) would match by chance about every 16 MB.
+        with self.assertRaisesRegex(ValueError, "over 1e-12"):
+            public.raw_needles(["/ab"])
+        with mock.patch.object(public, "RAW_BUDGET", 1e-20), self.assertRaises(ValueError):
+            public.raw_needles([])
 
     def test_random_bytes_are_clean(self):
         rnd = random.Random(11)
@@ -330,6 +359,17 @@ class Public(unittest.TestCase):
             r = self.run_public("--walk", str(out))
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("notes/readme.txt", r.stderr)
+            (out / "notes/readme.txt").unlink()
+            # Only the top-level intermediates are skipped, and scene.blend by its exact names.
+            for name in ("x/frames/a.txt", "x/flight/a.json", "x/stills/a.txt", "scene.blend-notes.txt",
+                         "x/scene.blend.txt", "scene.blend2"):
+                with self.subTest(name=name):
+                    (out / name).parent.mkdir(parents=True, exist_ok=True)
+                    (out / name).write_text("made in /home/someone/hs", encoding="utf-8")
+                    r = self.run_public("--walk", str(out))
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn(name, r.stderr)
+                    (out / name).unlink()
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.run_public("--walk", d).returncode, 2)
 
@@ -388,6 +428,51 @@ class PublicWiring(unittest.TestCase):
                 self.assertIn(n, r.stderr)
                 (w / n).write_bytes(keep)
         self.assertLess(ov.index("# public-check:begin"), ov.index('for f in "${RESULTS[@]}"; do cp'))
+
+
+sys.path.insert(0, str(ROOT / "media"))
+import ffpin  # noqa: E402  (imageio-ffmpeg only when called; a stand-in here)
+
+
+class FfPin(unittest.TestCase):
+    """ffpin.exe() gives the pinned build's path, and refuses another version or an override."""
+
+    def fake(self, version: str):
+        m = type(sys)("imageio_ffmpeg")
+        m.get_ffmpeg_version = lambda: version
+        m.get_ffmpeg_exe = lambda: "/pinned/ffmpeg"
+        return mock.patch.dict(sys.modules, {"imageio_ffmpeg": m})
+
+    def test_the_pinned_build_passes(self):
+        with self.fake(ffpin.PINNED), mock.patch.dict(os.environ, {"IMAGEIO_FFMPEG_EXE": ""}):
+            self.assertEqual(ffpin.exe(), "/pinned/ffmpeg")
+            self.assertEqual(ffpin.version(), "4.2.2-static")
+
+    def test_another_version_is_refused(self):
+        for v in ("4.2.3-static", "6.1", "4.2.2", ""):
+            with self.subTest(v=v), self.fake(v), mock.patch.dict(os.environ, {"IMAGEIO_FFMPEG_EXE": ""}):
+                with self.assertRaisesRegex(ffpin.WrongFfmpeg, "not the pinned 4.2.2-static"):
+                    ffpin.exe()
+
+    def test_an_override_is_refused_even_with_the_pinned_version(self):
+        with self.fake(ffpin.PINNED), mock.patch.dict(os.environ, {"IMAGEIO_FFMPEG_EXE": "/usr/bin/ffmpeg"}):
+            with self.assertRaisesRegex(ffpin.WrongFfmpeg, "IMAGEIO_FFMPEG_EXE is set"):
+                ffpin.exe()
+
+
+@unittest.skipUnless(os.name == "posix" and BASH, "runs bash")
+class FfPinWiring(unittest.TestCase):
+    """make_3d.sh checks the ffmpeg pin before the render, not first in compose after it."""
+
+    def test_checked_before_the_render(self):
+        m3 = (ROOT / "media/blender/make_3d.sh").read_text(encoding="utf-8")
+        block = m3[m3.index("# ffpin-check:begin\n"):m3.index("# ffpin-check:end\n")]
+        self.assertLess(m3.index("# ffpin-check:end"), m3.index('step "clip frames'))
+        head = f'set -euo pipefail; py="{sys.executable}"; here="{ROOT}/media/blender"\n'
+        r = bash(head + block + "echo reached\n", env={"IMAGEIO_FFMPEG_EXE": "/usr/bin/true"})
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+        self.assertIn("IMAGEIO_FFMPEG_EXE is set", r.stderr)
+        self.assertIn("make_3d.sh: not the pinned ffmpeg", r.stderr)
 
 
 if __name__ == "__main__":

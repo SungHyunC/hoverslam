@@ -4,7 +4,8 @@ directory, no user name, no host name.
 
   public.py FILE...         exit 1, listing each hit, if any file holds one
   public.py --walk DIR      the same over DIR's deliverables: every file under DIR except the
-                            intermediates (flight/, frames/, stills/ and scene.blend*)
+                            intermediates (DIR's own flight/, frames/ and stills/, and files named
+                            exactly scene.blend or scene.blend1)
   public.py --rates         the raw-byte needles and each one's chance rate per byte
 
 make_3d.sh walks its --out; overview_3d.sh checks each file it is about to copy out (its RESULTS).
@@ -25,13 +26,17 @@ Binaries are read by kind: a PNG's text chunks (tEXt, zTXt, iTXt), a JPEG's APPn
 and an MP4's tags (moov/udta) are text, and get every check above. Then the raw bytes of every file,
 read as ASCII and as UTF-16 (LE and BE) at both alignments, get RAW: needles long enough that
 compressed data does not hold them by chance. Each needle's chance rate per byte offset is computed
-from its parts (a class of k bytes, at least n times: (k/256)^n), and their sum is kept at or below
-RAW_BUDGET (1e-12): a set of 50 MB, read five ways, then fails by chance with odds of about 2.5e-4.
+from its parts (a class of k bytes, exactly once: k/256; at least n times: (k/256)^n / (1 - k/256),
+the sum over every longer run too), and their sum is kept at or below RAW_BUDGET (1e-12): a set of
+50 MB, read five ways, then fails by chance with odds of about 2.5e-4.
 The raw needles:
 - a root as written in paths (/home/, /Home/, ...: lower case or capitalised, not any case) followed
   by a path: a name of 3 or more characters and a separator (/home/someone/...);
 - a UNC path with its share: \\\\, a host of 3 or more characters, \\, a share of 3 or more, \\
   (\\\\wsl.localhost\\Ubuntu\\..., \\\\wsl$\\Ubuntu\\..., \\\\server\\share\\...);
+- a Windows user folder, whatever the name: a drive letter, :\\Users\\, a name of 3 or more
+  characters and \\ (C:\\Users\\someone\\...); and a WSL drive mount: /mnt/, a drive letter and /
+  (/mnt/c/...);
 - each name: a path-like one ($HOME) exactly; 7 or more characters in any case; 6 exactly, in lower
   and in upper case; a shorter name is not looked for in raw bytes (only in text and metadata).
 Standard library only."""
@@ -68,10 +73,12 @@ PATHS_RE = re.compile(PATHS, re.I)
 WEB = re.compile(r"\bhttps?://[^\s\"'<>()\\]*", re.I)
 ALLOWED_RE = re.compile("|".join(map(re.escape, ALLOWED)), re.I)
 INTERMEDIATE_DIRS = {"flight", "frames", "stills"}
+INTERMEDIATE_FILES = {"scene.blend", "scene.blend1"}  # build.py's scene and Blender's backup of it
 
 RAW_BUDGET = 1e-12
 PATH_CHARS = string.ascii_letters + string.digits + "._-"
 UNC_CHARS = PATH_CHARS + "$"
+DRIVES = string.ascii_letters
 
 
 def local_names() -> list[str]:
@@ -93,8 +100,8 @@ def names_re(names: list[str]) -> re.Pattern | None:
     return re.compile("|".join(alts), re.I) if alts else None
 
 
-# A raw needle is a list of parts: (bytes it may be, at least how many). Its regex and its chance
-# rate per byte offset both come from the parts, so the rate is the regex's.
+# A raw needle is a list of parts: (bytes it may be, how many: exactly 1, or at least n if n > 1).
+# Its regex and its chance rate per byte offset both come from the parts, so the rate is the regex's.
 Part = tuple[str, int]
 
 
@@ -111,10 +118,13 @@ def _regex(parts: list[Part]) -> str:
 
 
 def rate(parts: list[Part]) -> float:
-    """The chance that uniform random bytes at one offset match: (k/256)^n for each part."""
+    """The chance that uniform random bytes at one offset match. A part of k bytes once: k/256. A
+    part of k bytes at least n times matches a run of any length m >= n with what follows it, so
+    it counts the sum over m of (k/256)^m: (k/256)^n / (1 - k/256)."""
     r = 1.0
     for chars, n in parts:
-        r *= (len(set(chars)) / 256) ** n
+        p = len(set(chars)) / 256
+        r *= p ** n / (1 - p) if n > 1 else p
     return r
 
 
@@ -125,6 +135,8 @@ def raw_needles(names: list[str]) -> list[tuple[str, list[Part]]]:
         for form in dict.fromkeys((w, w.capitalize())):
             out.append((f"/{form}/ + path", _lit(f"/{form}/") + [(PATH_CHARS, 3), ("/\\", 1)]))
     out.append(("\\\\host\\share\\", _lit("\\\\") + [(UNC_CHARS, 3)] + _lit("\\") + [(UNC_CHARS, 3)] + _lit("\\")))
+    out.append(("X:\\Users\\ + name\\", [(DRIVES, 1)] + _lit(":\\Users\\") + [(PATH_CHARS, 3)] + _lit("\\")))
+    out.append(("/mnt/x/", _lit("/mnt/") + [(DRIVES, 1)] + _lit("/")))
     for n in names:
         if "/" in n or "\\" in n:
             out.append((f"name ({len(n)} characters, exact)", _lit(n)))
@@ -266,12 +278,13 @@ def file_hits(f: Path, names: list[str]) -> list[str]:
 
 
 def deliverables(root: Path) -> list[Path]:
-    """Every file under root but the intermediates: flight/, frames/, stills/, scene.blend*."""
+    """Every file under root but the intermediates: root's own flight/, frames/ and stills/ (not
+    a folder of that name deeper down), and the files named exactly scene.blend or scene.blend1."""
     out = []
     for dirpath, dirs, files in os.walk(root):
         if Path(dirpath) == root:
             dirs[:] = [d for d in dirs if d not in INTERMEDIATE_DIRS]
-        out += [Path(dirpath) / f for f in files if not f.startswith("scene.blend")]
+        out += [Path(dirpath) / f for f in files if f not in INTERMEDIATE_FILES]
     return sorted(out)
 
 

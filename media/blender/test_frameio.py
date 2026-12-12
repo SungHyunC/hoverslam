@@ -4,12 +4,14 @@ python3 -m unittest discover -s media/blender -p 'test_*.py'"""
 from __future__ import annotations
 
 import fnmatch
+import importlib.util
 import struct
 import sys
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import frameio  # noqa: E402
@@ -81,6 +83,70 @@ class FrameIO(unittest.TestCase):
         (self.d / "notes.part").write_bytes(b"x")
         with self.assertRaises(owned.Foreign):
             owned.check_pictures(self.d)
+
+
+
+class RenderTo(unittest.TestCase):
+    """render.py's render_to without Blender: stand-in bpy, mathutils and scene modules. Blender
+    is told to write the .part name exactly, with every metadata stamp off, and the picture
+    appears under its own name only once complete."""
+
+    def setUp(self):
+        self._d = tempfile.TemporaryDirectory()
+        self.addCleanup(self._d.cleanup)
+        self.d = Path(self._d.name)
+        stub = lambda name: type(sys)(name)  # noqa: E731
+        self.render = type("RenderSettings", (), {})()
+        for k in ("use_stamp", "use_stamp_date", "use_stamp_time", "use_stamp_render_time", "use_stamp_frame",
+                  "use_stamp_camera", "use_stamp_scene", "use_stamp_filename", "use_stamp_hostname",
+                  "use_stamp_note", "use_stamp_labels", "use_file_extension"):
+            setattr(self.render, k, True)
+        self.render.stamp_note_text = "a note"  # not a switch: left as it is
+        self.render.filepath = ""
+        self.seen = []
+        bpy = stub("bpy")
+        bpy.context = type("Context", (), {"scene": type("Scene", (), {"render": self.render})()})()
+        bpy.ops = type("Ops", (), {})()
+        bpy.ops.render = type("RenderOps", (), {"render": staticmethod(self.fake_render)})()
+        mathutils = stub("mathutils")
+        mathutils.Vector = tuple
+        mods = {"bpy": bpy, "mathutils": mathutils, "scene": stub("scene")}
+        patcher = mock.patch.dict(sys.modules, mods)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # By its path: media/render.py (the 2D renders) is also "render" on the tests' path.
+        spec = importlib.util.spec_from_file_location("blender_render", Path(__file__).resolve().parent / "render.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.write = png()
+
+    def fake_render(self, write_still=False):
+        r = self.render
+        stamps = {k: getattr(r, k) for k in dir(r) if k.startswith("use_stamp")}
+        self.seen.append((r.filepath, r.use_file_extension, stamps))
+        if write_still:  # Blender writes exactly filepath when use_file_extension is off
+            Path(r.filepath + (".png" if r.use_file_extension else "")).write_bytes(self.write)
+
+    def test_rendered_to_the_part_name_with_no_metadata_then_renamed(self):
+        out = self.d / "f00001.png"
+        self.mod.render_to(out)
+        (path, ext, stamps), = self.seen
+        self.assertEqual(path, str(self.d / "f00001.png.part"))
+        self.assertFalse(ext)
+        self.assertEqual(stamps, {k: False for k in stamps})  # every stamp off, use_stamp too
+        self.assertEqual(self.render.stamp_note_text, "a note")
+        self.assertEqual(out.read_bytes(), self.write)
+        self.assertFalse(frameio.part(out).exists())
+
+    def test_a_render_cut_short_leaves_only_a_part(self):
+        out = self.d / "f00002.png"
+        self.write = png()[:-12]  # no IEND: the write was cut off
+        with self.assertRaises(SystemExit):
+            self.mod.render_to(out)
+        self.assertFalse(out.exists())
+        self.assertTrue(frameio.part(out).exists())
+        self.assertEqual(frameio.resume(self.d, [out.name]), [out.name])  # the rerun renders it again
+        self.assertFalse(frameio.part(out).exists())
 
 
 if __name__ == "__main__":

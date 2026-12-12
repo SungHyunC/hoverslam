@@ -7,8 +7,10 @@
 The clip's frames are the 3D picture only (1920 x 860); compose.py adds the title, the HUD and
 the source line. Frames already rendered are kept (a rerun resumes), but only complete ones: each
 picture is rendered to <name>.part and renamed once complete, and a rerun removes leftover .part
-files and renders again any picture that does not end in a PNG's IEND chunk (frameio.py). The PNGs
-carry no metadata (no_metadata: no file path, date or host). Blender runs at below-normal priority
+files and renders again any picture that does not end in a PNG's IEND chunk (frameio.py). Blender's
+metadata stamps are off (no_metadata: no file path, date, host, frame, camera or scene). What Cycles
+still writes is its timing (tEXt cycles.ViewLayer.samples, total_time, render_time,
+synchronization_time) and an eXIf with the resolution. Blender runs at below-normal priority
 (scene.below_normal_priority, as in build.py and check.py).
 """
 

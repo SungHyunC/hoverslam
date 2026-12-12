@@ -4,6 +4,7 @@ python3 -m unittest discover -s media/blender -p 'test_*.py'"""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -460,7 +461,7 @@ class OverviewGuard(unittest.TestCase):
     N = 4500
     GOOD = {"width": 1920, "height": 1080, "fps": "30", "pix_fmt": "yuv420p", "duration_s": 150.0}
 
-    def run_guard(self, d, three=lambda k, f: f, hashes3=None, n2=N, n3=N, probe3=None, scenes=N):
+    def run_guard(self, d, three=lambda k, f: f, hashes3=None, n2=N, n3=N, probe3=None, scenes=N, packets3=None):
         for n in ("two.mp4", "three.mp4"):
             (d / n).write_bytes(b"")
         (d / "data.json").write_text("{}", encoding="utf-8")
@@ -479,12 +480,17 @@ class OverviewGuard(unittest.TestCase):
         def probe(path):
             return dict(probe3 if (probe3 is not None and path.name == "three.mp4") else self.GOOD)
 
+        def packets(path):
+            if packets3 is not None and path.name == "three.mp4":
+                return packets3
+            return (1, 15360), [(512 * k, 512) for k in range(self.N)]
+
         argv = ["--data", str(d / "data.json"), "--two", str(d / "two.mp4"), "--three", str(d / "three.mp4"),
                 "--two-hashes", str(d / "two.json"), "--three-hashes", str(d / "three.json"),
                 "--out", str(d / "guard.json")]
         err = io.StringIO()
         with mock.patch.object(overview_guard, "flight_frames", return_value=(scenes, [(100, 200, "a")])), \
-                mock.patch.object(overview_guard, "frames", frames), mock.patch.object(overview_guard, "probe", probe), \
+                mock.patch.object(overview_guard, "frames", frames), mock.patch.object(overview_guard, "probe", probe),                 mock.patch.object(overview_guard, "packets", packets), \
                 mock.patch.object(ffpin, "version", return_value="4.2.2-static"), mock.patch.object(sys, "stderr", err):
             rc = overview_guard.main(argv)
         self.stderr = err.getvalue()
@@ -552,6 +558,48 @@ class OverviewGuard(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertTrue(any(f.startswith("three:") for f in res["faults"]), res["faults"])
 
+    def test_the_packets_must_be_evenly_timed_at_30_fps(self):
+        good = [(512 * k, 512) for k in range(self.N)]
+        # Coded order (B-frames): the timestamps are checked in presentation order.
+        shuffled = [good[k ^ 1] for k in range(self.N)]
+        self.assertEqual(overview_guard.packet_faults((1, 15360), shuffled), [])
+        uneven = [(512 * k + (154 if k % 2 else 0), 512) for k in range(self.N)]  # odd frames 10 ms late
+        for case, tb, pk in (("30.001 fps", (1, 15360), [(511 * k, 511) for k in range(self.N)]),
+                             ("uneven frame times", (1, 15360), uneven),
+                             ("one packet long", (1, 15360), good[:9] + [(512 * 9, 1024)] + good[10:]),
+                             ("a gap", (1, 15360), good[:100] + [(t + 512, d) for t, d in good[100:]]),
+                             ("4,501 packets", (1, 15360), good + [(512 * self.N, 512)]),
+                             ("a time base without 1/30 s", (1, 30001), [(1000 * k, 1000) for k in range(self.N)]),
+                             ("no time base", None, good)):
+            with self.subTest(case):
+                self.assertTrue(overview_guard.packet_faults(tb, pk))
+                with tempfile.TemporaryDirectory() as d:
+                    rc, res = self.run_guard(Path(d), packets3=(tb, pk))
+                self.assertEqual(rc, 1)
+                self.assertTrue(any(f.startswith("three: packet") for f in res["faults"]), res["faults"])
+
+    def test_parse_packets_reads_framemd5(self):
+        text = ("#format: frame checksums\n#version: 2\n#hash: MD5\n#tb 0: 1/15360\n#media_type 0: video\n"
+                "#codec_id 0: h264\n#dimensions 0: 1920x1080\n#sar 0: 1/1\n"
+                "#stream#, dts,        pts, duration,     size, hash\n"
+                "0,      -1024,          0,      512,    40433, 0a1b\n"
+                "0,       -512,       1536,      512,     1210, 2c3d\n")
+        self.assertEqual(overview_guard.parse_packets(text), ((1, 15360), [(0, 512), (1536, 512)]))
+
+    def test_ffmpeg_must_exit_0(self):
+        # A damaged file: ffmpeg decodes what it can and exits non-zero. The frames it gave are not enough.
+        frame = bytes(1920 * 1080 * 3)
+        for rc in (0, 1, 69):
+            proc = mock.Mock(stdout=io.BytesIO(frame * 3), returncode=rc)
+            proc.wait.return_value = rc
+            with self.subTest(rc=rc), mock.patch.object(overview_guard.subprocess, "Popen", return_value=proc),                     mock.patch.object(ffpin, "exe", return_value="ffmpeg"):
+                got = overview_guard.frames(Path("x.mp4"))
+                if rc == 0:
+                    self.assertEqual(len(list(got)), 3)
+                else:
+                    with self.assertRaisesRegex(SystemExit, rf"could not decode all of x\.mp4 \(exit {rc}\)"):
+                        list(got)
+
     def test_parse_probe_reads_ffmpeg_4_2_2(self):
         err = ("Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mp4':\n  Duration: 00:02:30.00, start: 0.000000, bitrate: 630 kb/s\n"
                "    Stream #0:0(und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 1920x1080, "
@@ -598,10 +646,12 @@ class SegmentedEncode(unittest.TestCase):
         return out, segs
 
     def decode(self, path):
+        """Each decoded frame's sha256: a failing comparison of these prints in an instant, where
+        assertEqual on the frames' bytes spends minutes in difflib building its message."""
         raw = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(path), "-f", "rawvideo",
                               "-pix_fmt", "rgb24", "-"], capture_output=True, check=True, timeout=120).stdout
         n = 320 * 180 * 3
-        return [raw[i:i + n] for i in range(0, len(raw), n)]
+        return [hashlib.sha256(raw[i:i + n]).hexdigest() for i in range(0, len(raw), n)]
 
     def test_scenes_outside_the_changed_one_decode_equal(self):
         rng = np.random.default_rng(7)
@@ -611,7 +661,10 @@ class SegmentedEncode(unittest.TestCase):
             base = r.integers(0, 255, (180, 320, 3), dtype=np.uint8)
             return [np.roll(base, 4 * i, axis=1) for i in range(n)]
 
-        a = [scene(1, 20), scene(2, 25), scene(3, 15)]
+        # Scene lengths in whole milliseconds (a multiple of 3 frames), as every overview scene is:
+        # the concat demuxer starts each segment at the previous one's MP4 duration, which is
+        # stored in milliseconds (test_a_scene_of_a_fraction_of_a_millisecond_is_caught).
+        a = [scene(1, 21), scene(2, 24), scene(3, 15)]
         b = [a[0], [f ^ rng.integers(0, 255, f.shape, dtype=np.uint8) for f in a[1]], a[2]]
         with tempfile.TemporaryDirectory() as d, mock.patch.object(video, "W", 320), mock.patch.object(video, "H", 180):
             d = Path(d)
@@ -620,13 +673,24 @@ class SegmentedEncode(unittest.TestCase):
             da, db = self.decode(ja), self.decode(jb)
             self.assertEqual((len(da), len(db)), (60, 60))
             self.assertEqual(da, sum((self.decode(s) for s in sa), []))  # the join re-encodes nothing
-            self.assertEqual((da[:20], da[45:]), (db[:20], db[45:]))
-            self.assertNotEqual(da[20:45], db[20:45])
+            self.assertEqual((da[:21], da[45:]), (db[:21], db[45:]))
+            self.assertNotEqual(da[21:45], db[21:45])
             p = overview_guard.probe(ja)  # the guard's stream check reads the joined file as written
             self.assertEqual((p["width"], p["height"], p["pix_fmt"], p["duration_s"]), (320, 180, "yuv420p", 2.0))
             # ffmpeg's average over 60 frames prints 29.99; the 4,500-frame cuts print 30, which the
             # guard requires.
             self.assertAlmostEqual(float(p["fps"]), 30, delta=0.02)
+            # Every packet 1/30 s, evenly spaced, as the guard requires of the 4,500-frame cuts.
+            self.assertEqual(overview_guard.packet_faults(*overview_guard.packets(ja), n=60), [])
+
+    def test_a_scene_of_a_fraction_of_a_millisecond_is_caught(self):
+        # 20 frames are 666.67 ms; the segment's MP4 says 667, so the next scene starts 5 ticks
+        # (1/15360 s) late. Invisible, but not evenly timed: the guard's packet check names it.
+        frames = [np.full((180, 320, 3), 6 * i, np.uint8) for i in range(40)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(video, "W", 320), mock.patch.object(video, "H", 180):
+            j, _ = self.cut(Path(d), "a", [frames[:20], frames[20:]])
+            faults = overview_guard.packet_faults(*overview_guard.packets(j), n=40)
+        self.assertEqual(faults, ["packets: 1 timestamp steps other than 512 (first: 517 after frame 19)"])
 
 
 if __name__ == "__main__":

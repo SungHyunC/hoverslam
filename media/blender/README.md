@@ -28,7 +28,10 @@ On Linux or WSL, with the repository's prerequisites ([docs/dev-setup.md](../../
 and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 `C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Every Blender step
 (`build.py`, `check.py`, `render.py`) first lowers its own priority (below normal on Windows,
-`nice 10` elsewhere; `scene.below_normal_priority`). `--skip-render` stops after `check.py`.
+`nice 10` elsewhere; `priority.py`) and reads it back: each prints the priority it then has, and
+`render.py` records it in `render-clip.json` and `render-stills.json`. If the priority cannot be
+lowered, or does not read back lower, the step stops before any work: on a shared PC a render at
+normal priority is not run. `--skip-render` stops after `check.py`.
 The render steps run under `watch.sh`: if Blender writes nothing for `--stall-seconds` (default
 300; a frame prints a line every 1-6 s), it is stopped by its PID and the run fails, instead of
 waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`:

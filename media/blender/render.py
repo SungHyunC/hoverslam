@@ -11,7 +11,8 @@ files and renders again any picture that does not end in a PNG's IEND chunk (fra
 metadata stamps are off (no_metadata: no file path, date, host, frame, camera or scene). What Cycles
 still writes is its timing (tEXt cycles.ViewLayer.samples, total_time, render_time,
 synchronization_time) and an eXIf with the resolution. Blender runs at below-normal priority
-(scene.below_normal_priority, as in build.py and check.py).
+(scene.below_normal_priority, as in build.py and check.py: priority.py), read back and recorded in
+render-<cmd>.json; if it cannot be lowered, render.py stops before rendering.
 """
 
 from __future__ import annotations
@@ -127,7 +128,7 @@ def stills(a) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    scene.below_normal_priority()
+    prio = scene.below_normal_priority("render.py")
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("clip")
@@ -151,7 +152,7 @@ def main(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     a.out = a.out.resolve()
     res = {"clip": clip, "stills": stills, "frames": frames}[a.cmd](a)
-    res.update({"engine": getattr(a, "engine", "CYCLES"), "samples": a.samples, "cmd": a.cmd})
+    res.update({"engine": getattr(a, "engine", "CYCLES"), "samples": a.samples, "cmd": a.cmd, **prio})
     print("render.py: " + json.dumps(res), flush=True)
     log = a.out / f"render-{a.cmd}.json"
     log.write_text(json.dumps(res, indent=2) + "\n")

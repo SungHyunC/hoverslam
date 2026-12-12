@@ -249,7 +249,7 @@ def properness_controls(run: Path, s, root, frames) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    S.below_normal_priority()
+    S.below_normal_priority("check.py")
     ap = argparse.ArgumentParser()
     ap.add_argument("--flight", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)

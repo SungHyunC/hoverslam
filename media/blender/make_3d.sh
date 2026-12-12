@@ -19,7 +19,7 @@
 # Blender 5.2: $BLENDER if set, else `blender` on PATH, else the newest
 # "C:\Program Files\Blender Foundation\Blender */blender.exe" seen from WSL. Every Blender
 # step runs at below-normal priority (build.py, check.py and render.py lower their own priority
-# class or nice level first). --stall-seconds: a render step that writes nothing for that long is
+# class or nice level first, read it back, and stop if it is not lower: priority.py). --stall-seconds: a render step that writes nothing for that long is
 # stopped and fails the run (watch.sh).
 #
 # Steps: a small venv (Pillow, imageio-ffmpeg, matplotlib's fonts) -> the binaries, as

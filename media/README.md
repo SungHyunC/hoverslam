@@ -4,8 +4,11 @@ The media that explains hoverslam: a 2.5-minute captioned overview video, and th
 stills for a slide deck. Everything is made from real SIL flights flown here, the real ground
 station dashboard, and the records of the stage-3 weekly Monte Carlo run
 ([run 48340606695](https://github.com/SungHyunC/hoverslam/actions/runs/48340606695)). That run
-ran on `cd73c97`, the #40 branch; the README cited and the media flights are at main
-`8233d1c`. Nothing is drawn by hand. The captions' numbers, the cards' numbers and the
+ran on `cd73c97`, the #40 branch. The published overview, its poster and the three flight clips
+on the slides are the 3D set ([3D](#3d), below), made at main `5358e0f`: `make_all.sh`, then
+`blender/make_3d.sh` for each of the three flights, then `blender/overview_3d.sh`. The slides'
+charts are from the earlier run at main `8233d1c`, the commit whose README they cite.
+Nothing is drawn by hand. The captions' numbers, the cards' numbers and the
 charts' data are keys in `data.json`, each with its source; a few labels in the drawing code
 (the voter chart's note on its worst round trip, some chart titles, the architecture's
 link labels) are the README's own words and numbers, typed in.
@@ -72,7 +75,9 @@ the cache), outputs to `media/out/` (ignored by git).
 ```
 out/
   hoverslam-overview.mp4   1920x1080, 30 fps, H.264 yuv420p, faststart, no audio, captions burned in
-                           (each scene encoded on its own, the scenes joined without re-encoding)
+                           (each scene encoded on its own, the scenes joined without re-encoding);
+                           the cut with the 2D renders: the published overview is overview_3d.sh's
+                           cut with the 3D shots (3D, below)
   hoverslam-overview.vtt   the same captions, same timing
   storyboard.md            scenes, timings, captions, and each caption number's source
   data.json                every number used, with its source
@@ -100,26 +105,30 @@ plain background below the picture, inside the bottom safe area.
 
 ## 3D
 
-The overview's three flights in 3D (Blender 5.2, Cycles): the crosswind landing (a hero clip,
+The overview's three flights in 3D (Blender 5.2, Cycles), as published: the crosswind landing (a hero clip,
 four stills, a contact sheet), and the two fault flights, S7 (a GNSS receiver ramps away and fsw
 isolates it) and X1 (a flight-software replica crashes and the voter isolates it). The vehicle
 and its gimbal, legs and plume are driven by each flight's logs, in real time; for the fault
 flights a strip under the picture shows, from the logs, when the fault came, what the software
 did and when it did it. One command per flight regenerates them into `media/blender/out/`, and
-one more cuts the overview again with the 3D shots:
+one more cuts the overview with the 3D shots, the cut that is published:
 
 ```
 media/blender/make_3d.sh --flight crosswind      # and --flight s7, --flight x1
-media/blender/overview_3d.sh --published <mp4>    # after make_all.sh; <mp4>: the published overview
+media/blender/overview_3d.sh --published <mp4>    # after make_all.sh; <mp4>: the overview to compare with
 ```
+
+The published set was made this way at main `5358e0f`; its before/after sheet compares it with
+the 2D overview that was published before it.
 
 The 3D overview keeps every scene, caption and timing: its flight shots are the same flights over
 the same spans at the same 2x speed (`video.py --flight-shots 3d` takes `clips/3d-<flight>-2x.mp4`
 in place of `clips/render-<flight>.mp4`). `overview_3d.sh` cuts both versions from the same
 `media/out` and fails unless their VTTs are equal byte for byte and every frame outside the three
-flight scenes is the same in both. The ground-station scenes are not the published video's
-frames: `make_all.sh` records them again from the real dashboard on every run, so they show the
-same flight replayed, with the station's own clock, datagram counts and timings of that run.
+flight scenes is the same in both. The ground-station scenes are not the same frames from one
+run to the next: `make_all.sh` records them again from the real dashboard on every run, so they
+show the same flight replayed, with the station's own clock, datagram counts and timings of that
+run. The published overview's are those of the run at `5358e0f`.
 [blender/README.md](blender/README.md) has the steps,
 the frame conventions, which dimensions are the simulator's and which are visual only, what the
 fault strip draws from which log, and the fidelity check's limits and last results.

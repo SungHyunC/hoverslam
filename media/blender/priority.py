@@ -11,8 +11,8 @@ scene.below_normal_priority). Standard library only, so the tests run without Bl
 
 A failed call, or a read-back that is not idle or below normal, raises PriorityError: the step
 stops before any of its own work, so a run never goes on at normal priority unnoticed. Blender
-itself starts at its parent's priority and runs so for its first seconds (start-up and loading
-the .blend, about 3 s measured), until the script calls lower(). lower() returns what was
+itself starts at its parent's priority and runs so for a few seconds (start-up and loading the
+.blend), until the script calls lower(). lower() returns what was
 read back; render.py records it in render-<cmd>.json, and each script prints it."""
 
 from __future__ import annotations

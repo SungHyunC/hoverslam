@@ -1,6 +1,7 @@
 # media/blender: the overview's flights in 3D
 
-Blender remakes of the overview video's three flight shots, each flown again through the runner
+The overview video's three flight shots, rendered in Blender; the published overview uses them
+in place of the 2D renders (made at main `5358e0f`). Each flight is flown again through the runner
 that flew it, with `hs-sim --render-export` added:
 
 | Flight | Runner | What happens |
@@ -77,7 +78,7 @@ out/overview/                         overview_3d.sh
   hoverslam-overview.mp4  hoverslam-overview.vtt  storyboard.md  poster.jpg
   guard.json                          the guard's result (below)
   stamps.json                         each 3D clip's and the poster's commits (compose.py's .stamp.json)
-  before-after.png                    each shot that differs from the published overview, old beside new
+  before-after.png                    each shot that differs from the --published overview, old beside new
 $MEDIA_CACHE/work/overview/           overview_3d.sh's own: the media/out copy, both cuts (2d/, 3d/) with
                                       each frame's sha256; removed and made again on each run
 ```
@@ -92,7 +93,7 @@ The steps:
 | Check | `check.py` | evaluates the scene as the renderer does and compares it with the logs; any failure stops the run |
 | Pictures | `render.py` | the clip's frames (each frame from the camera `cut.py` names) and the stills |
 | Compose | `compose.py` | title, HUD, the fault strip and source line around the pictures; H.264 encode; contact sheet; poster |
-| Overview | `overview_3d.sh`, `overview_guard.py`, `before_after.py` | `media/video.py` cuts the overview twice from one copy of `media/out`, with the 2D renders and with the three 2x clips; fails unless the VTTs are equal byte for byte and every frame outside the three flight scenes is the same (the guard, below); the before/after sheet against the published overview (`--published`, the README's link) |
+| Overview | `overview_3d.sh`, `overview_guard.py`, `before_after.py` | `media/video.py` cuts the overview twice from one copy of `media/out`, with the 2D renders and with the three 2x clips; fails unless the VTTs are equal byte for byte and every frame outside the three flight scenes is the same (the guard, below); the before/after sheet against the overview given as `--published` (for the published set, the 2D overview the README linked before it) |
 
 What CI covers: the `media 3D (pure Python)` job runs `test_flight.py` and `test_story.py` (`python3 -m unittest
 discover -s media/blender -p 'test_*.py'`): the log reader, resampling, quaternion code, the HUD's
@@ -304,8 +305,9 @@ What the guard does not cover is `media/out` itself. Its charts, stills and capt
 `data.json` and are rebuilt the same on every run; its ground-station clips are not: `make_all.sh`
 records them again from the real dashboard (`hs-ground replay` of a new real-time flight of the
 same case and seed) on every run, so the station's clock, datagram counts and loop timings differ
-from the published video's, while the flight they show is the same. The before/after sheet shows
-one frame of each ground-station scene beside the published one.
+from one run's cut to the next, while the flight they show is the same; the published overview's
+are those of the run at `5358e0f`. The before/after sheet shows one frame of each ground-station
+scene beside the `--published` one.
 
 ## The fault strip (s7, x1)
 

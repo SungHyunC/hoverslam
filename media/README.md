@@ -94,7 +94,10 @@ byte-identical to the as-fast-as-possible one, and `video.py` checks the data be
 "lands on target" and "bit for bit" captions before it draws them.
 
 What is not data: the plume's length follows the true thrust, with a small flicker on top that
-is cosmetic only. The S7 sensor chart clips the test statistic at 2.4× the threshold, as its
+is cosmetic only (the 2D renders). In the 3D shots, which the published overview shows, more is
+illustrative: the plume's shape and light, the dust, and the airframe dimensions other than the
+simulator's (`rocket.VISUAL_ONLY`); [blender/README.md, Geometry](blender/README.md#geometry)
+lists them. The S7 sensor chart clips the test statistic at 2.4× the threshold, as its
 label says. The video's clip trims and last-frame holds are listed per scene in `storyboard.md`, and its
 fades at each cut are described there.
 
@@ -105,7 +108,7 @@ plain background below the picture, inside the bottom safe area.
 
 ## 3D
 
-The overview's three flights in 3D (Blender 5.2, Cycles), as published: the crosswind landing (a hero clip,
+The overview's three flights in 3D (Blender 5.2, Cycles): the crosswind landing (a hero clip,
 four stills, a contact sheet), and the two fault flights, S7 (a GNSS receiver ramps away and fsw
 isolates it) and X1 (a flight-software replica crashes and the voter isolates it). The vehicle
 and its gimbal, legs and plume are driven by each flight's logs, in real time; for the fault
@@ -119,7 +122,9 @@ media/blender/overview_3d.sh --published <mp4>    # after make_all.sh; <mp4>: th
 ```
 
 The published set was made this way at main `5358e0f`; its before/after sheet compares it with
-the 2D overview that was published before it.
+the 2D overview that was published before it. Of what these commands make, the site shows the
+overview cut with the 3D shots, its poster and the three flight clips on the slides; the four
+stills and the contact sheet are made but not published.
 
 The 3D overview keeps every scene, caption and timing: its flight shots are the same flights over
 the same spans at the same 2x speed (`video.py --flight-shots 3d` takes `clips/3d-<flight>-2x.mp4`

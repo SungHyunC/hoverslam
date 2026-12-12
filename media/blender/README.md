@@ -33,8 +33,8 @@ and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 Blender already at idle or below normal is left there. If the priority cannot be lowered, or does
 not read back as idle or below normal, the step stops before its own work: on a shared PC a render
 at normal priority is not run. Blender itself starts at the priority of the shell that runs it and
-stays there for its first seconds, while it starts and loads the `.blend` (about 3 s at normal,
-measured), until the script lowers it. `--skip-render` stops after `check.py`.
+stays there for a few seconds, while it starts and loads the `.blend`, until the script lowers
+it. `--skip-render` stops after `check.py`.
 The render steps run under `watch.sh`: if Blender writes nothing for `--stall-seconds` (default
 300; a frame prints a line every 1-6 s), it is stopped by its PID and the run fails, instead of
 waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`:

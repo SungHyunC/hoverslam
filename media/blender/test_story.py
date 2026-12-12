@@ -693,5 +693,42 @@ class SegmentedEncode(unittest.TestCase):
         self.assertEqual(faults, ["packets: 1 timestamp steps other than 512 (first: 517 after frame 19)"])
 
 
+
+@unittest.skipIf(video is None, "needs Pillow, matplotlib, numpy and imageio-ffmpeg")
+class VideoPlan(unittest.TestCase):
+    """video.py's own checks, without encoding: the join's timeout and the scene lengths."""
+
+    def test_the_join_passes_its_timeout(self):
+        # A join that hangs must end: join_segments gives subprocess.run its timeout (O3).
+        seen = {}
+
+        def run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(video.subprocess, "run", run),                 mock.patch.object(video.ffpin, "exe", return_value="ffmpeg"):
+            d = Path(d)
+            video.join_segments([d / "a.mp4", d / "b.mp4"], d / "j.mp4", d / "j.txt", timeout=77)
+            self.assertEqual(seen.get("timeout"), 77)
+            video.join_segments([d / "a.mp4"], d / "j.mp4", d / "j.txt")
+            self.assertEqual(seen.get("timeout"), 600)
+
+    def scene(self, frames):
+        return video.Scene("s", "stills/x.png", frames / 30, [])
+
+    def test_scene_lengths_in_whole_milliseconds(self):
+        self.assertEqual(video.scene_length_faults([self.scene(n) for n in (3, 21, 60, 4320)]), [])
+        bad = video.scene_length_faults([self.scene(21), self.scene(20), self.scene(31)])
+        self.assertEqual(bad, ["scene 1 (s): 20 frames, 666.667 ms", "scene 2 (s): 31 frames, 1033.333 ms"])
+
+    def test_plan_only_stops_on_one(self):
+        S = [self.scene(4497), self.scene(3), self.scene(20)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(video, "scenes", return_value=S),                 mock.patch.object(sys, "argv", ["video.py", "--out", d, "--plan-only"]):
+            (Path(d) / "data.json").write_text('{"values": {}}', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "whole number of milliseconds.*scene 2 .s.: 20 frames"):
+                video.main()
+            self.assertFalse((Path(d) / "hoverslam-overview.vtt").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,20 @@ class Scene:
     keys: list[str] = field(default_factory=list)
     clip_start: float = 0.0   # seconds into the clip
     note: str = ""
+
+
+def scene_length_faults(S: list[Scene]) -> list[str]:
+    """Each scene that does not last a whole number of milliseconds. The scenes are encoded one by
+    one and joined by the concat demuxer, which starts each at the previous one's MP4 duration,
+    stored in milliseconds: a scene of a fraction of a millisecond (at 30 fps, a frame count that
+    is not a multiple of 3) starts the next one up to 10 ticks of 1/15360 s late, and
+    overview_guard.py's packet check fails the cut."""
+    bad = []
+    for k, s in enumerate(S):
+        n = int(round(s.dur * FPS))
+        if (n * 1000) % FPS:
+            bad.append(f"scene {k} ({s.title}): {n} frames, {n * 1000 / FPS:.3f} ms")
+    return bad
 
 
 def scenes(V: Values) -> list[Scene]:
@@ -370,6 +385,10 @@ def main() -> int:
         assert all(cs[i][1] <= cs[i + 1][0] + 1e-9 for i in range(len(cs) - 1)), (s.title, cs)
     total = sum(s.dur for s in S)
     assert 120 <= total <= 180, total
+    bad = scene_length_faults(S)
+    if bad:  # at plan time, so --plan-only fails in seconds, not the guard after the join
+        raise SystemExit("video.py: every scene must last a whole number of milliseconds (a multiple of "
+                         f"{FPS // math.gcd(FPS, 1000)} frames): " + "; ".join(bad))
 
     holds = {}
     for s in S:

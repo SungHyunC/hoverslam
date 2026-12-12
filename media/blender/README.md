@@ -29,9 +29,12 @@ and Blender 5.2: `$BLENDER` if set, else `blender` on `PATH`, else the newest
 `C:\Program Files\Blender Foundation\Blender *\blender.exe` seen from WSL. Every Blender step
 (`build.py`, `check.py`, `render.py`) first lowers its own priority (below normal on Windows,
 `nice 10` elsewhere; `priority.py`) and reads it back: each prints the priority it then has, and
-`render.py` records it in `render-clip.json` and `render-stills.json`. If the priority cannot be
-lowered, or does not read back lower, the step stops before any work: on a shared PC a render at
-normal priority is not run. `--skip-render` stops after `check.py`.
+`render.py` records it in `render-clip.json` and `render-stills.json`. It never raises it: a
+Blender already at idle or below normal is left there. If the priority cannot be lowered, or does
+not read back as idle or below normal, the step stops before its own work: on a shared PC a render
+at normal priority is not run. Blender itself starts at the priority of the shell that runs it and
+stays there for its first seconds, while it starts and loads the `.blend` (about 3 s at normal,
+measured), until the script lowers it. `--skip-render` stops after `check.py`.
 The render steps run under `watch.sh`: if Blender writes nothing for `--stall-seconds` (default
 300; a frame prints a line every 1-6 s), it is stopped by its PID and the run fails, instead of
 waiting for ever on a Blender that Windows has ended. Both scripts end by running `public.py`:
@@ -45,7 +48,9 @@ the raw bytes, read as ASCII and UTF-16, get needles long enough not to be there
 followed by a path, a UNC host with its share, `X:\Users\<name>\`, `/mnt/<drive>/`, the longer
 names). Their chance rates per byte are computed (a part repeated n or more times counts every
 longer run too) and add up to at most 1e-12 (`public.py --rates` lists them), so new random bytes, such as
-another render's, do not fail a run. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
+another render's, do not fail a run. Their limits, in raw bytes only (the text and metadata
+checks still catch these): the drive needle is case-exact (`c:\users\bob\` and `C:\USERS\bob\`
+pass), and a user folder name under 3 characters passes. Only the repository's address is allowed (`ALLOWED`). `render.py` turns Blender's own
 metadata stamps off (`no_metadata`: no `.blend` path, date, host, frame, camera or scene in the PNGs).
 What Cycles still writes is not identifying: its timing (`tEXt` `cycles.ViewLayer.samples`,
 `total_time`, `render_time`, `synchronization_time`) and an `eXIf` with the resolution. `stamps.json` names each
@@ -249,7 +254,7 @@ what it can show is whole:
 | `overview_3d.sh` | nothing | `$MEDIA_CACHE/work/overview` is removed and made again on every run |
 | the build (`build.sh`, `make_3d.sh`) | the build folders | CMake, Ninja and Cargo rebuild what changed; a folder configured from another checkout is refused (`build_folder_ok` in `env.sh`) |
 | `setup.sh` | the venv, Node | `pip install` runs on every run; Node is kept only if it is the pinned version and `npm --version` runs |
-| `make_3d.sh`'s venv (`$MEDIA_CACHE/venv`) | the venv | `pip install -r` of the pinned lines (numpy, matplotlib, Pillow, imageio-ffmpeg) runs on every run; with `--render`, the ffmpeg pin is checked before the render (`ffpin.exe()`) |
+| `make_3d.sh`'s venv (`$MEDIA_CACHE/venv`) | the venv | `pip install -r` of the pinned lines (numpy, matplotlib, Pillow, imageio-ffmpeg) runs on every run; unless `--skip-render`, the ffmpeg pin is checked before the render (`ffpin.exe()`) |
 | `scene.blend` (and Blender's `scene.blend1`) | nothing | `build.py` writes it again on every run, before `check.py` reads it |
 | `check.json`, `inert.json`, `story.json` | nothing | written again on every run; `check.json` is removed before `check.py` runs, so a failed check leaves none |
 | `render.py frames` | nothing | no script calls it; it writes through the same `.part` and rename |
@@ -259,7 +264,7 @@ what it can show is whole:
 | Folder | Kept on a rerun | What protects it |
 |---|---|---|
 | `flights/` (`fly.py`) | nothing | each flight's `sim/`, event log and landed state are removed before it flies (`hs_sil.py`), seed folders of another run are removed, `rec/` is emptied, and `fly.json` lists this run's flights only |
-| `drift-twins/drift/` (the drift campaign) | the flights already in its `results.jsonl` | a record is reused only if its digest (the campaign, its inputs and the executables) is this run's; a log from another build is refused (`use --restart or another --out`). A tool failure, a host stall included, is flown again, up to 3 times |
+| `drift-twins/drift/` (the drift campaign) | the flights already in its `results.jsonl`, and the reference flights in its `reference.jsonl` | a record of either log is reused only if its digest (the campaign, its inputs and the executables) is this run's; a log from another build is refused (`use --restart or another --out`). A tool failure, a host stall included, is flown again, up to 3 times |
 | `drift-twins/twins/` (`drift_twins.py`) | nothing | `hs_sil.py` flies every twin again, each `sim/` removed first |
 | `drift-twins/results.json` | nothing | `make_all.sh` removes it before `drift-twins.sh`; `drift_twins.py` writes it last, only once every twin has a touchdown |
 | `capture/<view>/` | nothing | the old JPEGs are removed before the replay |

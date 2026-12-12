@@ -475,5 +475,18 @@ class FfPinWiring(unittest.TestCase):
         self.assertIn("make_3d.sh: not the pinned ffmpeg", r.stderr)
 
 
+
+class OverviewWording(unittest.TestCase):
+    """overview_3d.sh names its old side as the --published overview, by its hash, never as "the
+    published" one: after the site change, the file passed is no longer what the site shows."""
+
+    def test_the_sheet_and_the_usage(self):
+        ov = (ROOT / "media/blender/overview_3d.sh").read_text(encoding="utf-8")
+        self.assertIn("the --published overview, sha256 ${pub_sha:0:12}, the new cut", ov)
+        self.assertIn("--published <the overview to compare with> is required", ov)
+        self.assertNotIn("the published overview", ov)
+        self.assertNotIn("the published hoverslam-overview.mp4", ov)
+
+
 if __name__ == "__main__":
     unittest.main()
